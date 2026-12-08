@@ -1,0 +1,191 @@
+package sinty
+
+import sit.glib
+import sit.gtk
+import std.text
+import texts
+
+struct bootProbe implements StartupBootable<bootProbe> {
+    log texts.List
+    errors texts.List
+    valid bool
+    holdOpen bool
+    hold Option<StartupHold>
+
+    fn BuildPlan(&self, $request StartupRequest) StartupPlan<bootProbe> {
+        self.log.Append("build:" + request.Kind.Id())
+        var plan = NewStartupPlan<bootProbe>(.Structured)
+        var shell = MainTask<bootProbe>(
+            "shell",
+            .Shell,
+            fn(&probe bootProbe, context StartupContext) Result<
+            void,
+            StartupError
+            > {
+                probe.log.Append("shell")
+                if probe.holdOpen {
+                    probe.hold = .Some(context.Hold())
+                }
+                .Ok
+            }
+        )
+        shell.Reaches(.ShellReady)
+        if self.valid {
+            shell.Reaches(.ContentReady)
+            shell.Reaches(.Interactive)
+        }
+        plan.Add($shell)
+        plan
+    }
+
+    fn HandleRequest(&self, $request StartupRequest) void {
+        self.log.Append("handle:" + request.Kind.Id())
+    }
+
+    fn ShowStartupError(
+        &self,
+        $window Option<gtk.Window>,
+        $entry StartupTask,
+        $error StartupError
+    ) void {
+        discard window
+        self.errors.Append(entry.Id + ":" + error.Message)
+    }
+}
+
+fn newBootProbe(valid bool) bootProbe {
+    bootProbe {
+        log = texts.NewList()
+        errors = texts.NewList()
+        valid = valid
+        holdOpen = false
+        hold = .None
+    }
+}
+
+fn pumpBoot(
+    &boot StartupBoot<bootProbe>,
+    &probe bootProbe,
+    queue glib.Queue,
+    rounds i32
+) texts.List {
+    var codes = texts.NewList()
+    var waited = 0
+    while waited < rounds {
+        const message = queue.Pop()
+        match message {
+            Some(posted): {
+                if !boot.Handle(&probe, posted.Code) {
+                    codes.Append(texts.FormatUnsigned(posted.Code, 10))
+                }
+            }
+            None: {
+                discard glib.Iterate(false)
+                glib.Usleep(1000)
+                waited = waited + 1
+            }
+        }
+    }
+    codes
+}
+
+fn activation() StartupRequest {
+    NewStartupRequest(.Activate, texts.NewList(), "")
+}
+
+test "an unmanaged application reports itself as unmanaged" {
+    const app = gtk.NewApplication("dev.sinty.BootIdle", 0)
+    const report = StartupBootReport(app)
+    expect(text.Contains(report, "\"kind\":\"unmanaged\""))
+    expect(text.Contains(report, "\"state\":\"unmanaged\""))
+}
+
+test "the first activation builds the plan and later ones reach the app" {
+    const app = gtk.NewApplication("dev.sinty.BootRun", 0)
+    const queue = glib.NewQueue()
+    var boot = NewStartupBoot<bootProbe>(
+        app,
+        Emitter { queue = queue.Ref() },
+        60
+    )
+    var probe = newBootProbe(true)
+    expect(text.Contains(boot.Report(), "\"kind\":\"pending\""))
+    boot.Request(&probe, activation())
+    discard pumpBoot(&boot, &probe, queue, 300)
+    boot.Request(&probe, activation())
+    const logged = texts.Join(probe.log, ",")
+    expect(logged == "build:activate,shell,handle:activate")
+    const report = boot.Report()
+    expect(text.Contains(report, "\"state\":\"settled\""))
+    expect(text.Contains(report, "\"kind\":\"structured\""))
+    expect(text.Contains(report, "\"id\":\"shell\""))
+}
+
+test "requests before the app is interactive wait for it" {
+    const app = gtk.NewApplication("dev.sinty.BootQueue", 0)
+    const queue = glib.NewQueue()
+    var boot = NewStartupBoot<bootProbe>(
+        app,
+        Emitter { queue = queue.Ref() },
+        60
+    )
+    var probe = newBootProbe(true)
+    probe.holdOpen = true
+    boot.Request(&probe, activation())
+    var files = texts.NewList()
+    files.Append("file:///notes.txt")
+    boot.Request(&probe, NewStartupRequest(.Open, files, ""))
+    expect(texts.Join(probe.log, ",") == "build:activate,shell")
+    expect(text.Contains(boot.Report(), "\"state\":\"running\""))
+    match probe.hold {
+        Some(hold): hold.Release()
+        None: expect(false)
+    }
+    discard pumpBoot(&boot, &probe, queue, 300)
+    expect(texts.Join(probe.log, ",") == "build:activate,shell,handle:open")
+}
+
+test "a wait posts its code once the milestone is reached" {
+    const app = gtk.NewApplication("dev.sinty.BootWait", 0)
+    const queue = glib.NewQueue()
+    var boot = NewStartupBoot<bootProbe>(
+        app,
+        Emitter { queue = queue.Ref() },
+        60
+    )
+    var probe = newBootProbe(true)
+    boot.WaitFor(&probe, .Interactive, 7)
+    expect(texts.Join(probe.log, ",") == "build:service,shell")
+    const codes = pumpBoot(&boot, &probe, queue, 300)
+    expect(codes.Contains("7"))
+}
+
+test "an invalid plan is shown as a start-up error" {
+    const app = gtk.NewApplication("dev.sinty.BootInvalid", 0)
+    const queue = glib.NewQueue()
+    var boot = NewStartupBoot<bootProbe>(
+        app,
+        Emitter { queue = queue.Ref() },
+        60
+    )
+    var probe = newBootProbe(false)
+    boot.Request(&probe, activation())
+    discard pumpBoot(&boot, &probe, queue, 50)
+    expect(probe.errors.Len() == 1)
+    const shown = probe.errors.At(0)
+    expect(text.StartsWith(shown, "plan:no task reaches milestone"))
+}
+
+test "the trace report keeps the json-glib member order and numbers" {
+    StartupObserverSetApp("dev.sinty.Trace")
+    const pointer = observerInstance()
+    SetObjectText(pointer, "plan-report", "{\"kind\":\"structured\"}")
+    SetObjectText(pointer, "events", "{\"name\":\"a\",\"ms\":1.5}")
+    SetObjectText(pointer, "stalls", "")
+    const report = observerReport(pointer, true)
+    expect(text.StartsWith(report, "{\"app\":\"dev.sinty.Trace\",\"origin\":"))
+    expect(text.Contains(report, "\"paints\":0,\"layout_total_ms\":0.0,"))
+    const tail = "\"hit_limit\":true,\"plan\":{\"kind\":\"structured\"}," +
+        "\"events\":[{\"name\":\"a\",\"ms\":1.5}],\"stalls\":[]}"
+    expect(text.Contains(report, tail))
+}

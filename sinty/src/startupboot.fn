@@ -1,0 +1,700 @@
+package sinty
+
+import reals
+import sinty.collections as vectors
+import sinty.json as jsonwriter
+import sit.gio
+import sit.glib
+import sit.gobject
+import sit.gtk
+import texts
+
+fn bootKeyManaged() String {
+    "singularity-startup-boot-managed"
+}
+
+fn bootKeyKind() String {
+    "singularity-startup-boot-kind"
+}
+
+fn bootKeyState() String {
+    "singularity-startup-boot-state"
+}
+
+fn bootKeyReport() String {
+    "singularity-startup-boot-report"
+}
+
+fn bootKeyBus() String {
+    "singularity-startup-boot-bus"
+}
+
+fn bootKeyPath() String {
+    "singularity-startup-boot-path"
+}
+
+fn bootKeyObserved() String {
+    "singularity-startup-observed-shell-ready"
+}
+
+fn bootInterface() String {
+    "dev.sinty.Startup1"
+}
+
+fn bootXml() String {
+    "<node><interface name=\"dev.sinty.Startup1\">" +
+        "<method name=\"Report\">" +
+        "<arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+        "<signal name=\"Milestone\"><arg type=\"s\" name=\"name\"/>" +
+        "<arg type=\"x\" name=\"at_us\"/></signal>" +
+        "<property type=\"s\" name=\"PlanKind\" access=\"read\"/>" +
+        "<property type=\"s\" name=\"State\" access=\"read\"/>" +
+        "</interface></node>"
+}
+
+fn bootManaged(app *void) bool {
+    ObjectNumber(app, bootKeyManaged(), 0.0) != 0.0
+}
+
+fn bootPlanKind(app *void) String {
+    if ObjectHas(app, bootKeyKind()) return ObjectText(app, bootKeyKind())
+    if bootManaged(app) return "pending"
+    "unmanaged"
+}
+
+fn bootState(app *void) String {
+    if ObjectHas(app, bootKeyState()) return ObjectText(app, bootKeyState())
+    if bootManaged(app) return "idle"
+    "unmanaged"
+}
+
+fn bootApplicationId(app *void) String {
+    gio.ApplicationFrom(app, false).GetApplicationId()
+}
+
+fn bootObservedJson(app *void, &writer jsonwriter.Writer) void {
+    if !ObjectHas(app, bootKeyObserved()) return
+    const at = ObjectNumber(app, bootKeyObserved(), 0.0)
+    writer.SetMemberName("observed-shell-ready")
+    writer.AddDoubleValue(at / 1000.0)
+}
+
+fn bootIdleReport(app *void) String {
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("app")
+    writer.AddStringValue(bootApplicationId(app))
+    writer.SetMemberName("kind")
+    writer.AddStringValue(bootPlanKind(app))
+    writer.SetMemberName("state")
+    writer.AddStringValue(bootState(app))
+    writer.SetMemberName("milestones")
+    writer.BeginObject()
+    bootObservedJson(app, &writer)
+    writer.EndObject()
+    writer.EndObject()
+    writer.Text()
+}
+
+// Returns the start-up report of an application as JSON: its plan, its
+// state, the milestones reached and every task with its times.
+fn StartupBootReport(app gtk.Application) String {
+    const pointer = app.Pointer()
+    if ObjectHas(pointer, bootKeyReport()) {
+        return ObjectText(pointer, bootKeyReport())
+    }
+    bootIdleReport(pointer)
+}
+
+fn bootEmitMilestone(app *void, name String, atUs i64) void {
+    const connection = ObjectPointer(app, bootKeyBus())
+    if isNull(connection) return
+    const bus = Bus { pointer = connection }
+    var values = NewVariantBuilder("r")
+    values.Add(VariantText(name))
+    values.Add(VariantInt64(atUs))
+    bus.Emit(
+        ObjectText(app, bootKeyPath()),
+        bootInterface(),
+        "Milestone",
+        values.End()
+    )
+}
+
+fn bootProperty(app *void, name String) Variant {
+    if name == "PlanKind" return VariantText(bootPlanKind(app))
+    VariantText(bootState(app))
+}
+
+fn bootAnswer(app *void, call Invocation, parameters Variant) void {
+    if call.Interface == "org.freedesktop.DBus.Properties" {
+        if call.Method == "Get" {
+            const value = bootProperty(app, parameters.At(1).Text())
+            call.Return(VariantTuple1(VariantBoxed(value)))
+            return
+        }
+        if call.Method == "GetAll" {
+            var all = NewVariantBuilder("a{sv}")
+            all.AddEntry("PlanKind", bootProperty(app, "PlanKind"))
+            all.AddEntry("State", bootProperty(app, "State"))
+            call.Return(VariantTuple1(all.End()))
+            return
+        }
+        call.Fail(BusErrorUnknownMethod(), "no such method " + call.Method)
+        return
+    }
+    if call.Method == "Report" {
+        const report = StartupBootReport(gtk.ApplicationFrom(app, false))
+        call.Return(VariantTuple1(VariantText(report)))
+        return
+    }
+    call.Fail(BusErrorUnknownMethod(), "no such method " + call.Method)
+}
+
+// Exports the start-up state of an application as dev.sinty.Startup1 at
+// its object path: the plan kind, the state, the report, and a Milestone
+// signal for every milestone reached. The export lasts until dropped.
+fn ExportStartupBoot(
+    app gtk.Application,
+    bus Bus,
+    path String
+) Result<own Export, String> {
+    const pointer = app.Pointer()
+    const exported = bus.Export(
+        path,
+        bootXml(),
+        bootInterface(),
+        fn(call Invocation, parameters Variant) void capture(pointer) {
+            bootAnswer(pointer, call, parameters)
+        }
+    )
+    match exported {
+        Ok(export): {
+            SetObjectReference(pointer, bootKeyBus(), bus.Pointer())
+            SetObjectText(pointer, bootKeyPath(), path)
+            return .Ok($export)
+        }
+        Err(message): {
+            return .Err(message)
+        }
+    }
+}
+
+// Forgets the bus a start-up export used, once it is dropped.
+fn UnexportStartupBoot(app gtk.Application) void {
+    ForgetObjectData(app.Pointer(), bootKeyBus())
+    ForgetObjectData(app.Pointer(), bootKeyPath())
+}
+
+// Watches an application that has no start-up plan: the first window it
+// maps is reported as the observed shell-ready milestone.
+fn WatchUnmanagedStartup(app gtk.Application) void {
+    const pointer = app.Pointer()
+    if bootManaged(pointer) return
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(source *void, window *void) void capture(pointer) {
+            discard source
+            watchFirstMap(pointer, window)
+        },
+        userData = 3
+    )
+    const native = $callback.IntoNative()
+    discard gobject.Connect(
+        pointer,
+        "window-added",
+        pointerAddress(native.Function),
+        native.Data,
+        pointerAddress(native.Destroy)
+    )
+}
+
+fn watchFirstMap(app *void, window *void) void {
+    if ObjectHas(app, bootKeyObserved()) return
+    discard gobject.ConnectNotice(
+        window,
+        "map",
+        fn() void capture(app) {
+            if ObjectHas(app, bootKeyObserved()) return
+            const at = StartupObserverElapsedUs()
+            SetObjectNumber(app, bootKeyObserved(), reals.Of(at))
+            StartupObserverMark("observed", "shell-ready")
+            bootEmitMilestone(app, "observed-shell-ready", at)
+        }
+    )
+}
+
+// Is implemented by the state of an application that starts from a
+// plan. BuildPlan makes the plan for the first request, HandleRequest
+// receives every later request once the app is interactive, and
+// ShowStartupError shows an essential failure, usually by calling
+// ShowStartupErrorDialog.
+contract StartupBootable<A> {
+    // Builds the start-up plan for the first request.
+    fn BuildPlan(&self, $request StartupRequest) StartupPlan<A>
+
+    // Handles a request that comes once the app is interactive.
+    fn HandleRequest(&self, $request StartupRequest) void
+
+    // Shows that a task the app needs failed.
+    fn ShowStartupError(
+        &self,
+        $window Option<gtk.Window>,
+        $entry StartupTask,
+        $error StartupError
+    ) void
+}
+
+struct startupWait {
+    rank i32
+    code u64
+}
+
+// Runs the start-up plan of an application for every request it gets:
+// the first request builds and starts a plan, later ones wait until the
+// app is interactive and then reach the app. A request that comes while
+// a service start-up is still settling waits for it too.
+struct StartupBoot < A StartupBootable < A >> {
+    app *void
+    emitter Emitter
+    code u64
+    runners vectors.Vec<StartupRunner<A>>
+    profiles vectors.Vec<StartupProfile>
+    pending vectors.Vec<StartupRequest>
+    waits vectors.Vec<startupWait>
+
+    // Tells whether the boot owns a message code, so the loop hands it to
+    // Handle.
+    fn Owns(self, code u64) bool {
+        code == self.code || code == self.code + 1
+    }
+
+    // Handles a request: an activation, files to open, or a service call.
+    fn Request(&self, &state A, request StartupRequest) void {
+        const taken = self.runners.Pop()
+        match taken {
+            None: {
+                self.begin(&state, request)
+                self.refresh()
+            }
+            Some(running): {
+                self.follow(&state, $running, request)
+            }
+        }
+    }
+
+    fn follow(
+        &self,
+        &state A,
+        $running StartupRunner<A>,
+        request StartupRequest
+    ) void {
+        if running.Failed {
+            if running.Running {
+                self.runners.Push($running)
+                self.pending.Push(request.Clone())
+                return
+            }
+            discard $running
+            self.begin(&state, request)
+            self.refresh()
+            return
+        }
+        const queue = mustQueue(running, request)
+        self.runners.Push($running)
+        if queue {
+            self.pending.Push(request.Clone())
+            return
+        }
+        if !isServiceRequest(request.Kind) {
+            state.HandleRequest(request.Clone())
+        }
+    }
+
+    // Handles a message the boot owns. Returns false for other codes.
+    fn Handle(&self, &state A, code u64) bool {
+        if !self.Owns(code) return false
+        const taken = self.runners.Pop()
+        match taken {
+            Some(running): {
+                var current = running
+                discard current.Handle(&state, code)
+                const events = current.TakeEvents()
+                self.runners.Push($current)
+                self.dispatch(&state, $events)
+            }
+            None: {}
+        }
+        self.refresh()
+        true
+    }
+
+    // Cancels the running start-up, if any.
+    fn Cancel(&self) void {
+        const taken = self.runners.Pop()
+        match taken {
+            Some(running): {
+                var current = running
+                current.Cancel()
+                self.runners.Push($current)
+            }
+            None: {}
+        }
+        self.refresh()
+    }
+
+    // Posts code once a milestone is reached, or at once when the app has
+    // already reached it, has settled or failed. An app that has not
+    // started yet starts for a service request first.
+    fn WaitFor(&self, &state A, milestone StartupMilestone, code u64) void {
+        if self.runners.Len() == 0 {
+            self.Request(
+                &state,
+                NewStartupRequest(.Service, texts.NewList(), "")
+            )
+        }
+        if self.waitDone(milestone) {
+            self.emitter.Emit(code)
+            return
+        }
+        self.waits.Push(startupWait { rank = milestone.Rank() code = code })
+    }
+
+    // Returns the start-up report as JSON.
+    fn Report(self) String {
+        StartupBootReport(gtk.ApplicationFrom(self.app, false))
+    }
+
+    fn waitDone(&self, milestone StartupMilestone) bool {
+        const taken = self.runners.Pop()
+        match taken {
+            Some(running): {
+                var done = running.Failed
+                done = done || running.HasReached(milestone)
+                done = done || running.HasReached(.Settled)
+                self.runners.Push($running)
+                done
+            }
+            None: true
+        }
+    }
+
+    fn begin(&self, &state A, request StartupRequest) void {
+        const plan = state.BuildPlan(request.Clone())
+        const base = gio.ApplicationFrom(self.app, false)
+        var runner = NewStartupRunner<A>(
+            $plan,
+            base,
+            request,
+            self.emitter,
+            self.code
+        )
+        var appId = base.GetApplicationId()
+        if appId == "" {
+            appId = "app"
+        }
+        const profile = LoadStartupProfile<A>(appId, runner.Plan, request)
+        ApplyStartupProfile<A>(profile, &runner)
+        self.profiles.Clear()
+        self.profiles.Push($profile)
+        base.Hold()
+        const started = runner.Start(&state)
+        const events = runner.TakeEvents()
+        self.runners.Push($runner)
+        match started {
+            Ok: {
+                self.dispatch(&state, $events)
+            }
+            Err(message): {
+                const text = appId + ": invalid start-up plan: " + message
+                glib.Log("", glib.LogLevelFlagsLevelCritical(), text)
+                StartupObserverMark("plan-invalid", message)
+                base.Release()
+                const entry = newStartupTask("plan", .Prepare, .Main)
+                state.ShowStartupError(.None, $entry, StartupFailed(message))
+            }
+        }
+    }
+
+    fn dispatch(&self, &state A, $events vectors.Vec<StartupEvent>) void {
+        var queue = events
+        while queue.Len() > 0 {
+            const event = queue.RemoveAt(0)
+            match event {
+                MilestoneReached(at): {
+                    self.onMilestone(&state, at)
+                }
+                TaskFinished(index): {
+                    discard index
+                }
+                EssentialFailure(index): {
+                    self.onFailure(&state, index)
+                }
+                Settled: {
+                    self.onSettled(&state)
+                }
+            }
+        }
+    }
+
+    fn onMilestone(&self, &state A, at StartupMilestoneAt) void {
+        self.wakeWaits(at.Milestone.Rank())
+        bootEmitMilestone(self.app, at.Milestone.Id(), at.AtUs)
+        if at.Milestone.Rank() == StartupMilestone.Interactive.Rank() {
+            self.flush(&state)
+        }
+    }
+
+    fn wakeWaits(&self, rank i32) void {
+        var kept = vectors.NewVec<startupWait>()
+        while self.waits.Len() > 0 {
+            const wait = self.waits.RemoveAt(0)
+            if rank >= wait.rank {
+                self.emitter.Emit(wait.code)
+                continue
+            }
+            kept.Push(wait)
+        }
+        self.waits = $kept
+    }
+
+    fn wakeAllWaits(&self) void {
+        while self.waits.Len() > 0 {
+            const wait = self.waits.RemoveAt(0)
+            self.emitter.Emit(wait.code)
+        }
+    }
+
+    fn takePending(&self) vectors.Vec<StartupRequest> {
+        var queued = vectors.NewVec<StartupRequest>()
+        while self.pending.Len() > 0 {
+            queued.Push(self.pending.RemoveAt(0))
+        }
+        queued
+    }
+
+    fn flush(&self, &state A) void {
+        var queued = self.takePending()
+        while queued.Len() > 0 {
+            const request = queued.RemoveAt(0)
+            if !isServiceRequest(request.Kind) {
+                state.HandleRequest(request.Clone())
+            }
+        }
+    }
+
+    fn onFailure(&self, &state A, index i32) void {
+        const taken = self.runners.Pop()
+        match taken {
+            Some(running): {
+                const entry = running.Plan.At(index).Clone()
+                const error = StartupError {
+                    Message = entry.Error + ""
+                    Cancelled = isCancelledState(entry.State)
+                }
+                const window = running.Context.Window()
+                self.runners.Push($running)
+                const shown Option<gtk.Window> = match window {
+                    Some(found): .Some(found)
+                    None: gtk.ApplicationFrom(self.app, false).GetActiveWindow()
+                }
+                state.ShowStartupError($shown, $entry, $error)
+            }
+            None: {}
+        }
+        self.wakeAllWaits()
+    }
+
+    fn onSettled(&self, &state A) void {
+        var failed = false
+        var forService = false
+        const taken = self.runners.Pop()
+        match taken {
+            Some(running): {
+                var current = running
+                failed = current.Failed
+                const started = current.Context.Request()
+                forService = isServiceRequest(started.Kind)
+                const kept = self.profiles.Pop()
+                match kept {
+                    Some(found): {
+                        var profile = found
+                        if !failed {
+                            RecordStartupProfile<A>(&profile, &current)
+                        }
+                        self.profiles.Push($profile)
+                    }
+                    None: {}
+                }
+                self.runners.Push($current)
+            }
+            None: {}
+        }
+        self.refresh()
+        StartupObserverAttach(self.Report())
+        gio.ApplicationFrom(self.app, false).Release()
+        if !(failed || forService) || self.pending.Len() == 0 return
+        var queued = self.takePending()
+        self.runners.Clear()
+        while queued.Len() > 0 {
+            const request = queued.RemoveAt(0)
+            self.Request(&state, request)
+        }
+    }
+
+    fn refresh(&self) void {
+        const taken = self.runners.Pop()
+        match taken {
+            Some(running): {
+                const kind = running.Plan.Kind.Id()
+                SetObjectText(self.app, bootKeyKind(), kind)
+                SetObjectText(self.app, bootKeyState(), runnerState(running))
+                SetObjectText(self.app, bootKeyReport(), runnerReport(running))
+                self.runners.Push($running)
+            }
+            None: {
+                ForgetObjectData(self.app, bootKeyKind())
+                ForgetObjectData(self.app, bootKeyState())
+                ForgetObjectData(self.app, bootKeyReport())
+            }
+        }
+    }
+}
+
+fn mustQueue<A>(running StartupRunner<A>, request StartupRequest) bool {
+    if !running.HasReached(.Interactive) return true
+    if isServiceRequest(request.Kind) return false
+    const started = running.Context.Request()
+    if !isServiceRequest(started.Kind) return false
+    !running.HasReached(.Settled)
+}
+
+fn isServiceRequest(kind StartupRequestKind) bool {
+    match kind {
+        Service: true
+        Activate: false
+        Open: false
+    }
+}
+
+fn isCancelledState(state StartupTaskState) bool {
+    match state {
+        Cancelled: true
+        Waiting: false
+        Running: false
+        Done: false
+        Failed: false
+        Skipped: false
+    }
+}
+
+fn runnerState<A>(runner StartupRunner<A>) String {
+    if runner.Failed return "failed"
+    if runner.Running return "running"
+    "settled"
+}
+
+fn writeMs(&writer jsonwriter.Writer, name String, us i64) void {
+    writer.SetMemberName(name)
+    writer.AddDoubleValue(reals.Of(us) / 1000.0)
+}
+
+fn runnerReport<A>(runner StartupRunner<A>) String {
+    const app = runner.Context.App()
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("app")
+    writer.AddStringValue(app.GetApplicationId())
+    writer.SetMemberName("kind")
+    writer.AddStringValue(runner.Plan.Kind.Id())
+    writer.SetMemberName("state")
+    writer.AddStringValue(runnerState(runner))
+    writer.SetMemberName("milestones")
+    writer.BeginObject()
+    const order = [
+        StartupMilestone.ShellReady,
+        StartupMilestone.ContentReady,
+        StartupMilestone.Interactive,
+        StartupMilestone.Settled
+    ]
+    for milestone in order {
+        if runner.HasReached(milestone) {
+            writeMs(&writer, milestone.Id(), runner.ReachedAt(milestone))
+        }
+    }
+    bootObservedJson(app.Pointer(), &writer)
+    writer.EndObject()
+    writer.SetMemberName("request")
+    writer.AddStringValue(runner.Context.Request().Kind.Id())
+    writeMs(&writer, "longest_main_slice_ms", runner.LongestSliceUs())
+    writer.SetMemberName("disabled")
+    writer.BeginArray()
+    const features = runner.DisabledFeatures()
+    var index = 0
+    while index < features.Len() {
+        writer.AddStringValue(features.At(index))
+        index = index + 1
+    }
+    writer.EndArray()
+    writer.SetMemberName("tasks")
+    writer.BeginArray()
+    index = 0
+    while index < runner.Plan.Len() {
+        writeTask(&writer, runner.Plan.At(index))
+        index = index + 1
+    }
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn writeTask(&writer jsonwriter.Writer, entry StartupTask) void {
+    writer.BeginObject()
+    writer.SetMemberName("id")
+    writer.AddStringValue(entry.Id)
+    writer.SetMemberName("category")
+    writer.AddStringValue(entry.Category.Id())
+    writer.SetMemberName("placement")
+    if isMainPlacement(entry.Placement) {
+        writer.AddStringValue("main")
+    } else {
+        writer.AddStringValue("worker")
+    }
+    writer.SetMemberName("state")
+    writer.AddStringValue(entry.State.Id())
+    writeMs(&writer, "start_ms", entry.StartedUs)
+    writeMs(&writer, "ms", entry.DurationUs())
+    writeMs(&writer, "overrun_ms", entry.OverrunUs)
+    if entry.Cached {
+        writer.SetMemberName("cached")
+        writer.AddBooleanValue(true)
+    }
+    if entry.Lingering {
+        writer.SetMemberName("lingering")
+        writer.AddBooleanValue(true)
+    }
+    if entry.HasError {
+        writer.SetMemberName("error")
+        writer.AddStringValue(entry.Error)
+    }
+    writer.EndObject()
+}
+
+// Creates the boot of an application whose state implements
+// StartupBootable. The runner posts code and code + 1, which the loop
+// hands to Handle.
+fn NewStartupBoot<A StartupBootable<A>>(
+    app gtk.Application,
+    emitter Emitter,
+    code u64
+) StartupBoot<A> {
+    SetObjectNumber(app.Pointer(), bootKeyManaged(), 1.0)
+    StartupBoot<A> {
+        app = app.Pointer()
+        emitter = emitter
+        code = code
+        runners = vectors.NewVec<StartupRunner<A>>()
+        profiles = vectors.NewVec<StartupProfile>()
+        pending = vectors.NewVec<StartupRequest>()
+        waits = vectors.NewVec<startupWait>()
+    }
+}
