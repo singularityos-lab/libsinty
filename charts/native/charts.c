@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 char *g_ascii_formatd(char *buffer, int length, const char *format, double value);
@@ -50,4 +51,16 @@ sinty_charts_parse_number(const char *text, double *value)
     if (end != text + strlen(text))
         return 0;
     return errno != ERANGE;
+}
+
+int
+sinty_charts_int(const char *text)
+{
+    return atoi(text);
+}
+
+double
+sinty_charts_double(const char *text)
+{
+    return g_ascii_strtod(text, NULL);
 }
