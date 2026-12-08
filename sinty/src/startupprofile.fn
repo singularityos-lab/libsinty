@@ -1,0 +1,317 @@
+package sinty
+
+import reals
+import sinty.collections as vectors
+import std.bytes
+import std.env
+import std.fs
+import std.concurrent
+import std.json
+import std.text
+import texts
+
+fn profileMaxTasks() i32 {
+    128
+}
+
+fn profileWeight() f64 {
+    0.3
+}
+
+fn profileTrustedRuns() i32 {
+    3
+}
+
+// Holds how long the tasks of an app took on earlier start-ups, per
+// request condition, so the runner can schedule the longest path first.
+// A profile resets when the plan or the app binary changes.
+struct StartupProfile {
+    path String
+    fingerprint String
+    ids texts.List
+    durations vectors.Vec<f64>
+    runs i32
+
+    // Tells whether enough start-ups were recorded to trust the times.
+    fn Trusted(self) bool {
+        self.runs >= profileTrustedRuns()
+    }
+
+    fn serialize(self) String {
+        var root = json.NewObject()
+        jsonSet(&root, "fingerprint", .Text(self.fingerprint + ""))
+        jsonSet(&root, "runs", .Number(indexText(self.runs)))
+        var tasks = json.NewObject()
+        var index = 0
+        while index < self.ids.Len() {
+            const value = reals.Shortest(f64At(self.durations, index))
+            jsonSet(&tasks, self.ids.At(index), .Number(value))
+            index = index + 1
+        }
+        jsonSet(&root, "tasks", .Object($tasks))
+        const written = json.Stringify(.Object($root)) else {
+            return "{}"
+        }
+        written
+    }
+}
+
+// Hands the recorded times of a profile to a runner once they can be
+// trusted.
+fn ApplyStartupProfile<A>(
+    profile StartupProfile,
+    &runner StartupRunner<A>
+) void {
+    if !profile.Trusted() return
+    var index = 0
+    while index < profile.ids.Len() {
+        const duration = f64At(profile.durations, index)
+        runner.Predict(profile.ids.At(index), reals.Whole(duration))
+        index = index + 1
+    }
+}
+
+// Folds the times of a finished start-up into a profile and writes it
+// on a worker thread.
+fn RecordStartupProfile<A>(
+    &profile StartupProfile,
+    &runner StartupRunner<A>
+) void {
+    var count = 0
+    var index = 0
+    while index < runner.Plan.Len() {
+        const entry = runner.Plan.At(index)
+        index = index + 1
+        const done = match entry.State {
+            Done: true
+            Waiting: false
+            Running: false
+            Failed: false
+            Skipped: false
+            Cancelled: false
+        }
+        if !done || entry.Cached || count >= profileMaxTasks() continue
+        const now = reals.Of(entry.DurationUs())
+        const at = profile.ids.Find(entry.Id)
+        if at >= 0 {
+            const before = f64At(profile.durations, at)
+            const weight = profileWeight()
+            profile.durations.Put(at, before * (1.0 - weight) + now * weight)
+        } else {
+            profile.ids.Append(entry.Id + "")
+            profile.durations.Push(now)
+        }
+        count = count + 1
+    }
+    profile.runs = profile.runs + 1
+    const data = profile.serialize()
+    const path = profile.path + ""
+    runner.dispatchUtility(
+        fn(token concurrent.Cancellation) void capture($path, $data) {
+            discard token
+            writeProfile(path, data)
+        }
+    )
+}
+
+fn f64At(list vectors.Vec<f64>, index i32) f64 {
+    var found = 0.0
+    list.Visit(
+        index,
+        fn(value f64) void capture(&found) {
+            found = value
+        }
+    )
+    found
+}
+
+fn writeProfile(path String, data String) void {
+    const folder = parentFolder(path)
+    const made = spawn fs.CreatePrivateDirectory($folder)
+    match $made.wait() {
+        Ok: {}
+        Err(_): {
+            return
+        }
+    }
+    const limit u64 = 16777216
+    const written = spawn fs.WritePrivateTextAtomic(path + "", data + "", limit)
+    match $written.wait() {
+        Ok: {}
+        Err(_): {}
+    }
+}
+
+fn parentFolder(path String) String {
+    const length = text.ByteLen(path)
+    var cut = length
+    var index u64 = 0
+    while index < length {
+        if texts.ByteAt(path, index) == 47 {
+            cut = index
+        }
+        index = index + 1
+    }
+    texts.Slice(path, 0, cut)
+}
+
+// Returns the condition a profile is kept for: the request kind, and
+// whether it opens files.
+fn StartupConditionOf(request StartupRequest) String {
+    const files = if request.Files().Len() > 0 { "-files" } else { "" }
+    request.Kind.Id() + files
+}
+
+fn startupBinaryIdentity() String {
+    const size = fs.Size("/proc/self/exe") else {
+        return "unknown"
+    }
+    const modified = fs.Modified("/proc/self/exe") else {
+        return "unknown"
+    }
+    texts.FormatUnsigned(size, 10) + "-" + texts.FormatUnsigned(modified, 10)
+}
+
+fn startupStateFolder() String {
+    const state = env.Get("XDG_STATE_HOME") else {
+        return startupHomeState()
+    }
+    match state {
+        Some(found): {
+            if found != "" return found + "/singularity/startup"
+            startupHomeState()
+        }
+        None: startupHomeState()
+    }
+}
+
+fn startupHomeState() String {
+    const home = env.Get("HOME") else {
+        return "/singularity/startup"
+    }
+    match home {
+        Some(found): found + "/.local/state/singularity/startup"
+        None: "/singularity/startup"
+    }
+}
+
+fn profileName(appId String, condition String) String {
+    var sum = bytes.NewSha256()
+    match sum.WriteText(appId + "\n" + condition) {
+        Ok: {}
+        Err(_): {
+            return "profile"
+        }
+    }
+    const digest = sum.Finish() else {
+        return "profile"
+    }
+    texts.Slice(texts.Hex(digest), 0, 24)
+}
+
+// Loads the profile of an app for the condition of a request. Times of
+// tasks the plan no longer has are dropped.
+fn LoadStartupProfile<A>(
+    appId String,
+    plan StartupPlan<A>,
+    request StartupRequest
+) StartupProfile {
+    const name = profileName(appId, StartupConditionOf(request))
+    const identity = startupBinaryIdentity()
+    const fingerprint = plan.Kind.Id() + "|" + plan.Version + "|" + identity
+    var profile = StartupProfile {
+        path = startupStateFolder() + "/" + name + ".json"
+        fingerprint = fingerprint + ""
+        ids = texts.NewList()
+        durations = vectors.NewVec<f64>()
+        runs = 0
+    }
+    const raw = fs.ReadBytesSync(profile.path, 16777216) else {
+        return profile
+    }
+    const source = texts.Lossy(raw)
+    const parsed = json.Parse(source) else {
+        return profile
+    }
+    var root = match parsed {
+        Object(found): found
+        Null: {
+            return profile
+        }
+        Bool(_): {
+            return profile
+        }
+        Number(_): {
+            return profile
+        }
+        Text(_): {
+            return profile
+        }
+        Array(_): {
+            return profile
+        }
+    }
+    if jsonText(root.Take("fingerprint"), "") != fingerprint return profile
+    profile.runs = jsonInt(root.Take("runs"))
+    var tasks = match root.Take("tasks") {
+        Some(found): {
+            match found {
+                Object(fields): fields
+                Null: {
+                    return profile
+                }
+                Bool(_): {
+                    return profile
+                }
+                Number(_): {
+                    return profile
+                }
+                Text(_): {
+                    return profile
+                }
+                Array(_): {
+                    return profile
+                }
+            }
+        }
+        None: {
+            return profile
+        }
+    }
+    while true {
+        const next = tasks.PopFront()
+        match next {
+            Some(entry): {
+                const json.ObjectEntry { Key Value } = $entry
+                if plan.IndexOf(Key) >= 0 {
+                    profile.ids.Append(Key + "")
+                    profile.durations.Push(jsonReal(.Some($Value)))
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+    profile
+}
+
+fn jsonInt($value Option<json.Value>) i32 {
+    RoundToInt(jsonReal($value))
+}
+
+fn jsonReal($value Option<json.Value>) f64 {
+    match value {
+        Some(found): {
+            match found {
+                Number(spelled): reals.Scan(spelled).Value
+                Null: 0.0
+                Bool(_): 0.0
+                Text(_): 0.0
+                Array(_): 0.0
+                Object(_): 0.0
+            }
+        }
+        None: 0.0
+    }
+}

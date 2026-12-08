@@ -1,0 +1,471 @@
+package sinty
+
+import sinty.collections as vectors
+import sit.gio
+import sit.glib
+import sit.gobject
+import sit.gtk
+import std.concurrent
+import std.text
+import texts
+
+struct startupProbe {
+    log texts.List
+    applied i32
+    steps i32
+    hold Option<StartupHold>
+}
+
+fn newProbe() startupProbe {
+    startupProbe { log = texts.NewList() applied = 0 steps = 0 hold = .None }
+}
+
+fn logTask(name String) fn(&startupProbe, StartupContext) Result<
+void,
+StartupError
+> {
+    const label = name + ""
+    fn(&probe startupProbe, context StartupContext) Result<
+    void,
+    StartupError
+    > capture($label) {
+        discard context
+        probe.log.Append(label + "")
+        .Ok
+    }
+}
+
+fn failTask(message String) fn(&startupProbe, StartupContext) Result<
+void,
+StartupError
+> {
+    const reason = message + ""
+    fn(&probe startupProbe, context StartupContext) Result<
+    void,
+    StartupError
+    > capture($reason) {
+        discard context
+        probe.log.Append("failed")
+        .Err(StartupFailed(reason + ""))
+    }
+}
+
+struct startupHarness {
+    application gtk.Application
+    queue glib.Queue
+}
+
+fn newHarness() startupHarness {
+    startupHarness {
+        application = gtk.NewApplication("dev.sinty.StartupTest", 0)
+        queue = glib.NewQueue()
+    }
+}
+
+fn runnerFor(
+    harness startupHarness,
+    $plan StartupPlan<startupProbe>,
+    kind StartupRequestKind
+) StartupRunner<startupProbe> {
+    const app = gio.ApplicationFrom(harness.application.Pointer(), false)
+    const request = NewStartupRequest(kind, texts.NewList(), "")
+    NewStartupRunner<startupProbe>(
+        $plan,
+        app,
+        request,
+        Emitter { queue = harness.queue.Ref() },
+        40
+    )
+}
+
+fn drive(
+    &runner StartupRunner<startupProbe>,
+    &probe startupProbe,
+    harness startupHarness
+) texts.List {
+    var seen = texts.NewList()
+    var waited = 0
+    var settled = false
+    while !settled && waited < 5000 {
+        const message = harness.queue.Pop()
+        match message {
+            Some(posted): {
+                discard runner.Handle(&probe, posted.Code)
+            }
+            None: {
+                discard glib.Iterate(false)
+                glib.Usleep(1000)
+                waited = waited + 1
+            }
+        }
+        var events = runner.TakeEvents()
+        while events.Len() > 0 {
+            const event = events.RemoveAt(0)
+            match event {
+                MilestoneReached(at): seen.Append(at.Milestone.Id())
+                TaskFinished(index): {
+                    discard index
+                }
+                EssentialFailure(index): {
+                    seen.Append("failure:" + runner.Plan.At(index).Id)
+                }
+                Settled: {
+                    settled = true
+                }
+            }
+        }
+    }
+    var rounds = 0
+    while rounds < 200 {
+        discard glib.Iterate(false)
+        rounds = rounds + 1
+    }
+    seen
+}
+
+fn taskStateOf(runner StartupRunner<startupProbe>, id String) String {
+    const found = runner.Plan.Task(id)
+    match found {
+        Some(entry): entry.State.Id()
+        None: "missing"
+    }
+}
+
+test "a plan reports every problem it has" {
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    plan.Add(MainTask<startupProbe>("a", .Shell, logTask("a")))
+    plan.Add(MainTask<startupProbe>("a", .Shell, logTask("a")))
+    var step = MainTask<startupProbe>("b", .Shell, logTask("b"))
+    step.DependsOn("b")
+    step.DependsOn("ghost")
+    plan.Add($step)
+    const checked = plan.Validate(true)
+    match checked {
+        Ok: expect(false)
+        Err(message): {
+            expect(text.Contains(message, "task \"a\" is declared twice"))
+            expect(text.Contains(message, "task \"b\" depends on itself"))
+            expect(text.Contains(message, "unknown task \"ghost\""))
+        }
+    }
+}
+
+test "a plan names its dependency cycle" {
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var first = MainTask<startupProbe>("a", .Shell, logTask("a"))
+    first.DependsOn("b")
+    first.Reaches(.ShellReady)
+    plan.Add($first)
+    var second = MainTask<startupProbe>("b", .Shell, logTask("b"))
+    second.DependsOn("a")
+    plan.Add($second)
+    match plan.Validate(true) {
+        Ok: expect(false)
+        Err(message): expect(message == "dependency cycle: a, b, a")
+    }
+}
+
+test "a structured plan must reach the early milestones" {
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var shell = MainTask<startupProbe>("shell", .Shell, logTask("shell"))
+    shell.Reaches(.ShellReady)
+    plan.Add($shell)
+    var late = MainTask<startupProbe>("late", .Deferred, logTask("late"))
+    late.Reaches(.Interactive)
+    plan.Add($late)
+    match plan.Validate(true) {
+        Ok: expect(false)
+        Err(message): {
+            const missing = "no task reaches milestone content-ready"
+            expect(text.Contains(message, missing))
+            expect(text.Contains(message, "deferred task \"late\" cannot gate"))
+        }
+    }
+    match plan.Validate(false) {
+        Ok: expect(false)
+        Err(message): {
+            expect(!text.Contains(message, "no task reaches"))
+        }
+    }
+}
+
+test "a wrapped plan is valid and reaches every early milestone" {
+    const plan = WrappedStartupPlan<startupProbe>(logTask("activate"))
+    match plan.Validate(true) {
+        Ok: {}
+        Err(message): {
+            discard message
+            expect(false)
+        }
+    }
+    const entry = plan.At(0)
+    expect(entry.ReachesMilestone(.ShellReady))
+    expect(entry.ReachesMilestone(.Interactive))
+    expect(!entry.ReachesMilestone(.Settled))
+}
+
+test "policies follow the environment" {
+    const some = startupPolicyFrom(" compute , memory")
+    expect(some.Compute)
+    expect(!some.Scheduler)
+    expect(some.Memory)
+    const all = startupPolicyFrom("all")
+    expect(all.Compute && all.Scheduler && all.Memory)
+    const none = startupPolicyFrom("")
+    expect(!none.Compute && !none.Scheduler && !none.Memory)
+}
+
+test "main tasks run in dependency order and reach every milestone" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var later = MainTask<startupProbe>("content", .Content, logTask("content"))
+    later.DependsOn("shell")
+    later.Reaches(.ContentReady)
+    later.Reaches(.Interactive)
+    plan.Add($later)
+    var shell = MainTask<startupProbe>("shell", .Shell, logTask("shell"))
+    shell.Reaches(.ShellReady)
+    plan.Add($shell)
+    var tail = MainTask<startupProbe>("tail", .Deferred, logTask("tail"))
+    tail.DependsOn("content")
+    plan.Add($tail)
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: {}
+        Err(message): {
+            discard message
+            expect(false)
+        }
+    }
+    const seen = drive(&runner, &probe, harness)
+    expect(texts.Join(probe.log, ",") == "shell,content,tail")
+    const order = "shell-ready,content-ready,interactive,settled"
+    expect(texts.Join(seen, ",") == order)
+    expect(taskStateOf(runner, "tail") == "done")
+    expect(!runner.Running)
+    expect(!runner.Failed)
+    expect(runner.ReachedAt(.Settled) >= runner.ReachedAt(.ShellReady))
+}
+
+test "a worker result reaches its apply on the main thread" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var load = WorkerTask<startupProbe>(
+        "load",
+        .Content,
+        fn(token concurrent.Cancellation) Result<
+        Option<gobject.Object>,
+        StartupError
+        > {
+            discard token
+            .Ok(.None)
+        },
+        .Some(
+            fn(
+                &probe startupProbe,
+                context StartupContext,
+                result StartupResult
+            ) Result<
+            void,
+            StartupError
+            > {
+            discard context
+            match result.Object() {
+                Some(_): probe.log.Append("object")
+                None: probe.log.Append("nothing")
+            }
+            probe.applied = probe.applied + 1
+            .Ok
+        }
+        )
+    )
+    load.Reaches(.ShellReady)
+    load.Reaches(.ContentReady)
+    load.Reaches(.Interactive)
+    plan.Add($load)
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: {}
+        Err(_): expect(false)
+    }
+    const seen = drive(&runner, &probe, harness)
+    expect(probe.applied == 1)
+    expect(texts.Join(probe.log, ",") == "nothing")
+    expect(taskStateOf(runner, "load") == "done")
+    expect(seen.Contains("settled"))
+}
+
+test "an essential failure skips what depends on it" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var broken = MainTask<startupProbe>("broken", .Shell, failTask("no disk"))
+    broken.Reaches(.ShellReady)
+    plan.Add($broken)
+    var after = MainTask<startupProbe>("after", .Content, logTask("after"))
+    after.DependsOn("broken")
+    after.Reaches(.ContentReady)
+    after.Reaches(.Interactive)
+    plan.Add($after)
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: {}
+        Err(_): expect(false)
+    }
+    const seen = drive(&runner, &probe, harness)
+    expect(runner.Failed)
+    expect(seen.Contains("failure:broken"))
+    expect(taskStateOf(runner, "broken") == "failed")
+    expect(taskStateOf(runner, "after") == "skipped")
+    const entry = runner.Plan.At(0)
+    expect(entry.Error == "no disk")
+}
+
+test "a recoverable failure drops its feature and the tasks that need it" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var shell = MainTask<startupProbe>("shell", .Shell, logTask("shell"))
+    shell.Reaches(.ShellReady)
+    shell.Reaches(.ContentReady)
+    shell.Reaches(.Interactive)
+    plan.Add($shell)
+    var sync = MainTask<startupProbe>("sync", .Content, failTask("offline"))
+    sync.Recoverable("cloud")
+    sync.DependsOn("shell")
+    plan.Add($sync)
+    var share = MainTask<startupProbe>("share", .Deferred, logTask("share"))
+    share.Recoverable("cloud")
+    share.DependsOn("sync")
+    plan.Add($share)
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: {}
+        Err(_): expect(false)
+    }
+    discard drive(&runner, &probe, harness)
+    expect(!runner.Failed)
+    expect(taskStateOf(runner, "sync") == "failed")
+    expect(taskStateOf(runner, "share") == "skipped")
+    expect(runner.DisabledFeatures().Contains("cloud"))
+}
+
+test "a step task runs one slice at a time until it is done" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var fill = StepsTask<startupProbe>(
+        "fill",
+        .Content,
+        fn(&probe startupProbe, context StartupContext) Result<
+        bool,
+        StartupError
+        > {
+            discard context
+            probe.steps = probe.steps + 1
+            .Ok(probe.steps < 3)
+        }
+    )
+    fill.Reaches(.ShellReady)
+    fill.Reaches(.ContentReady)
+    fill.Reaches(.Interactive)
+    plan.Add($fill)
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: {}
+        Err(_): expect(false)
+    }
+    discard drive(&runner, &probe, harness)
+    expect(probe.steps == 3)
+    expect(taskStateOf(runner, "fill") == "done")
+}
+
+test "a held main task finishes once its hold is released" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    var open = MainTask<startupProbe>(
+        "open",
+        .Shell,
+        fn(&probe startupProbe, context StartupContext) Result<
+        void,
+        StartupError
+        > {
+            const hold = context.Hold()
+            discard glib.IdleAddFull(
+                0,
+                fn() bool capture(hold) {
+                    hold.Release()
+                    false
+                }
+            )
+            probe.log.Append("held")
+            .Ok
+        }
+    )
+    open.Reaches(.ShellReady)
+    open.Reaches(.ContentReady)
+    open.Reaches(.Interactive)
+    plan.Add($open)
+    var next = MainTask<startupProbe>("next", .Deferred, logTask("next"))
+    next.DependsOn("open")
+    plan.Add($next)
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: {}
+        Err(_): expect(false)
+    }
+    expect(taskStateOf(runner, "open") == "running")
+    discard drive(&runner, &probe, harness)
+    expect(taskStateOf(runner, "open") == "done")
+    expect(texts.Join(probe.log, ",") == "held,next")
+}
+
+test "an invalid plan does not start" {
+    const harness = newHarness()
+    var plan = NewStartupPlan<startupProbe>(.Structured)
+    plan.Add(MainTask<startupProbe>("lonely", .Shell, logTask("lonely")))
+    var runner = runnerFor(harness, $plan, .Activate)
+    var probe = newProbe()
+    match runner.Start(&probe) {
+        Ok: expect(false)
+        Err(message): {
+            expect(text.Contains(message, "no task reaches milestone"))
+        }
+    }
+    expect(!runner.Running)
+}
+
+test "a profile is kept per request condition" {
+    const plain = NewStartupRequest(.Activate, texts.NewList(), "")
+    expect(StartupConditionOf(plain) == "activate")
+    var files = texts.NewList()
+    files.Append("file:///notes.txt")
+    const opening = NewStartupRequest(.Open, files, "")
+    expect(StartupConditionOf(opening) == "open-files")
+    expect(profileName("a", "activate") != profileName("b", "activate"))
+    expect(text.ByteLen(profileName("a", "activate")) == 24)
+    expect(parentFolder("/state/startup/x.json") == "/state/startup")
+}
+
+test "a profile is trusted after three start-ups and blends times" {
+    const plan = WrappedStartupPlan<startupProbe>(logTask("activate"))
+    var profile = StartupProfile {
+        path = ""
+        fingerprint = "wrapped"
+        ids = texts.NewList()
+        durations = vectors.NewVec<f64>()
+        runs = 2
+    }
+    discard plan
+    expect(!profile.Trusted())
+    profile.ids.Append("activate")
+    profile.durations.Push(1000.0)
+    profile.runs = 3
+    expect(profile.Trusted())
+    const written = profile.serialize()
+    expect(text.Contains(written, "\"runs\":3"))
+    expect(text.Contains(written, "\"activate\":1000"))
+}

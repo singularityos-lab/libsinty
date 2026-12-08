@@ -1,0 +1,1333 @@
+package sinty
+
+import reals
+import sinty.collections as vectors
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.concurrent
+import texts
+
+// Holds how long a worker keeps running after start-up is cancelled
+// before it is reported as lingering, in milliseconds.
+fn StartupLingerMs() u32 {
+    2000
+}
+
+// Says what happened while start-up ran, in the order it happened.
+enum StartupEvent {
+    // A milestone was reached, at a time from the start of the process.
+    MilestoneReached(StartupMilestoneAt)
+    // The task at a position finished, failed or was skipped.
+    TaskFinished(i32)
+    // The essential task at a position failed.
+    EssentialFailure(i32)
+    // Every task finished.
+    Settled
+}
+
+// Holds a milestone and when it was reached.
+struct StartupMilestoneAt {
+    // Names the milestone.
+    Milestone StartupMilestone
+    // Holds when it was reached, from the start of the process.
+    AtUs i64
+}
+
+struct startupDone {
+    index i32
+    elapsedUs i64
+    object usize
+    data usize
+    size u64
+    hasData bool
+    reused bool
+    failed bool
+    cancelled bool
+    message String
+}
+
+struct startupInbox {
+    done vectors.Vec<startupDone>
+}
+
+fn idleKey(index i32) String {
+    "startup-idle-" + indexText(index)
+}
+
+fn lingerKey(index i32) String {
+    "startup-linger-" + indexText(index)
+}
+
+fn i64At(list vectors.Vec<i64>, index i32) i64 {
+    var found i64 = 0
+    list.Visit(
+        index,
+        fn(value i64) void capture(&found) {
+            found = value
+        }
+    )
+    found
+}
+
+fn priorityDefault() i32 {
+    0
+}
+
+fn priorityDefaultIdle() i32 {
+    200
+}
+
+fn priorityLow() i32 {
+    300
+}
+
+// Runs a start-up plan: main tasks on the main thread in order of the
+// milestones they gate and the longest path after them, worker tasks on
+// up to MaxWorkers threads. The application loop starts it with Start and
+// hands it every message whose code it owns through Handle.
+struct StartupRunner<A> {
+    // Holds the plan being run.
+    Plan StartupPlan<A>
+    // Holds what the tasks share.
+    Context StartupContext
+    // Tells whether tasks still run.
+    Running bool
+    // Tells whether an essential task failed.
+    Failed bool
+    // Holds how many worker tasks may run at once.
+    MaxWorkers i32
+    // Holds when the plan started, from the start of the process, or -1.
+    StartedUs i64
+    // Holds the start-up policies in force.
+    Policies StartupPolicy
+    reached vectors.Vec<i64>
+    critical vectors.Vec<i32>
+    predicted vectors.Vec<i64>
+    workers i32
+    mainBusy bool
+    maxSlice i64
+    sliceStart i64
+    mainInCall i32
+    source concurrent.CancellationSource
+    jobs Async<startupInbox>
+    inbox startupInbox
+    events vectors.Vec<StartupEvent>
+    code u64
+
+    // Returns the code of the messages the runner owns: this one and the
+    // next.
+    fn Code(self) u64 {
+        self.code
+    }
+
+    // Tells whether a message belongs to the runner.
+    fn Owns(self, code u64) bool {
+        code == self.code || code == self.code + 1
+    }
+
+    // Records how long a task took on earlier runs, in microseconds.
+    fn dispatchUtility(
+        &self,
+        $run transferable fn(concurrent.Cancellation) void
+    ) void {
+        const work = NewAsyncWork<startupInbox>(
+            fn(token concurrent.Cancellation) Option<
+            transferable fn(&startupInbox) void
+            > capture($run) {
+                run(token)
+                .None
+            }
+        )
+        self.jobs.Dispatch(.None, .Utility, $work)
+    }
+
+    // Tells the runner how long a task took on earlier start-ups, so the
+    // longest path is scheduled first.
+    fn Predict(&self, id String, durationUs i64) void {
+        const index = self.Plan.IndexOf(id)
+        if index < 0 return
+        self.predicted.Put(index, durationUs)
+    }
+
+    // Tells whether a milestone was reached.
+    fn HasReached(self, milestone StartupMilestone) bool {
+        i64At(self.reached, milestone.Rank()) >= 0
+    }
+
+    // Returns when a milestone was reached, or -1.
+    fn ReachedAt(self, milestone StartupMilestone) i64 {
+        i64At(self.reached, milestone.Rank())
+    }
+
+    // Returns the features dropped so far.
+    fn DisabledFeatures(self) texts.List {
+        self.Context.disabledFeatures()
+    }
+
+    // Returns the longest time a main slice took, in microseconds.
+    fn LongestSliceUs(self) i64 {
+        self.maxSlice
+    }
+
+    // Takes the events since the last call.
+    fn TakeEvents(&self) vectors.Vec<StartupEvent> {
+        replace self.events with vectors.NewVec<StartupEvent>()
+    }
+
+    // Checks the plan and starts it. Service requests do not need
+    // milestones.
+    fn Start(&self, &state A) Result<void, String> {
+        const kind = self.Context.Request().Kind
+        const serviceRequest = match kind {
+            Service: true
+            Activate: false
+            Open: false
+        }
+        const checked = self.Plan.Validate(!serviceRequest)
+        match checked {
+            Ok: {}
+            Err(message): {
+                return .Err(message)
+            }
+        }
+        self.Running = true
+        StartupObserverExpectPlan()
+        self.StartedUs = StartupObserverElapsedUs()
+        StartupObserverMark("plan-" + self.Plan.Kind.Id(), "")
+        self.markCritical()
+        self.pump(&state)
+        .Ok
+    }
+
+    // Cancels start-up: tasks not started are cancelled, running workers
+    // see their token cancelled.
+    fn Cancel(&self) void {
+        if !self.Running return
+        self.source.Cancel()
+        SetObjectNumber(self.Context.pointer, contextKeyCancelled(), 1.0)
+        var index = 0
+        while index < self.Plan.Len() {
+            const entry = self.Plan.At(index)
+            match entry.State {
+                Waiting: {
+                    self.Plan.editTask(
+                        index,
+                        fn(&made StartupTask) void {
+                            made.State = .Cancelled
+                        }
+                    )
+                }
+                Running: {
+                    if !isMainPlacement(entry.Placement) {
+                        self.armLinger(index)
+                    }
+                }
+                Done: {}
+                Failed: {}
+                Skipped: {}
+                Cancelled: {}
+            }
+            index = index + 1
+        }
+        StartupObserverMark("plan-cancelled", "")
+        self.maybeSettle()
+    }
+
+    // Handles a message the runner owns. Returns false for other codes.
+    fn Handle(&self, &state A, code u64) bool {
+        if code == self.code {
+            self.drainWorkers(&state)
+            return true
+        }
+        if code == self.code + 1 {
+            self.wakeUp(&state)
+            return true
+        }
+        false
+    }
+
+    fn armLinger(&self, index i32) void {
+        const context = self.Context.copy()
+        discard glib.TimeoutAddFull(
+            priorityDefault(),
+            StartupLingerMs(),
+            fn() bool capture(context, index) {
+                SetObjectNumber(context.pointer, lingerKey(index), 1.0)
+                context.wake()
+                false
+            }
+        )
+    }
+
+    fn markCritical(&self) void {
+        var queue = vectors.NewVec<i32>()
+        var index = 0
+        while index < self.Plan.Len() {
+            const entry = self.Plan.At(index)
+            if (entry.gates & earlyMilestoneBits()) != 0 {
+                queue.Push(index)
+            }
+            index = index + 1
+        }
+        while queue.Len() > 0 {
+            const at = match queue.Pop() {
+                Some(value): value
+                None: {
+                    break
+                }
+            }
+            if vectors.IntAt(self.critical, at) != 0 continue
+            self.critical.Put(at, 1)
+            const entry = self.Plan.At(at)
+            var dependency = 0
+            while dependency < entry.after.Len() {
+                queue.Push(self.Plan.IndexOf(entry.after.At(dependency)))
+                dependency = dependency + 1
+            }
+        }
+    }
+
+    fn isCritical(self, index i32) bool {
+        vectors.IntAt(self.critical, index) != 0
+    }
+
+    fn earliestGate(self, index i32) i32 {
+        const entry = self.Plan.At(index)
+        var best = 4
+        const all = [
+            StartupMilestone.ShellReady,
+            StartupMilestone.ContentReady,
+            StartupMilestone.Interactive,
+            StartupMilestone.Settled
+        ]
+        for milestone in all {
+            if entry.ReachesMilestone(milestone) && milestone.Rank() < best {
+                best = milestone.Rank()
+            }
+        }
+        if self.isCritical(index) && best == 4 return 3
+        best
+    }
+
+    fn remainingPath(self, index i32, &memo vectors.Vec<i64>) i64 {
+        const known = i64At(memo, index)
+        if known >= 0 return known
+        const entry = self.Plan.At(index)
+        var cost = i64At(self.predicted, index)
+        if cost < 0 {
+            cost = 1000
+            if entry.BudgetMs > 0 {
+                cost = i64.From(entry.BudgetMs) * 1000
+            }
+        }
+        var longest i64 = 0
+        const dependents = self.Plan.DependentsOf(index)
+        var at = 0
+        while at < dependents.Len() {
+            const next = vectors.IntAt(dependents, at)
+            const path = self.remainingPath(next, &memo)
+            if path > longest {
+                longest = path
+            }
+            at = at + 1
+        }
+        memo.Put(index, cost + longest)
+        cost + longest
+    }
+
+    fn qosFor(self, index i32) Qos {
+        const entry = self.Plan.At(index)
+        if isDeferred(entry.Category) {
+            if self.Policies.Scheduler return .Background
+            return .Utility
+        }
+        if !self.isCritical(index) return .Utility
+        const shell = entry.ReachesMilestone(.ShellReady)
+        if shell || entry.ReachesMilestone(.Interactive) return .Interactive
+        .User
+    }
+
+    fn slicePriority(self, index i32) i32 {
+        if index < 0 return priorityDefaultIdle()
+        const entry = self.Plan.At(index)
+        if isDeferred(entry.Category) || !self.isCritical(index) {
+            return priorityLow()
+        }
+        priorityDefault()
+    }
+
+    fn openSlice(&self, index i32, holdable bool) void {
+        self.Context.setCurrent(index, holdable)
+        self.sliceStart = glib.GetMonotonicTime()
+    }
+
+    fn closeSlice(&self) void {
+        const current = self.Context.current()
+        if current < 0 || self.sliceStart == 0 {
+            self.Context.setCurrent(-1, false)
+            self.sliceStart = 0
+            return
+        }
+        const slice = glib.GetMonotonicTime() - self.sliceStart
+        if slice > self.maxSlice {
+            self.maxSlice = slice
+        }
+        const entry = self.Plan.At(current)
+        const budget = i64.From(entry.BudgetMs) * 1000
+        if entry.BudgetMs > 0 && slice > budget {
+            const over = slice - budget
+            self.Plan.editTask(
+                current,
+                fn(&made StartupTask) void capture(over) {
+                    if over > made.OverrunUs {
+                        made.OverrunUs = over
+                    }
+                }
+            )
+        }
+        self.Context.setCurrent(-1, false)
+        self.sliceStart = 0
+    }
+
+    fn ready(self, index i32) bool {
+        const entry = self.Plan.At(index)
+        match entry.State {
+            Waiting: {}
+            Running: {
+                return false
+            }
+            Done: {
+                return false
+            }
+            Failed: {
+                return false
+            }
+            Skipped: {
+                return false
+            }
+            Cancelled: {
+                return false
+            }
+        }
+        var at = 0
+        while at < entry.after.Len() {
+            const position = self.Plan.IndexOf(entry.after.At(at))
+            const dependency = self.Plan.At(position)
+            at = at + 1
+            const done = match dependency.State {
+                Done: true
+                Waiting: false
+                Running: false
+                Failed: false
+                Skipped: false
+                Cancelled: false
+            }
+            if !done return false
+        }
+        true
+    }
+
+    fn blocked(self, index i32) bool {
+        const entry = self.Plan.At(index)
+        var at = 0
+        while at < entry.after.Len() {
+            const position = self.Plan.IndexOf(entry.after.At(at))
+            const dependency = self.Plan.At(position)
+            at = at + 1
+            const gone = match dependency.State {
+                Failed: true
+                Skipped: true
+                Cancelled: true
+                Waiting: false
+                Running: false
+                Done: false
+            }
+            if gone return true
+        }
+        false
+    }
+
+    fn waiting(self, index i32) bool {
+        match self.Plan.At(index).State {
+            Waiting: true
+            Running: false
+            Done: false
+            Failed: false
+            Skipped: false
+            Cancelled: false
+        }
+    }
+
+    fn skip(&self, index i32, dropFeature bool) void {
+        const entry = self.Plan.At(index)
+        self.Plan.editTask(
+            index,
+            fn(&made StartupTask) void {
+                made.State = .Skipped
+            }
+        )
+        if dropFeature && entry.Feature != "" {
+            self.Context.Disable(entry.Feature)
+        }
+        StartupObserverMark("task-skipped", entry.Id)
+        self.events.Push(.TaskFinished(index))
+    }
+
+    fn pump(&self, &state A) void {
+        if !self.Running return
+        if self.Context.Cancelled() {
+            self.maybeSettle()
+            return
+        }
+        self.skipUnreachable()
+        const candidates = self.rankedCandidates()
+        self.launchWorkers(candidates)
+        self.launchMain(&state, candidates)
+        self.updateMilestones()
+        self.maybeSettle()
+    }
+
+    fn skipUnreachable(&self) void {
+        var changed = true
+        while changed {
+            changed = false
+            var index = 0
+            while index < self.Plan.Len() {
+                if self.waiting(index) && self.blocked(index) {
+                    self.skip(index, true)
+                    changed = true
+                }
+                if self.waiting(index) && self.featureGone(index) {
+                    self.skip(index, false)
+                    changed = true
+                }
+                index = index + 1
+            }
+        }
+    }
+
+    fn featureGone(self, index i32) bool {
+        const entry = self.Plan.At(index)
+        if entry.Feature == "" return false
+        self.Context.disabled(entry.Feature)
+    }
+
+    fn rankedCandidates(self) vectors.Vec<i32> {
+        var candidates = vectors.NewVec<i32>()
+        var memo = vectors.NewVec<i64>()
+        var gates = vectors.NewVec<i32>()
+        var index = 0
+        while index < self.Plan.Len() {
+            memo.Push(-1)
+            gates.Push(self.earliestGate(index))
+            index = index + 1
+        }
+        index = 0
+        while index < self.Plan.Len() {
+            if self.ready(index) {
+                candidates.Push(index)
+                discard self.remainingPath(index, &memo)
+            }
+            index = index + 1
+        }
+        candidates.Sort(
+            fn(left i32, right i32) i32 capture(gates, memo) {
+                compareCandidates(gates, memo, left, right)
+            }
+        )
+        candidates
+    }
+
+    fn launchWorkers(&self, candidates vectors.Vec<i32>) void {
+        var at = 0
+        while at < candidates.Len() {
+            const candidate = vectors.IntAt(candidates, at)
+            at = at + 1
+            if !self.Running || !self.ready(candidate) continue
+            if isMainPlacement(self.Plan.At(candidate).Placement) continue
+            if self.workers >= self.MaxWorkers break
+            self.workers = self.workers + 1
+            self.runWorker(candidate)
+        }
+    }
+
+    fn launchMain(&self, &state A, candidates vectors.Vec<i32>) void {
+        var at = 0
+        while at < candidates.Len() {
+            const candidate = vectors.IntAt(candidates, at)
+            at = at + 1
+            if !self.Running || !self.ready(candidate) continue
+            if !isMainPlacement(self.Plan.At(candidate).Placement) continue
+            if self.mainBusy break
+            self.mainBusy = true
+            self.runMain(&state, candidate)
+        }
+    }
+
+    fn beginTask(&self, index i32) void {
+        const now = StartupObserverElapsedUs()
+        self.Plan.editTask(
+            index,
+            fn(&made StartupTask) void capture(now) {
+                made.State = .Running
+                made.StartedUs = now
+            }
+        )
+        StartupObserverMark("task-begin", self.Plan.At(index).Id)
+    }
+
+    fn endTask(&self, index i32, error Option<StartupError>) void {
+        const now = StartupObserverElapsedUs()
+        const entry = self.Plan.At(index)
+        self.Plan.editTask(
+            index,
+            fn(&made StartupTask) void capture(now) {
+                made.FinishedUs = now
+            }
+        )
+        match error {
+            None: {
+                self.Plan.editTask(
+                    index,
+                    fn(&made StartupTask) void {
+                        made.State = .Done
+                    }
+                )
+            }
+            Some(failure): {
+                self.failTask(index, entry, failure)
+            }
+        }
+        StartupObserverMark("task-end", entry.Id)
+        self.events.Push(.TaskFinished(index))
+        self.updateMilestones()
+    }
+
+    fn failTask(
+        &self,
+        index i32,
+        entry StartupTask,
+        failure StartupError
+    ) void {
+        if failure.Cancelled || self.Context.Cancelled() {
+            self.Plan.editTask(
+                index,
+                fn(&made StartupTask) void {
+                    made.State = .Cancelled
+                }
+            )
+            return
+        }
+        const message = failure.Message + ""
+        self.Plan.editTask(
+            index,
+            fn(&made StartupTask) void capture(message) {
+                made.State = .Failed
+                made.Error = message + ""
+                made.HasError = true
+            }
+        )
+        const detail = entry.Id + ": " + failure.Message
+        match entry.Failure {
+            Recoverable: {
+                if entry.Feature != "" {
+                    self.Context.Disable(entry.Feature)
+                }
+                StartupObserverMark("task-degraded", detail)
+            }
+            Essential: {
+                self.Failed = true
+                StartupObserverMark("task-failed", detail)
+                self.events.Push(.EssentialFailure(index))
+            }
+        }
+    }
+
+    fn completeMain(&self, &state A, index i32) void {
+        var error = Option<StartupError>.None
+        match self.Context.holdError(index) {
+            Some(failure): {
+                error = .Some(failure)
+            }
+            None: {
+                if self.Context.Cancelled() {
+                    error = .Some(cancelledStartup())
+                }
+            }
+        }
+        self.Context.forgetHoldError(index)
+        self.endTask(index, error)
+        self.mainBusy = false
+        self.pump(&state)
+    }
+
+    fn runMain(&self, &state A, index i32) void {
+        const entry = self.Plan.At(index)
+        if isDeferred(entry.Category) && !self.Plan.isSteps(index) {
+            self.scheduleIdle(index, priorityLow())
+            return
+        }
+        self.runMainNow(&state, index)
+    }
+
+    fn scheduleIdle(&self, index i32, priority i32) void {
+        const context = self.Context.copy()
+        discard glib.IdleAddFull(
+            priority,
+            fn() bool capture(context, index) {
+                SetObjectNumber(context.pointer, idleKey(index), 1.0)
+                context.wake()
+                false
+            }
+        )
+    }
+
+    fn runMainNow(&self, &state A, index i32) void {
+        self.beginTask(index)
+        if self.Plan.isSteps(index) {
+            self.scheduleIdle(index, self.slicePriority(index))
+            return
+        }
+        self.openSlice(index, true)
+        self.mainInCall = index
+        var failure = Option<StartupError>.None
+        const work = self.Plan.takeWork(index)
+        match work {
+            Main(run): {
+                match run(&state, self.Context.copy()) {
+                    Ok: {}
+                    Err(error): {
+                        failure = .Some(error)
+                    }
+                }
+                self.Plan.putWork(index, .Main($run))
+            }
+            Steps(run): {
+                self.Plan.putWork(index, .Steps($run))
+            }
+            Worker(run): {
+                self.Plan.putWork(index, .Worker($run))
+            }
+            Cached(run): {
+                self.Plan.putWork(index, .Cached($run))
+            }
+            WorkerApply(run): {
+                self.Plan.putWork(index, .WorkerApply($run))
+            }
+            CachedApply(run): {
+                self.Plan.putWork(index, .CachedApply($run))
+            }
+            Taken: {}
+        }
+        self.mainInCall = -1
+        self.closeSlice()
+        match failure {
+            None: {}
+            Some(error): {
+                self.Context.forgetHolds(index)
+                self.Context.setHoldError(index, error)
+            }
+        }
+        if self.Context.holds(index) == 0 {
+            self.completeMain(&state, index)
+        }
+    }
+
+    fn runStep(&self, &state A, index i32) void {
+        if self.Context.Cancelled() {
+            self.endTask(index, .Some(cancelledStartup()))
+            self.mainBusy = false
+            self.pump(&state)
+            return
+        }
+        self.openSlice(index, false)
+        var more = false
+        var failure = Option<StartupError>.None
+        const work = self.Plan.takeWork(index)
+        match work {
+            Steps(run): {
+                match run(&state, self.Context.copy()) {
+                    Ok(again): {
+                        more = again
+                    }
+                    Err(error): {
+                        failure = .Some(error)
+                    }
+                }
+                self.Plan.putWork(index, .Steps($run))
+            }
+            Main(run): {
+                self.Plan.putWork(index, .Main($run))
+            }
+            Worker(run): {
+                self.Plan.putWork(index, .Worker($run))
+            }
+            Cached(run): {
+                self.Plan.putWork(index, .Cached($run))
+            }
+            WorkerApply(run): {
+                self.Plan.putWork(index, .WorkerApply($run))
+            }
+            CachedApply(run): {
+                self.Plan.putWork(index, .CachedApply($run))
+            }
+            Taken: {}
+        }
+        self.closeSlice()
+        const failed = hasFailure(failure)
+        if more && !failed {
+            self.scheduleIdle(index, self.slicePriority(index))
+            return
+        }
+        self.endTask(index, failure)
+        self.mainBusy = false
+        self.pump(&state)
+    }
+
+    fn runIdle(&self, &state A, index i32) void {
+        if self.Plan.isSteps(index) {
+            self.runStep(&state, index)
+            return
+        }
+        if self.Context.Cancelled() {
+            self.beginTask(index)
+            self.endTask(index, .Some(cancelledStartup()))
+            self.mainBusy = false
+            self.pump(&state)
+            return
+        }
+        self.runMainNow(&state, index)
+    }
+
+    fn tokens(self, index i32) concurrent.Cancellation {
+        if self.Plan.At(index).Cancellable return self.source.Token()
+        concurrent.NewCancellationSource().Token()
+    }
+
+    fn runWorker(&self, index i32) void {
+        self.beginTask(index)
+        const work = self.Plan.takeWork(index)
+        match work {
+            Worker(job): {
+                const startupWorkerWork { run apply } = $job
+                self.Plan.putWork(
+                    index,
+                    .WorkerApply(startupWorkerApply<A> { apply = $apply })
+                )
+                const token = self.tokens(index)
+                const async = NewAsyncWork<startupInbox>(
+                    fn(cancel concurrent.Cancellation) Option<
+                    transferable fn(&startupInbox) void
+                    > capture($run, index) {
+                        const begin = glib.GetMonotonicTime()
+                        const result = run(cancel)
+                        const elapsed = glib.GetMonotonicTime() - begin
+                        const done = workerDone(index, elapsed, result)
+                        .Some(deliverDone($done))
+                    }
+                )
+                self.jobs.Run(self.qosFor(index), $token, $async)
+            }
+            Cached(job): {
+                const startupCachedWork { produce apply } = $job
+                self.Plan.putWork(index, .CachedApply($apply))
+                const token = self.tokens(index)
+                const async = NewAsyncWork<startupInbox>(
+                    fn(cancel concurrent.Cancellation) Option<
+                    transferable fn(&startupInbox) void
+                    > capture($produce, index) {
+                        const begin = glib.GetMonotonicTime()
+                        const result = produce(cancel)
+                        const elapsed = glib.GetMonotonicTime() - begin
+                        const done = cachedDone(index, elapsed, result)
+                        .Some(deliverDone($done))
+                    }
+                )
+                self.jobs.Run(self.qosFor(index), $token, $async)
+            }
+            Main(run): {
+                self.Plan.putWork(index, .Main($run))
+            }
+            Steps(run): {
+                self.Plan.putWork(index, .Steps($run))
+            }
+            WorkerApply(run): {
+                self.Plan.putWork(index, .WorkerApply($run))
+            }
+            CachedApply(run): {
+                self.Plan.putWork(index, .CachedApply($run))
+            }
+            Taken: {}
+        }
+    }
+
+    fn drainWorkers(&self, &state A) void {
+        match self.jobs.Next() {
+            Some(apply): {
+                apply(&self.inbox)
+            }
+            None: {}
+        }
+        while self.inbox.done.Len() > 0 {
+            const done = self.inbox.done.RemoveAt(0)
+            self.finishWorker(&state, done)
+        }
+    }
+
+    fn finishWorker(&self, &state A, done startupDone) void {
+        const index = done.index
+        const entry = self.Plan.At(index)
+        const budget = i64.From(entry.BudgetMs) * 1000
+        if entry.BudgetMs > 0 && done.elapsedUs > budget {
+            const over = done.elapsedUs - budget
+            self.Plan.editTask(
+                index,
+                fn(&made StartupTask) void capture(over) {
+                    made.OverrunUs = over
+                }
+            )
+        }
+        var error = Option<StartupError>.None
+        if done.failed {
+            error = .Some(
+                StartupError {
+                Message = done.message + ""
+                Cancelled = done.cancelled
+            }
+            )
+        }
+        if !hasFailure(error) && self.Context.Cancelled() {
+            error = .Some(cancelledStartup())
+        }
+        if !hasFailure(error) {
+            error = self.applyWorker(&state, index, done)
+        }
+        releaseDone(done)
+        self.endTask(index, error)
+        self.workers = self.workers - 1
+        self.pump(&state)
+    }
+
+    fn applyWorker(
+        &self,
+        &state A,
+        index i32,
+        done startupDone
+    ) Option<StartupError> {
+        var failure = Option<StartupError>.None
+        const reused = done.reused
+        self.Plan.editTask(
+            index,
+            fn(&made StartupTask) void capture(reused) {
+                made.Cached = reused
+            }
+        )
+        const work = self.Plan.takeWork(index)
+        match work {
+            WorkerApply(held): {
+                const startupWorkerApply { apply } = $held
+                match apply {
+                    Some(run): {
+                        self.openSlice(index, false)
+                        const value = StartupResult {
+                            pointer = donePointer(done)
+                        }
+                        const context = self.Context.copy()
+                        failure = failureOf(run(&state, context, value))
+                        self.closeSlice()
+                        self.Plan.putWork(
+                            index,
+                            .WorkerApply(
+                                startupWorkerApply<A> { apply = .Some($run) }
+                            )
+                        )
+                    }
+                    None: {
+                        self.Plan.putWork(
+                            index,
+                            .WorkerApply(
+                                startupWorkerApply<A> { apply = .None }
+                            )
+                        )
+                    }
+                }
+            }
+            CachedApply(run): {
+                self.openSlice(index, false)
+                const data = doneBytes(done)
+                failure = failureOf(run(&state, self.Context.copy(), data))
+                self.closeSlice()
+                self.Plan.putWork(index, .CachedApply($run))
+            }
+            Main(run): {
+                self.Plan.putWork(index, .Main($run))
+            }
+            Steps(run): {
+                self.Plan.putWork(index, .Steps($run))
+            }
+            Worker(run): {
+                self.Plan.putWork(index, .Worker($run))
+            }
+            Cached(run): {
+                self.Plan.putWork(index, .Cached($run))
+            }
+            Taken: {}
+        }
+        failure
+    }
+
+    fn wakeUp(&self, &state A) void {
+        const pointer = self.Context.pointer
+        var index = 0
+        while index < self.Plan.Len() {
+            if ObjectNumber(pointer, lingerKey(index), 0.0) != 0.0 {
+                ForgetObjectData(pointer, lingerKey(index))
+                const entry = self.Plan.At(index)
+                const running = match entry.State {
+                    Running: true
+                    Waiting: false
+                    Done: false
+                    Failed: false
+                    Skipped: false
+                    Cancelled: false
+                }
+                if running {
+                    self.Plan.editTask(
+                        index,
+                        fn(&made StartupTask) void {
+                            made.Lingering = true
+                        }
+                    )
+                    StartupObserverMark("task-lingering", entry.Id)
+                }
+            }
+            index = index + 1
+        }
+        index = 0
+        while index < self.Plan.Len() {
+            if ObjectNumber(pointer, idleKey(index), 0.0) != 0.0 {
+                ForgetObjectData(pointer, idleKey(index))
+                self.runIdle(&state, index)
+            }
+            if self.Context.released(index) {
+                self.Context.setReleased(index, false)
+                const entry = self.Plan.At(index)
+                const running = match entry.State {
+                    Running: true
+                    Waiting: false
+                    Done: false
+                    Failed: false
+                    Skipped: false
+                    Cancelled: false
+                }
+                const open = entry.FinishedUs < 0 && self.mainInCall != index
+                if running && open {
+                    self.completeMain(&state, index)
+                }
+            }
+            index = index + 1
+        }
+    }
+
+    fn satisfied(self, milestone StartupMilestone) bool {
+        var index = 0
+        while index < self.Plan.Len() {
+            const entry = self.Plan.At(index)
+            index = index + 1
+            if !entry.ReachesMilestone(milestone) continue
+            const done = match entry.State {
+                Done: true
+                Waiting: false
+                Running: false
+                Failed: false
+                Skipped: false
+                Cancelled: false
+            }
+            if done continue
+            const cancelled = match entry.State {
+                Cancelled: true
+                Done: false
+                Waiting: false
+                Running: false
+                Failed: false
+                Skipped: false
+            }
+            const recoverable = match entry.Failure {
+                Recoverable: true
+                Essential: false
+            }
+            if recoverable && entry.Finished() && !cancelled continue
+            return false
+        }
+        true
+    }
+
+    fn updateMilestones(&self) void {
+        const early = [
+            StartupMilestone.ShellReady,
+            StartupMilestone.ContentReady,
+            StartupMilestone.Interactive
+        ]
+        for milestone in early {
+            if self.HasReached(milestone) continue
+            if !self.satisfied(milestone) return
+            const at = StartupObserverElapsedUs()
+            self.reached.Put(milestone.Rank(), at)
+            StartupObserverMark("milestone", milestone.Id())
+            self.events.Push(
+                .MilestoneReached(
+                    StartupMilestoneAt { Milestone = milestone AtUs = at }
+                )
+            )
+        }
+    }
+
+    fn maybeSettle(&self) void {
+        if !self.Running return
+        var index = 0
+        while index < self.Plan.Len() {
+            if !self.Plan.At(index).Finished() return
+            index = index + 1
+        }
+        if self.workers > 0 || self.mainBusy return
+        self.Running = false
+        const at = StartupObserverElapsedUs()
+        self.reached.Put(StartupMilestone.Settled.Rank(), at)
+        StartupObserverMark("milestone", StartupMilestone.Settled.Id())
+        if self.Policies.Memory {
+            releaseStartupMemory()
+        }
+        self.events.Push(
+            .MilestoneReached(
+                StartupMilestoneAt { Milestone = .Settled AtUs = at }
+            )
+        )
+        self.events.Push(.Settled)
+    }
+}
+
+// Creates a runner for a plan, posting its messages through emitter with
+// code and the code after it.
+fn NewStartupRunner<A>(
+    $plan StartupPlan<A>,
+    app gio.Application,
+    request StartupRequest,
+    emitter Emitter,
+    code u64
+) StartupRunner<A> {
+    const count = plan.Len()
+    var reached = vectors.NewVec<i64>()
+    var milestone = 0
+    while milestone < 4 {
+        reached.Push(-1)
+        milestone = milestone + 1
+    }
+    var critical = vectors.NewVec<i32>()
+    var predicted = vectors.NewVec<i64>()
+    var index = 0
+    while index < count {
+        critical.Push(0)
+        predicted.Push(-1)
+        index = index + 1
+    }
+    const cpus = i32.From(glib.GetNumProcessors()) else {
+        panic("processor count out of range")
+    }
+    var workers = cpus / 2
+    if workers > 4 {
+        workers = 4
+    }
+    if workers < 1 {
+        workers = 1
+    }
+    StartupRunner<A> {
+        Plan = $plan
+        Context = newStartupContext(app, request, emitter, code + 1)
+        Running = false
+        Failed = false
+        MaxWorkers = workers
+        StartedUs = -1
+        Policies = StartupPolicyActive()
+        reached = reached
+        critical = critical
+        predicted = predicted
+        workers = 0
+        mainBusy = false
+        maxSlice = 0
+        sliceStart = 0
+        mainInCall = -1
+        source = concurrent.NewCancellationSource()
+        jobs = NewAsync<startupInbox>(emitter, code)
+        inbox = startupInbox { done = vectors.NewVec<startupDone>() }
+        events = vectors.NewVec<StartupEvent>()
+        code = code
+    }
+}
+
+fn isMainPlacement(placement StartupPlacement) bool {
+    match placement {
+        Main: true
+        Worker: false
+    }
+}
+
+fn emptyDone(index i32, elapsed i64) startupDone {
+    startupDone {
+        index = index
+        elapsedUs = elapsed
+        object = 0
+        data = 0
+        size = 0
+        hasData = false
+        reused = false
+        failed = false
+        cancelled = false
+        message = ""
+    }
+}
+
+fn workerDone(
+    index i32,
+    elapsed i64,
+    result Result<Option<gobject.Object>, StartupError>
+) startupDone {
+    var done = emptyDone(index, elapsed)
+    match result {
+        Ok(found): {
+            match found {
+                Some(object): {
+                    done.object = pointerAddress(gobject.Ref(object.Pointer()))
+                }
+                None: {}
+            }
+        }
+        Err(error): {
+            done.failed = true
+            done.cancelled = error.Cancelled
+            done.message = error.Message + ""
+        }
+    }
+    done
+}
+
+fn cachedDone(
+    index i32,
+    elapsed i64,
+    result Result<startupCachedBytes, StartupError>
+) startupDone {
+    var done = emptyDone(index, elapsed)
+    match result {
+        Ok(made): {
+            const size = made.data.Len() else {
+                done.failed = true
+                done.message = "cached result is closed"
+                return done
+            }
+            done.data = rawCopyOf(made.data, size)
+            done.size = size
+            done.hasData = true
+            done.reused = made.reused
+        }
+        Err(error): {
+            done.failed = true
+            done.cancelled = error.Cancelled
+            done.message = error.Message + ""
+        }
+    }
+    done
+}
+
+fn deliverDone($done startupDone) transferable fn(&startupInbox) void {
+    fn(&inbox startupInbox) void capture($done) {
+        inbox.done.Push(copyDone(done))
+    }
+}
+
+fn copyDone(done startupDone) startupDone {
+    startupDone {
+        index = done.index
+        elapsedUs = done.elapsedUs
+        object = done.object
+        data = done.data
+        size = done.size
+        hasData = done.hasData
+        reused = done.reused
+        failed = done.failed
+        cancelled = done.cancelled
+        message = done.message + ""
+    }
+}
+
+fn donePointer(done startupDone) *void {
+    if done.object == 0 return noPointer()
+    // SAFETY: the worker took a reference, released after the apply.
+    unsafe {
+        return pointerFromAddress<*void>(done.object)
+    }
+}
+
+fn doneBytes(done startupDone) own bytes.Bytes {
+    if !done.hasData return bytes.FromText("")
+    rawToBytes(done.data, done.size)
+}
+
+fn releaseDone(done startupDone) void {
+    if done.object != 0 {
+        // SAFETY: drops the reference the worker took.
+        unsafe {
+            gobject.Unref(pointerFromAddress<*void>(done.object))
+        }
+    }
+    if done.hasData {
+        releaseRaw(done.data)
+    }
+}
+
+fn releaseStartupMemory() void {
+    discard glib.IdleAddFull(
+        priorityLow(),
+        fn() bool {
+            sintyReleaseMemory()
+            StartupObserverMark("memory-trimmed", "")
+            false
+        }
+    )
+}
+
+extern c fn sintyReleaseMemory() void as sinty_release_memory
+
+fn hasFailure(failure Option<StartupError>) bool {
+    match failure {
+        Some(_): true
+        None: false
+    }
+}
+
+fn failureOf($result Result<void, StartupError>) Option<StartupError> {
+    match result {
+        Ok: .None
+        Err(error): .Some(error)
+    }
+}
+
+fn cancelledStartup() StartupError {
+    StartupCancelled("start-up was cancelled")
+}
+
+fn compareCandidates(
+    gates vectors.Vec<i32>,
+    paths vectors.Vec<i64>,
+    left i32,
+    right i32
+) i32 {
+    const leftGate = vectors.IntAt(gates, left)
+    const rightGate = vectors.IntAt(gates, right)
+    if leftGate != rightGate return leftGate - rightGate
+    const leftPath = i64At(paths, left)
+    const rightPath = i64At(paths, right)
+    if leftPath > rightPath return -1
+    if leftPath < rightPath return 1
+    left - right
+}

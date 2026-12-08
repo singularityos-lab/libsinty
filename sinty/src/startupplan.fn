@@ -1,0 +1,963 @@
+package sinty
+
+import sinty.collections as vectors
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.concurrent
+import std.env
+import texts
+
+// Says what part of start-up a task belongs to.
+enum StartupCategory {
+    // Work that must finish before anything shows.
+    Prepare
+    // Work that builds the window shell.
+    Shell
+    // Work that fills the window with content.
+    Content
+    // Work that can wait until the window is in use.
+    Deferred
+}
+
+methods StartupCategory {
+    // Returns the name used in reports.
+    fn Id(self) String {
+        match self {
+            Prepare: "prepare"
+            Shell: "shell"
+            Content: "content"
+            Deferred: "deferred"
+        }
+    }
+}
+
+// Names a point of start-up that tasks reach together.
+enum StartupMilestone {
+    // The window shell shows.
+    ShellReady
+    // The window shows its content.
+    ContentReady
+    // The window answers input.
+    Interactive
+    // Every task finished.
+    Settled
+}
+
+methods StartupMilestone {
+    // Returns the name used in reports.
+    fn Id(self) String {
+        match self {
+            ShellReady: "shell-ready"
+            ContentReady: "content-ready"
+            Interactive: "interactive"
+            Settled: "settled"
+        }
+    }
+
+    // Returns the order of the milestone, from 0 for ShellReady.
+    fn Rank(self) i32 {
+        match self {
+            ShellReady: 0
+            ContentReady: 1
+            Interactive: 2
+            Settled: 3
+        }
+    }
+}
+
+fn milestoneBit(milestone StartupMilestone) u32 {
+    match milestone {
+        ShellReady: 1
+        ContentReady: 2
+        Interactive: 4
+        Settled: 8
+    }
+}
+
+fn earlyMilestoneBits() u32 {
+    7
+}
+
+// Says where a task runs.
+enum StartupPlacement {
+    // On the main thread, where it may touch widgets.
+    Main
+    // On a worker thread, returning what the main thread applies.
+    Worker
+}
+
+// Says what a failed task does to start-up.
+enum StartupFailure {
+    // Start-up fails and the app shows the error.
+    Essential
+    // Start-up goes on without the feature of the task.
+    Recoverable
+}
+
+// Says how a plan was made.
+enum StartupPlanKind {
+    // The app declares its start-up as tasks.
+    Structured
+    // The app activates in one step, wrapped as a single task.
+    LegacyWrapped
+}
+
+methods StartupPlanKind {
+    // Returns the name used in reports.
+    fn Id(self) String {
+        match self {
+            Structured: "structured"
+            LegacyWrapped: "legacy-wrapped"
+        }
+    }
+}
+
+// Says where a task stands.
+enum StartupTaskState {
+    // The task waits for its dependencies.
+    Waiting
+    // The task runs.
+    Running
+    // The task finished.
+    Done
+    // The task failed.
+    Failed
+    // The task did not run because a dependency or its feature is gone.
+    Skipped
+    // Start-up was cancelled before the task finished.
+    Cancelled
+}
+
+methods StartupTaskState {
+    // Returns the name used in reports.
+    fn Id(self) String {
+        match self {
+            Waiting: "waiting"
+            Running: "running"
+            Done: "done"
+            Failed: "failed"
+            Skipped: "skipped"
+            Cancelled: "cancelled"
+        }
+    }
+}
+
+// Carries why a task did not finish.
+struct StartupError {
+    // Describes the problem.
+    Message String
+    // Tells whether start-up was cancelled rather than failed.
+    Cancelled bool
+}
+
+// Returns an error for a task that failed.
+fn StartupFailed(message String) StartupError {
+    StartupError { Message = message + "" Cancelled = false }
+}
+
+// Returns an error for a task that stopped because start-up was cancelled.
+fn StartupCancelled(message String) StartupError {
+    StartupError { Message = message + "" Cancelled = true }
+}
+
+// Holds what a worker task returned, which may be nothing, while the main
+// thread applies it.
+struct StartupResult {
+    pointer *void
+
+    // Returns the object the worker returned, if any.
+    fn Object(self) Option<gobject.Object> {
+        if isNull(self.pointer) return .None
+        .Some(gobject.ObjectFrom(self.pointer, false))
+    }
+}
+
+struct startupWorkerWork<A> {
+    run transferable fn(concurrent.Cancellation) Result<
+    Option<gobject.Object>,
+    StartupError
+    >
+    apply Option<
+    fn(&A, StartupContext, StartupResult) Result<void, StartupError>
+    >
+}
+
+struct startupCachedWork<A> {
+    produce transferable fn(concurrent.Cancellation) Result<
+    startupCachedBytes,
+    StartupError
+    >
+    apply fn(&A, StartupContext, bytes.Bytes) Result<void, StartupError>
+}
+
+struct startupWorkerApply<A> {
+    apply Option<
+    fn(&A, StartupContext, StartupResult) Result<void, StartupError>
+    >
+}
+
+enum startupWork<A> {
+    Main(fn(&A, StartupContext) Result<void, StartupError>)
+    Steps(fn(&A, StartupContext) Result<bool, StartupError>)
+    Worker(startupWorkerWork<A>)
+    Cached(startupCachedWork<A>)
+    WorkerApply(startupWorkerApply<A>)
+    CachedApply(fn(&A, StartupContext, bytes.Bytes) Result<void, StartupError>)
+    Taken
+}
+
+// Describes one start-up task: what it waits for, which milestones it
+// gates, and how it may fail. Build it with MainTask, StepsTask,
+// WorkerTask or CachedTask and add it to a plan.
+struct StartupTask implements vectors.Cloner<StartupTask> {
+    // Names the task inside its plan.
+    Id String
+    // Says what part of start-up the task belongs to.
+    Category StartupCategory
+    // Says where the task runs.
+    Placement StartupPlacement
+    // Says what a failure does to start-up.
+    Failure StartupFailure
+    // Tells whether cancelling start-up cancels the task.
+    Cancellable bool
+    // Holds the time a main slice may take, in milliseconds; 0 is none.
+    BudgetMs u32
+    // Holds the key a cached task stores its result under.
+    CacheKey String
+    // Tells whether the task mostly waits on storage.
+    IoHeavy bool
+    // Holds the memory the task expects to use, in bytes.
+    MemoryHint u64
+    // Names the feature that goes away when the task fails or is skipped.
+    Feature String
+    // Says where the task stands.
+    State StartupTaskState
+    // Holds when the task started, from the start of the process, or -1.
+    StartedUs i64
+    // Holds when the task finished, from the start of the process, or -1.
+    FinishedUs i64
+    // Holds how far the task went past its budget.
+    OverrunUs i64
+    // Holds the message of the error the task failed with.
+    Error String
+    // Tells whether the task failed.
+    HasError bool
+    // Tells whether a cached task reused a result another app computed.
+    Cached bool
+    // Tells whether the task kept running after start-up was cancelled.
+    Lingering bool
+    after texts.List
+    gates u32
+
+    // Returns the ids of the tasks this one waits for.
+    fn Dependencies(self) texts.List {
+        copyTexts(self.after)
+    }
+
+    // Tells whether the task gates a milestone.
+    fn ReachesMilestone(self, milestone StartupMilestone) bool {
+        (self.gates & milestoneBit(milestone)) != 0
+    }
+
+    // Tells whether the task gates any milestone.
+    fn HasMilestones(self) bool {
+        self.gates != 0
+    }
+
+    // Tells whether the task will not run any more.
+    fn Finished(self) bool {
+        match self.State {
+            Waiting: false
+            Running: false
+            Done: true
+            Failed: true
+            Skipped: true
+            Cancelled: true
+        }
+    }
+
+    // Returns how long the task ran, in microseconds.
+    fn DurationUs(self) i64 {
+        if self.StartedUs < 0 return 0
+        if self.FinishedUs < self.StartedUs return 0
+        self.FinishedUs - self.StartedUs
+    }
+
+    // Returns a copy of the task.
+    fn Clone(self) StartupTask {
+        StartupTask {
+            Id = self.Id + ""
+            Category = self.Category
+            Placement = self.Placement
+            Failure = self.Failure
+            Cancellable = self.Cancellable
+            BudgetMs = self.BudgetMs
+            CacheKey = self.CacheKey + ""
+            IoHeavy = self.IoHeavy
+            MemoryHint = self.MemoryHint
+            Feature = self.Feature + ""
+            State = self.State
+            StartedUs = self.StartedUs
+            FinishedUs = self.FinishedUs
+            OverrunUs = self.OverrunUs
+            Error = self.Error + ""
+            HasError = self.HasError
+            Cached = self.Cached
+            Lingering = self.Lingering
+            after = copyTexts(self.after)
+            gates = self.gates
+        }
+    }
+}
+
+fn newStartupTask(
+    id String,
+    category StartupCategory,
+    placement StartupPlacement
+) StartupTask {
+    StartupTask {
+        Id = id + ""
+        Category = category
+        Placement = placement
+        Failure = .Essential
+        Cancellable = true
+        BudgetMs = 0
+        CacheKey = ""
+        IoHeavy = false
+        MemoryHint = 0
+        Feature = ""
+        State = .Waiting
+        StartedUs = -1
+        FinishedUs = -1
+        OverrunUs = 0
+        Error = ""
+        HasError = false
+        Cached = false
+        Lingering = false
+        after = texts.NewList()
+        gates = 0
+    }
+}
+
+// Holds a task together with the work it does, ready for Plan.Add.
+struct StartupStep<A> {
+    entry StartupTask
+    work startupWork<A>
+
+    // Makes the task wait for another one.
+    fn DependsOn(&self, other String) void {
+        self.entry.after.Append(other + "")
+    }
+
+    // Makes a milestone wait for the task.
+    fn Reaches(&self, milestone StartupMilestone) void {
+        self.entry.gates = self.entry.gates | milestoneBit(milestone)
+    }
+
+    // Lets start-up go on without the task, dropping a feature when it
+    // fails. An empty feature drops nothing.
+    fn Recoverable(&self, feature String) void {
+        self.entry.Failure = .Recoverable
+        self.entry.Feature = feature + ""
+    }
+
+    // Sets how long a main slice may take, in milliseconds.
+    fn Budget(&self, milliseconds u32) void {
+        self.entry.BudgetMs = milliseconds
+    }
+
+    // Sets the key a cached result is stored under.
+    fn Cache(&self, key String) void {
+        self.entry.CacheKey = key + ""
+    }
+
+    // Marks the task as one that mostly waits on storage.
+    fn HeavyIo(&self) void {
+        self.entry.IoHeavy = true
+    }
+
+    // Sets the memory the task expects to use, in bytes.
+    fn Memory(&self, size u64) void {
+        self.entry.MemoryHint = size
+    }
+
+    // Keeps the task running when start-up is cancelled.
+    fn Uncancellable(&self) void {
+        self.entry.Cancellable = false
+    }
+}
+
+// Declares a task that runs once on the main thread.
+fn MainTask<A>(
+    id String,
+    category StartupCategory,
+    $work fn(&A, StartupContext) Result<void, StartupError>
+) StartupStep<A> {
+    StartupStep<A> {
+        entry = newStartupTask(id, category, .Main)
+        work = .Main($work)
+    }
+}
+
+// Declares a task that runs on the main thread in slices: the work
+// returns true while it has more to do.
+fn StepsTask<A>(
+    id String,
+    category StartupCategory,
+    $work fn(&A, StartupContext) Result<bool, StartupError>
+) StartupStep<A> {
+    StartupStep<A> {
+        entry = newStartupTask(id, category, .Main)
+        work = .Steps($work)
+    }
+}
+
+// Declares a task that runs on a worker thread. Its result, which may be
+// nothing, reaches apply on the main thread once the work is done.
+fn WorkerTask<A>(
+    id String,
+    category StartupCategory,
+    $work transferable fn(concurrent.Cancellation) Result<
+    Option<gobject.Object>,
+    StartupError
+    >,
+    $apply Option<
+    fn(&A, StartupContext, StartupResult) Result<void, StartupError>
+    >
+) StartupStep<A> {
+    StartupStep<A> {
+        entry = newStartupTask(id, category, .Worker)
+        work = .Worker(startupWorkerWork<A> { run = $work apply = $apply })
+    }
+}
+
+// Returns the shared computation region start-up results are kept in.
+fn StartupReuseRegion() u32 {
+    11
+}
+
+// Makes the bytes of a cached task on a worker thread. A copy may run
+// more than once when a stored result cannot be used.
+contract StartupBytesWork<W> {
+    // Makes the bytes, stopping early once the token is cancelled.
+    fn Produce(
+        self,
+        token concurrent.Cancellation
+    ) Result<own bytes.Bytes, StartupError>
+
+    // Returns a separate copy of the work.
+    fn Clone(self) W
+}
+
+// Declares a worker task whose bytes another app may already have
+// computed: with sinty-compute, the bytes stored under the id and key are
+// reused, otherwise work makes them. The main thread then applies them.
+fn CachedTask<A, W transferable StartupBytesWork<W>>(
+    id String,
+    category StartupCategory,
+    key String,
+    $work W,
+    $apply fn(&A, StartupContext, bytes.Bytes) Result<void, StartupError>
+) StartupStep<A> {
+    const regionKey = id + "\n" + key
+    const compute = SharedCompute()
+    const use = StartupPolicyActive().Compute && ComputeAvailable()
+    const wrapped transferable fn(concurrent.Cancellation) Result<
+    startupCachedBytes,
+    StartupError
+    > = fn(token concurrent.Cancellation) Result<
+    startupCachedBytes,
+    StartupError
+    > capture(
+        $work,
+        $regionKey,
+        compute,
+        use
+    ) {
+        cachedBytes<W>(token, work, regionKey, compute, use)
+    }
+    var step = StartupStep<A> {
+        entry = newStartupTask(id, category, .Worker)
+        work = .Cached(
+            startupCachedWork<A> { produce = $wrapped apply = $apply }
+        )
+    }
+    step.Cache(key)
+    step
+}
+
+struct startupCachedBytes {
+    data own bytes.Bytes
+    reused bool
+}
+
+fn tagOf(tagged bytes.Bytes) u64 {
+    match tagged.At(0) {
+        Ok(first): u64.From(first)
+        Err(_): 0
+    }
+}
+
+fn tagResult(result Result<own bytes.Bytes, StartupError>) own bytes.Bytes {
+    match result {
+        Ok(body): tagBytes(1, body)
+        Err(error): {
+            const tag u64 = if error.Cancelled { 2 } else { 0 }
+            tagBytes(tag, bytes.FromText(error.Message))
+        }
+    }
+}
+
+fn taggedError(tagged bytes.Bytes) StartupError {
+    const body = untag(tagged)
+    const message = body.Text() else {
+        return StartupFailed("")
+    }
+    if tagOf(tagged) == 2 return StartupCancelled(message)
+    StartupFailed(message)
+}
+
+fn cachedBytes<W StartupBytesWork<W>>(
+    token concurrent.Cancellation,
+    work W,
+    regionKey String,
+    compute Compute,
+    use bool
+) Result<startupCachedBytes, StartupError> {
+    const ranCell = glib.NewCell()
+    const ran = ranCell.Ref()
+    var tagged = bytes.FromText("")
+    if use {
+        const first = work.Clone()
+        const cacheKey = ComputeKey("startup", bytes.FromText(regionKey))
+        const spare = concurrent.NewCancellationSource().Token()
+        const produce = fn() own bytes.Bytes capture($first, $spare, ran) {
+            ran.Set(1)
+            tagResult(first.Produce(spare))
+        }
+        tagged = compute.Call(StartupReuseRegion(), cacheKey, $produce)
+    } else {
+        ran.Set(1)
+        tagged = tagResult(work.Produce(token))
+    }
+    if ran.Get() != 0 && tagOf(tagged) != 1 return .Err(taggedError(tagged))
+    if tagOf(tagged) != 1 {
+        ran.Set(1)
+        tagged = tagResult(work.Produce(token))
+        if tagOf(tagged) != 1 return .Err(taggedError(tagged))
+    }
+    .Ok(
+        startupCachedBytes {
+        data = untag(tagged)
+        reused = use && ran.Get() == 0
+    }
+    )
+}
+
+fn tagBytes(flag u64, body bytes.Bytes) own bytes.Bytes {
+    const size = body.Len() else {
+        return bytes.FromText("")
+    }
+    const made = bytes.NewBuilder(size + 1) else {
+        return bytes.FromText("")
+    }
+    var builder = made
+    builder.WriteByte(flag) else {
+        return bytes.FromText("")
+    }
+    builder.Write(body) else {
+        return bytes.FromText("")
+    }
+    const data = builder.Finish() else {
+        return bytes.FromText("")
+    }
+    $data
+}
+
+fn untag(tagged bytes.Bytes) own bytes.Bytes {
+    const length = tagged.Len() else {
+        return bytes.FromText("")
+    }
+    if length == 0 return bytes.FromText("")
+    const rest = tagged.Slice(1, length) else {
+        return bytes.FromText("")
+    }
+    $rest
+}
+
+// Holds the start-up plan of an app: its tasks in declaration order.
+struct StartupPlan<A> {
+    // Says how the plan was made.
+    Kind StartupPlanKind
+    // Changes when the plan changes, so recorded durations start over.
+    Version String
+    tasks vectors.Vec<StartupTask>
+    works vectors.Vec<startupWork<A>>
+    problems texts.List
+
+    // Adds a task.
+    fn Add(&self, $step StartupStep<A>) void {
+        const StartupStep { entry work } = $step
+        if self.IndexOf(entry.Id) >= 0 {
+            self.problems.Append("task \"" + entry.Id + "\" is declared twice")
+        }
+        self.tasks.Push($entry)
+        self.works.Push($work)
+    }
+
+    // Counts the tasks.
+    fn Len(self) i32 {
+        self.tasks.Len()
+    }
+
+    // Returns the task at a position in declaration order.
+    fn At(self, index i32) StartupTask {
+        vectors.At(self.tasks, index)
+    }
+
+    // Returns the position of the first task with an id, or -1.
+    fn IndexOf(self, id String) i32 {
+        var index = 0
+        while index < self.Len() {
+            const entry = self.At(index)
+            if entry.Id == id return index
+            index = index + 1
+        }
+        - 1
+    }
+
+    // Returns the task with an id.
+    fn Task(self, id String) Option<StartupTask> {
+        const index = self.IndexOf(id)
+        if index < 0 return .None
+        .Some(self.At(index))
+    }
+
+    fn editTask(&self, index i32, change fn(&StartupTask) void) void {
+        self.tasks.Edit(index, change)
+    }
+
+    fn takeWork(&self, index i32) startupWork<A> {
+        const work = self.works.Take(index)
+        self.works.Put(index, .Taken)
+        work
+    }
+
+    fn putWork(&self, index i32, $work startupWork<A>) void {
+        self.works.Put(index, $work)
+    }
+
+    fn hasWork(self, index i32) bool {
+        var present = false
+        self.works.Visit(
+            index,
+            fn(work startupWork<A>) void capture(&present) {
+                present = match work {
+                    Taken: false
+                    Main(_): true
+                    Steps(_): true
+                    Worker(_): true
+                    Cached(_): true
+                    WorkerApply(_): true
+                    CachedApply(_): true
+                }
+            }
+        )
+        present
+    }
+
+    fn isSteps(self, index i32) bool {
+        var steps = false
+        self.works.Visit(
+            index,
+            fn(work startupWork<A>) void capture(&steps) {
+                steps = match work {
+                    Steps(_): true
+                    Taken: false
+                    Main(_): false
+                    Worker(_): false
+                    Cached(_): false
+                    WorkerApply(_): false
+                    CachedApply(_): false
+                }
+            }
+        )
+        steps
+    }
+
+    // Returns the positions of the tasks that wait for a task.
+    fn DependentsOf(self, index i32) vectors.Vec<i32> {
+        const target = self.At(index)
+        var found = vectors.NewVec<i32>()
+        var at = 0
+        while at < self.Len() {
+            const entry = self.At(at)
+            if entry.after.Contains(target.Id) {
+                found.Push(at)
+            }
+            at = at + 1
+        }
+        found
+    }
+
+    // Checks the plan: unique ids, known dependencies, no cycles, every
+    // early milestone gated, and no early milestone waiting on deferred
+    // work. Service requests do not require milestones.
+    fn Validate(self, requireMilestones bool) Result<void, String> {
+        var errors = copyTexts(self.problems)
+        if self.Len() == 0 {
+            errors.Append("the plan has no tasks")
+        }
+        var index = 0
+        while index < self.Len() {
+            self.checkDependencies(index, &errors)
+            index = index + 1
+        }
+        if errors.Len() == 0 {
+            match self.findCycle() {
+                Some(cycle): errors.Append("dependency cycle: " + cycle)
+                None: {}
+            }
+        }
+        if errors.Len() == 0 {
+            self.checkMilestones(&errors, requireMilestones)
+        }
+        if errors.Len() > 0 return .Err(texts.Join(errors, "; "))
+        .Ok
+    }
+
+    fn checkDependencies(self, index i32, &errors texts.List) void {
+        const entry = self.At(index)
+        if texts.Trim(entry.Id) == "" {
+            errors.Append("a task has an empty id")
+        }
+        var at = 0
+        while at < entry.after.Len() {
+            const other = entry.after.At(at)
+            at = at + 1
+            if other == entry.Id {
+                errors.Append("task \"" + entry.Id + "\" depends on itself")
+                continue
+            }
+            if self.IndexOf(other) < 0 {
+                const prefix = "task \"" + entry.Id + "\" depends on "
+                errors.Append(prefix + "unknown task \"" + other + "\"")
+            }
+        }
+    }
+
+    fn checkMilestones(self, &errors texts.List, requireMilestones bool) void {
+        const structured = match self.Kind {
+            Structured: true
+            LegacyWrapped: false
+        }
+        const early = [
+            StartupMilestone.ShellReady,
+            StartupMilestone.ContentReady,
+            StartupMilestone.Interactive
+        ]
+        for milestone in early {
+            if !self.gated(milestone) && requireMilestones && structured {
+                errors.Append("no task reaches milestone " + milestone.Id())
+            }
+        }
+        var index = 0
+        while index < self.Len() {
+            const entry = self.At(index)
+            const deferred = isDeferred(entry.Category)
+            const gatesEarly = (entry.gates & earlyMilestoneBits()) != 0
+            if deferred && gatesEarly {
+                const name = "deferred task \"" + entry.Id + "\""
+                errors.Append(name + " cannot gate an early milestone")
+            }
+            if !self.hasWork(index) {
+                errors.Append("task \"" + entry.Id + "\" has no work")
+            }
+            index = index + 1
+        }
+        index = 0
+        while index < self.Len() {
+            self.checkDeferredWaits(index, &errors)
+            index = index + 1
+        }
+    }
+
+    fn checkDeferredWaits(self, index i32, &errors texts.List) void {
+        const entry = self.At(index)
+        if isDeferred(entry.Category) || entry.gates == 0 return
+        var at = 0
+        while at < entry.after.Len() {
+            const other = entry.after.At(at)
+            at = at + 1
+            const dependency = self.At(self.IndexOf(other))
+            if isDeferred(dependency.Category) {
+                const name = "task \"" + entry.Id + "\" gates a milestone"
+                const waits = " but waits for deferred task \""
+                errors.Append(name + waits + other + "\"")
+            }
+        }
+    }
+
+    fn gated(self, milestone StartupMilestone) bool {
+        var index = 0
+        while index < self.Len() {
+            if self.At(index).ReachesMilestone(milestone) return true
+            index = index + 1
+        }
+        false
+    }
+
+    fn findCycle(self) Option<String> {
+        var marks = vectors.NewVec<i32>()
+        var index = 0
+        while index < self.Len() {
+            marks.Push(0)
+            index = index + 1
+        }
+        var stack = vectors.NewVec<i32>()
+        index = 0
+        while index < self.Len() {
+            match self.visit(index, &marks, &stack) {
+                Some(cycle): {
+                    return .Some(cycle)
+                }
+                None: {}
+            }
+            index = index + 1
+        }
+        .None
+    }
+
+    fn visit(
+        self,
+        index i32,
+        &marks vectors.Vec<i32>,
+        &stack vectors.Vec<i32>
+    ) Option<String> {
+        const mark = vectors.IntAt(marks, index)
+        if mark == 2 return .None
+        if mark == 1 {
+            var loop = texts.NewList()
+            var from = 0
+            while vectors.IntAt(stack, from) != index {
+                from = from + 1
+            }
+            while from < stack.Len() {
+                const member = self.At(vectors.IntAt(stack, from))
+                loop.Append(member.Id + "")
+                from = from + 1
+            }
+            const closing = self.At(index)
+            loop.Append(closing.Id + "")
+            return .Some(texts.Join(loop, ", "))
+        }
+        marks.Put(index, 1)
+        stack.Push(index)
+        const entry = self.At(index)
+        var at = 0
+        while at < entry.after.Len() {
+            const next = self.IndexOf(entry.after.At(at))
+            at = at + 1
+            match self.visit(next, &marks, &stack) {
+                Some(cycle): {
+                    return .Some(cycle)
+                }
+                None: {}
+            }
+        }
+        discard stack.Pop()
+        marks.Put(index, 2)
+        .None
+    }
+}
+
+// Creates an empty plan of a kind.
+fn NewStartupPlan<A>(kind StartupPlanKind) StartupPlan<A> {
+    StartupPlan<A> {
+        Kind = kind
+        Version = "1"
+        tasks = vectors.NewVec<StartupTask>()
+        works = vectors.NewVec<startupWork<A>>()
+        problems = texts.NewList()
+    }
+}
+
+// Wraps a single activate step as a plan, for apps that do not declare
+// their start-up as tasks.
+fn WrappedStartupPlan<A>(
+    $activate fn(&A, StartupContext) Result<void, StartupError>
+) StartupPlan<A> {
+    var plan = NewStartupPlan<A>(.LegacyWrapped)
+    var step = MainTask<A>("activate", .Shell, $activate)
+    step.Reaches(.ShellReady)
+    step.Reaches(.ContentReady)
+    step.Reaches(.Interactive)
+    plan.Add($step)
+    plan
+}
+
+// Says which start-up policies are on.
+struct StartupPolicy {
+    // Reuses results other apps computed through sinty-compute.
+    Compute bool
+    // Runs deferred work at background priority.
+    Scheduler bool
+    // Returns start-up memory to the system once start-up settles.
+    Memory bool
+}
+
+// Reads the policies from SINGULARITY_STARTUP_POLICIES, a comma list of
+// compute, scheduler, memory or all. Unset means all.
+fn StartupPolicyActive() StartupPolicy {
+    const list = env.Get("SINGULARITY_STARTUP_POLICIES") else {
+        return StartupPolicy { Compute = true Scheduler = true Memory = true }
+    }
+    match list {
+        Some(value): startupPolicyFrom(value)
+        None: StartupPolicy { Compute = true Scheduler = true Memory = true }
+    }
+}
+
+fn startupPolicyFrom(list String) StartupPolicy {
+    var policy = StartupPolicy {
+        Compute = false
+        Scheduler = false
+        Memory = false
+    }
+    const names = texts.Split(list, 44)
+    var index = 0
+    while index < names.Len() {
+        const name = texts.Trim(names.At(index))
+        index = index + 1
+        if name == "compute" || name == "all" {
+            policy.Compute = true
+        }
+        if name == "scheduler" || name == "all" {
+            policy.Scheduler = true
+        }
+        if name == "memory" || name == "all" {
+            policy.Memory = true
+        }
+    }
+    policy
+}
+
+fn copyTexts(list texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        copied.Append(list.At(index))
+        index = index + 1
+    }
+    copied
+}
+
+fn isDeferred(category StartupCategory) bool {
+    match category {
+        Deferred: true
+        Prepare: false
+        Shell: false
+        Content: false
+    }
+}

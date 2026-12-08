@@ -1,0 +1,397 @@
+package sinty
+
+import sit.gio
+import sit.glib
+import sit.gobject
+import sit.gtk
+import texts
+
+// Says what started the app.
+enum StartupRequestKind {
+    // The app was launched without files.
+    Activate
+    // The app was asked to open files.
+    Open
+    // Another program woke the app for a service, without a window.
+    Service
+}
+
+methods StartupRequestKind {
+    // Returns the name used in reports.
+    fn Id(self) String {
+        match self {
+            Activate: "activate"
+            Open: "open"
+            Service: "service"
+        }
+    }
+}
+
+fn requestKindNumber(kind StartupRequestKind) f64 {
+    match kind {
+        Activate: 0.0
+        Open: 1.0
+        Service: 2.0
+    }
+}
+
+fn requestKindFrom(number f64) StartupRequestKind {
+    if number == 1.0 return .Open
+    if number == 2.0 return .Service
+    .Activate
+}
+
+// Holds one request to start or wake the app.
+struct StartupRequest {
+    // Says what started the app.
+    Kind StartupRequestKind
+    // Carries a hint from the caller, such as a page to show.
+    Hint String
+    files texts.List
+
+    // Returns the URIs of the files to open.
+    fn Files(self) texts.List {
+        copyTexts(self.files)
+    }
+
+    // Returns a copy of the request.
+    fn Clone(self) StartupRequest {
+        StartupRequest {
+            Kind = self.Kind
+            Hint = self.Hint + ""
+            files = copyTexts(self.files)
+        }
+    }
+}
+
+// Creates a request of a kind, with the URIs of files to open and a hint.
+fn NewStartupRequest(
+    kind StartupRequestKind,
+    files texts.List,
+    hint String
+) StartupRequest {
+    StartupRequest { Kind = kind Hint = hint + "" files = copyTexts(files) }
+}
+
+fn contextKeyApp() String {
+    "startup-app"
+}
+
+fn contextKeyWindow() String {
+    "startup-window"
+}
+
+fn contextKeyKind() String {
+    "startup-request-kind"
+}
+
+fn contextKeyHint() String {
+    "startup-request-hint"
+}
+
+fn contextKeyFiles() String {
+    "startup-request-files"
+}
+
+fn contextKeyCancelled() String {
+    "startup-cancelled"
+}
+
+fn contextKeyCurrent() String {
+    "startup-current"
+}
+
+fn contextKeyDisabled() String {
+    "startup-disabled"
+}
+
+fn contextKeyWake() String {
+    "startup-wake"
+}
+
+fn contextFileKey(index i32) String {
+    contextKeyFiles() + "-" + indexText(index)
+}
+
+fn contextValueKey(key String) String {
+    "startup-value-" + key
+}
+
+fn contextHoldKey(index i32) String {
+    "startup-holds-" + indexText(index)
+}
+
+fn contextHoldErrorKey(index i32) String {
+    "startup-hold-error-" + indexText(index)
+}
+
+fn contextHoldFailedKey(index i32) String {
+    "startup-hold-failed-" + indexText(index)
+}
+
+fn contextReleasedKey(index i32) String {
+    "startup-released-" + indexText(index)
+}
+
+fn contextDisabledKey(index i32) String {
+    contextKeyDisabled() + "-" + indexText(index)
+}
+
+// Holds what start-up tasks share: the app, the request, the window once
+// a task made it, named values, and the way to hold or drop features.
+//
+// A context is a plain value: tasks and callbacks may capture it.
+struct StartupContext {
+    pointer *void
+    emitter Emitter
+    code u64
+
+    // Returns the application that starts.
+    fn App(self) gio.Application {
+        gio.ApplicationFrom(ObjectPointer(self.pointer, contextKeyApp()), false)
+    }
+
+    // Returns the request that started the app.
+    fn Request(self) StartupRequest {
+        var files = texts.NewList()
+        const count = RoundToInt(
+            ObjectNumber(self.pointer, contextKeyFiles(), 0.0)
+        )
+        var index = 0
+        while index < count {
+            files.Append(ObjectText(self.pointer, contextFileKey(index)))
+            index = index + 1
+        }
+        StartupRequest {
+            Kind = requestKindFrom(
+                ObjectNumber(self.pointer, contextKeyKind(), 0.0)
+            )
+            Hint = ObjectText(self.pointer, contextKeyHint())
+            files = files
+        }
+    }
+
+    // Returns the window a task made, if any.
+    fn Window(self) Option<gtk.Window> {
+        const window = ObjectPointer(self.pointer, contextKeyWindow())
+        if isNull(window) return .None
+        .Some(gtk.WindowFrom(window, false))
+    }
+
+    // Records the window of the app, used to show start-up errors.
+    fn SetWindow(self, window Option<gtk.Window>) void {
+        match window {
+            Some(shown): {
+                const key = contextKeyWindow()
+                SetObjectReference(self.pointer, key, shown.Pointer())
+            }
+            None: ForgetObjectData(self.pointer, contextKeyWindow())
+        }
+    }
+
+    // Keeps a value under a name for later tasks.
+    fn Put(self, key String, value gobject.IsObject) void {
+        SetObjectReference(self.pointer, contextValueKey(key), value.Pointer())
+    }
+
+    // Returns a value an earlier task kept under a name.
+    fn Get(self, key String) Option<gobject.Object> {
+        const value = ObjectPointer(self.pointer, contextValueKey(key))
+        if isNull(value) return .None
+        .Some(gobject.ObjectFrom(value, false))
+    }
+
+    // Tells whether start-up was cancelled.
+    fn Cancelled(self) bool {
+        ObjectNumber(self.pointer, contextKeyCancelled(), 0.0) != 0.0
+    }
+
+    // Keeps the running main task open after it returns, until every hold
+    // is released or one fails. Only valid inside a main task.
+    fn Hold(self) StartupHold {
+        const current = self.current()
+        if current < 0 || !self.mainCurrent() {
+            const message = "Context.hold() is only valid inside a main task"
+            glib.Log("", glib.LogLevelFlagsLevelCritical(), message)
+            return StartupHold { context = self.copy() index = -1 }
+        }
+        const key = contextHoldKey(current)
+        const held = ObjectNumber(self.pointer, key, 0.0)
+        SetObjectNumber(self.pointer, key, held + 1.0)
+        StartupHold { context = self.copy() index = current }
+    }
+
+    // Drops a feature: tasks that provide it are skipped.
+    fn Disable(self, feature String) void {
+        if self.disabled(feature) return
+        const count = RoundToInt(
+            ObjectNumber(self.pointer, contextKeyDisabled(), 0.0)
+        )
+        SetObjectText(self.pointer, contextDisabledKey(count), feature)
+        SetObjectNumber(self.pointer, contextKeyDisabled(), f64.From(count + 1))
+    }
+
+    fn disabled(self, feature String) bool {
+        const count = RoundToInt(
+            ObjectNumber(self.pointer, contextKeyDisabled(), 0.0)
+        )
+        var index = 0
+        while index < count {
+            if ObjectText(self.pointer, contextDisabledKey(index)) == feature {
+                return true
+            }
+            index = index + 1
+        }
+        false
+    }
+
+    fn disabledFeatures(self) texts.List {
+        var found = texts.NewList()
+        const count = RoundToInt(
+            ObjectNumber(self.pointer, contextKeyDisabled(), 0.0)
+        )
+        var index = 0
+        while index < count {
+            found.Append(ObjectText(self.pointer, contextDisabledKey(index)))
+            index = index + 1
+        }
+        found
+    }
+
+    fn current(self) i32 {
+        RoundToInt(ObjectNumber(self.pointer, contextKeyCurrent(), -1.0))
+    }
+
+    fn mainCurrent(self) bool {
+        ObjectNumber(self.pointer, "startup-current-holdable", 0.0) != 0.0
+    }
+
+    fn setCurrent(self, index i32, holdable bool) void {
+        SetObjectNumber(self.pointer, contextKeyCurrent(), f64.From(index))
+        SetObjectNumber(
+            self.pointer,
+            "startup-current-holdable",
+            boolNumber(holdable)
+        )
+    }
+
+    fn holds(self, index i32) i32 {
+        RoundToInt(ObjectNumber(self.pointer, contextHoldKey(index), 0.0))
+    }
+
+    fn forgetHolds(self, index i32) void {
+        ForgetObjectData(self.pointer, contextHoldKey(index))
+    }
+
+    fn holdError(self, index i32) Option<StartupError> {
+        const key = contextHoldFailedKey(index)
+        const failed = ObjectNumber(self.pointer, key, 0.0)
+        if failed == 0.0 return .None
+        const message = ObjectText(self.pointer, contextHoldErrorKey(index))
+        if failed == 2.0 return .Some(StartupCancelled(message))
+        .Some(StartupFailed(message))
+    }
+
+    fn setHoldError(self, index i32, error StartupError) void {
+        if ObjectNumber(self.pointer, contextHoldFailedKey(index), 0.0) != 0.0 {
+            return
+        }
+        SetObjectText(self.pointer, contextHoldErrorKey(index), error.Message)
+        const flag = if error.Cancelled { 2.0 } else { 1.0 }
+        SetObjectNumber(self.pointer, contextHoldFailedKey(index), flag)
+    }
+
+    fn forgetHoldError(self, index i32) void {
+        ForgetObjectData(self.pointer, contextHoldErrorKey(index))
+        ForgetObjectData(self.pointer, contextHoldFailedKey(index))
+    }
+
+    fn released(self, index i32) bool {
+        ObjectNumber(self.pointer, contextReleasedKey(index), 0.0) != 0.0
+    }
+
+    fn setReleased(self, index i32, value bool) void {
+        const key = contextReleasedKey(index)
+        SetObjectNumber(self.pointer, key, boolNumber(value))
+    }
+
+    fn copy(self) StartupContext {
+        StartupContext {
+            pointer = self.pointer
+            emitter = self.emitter
+            code = self.code
+        }
+    }
+
+    fn wake(self) void {
+        self.emitter.Emit(self.code)
+    }
+}
+
+fn newStartupContext(
+    app gio.Application,
+    request StartupRequest,
+    emitter Emitter,
+    code u64
+) StartupContext {
+    var pointer = noPointer()
+    // SAFETY: a plain object; the context owns the new reference.
+    unsafe {
+        pointer = newObject(typeFromName(cString("GObject")), nullPointer())
+    }
+    SetObjectReference(pointer, contextKeyApp(), app.Pointer())
+    SetObjectNumber(pointer, contextKeyKind(), requestKindNumber(request.Kind))
+    SetObjectText(pointer, contextKeyHint(), request.Hint)
+    const files = request.Files()
+    var index = 0
+    while index < files.Len() {
+        SetObjectText(pointer, contextFileKey(index), files.At(index))
+        index = index + 1
+    }
+    SetObjectNumber(pointer, contextKeyFiles(), f64.From(files.Len()))
+    SetObjectNumber(pointer, contextKeyCurrent(), -1.0)
+    StartupContext { pointer = pointer emitter = emitter code = code }
+}
+
+// Keeps a main task open after it returns, until the work it started
+// calls Release or Fail.
+struct StartupHold {
+    context StartupContext
+    index i32
+
+    // Ends the hold; the task finishes once every hold ended.
+    fn Release(self) void {
+        self.end(.None)
+    }
+
+    // Ends the hold with an error; the task fails once every hold ended.
+    fn Fail(self, error StartupError) void {
+        const copied = StartupError {
+            Message = error.Message + ""
+            Cancelled = error.Cancelled
+        }
+        self.end(.Some(copied))
+    }
+
+    fn end(self, failure Option<StartupError>) void {
+        if self.index < 0 return
+        const context = self.context
+        const held = context.holds(self.index)
+        if held <= 0 return
+        match failure {
+            Some(error): context.setHoldError(self.index, error)
+            None: {}
+        }
+        if held > 1 {
+            SetObjectNumber(
+                context.pointer,
+                contextHoldKey(self.index),
+                f64.From(held - 1)
+            )
+            return
+        }
+        context.forgetHolds(self.index)
+        context.setReleased(self.index, true)
+        context.wake()
+    }
+}
