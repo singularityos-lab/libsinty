@@ -49,15 +49,15 @@ static icc_profile *profile_of(uint64_t handle) {
     return (icc_profile *)(uintptr_t)handle;
 }
 
-uint64_t singularity_icc_srgb(void) {
+uint64_t sinty_icc_srgb(void) {
     return wrap_profile(cmsCreate_sRGBProfile());
 }
 
-uint64_t singularity_icc_lab(void) {
+uint64_t sinty_icc_lab(void) {
     return wrap_profile(cmsCreateLab4Profile(NULL));
 }
 
-uint64_t singularity_icc_rgb(
+uint64_t sinty_icc_rgb(
     const double *primaries,
     double gamma,
     int32_t srgb_curve
@@ -82,14 +82,14 @@ uint64_t singularity_icc_rgb(
     return wrap_profile(h);
 }
 
-uint64_t singularity_icc_from_memory(const uint8_t *data, uint64_t size) {
+uint64_t sinty_icc_from_memory(const uint8_t *data, uint64_t size) {
     if (size > UINT32_MAX) {
         return 0;
     }
     return wrap_profile(cmsOpenProfileFromMem(data, (cmsUInt32Number)size));
 }
 
-void singularity_icc_close(uint64_t handle) {
+void sinty_icc_close(uint64_t handle) {
     icc_profile *p = profile_of(handle);
     if (p == NULL) {
         return;
@@ -99,15 +99,15 @@ void singularity_icc_close(uint64_t handle) {
     free(p);
 }
 
-const uint8_t *singularity_icc_description(uint64_t handle) {
+const uint8_t *sinty_icc_description(uint64_t handle) {
     return (const uint8_t *)profile_of(handle)->description;
 }
 
-uint64_t singularity_icc_description_length(uint64_t handle) {
+uint64_t sinty_icc_description_length(uint64_t handle) {
     return strlen(profile_of(handle)->description);
 }
 
-uint64_t singularity_icc_save(uint64_t handle) {
+uint64_t sinty_icc_save(uint64_t handle) {
     icc_profile *p = profile_of(handle);
     free(p->saved);
     p->saved = NULL;
@@ -129,15 +129,15 @@ uint64_t singularity_icc_save(uint64_t handle) {
     return size;
 }
 
-const uint8_t *singularity_icc_saved(uint64_t handle) {
+const uint8_t *sinty_icc_saved(uint64_t handle) {
     return profile_of(handle)->saved;
 }
 
-int32_t singularity_icc_is_rgb(uint64_t handle) {
+int32_t sinty_icc_is_rgb(uint64_t handle) {
     return cmsGetColorSpace(profile_of(handle)->profile) == cmsSigRgbData;
 }
 
-uint64_t singularity_icc_transform(
+uint64_t sinty_icc_transform(
     uint64_t source,
     uint64_t target,
     int32_t intent,
@@ -154,7 +154,7 @@ uint64_t singularity_icc_transform(
     return (uint64_t)(uintptr_t)t;
 }
 
-uint64_t singularity_icc_proofing_transform(
+uint64_t sinty_icc_proofing_transform(
     uint64_t source,
     uint64_t target,
     uint64_t proof,
@@ -179,13 +179,13 @@ uint64_t singularity_icc_proofing_transform(
     return (uint64_t)(uintptr_t)t;
 }
 
-void singularity_icc_transform_free(uint64_t handle) {
+void sinty_icc_transform_free(uint64_t handle) {
     if (handle != 0) {
         cmsDeleteTransform((cmsHTRANSFORM)(uintptr_t)handle);
     }
 }
 
-void singularity_icc_transform_apply(
+void sinty_icc_transform_apply(
     uint64_t handle,
     float *pixels,
     uint64_t count
@@ -198,7 +198,7 @@ void singularity_icc_transform_apply(
         (cmsUInt32Number)count);
 }
 
-uint64_t singularity_icc_blob_read(const uint8_t *path) {
+uint64_t sinty_icc_blob_read(const uint8_t *path) {
     FILE *file = fopen((const char *)path, "rb");
     if (file == NULL) {
         return 0;
@@ -238,15 +238,15 @@ uint64_t singularity_icc_blob_read(const uint8_t *path) {
     return (uint64_t)(uintptr_t)blob;
 }
 
-const uint8_t *singularity_icc_blob_data(uint64_t handle) {
+const uint8_t *sinty_icc_blob_data(uint64_t handle) {
     return ((icc_blob *)(uintptr_t)handle)->data;
 }
 
-uint64_t singularity_icc_blob_size(uint64_t handle) {
+uint64_t sinty_icc_blob_size(uint64_t handle) {
     return ((icc_blob *)(uintptr_t)handle)->size;
 }
 
-void singularity_icc_blob_free(uint64_t handle) {
+void sinty_icc_blob_free(uint64_t handle) {
     icc_blob *blob = (icc_blob *)(uintptr_t)handle;
     if (blob != NULL) {
         free(blob->data);
@@ -254,10 +254,10 @@ void singularity_icc_blob_free(uint64_t handle) {
     }
 }
 
-uint8_t *singularity_icc_scratch(uint64_t size) {
+uint8_t *sinty_icc_scratch(uint64_t size) {
     return malloc(size == 0 ? 1 : size);
 }
 
-void singularity_icc_scratch_free(uint8_t *data) {
+void sinty_icc_scratch_free(uint8_t *data) {
     free(data);
 }

@@ -11,7 +11,7 @@ static floats *from_handle(uint64_t handle) {
     return (floats *)(uintptr_t)handle;
 }
 
-uint64_t singularity_floats_new(uint64_t length) {
+uint64_t sinty_floats_new(uint64_t length) {
     floats *list = calloc(1, sizeof(floats));
     if (list == NULL) {
         return 0;
@@ -27,7 +27,7 @@ uint64_t singularity_floats_new(uint64_t length) {
     return (uint64_t)(uintptr_t)list;
 }
 
-void singularity_floats_free(uint64_t handle) {
+void sinty_floats_free(uint64_t handle) {
     floats *list = from_handle(handle);
     if (list == NULL) {
         return;
@@ -36,12 +36,12 @@ void singularity_floats_free(uint64_t handle) {
     free(list);
 }
 
-uint64_t singularity_floats_length(uint64_t handle) {
+uint64_t sinty_floats_length(uint64_t handle) {
     floats *list = from_handle(handle);
     return list == NULL ? 0 : list->length;
 }
 
-double singularity_floats_at(uint64_t handle, uint64_t index) {
+double sinty_floats_at(uint64_t handle, uint64_t index) {
     floats *list = from_handle(handle);
     if (list == NULL || index >= list->length) {
         return 0.0;
@@ -49,14 +49,14 @@ double singularity_floats_at(uint64_t handle, uint64_t index) {
     return list->data[index];
 }
 
-void singularity_floats_set(uint64_t handle, uint64_t index, double value) {
+void sinty_floats_set(uint64_t handle, uint64_t index, double value) {
     floats *list = from_handle(handle);
     if (list != NULL && index < list->length) {
         list->data[index] = (float)value;
     }
 }
 
-void singularity_floats_fill(uint64_t handle, double value) {
+void sinty_floats_fill(uint64_t handle, double value) {
     floats *list = from_handle(handle);
     if (list == NULL) {
         return;
@@ -66,7 +66,7 @@ void singularity_floats_fill(uint64_t handle, double value) {
     }
 }
 
-void singularity_floats_copy_range(
+void sinty_floats_copy_range(
     uint64_t target,
     uint64_t at,
     uint64_t source,
@@ -90,21 +90,21 @@ void singularity_floats_copy_range(
     memmove(dst->data + at, src->data + from, count * sizeof(float));
 }
 
-double singularity_floats_round(double value) {
+double sinty_floats_round(double value) {
     return (float)value;
 }
 
-const float *singularity_floats_data(uint64_t handle) {
+const float *sinty_floats_data(uint64_t handle) {
     floats *list = from_handle(handle);
     return list == NULL ? NULL : list->data;
 }
 
-float *singularity_floats_mutable_data(uint64_t handle) {
+float *sinty_floats_mutable_data(uint64_t handle) {
     floats *list = from_handle(handle);
     return list == NULL ? NULL : list->data;
 }
 
-float *singularity_floats_address(uint64_t handle, uint64_t index) {
+float *sinty_floats_address(uint64_t handle, uint64_t index) {
     floats *list = from_handle(handle);
     if (list == NULL || index > list->length) {
         return NULL;

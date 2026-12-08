@@ -13,7 +13,7 @@ static octets *from_handle(uint64_t handle) {
     return (octets *)(uintptr_t)handle;
 }
 
-uint64_t singularity_octets_new(uint64_t length) {
+uint64_t sinty_octets_new(uint64_t length) {
     octets *list = calloc(1, sizeof(octets));
     if (list == NULL) {
         return 0;
@@ -27,7 +27,7 @@ uint64_t singularity_octets_new(uint64_t length) {
     return (uint64_t)(uintptr_t)list;
 }
 
-void singularity_octets_free(uint64_t handle) {
+void sinty_octets_free(uint64_t handle) {
     octets *list = from_handle(handle);
     if (list == NULL) {
         return;
@@ -36,12 +36,12 @@ void singularity_octets_free(uint64_t handle) {
     free(list);
 }
 
-uint64_t singularity_octets_length(uint64_t handle) {
+uint64_t sinty_octets_length(uint64_t handle) {
     octets *list = from_handle(handle);
     return list == NULL ? 0 : list->length;
 }
 
-uint32_t singularity_octets_at(uint64_t handle, uint64_t index) {
+uint32_t sinty_octets_at(uint64_t handle, uint64_t index) {
     octets *list = from_handle(handle);
     if (list == NULL || index >= list->length) {
         return 0;
@@ -49,19 +49,19 @@ uint32_t singularity_octets_at(uint64_t handle, uint64_t index) {
     return list->data[index];
 }
 
-void singularity_octets_set(uint64_t handle, uint64_t index, uint32_t value) {
+void sinty_octets_set(uint64_t handle, uint64_t index, uint32_t value) {
     octets *list = from_handle(handle);
     if (list != NULL && index < list->length) {
         list->data[index] = (uint8_t)value;
     }
 }
 
-uint8_t *singularity_octets_data(uint64_t handle) {
+uint8_t *sinty_octets_data(uint64_t handle) {
     octets *list = from_handle(handle);
     return list == NULL ? NULL : list->data;
 }
 
-int32_t singularity_cpu_count(void) {
+int32_t sinty_cpu_count(void) {
     cpu_set_t set;
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) == 0) {

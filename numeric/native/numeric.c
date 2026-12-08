@@ -29,12 +29,12 @@ static int reserve(numbers *list, uint64_t wanted) {
     return 1;
 }
 
-uint64_t singularity_numbers_new(void) {
+uint64_t sinty_numbers_new(void) {
     numbers *list = calloc(1, sizeof(numbers));
     return (uint64_t)(uintptr_t)list;
 }
 
-void singularity_numbers_free(uint64_t handle) {
+void sinty_numbers_free(uint64_t handle) {
     numbers *list = from_handle(handle);
     if (list == NULL) {
         return;
@@ -43,15 +43,15 @@ void singularity_numbers_free(uint64_t handle) {
     free(list);
 }
 
-uint64_t singularity_numbers_length(uint64_t handle) {
+uint64_t sinty_numbers_length(uint64_t handle) {
     return from_handle(handle)->length;
 }
 
-const double *singularity_numbers_data(uint64_t handle) {
+const double *sinty_numbers_data(uint64_t handle) {
     return from_handle(handle)->data;
 }
 
-double singularity_numbers_at(uint64_t handle, uint64_t index) {
+double sinty_numbers_at(uint64_t handle, uint64_t index) {
     numbers *list = from_handle(handle);
     if (index >= list->length) {
         return 0.0;
@@ -59,14 +59,14 @@ double singularity_numbers_at(uint64_t handle, uint64_t index) {
     return list->data[index];
 }
 
-void singularity_numbers_set(uint64_t handle, uint64_t index, double value) {
+void sinty_numbers_set(uint64_t handle, uint64_t index, double value) {
     numbers *list = from_handle(handle);
     if (index < list->length) {
         list->data[index] = value;
     }
 }
 
-uint32_t singularity_numbers_push(uint64_t handle, double value) {
+uint32_t sinty_numbers_push(uint64_t handle, double value) {
     numbers *list = from_handle(handle);
     if (!reserve(list, list->length + 1)) {
         return 0;
@@ -76,7 +76,7 @@ uint32_t singularity_numbers_push(uint64_t handle, double value) {
     return 1;
 }
 
-uint32_t singularity_numbers_insert(uint64_t handle, uint64_t index, double value) {
+uint32_t sinty_numbers_insert(uint64_t handle, uint64_t index, double value) {
     numbers *list = from_handle(handle);
     if (index > list->length || !reserve(list, list->length + 1)) {
         return 0;
@@ -87,7 +87,7 @@ uint32_t singularity_numbers_insert(uint64_t handle, uint64_t index, double valu
     return 1;
 }
 
-void singularity_numbers_remove(uint64_t handle, uint64_t index, uint64_t count) {
+void sinty_numbers_remove(uint64_t handle, uint64_t index, uint64_t count) {
     numbers *list = from_handle(handle);
     if (index >= list->length) {
         return;
@@ -99,14 +99,14 @@ void singularity_numbers_remove(uint64_t handle, uint64_t index, uint64_t count)
     list->length -= count;
 }
 
-void singularity_numbers_truncate(uint64_t handle, uint64_t length) {
+void sinty_numbers_truncate(uint64_t handle, uint64_t length) {
     numbers *list = from_handle(handle);
     if (length < list->length) {
         list->length = length;
     }
 }
 
-uint32_t singularity_numbers_append(uint64_t handle, uint64_t source, uint64_t from, uint64_t to) {
+uint32_t sinty_numbers_append(uint64_t handle, uint64_t source, uint64_t from, uint64_t to) {
     numbers *list = from_handle(handle);
     numbers *other = from_handle(source);
     if (to > other->length) {
@@ -124,7 +124,7 @@ uint32_t singularity_numbers_append(uint64_t handle, uint64_t source, uint64_t f
     return 1;
 }
 
-void singularity_numbers_reverse(uint64_t handle, uint64_t stride) {
+void sinty_numbers_reverse(uint64_t handle, uint64_t stride) {
     numbers *list = from_handle(handle);
     if (stride == 0 || list->length < stride * 2) {
         return;
@@ -151,7 +151,7 @@ static int compare_numbers(const void *left, const void *right) {
     return 0;
 }
 
-void singularity_numbers_sort(uint64_t handle) {
+void sinty_numbers_sort(uint64_t handle) {
     numbers *list = from_handle(handle);
     if (list->length > 1) {
         qsort(list->data, list->length, sizeof(double), compare_numbers);
