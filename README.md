@@ -1,0 +1,44 @@
+# libsinty
+
+> [!IMPORTANT]
+> Report bugs and request features in the
+> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+
+The application and system framework for [Foundation](https://github.com/mirkobrombin/foundation) apps on the Singularity Desktop and Sinty OS.
+
+One workspace, one library package per area. An app depends only on the packages it uses.
+
+| Package | Directory | Contains |
+|---|---|---|
+| `sinty` | `sinty` | Runtime, windows, dialogs, widgets, motion, theme, D-Bus and settings |
+| `sinty.system` | `system` | System facts, configuration files, firewall, updates, thumbnails |
+| `sinty.services` | `services` | Clients for system services: power, audio, network, time, colour profiles |
+| `sinty.collections` | `collections` | Native-backed numeric and byte vectors |
+| `sinty.numeric` | `numeric` | Numeric helpers and processor count |
+| `sinty.vector` | `vector` | Vector shapes and drawing |
+| `sinty.imaging` | `imaging` | Image processing, one thread per processor |
+| `sinty.keychain` | `keychain` | Secrets through the Secret Service |
+| `sinty.equations` | `equations` | Equation parsing, numbering and speech |
+
+The style sheets come from [libsingularity](https://github.com/singularityos-lab/libsingularity), where they also build the GTK theme: the `sinty.style` package lives next to them in `src/`.
+
+## Layout
+
+Packages resolve their siblings by path. Check out the repositories side by side:
+
+```plain
+libsinty/
+libsingularity/
+sit/            (branch foundation)
+```
+
+## Building
+
+```bash
+foundation check .
+foundation test sinty
+```
+
+## License
+
+[LGPL-2.1-only](LICENSE).
