@@ -20,8 +20,10 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.keychain` | `keychain` | Secrets through the Secret Service |
 | `sinty.equations` | `equations` | Equation parsing, numbering and speech |
 | `sinty.xml` | `xml` | XML trees read the way GLib's markup parser reads them |
+| `sinty.json` | `json` | JSON values read and written the way json-glib reads and writes them |
 | `sinty.qr` | `qr` | QR code encoding and drawing |
 | `sinty.charts` | `charts` | Trend lines and statistics for charts |
+| `sinty.plugins` | `plugins` | The signed plugin catalog and per-app plugin folders |
 
 The style sheets come from [libsingularity](https://github.com/singularityos-lab/libsingularity), where they also build the GTK theme: the `sinty.style` package lives next to them in `src/`.
 
