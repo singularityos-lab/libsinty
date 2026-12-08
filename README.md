@@ -19,6 +19,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.imaging` | `imaging` | Image processing, one thread per processor |
 | `sinty.keychain` | `keychain` | Secrets through the Secret Service |
 | `sinty.equations` | `equations` | Equation parsing, numbering and speech |
+| `sinty.xml` | `xml` | XML trees read the way GLib's markup parser reads them |
 | `sinty.qr` | `qr` | QR code encoding and drawing |
 | `sinty.charts` | `charts` | Trend lines and statistics for charts |
 
