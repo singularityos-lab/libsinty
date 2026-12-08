@@ -1,4 +1,6 @@
+#include <errno.h>
 #include <stddef.h>
+#include <string.h>
 
 char *g_ascii_formatd(char *buffer, int length, const char *format, double value);
 
@@ -24,4 +26,28 @@ sinty_charts_number(double value)
     }
     result[out] = '\0';
     return result;
+}
+
+double g_ascii_strtod(const char *text, char **end);
+
+const char *
+sinty_charts_xml_number(double value)
+{
+    static _Thread_local char result[64];
+    char *end = NULL;
+    g_ascii_formatd(result, sizeof result, "%.15g", value);
+    if (g_ascii_strtod(result, &end) != value)
+        g_ascii_formatd(result, sizeof result, "%.17g", value);
+    return result;
+}
+
+int
+sinty_charts_parse_number(const char *text, double *value)
+{
+    char *end = NULL;
+    errno = 0;
+    *value = g_ascii_strtod(text, &end);
+    if (end != text + strlen(text))
+        return 0;
+    return errno != ERANGE;
 }
