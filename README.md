@@ -19,6 +19,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.imaging` | `imaging` | Image processing, one thread per processor |
 | `sinty.keychain` | `keychain` | Secrets through the Secret Service |
 | `sinty.equations` | `equations` | Equation parsing, numbering and speech |
+| `sinty.qr` | `qr` | QR code encoding and drawing |
 
 The style sheets come from [libsingularity](https://github.com/singularityos-lab/libsingularity), where they also build the GTK theme: the `sinty.style` package lives next to them in `src/`.
 
