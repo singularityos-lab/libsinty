@@ -1,0 +1,364 @@
+package sinty.plugins
+
+import ed25519
+import sinty.collections as col
+import std.bytes
+import std.env
+import std.fs
+import std.json
+import std.system
+import std.text
+import xdg
+
+// One plugin offered by the signed app plugin catalog. Url and Sha256 name
+// the bundle for this computer and are empty when the plugin has none.
+struct CatalogEntry implements col.Cloner<CatalogEntry> {
+    // The plugin identifier, also its install directory name.
+    Id String
+    // The module name of the plugin, the identifier when the catalog has none.
+    Module String
+    // The name shown to people.
+    Name String
+    // A short description, possibly empty.
+    Summary String
+    // Who made the plugin, possibly empty.
+    Author String
+    // The application identifier of the app that loads the plugin.
+    App String
+    // The directory, under the app plugin root, of the app that loads it.
+    HostDirectory String
+    // The plugin version, possibly empty.
+    Version String
+    // The icon name, when the catalog gives one.
+    Icon Option<String>
+    // Where the bundle for this computer is downloaded from.
+    Url Option<String>
+    // The lowercase hexadecimal SHA-256 of that bundle.
+    Sha256 Option<String>
+
+    // Returns an independent copy of the entry.
+    fn Clone(self) CatalogEntry {
+        CatalogEntry {
+            Id = self.Id + ""
+            Module = self.Module + ""
+            Name = self.Name + ""
+            Summary = self.Summary + ""
+            Author = self.Author + ""
+            App = self.App + ""
+            HostDirectory = self.HostDirectory + ""
+            Version = self.Version + ""
+            Icon = copied(self.Icon)
+            Url = copied(self.Url)
+            Sha256 = copied(self.Sha256)
+        }
+    }
+}
+
+fn copied(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(found + "")
+        None: .None
+    }
+}
+
+// Why a catalog could not be read.
+enum CatalogError {
+    // The signature does not match the catalog.
+    BadSignature
+    // The catalog is not a JSON object with a plugins array.
+    Malformed
+}
+
+// Returns the address of the catalog, or the one SINGULARITY_PLUGIN_INDEX
+// names. Its signature is at the same address followed by .sig.
+fn CatalogIndex() String {
+    const found = env.Get("SINGULARITY_PLUGIN_INDEX") else {
+        return defaultIndex()
+    }
+    match found {
+        Some(value): value
+        None: defaultIndex()
+    }
+}
+
+fn defaultIndex() String {
+    "https://raw.githubusercontent.com/singularityos-lab/singularity-plugins/" +
+        "main/index.json"
+}
+
+// Returns the Ed25519 public key the catalog is signed with, in base64.
+fn CatalogPublicKey() String {
+    "es4syb41iCgyKI8jqUFLIXKPvq0Ur0zUybHhE2bQvhQ="
+}
+
+// Reports whether signature, the base64 text of the .sig file, is a valid
+// signature of the catalog bytes under the catalog key.
+fn VerifyCatalog(index bytes.Bytes, signature String) bool {
+    VerifyCatalogWith(CatalogPublicKey(), index, signature)
+}
+
+// Reports whether signature, the base64 text of the .sig file, is a valid
+// signature of the catalog bytes under key, a base64 Ed25519 public key.
+fn VerifyCatalogWith(
+    key String,
+    index bytes.Bytes,
+    signature String
+) bool {
+    const keyBytes = bytes.DecodeBase64(key) else {
+        return false
+    }
+    const signatureBytes = bytes.DecodeBase64(trimmed(signature)) else {
+        return false
+    }
+    ed25519.Verify(keyBytes, index, signatureBytes)
+}
+
+fn trimmed(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && isSpace(value, start) {
+        start += 1
+    }
+    while end > start && isSpace(value, end - 1) {
+        end -= 1
+    }
+    const part = text.Slice(value, start, end) else {
+        return ""
+    }
+    part
+}
+
+fn isSpace(value String, index u64) bool {
+    const code = text.ByteAt(value, index) else {
+        return false
+    }
+    code == 32 || code == 9 || code == 10 || code == 13 || code == 11 ||
+        code == 12
+}
+
+// Returns the bundle architecture this computer installs, aarch64 on 64-bit
+// ARM and x86_64 elsewhere.
+fn CatalogArchitecture() String {
+    const info = system.Snapshot() else {
+        return "x86_64"
+    }
+    if info.Architecture == "arm64" return "aarch64"
+    "x86_64"
+}
+
+// Reads a verified catalog for this computer. Plugins whose identifier or
+// host directory could escape the app plugin root are left out.
+fn ParseCatalog(source String) Result<col.Vec<CatalogEntry>, CatalogError> {
+    ParseCatalogFor(source, CatalogArchitecture())
+}
+
+// Reads a verified catalog, taking the bundle of architecture.
+fn ParseCatalogFor(
+    source String,
+    architecture String
+) Result<col.Vec<CatalogEntry>, CatalogError> {
+    const value = json.Parse(source) else {
+        return .Err(.Malformed)
+    }
+    match value {
+        Object(found): {
+            var root = found
+            const taken = root.Take("plugins")
+            match taken {
+                Some(list): {
+                    match list {
+                        Array(items): {
+                            var plugins = items
+                            .Ok(readEntries(&plugins, architecture))
+                        }
+                        _: .Err(.Malformed)
+                    }
+                }
+                None: .Err(.Malformed)
+            }
+        }
+        _: .Err(.Malformed)
+    }
+}
+
+fn readEntries(
+    &plugins json.Array,
+    architecture String
+) col.Vec<CatalogEntry> {
+    var entries = col.NewVec<CatalogEntry>()
+    while true {
+        const next = plugins.PopFront()
+        match next {
+            Some(item): {
+                match item {
+                    Object(found): {
+                        var object = found
+                        const entry = readEntry(&object, architecture)
+                        match entry {
+                            Some(value): entries.Push($value)
+                            None: {}
+                        }
+                    }
+                    _: {}
+                }
+            }
+            None: {
+                return entries
+            }
+        }
+    }
+    entries
+}
+
+fn readEntry(
+    &object json.Object,
+    architecture String
+) Option<CatalogEntry> {
+    const identifier = required(&object, "id") else {
+        return .None
+    }
+    const shown = required(&object, "name") else {
+        return .None
+    }
+    const application = required(&object, "app") else {
+        return .None
+    }
+    const directory = required(&object, "host_dir") else {
+        return .None
+    }
+    if !safeName(identifier) || !safeName(directory) return .None
+    .Some(completeEntry(
+            &object,
+            architecture,
+            identifier,
+            shown,
+            application,
+            directory
+        ))
+}
+
+fn required(&object json.Object, key String) Result<String, CatalogError> {
+    const found = takeText(&object, key)
+    match found {
+        Some(value): .Ok(value)
+        None: .Err(.Malformed)
+    }
+}
+
+fn completeEntry(
+    &object json.Object,
+    architecture String,
+    identifier String,
+    shown String,
+    application String,
+    directory String
+) CatalogEntry {
+    var entry = CatalogEntry {
+        Id = text.Copy(identifier)
+        Module = textOr(&object, "module", identifier)
+        Name = text.Copy(shown)
+        Summary = textOr(&object, "summary", "")
+        Author = textOr(&object, "author", "")
+        App = text.Copy(application)
+        HostDirectory = text.Copy(directory)
+        Version = textOr(&object, "version", "")
+        Icon = takeText(&object, "icon")
+        Url = .None
+        Sha256 = .None
+    }
+    const bundles = object.Take("bundles")
+    match bundles {
+        Some(value): {
+            match value {
+                Object(found): {
+                    var all = found
+                    const bundle = all.Take(architecture)
+                    match bundle {
+                        Some(chosen): {
+                            match chosen {
+                                Object(fields): {
+                                    var parts = fields
+                                    entry.Url = takeText(&parts, "url")
+                                    entry.Sha256 = takeText(&parts, "sha256")
+                                }
+                                _: {}
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                _: {}
+            }
+        }
+        None: {}
+    }
+    entry
+}
+
+fn safeName(value String) bool {
+    !text.Contains(value, "/") && !text.StartsWith(value, ".")
+}
+
+fn takeText(&object json.Object, key String) Option<String> {
+    const taken = object.Take(key)
+    match taken {
+        Some(value): {
+            match value {
+                Text(found): .Some(found)
+                _: .None
+            }
+        }
+        None: .None
+    }
+}
+
+fn textOr(&object json.Object, key String, fallback String) String {
+    const found = takeText(&object, key)
+    match found {
+        Some(value): value
+        None: text.Copy(fallback)
+    }
+}
+
+// Reports whether bundle has the lowercase hexadecimal SHA-256 the catalog
+// lists for it.
+fn BundleMatches(bundle bytes.Bytes, sha256 String) bool {
+    const digest = bytes.SumSha256(bundle) else {
+        return false
+    }
+    var hex = ""
+    var index usize = 0
+    while index < 32 {
+        hex = hex + hexDigit(u64.From(digest[index]) / 16) +
+            hexDigit(u64.From(digest[index]) % 16)
+        index += 1
+    }
+    hex == sha256
+}
+
+fn hexDigit(value u64) String {
+    const digits = "0123456789abcdef"
+    const part = text.Slice(digits, value, value + 1) else {
+        return ""
+    }
+    part
+}
+
+// Returns the directory app plugins are installed in, one directory per
+// host app and plugin below it.
+fn AppPluginRoot() String {
+    xdg.DataHome() + "/singularity/app-plugins"
+}
+
+// Returns the directory a catalog plugin is installed in.
+fn AppPluginDirectory(entry CatalogEntry) String {
+    AppPluginRoot() + "/" + entry.HostDirectory + "/" + entry.Id
+}
+
+// Reports whether a catalog plugin is installed.
+fn AppPluginInstalled(entry CatalogEntry) bool {
+    const found = fs.IsDirectory(AppPluginDirectory(entry)) else {
+        return false
+    }
+    found
+}
