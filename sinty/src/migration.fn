@@ -1,0 +1,342 @@
+package sinty
+
+import sinty.collections as vectors
+import sit.glib
+import std.bytes
+import std.text
+import texts
+
+// Says why an app state could not move.
+enum MigrationFailure {
+    // The app cannot move or receive state.
+    Unsupported
+    // The state is not one this app can read.
+    Invalid
+    // Moving failed.
+    Failed
+}
+
+// Holds why an app state could not move.
+struct MigrationError {
+    // Says what kind of failure it was.
+    Failure MigrationFailure
+    // Describes the failure.
+    Message String
+}
+
+// Holds what a restore or a certification found.
+struct MigrationReport {
+    // Tells whether the app came back exactly as it was.
+    Exact bool
+    // Lists every difference found.
+    Differences texts.List
+}
+
+// Returns the type of a captured app state.
+fn MigrationStateType() String {
+    "(usvasa(svvi))"
+}
+
+// Returns the version of the app state format.
+fn MigrationVersion() u32 {
+    1
+}
+
+fn migrationSettleMs() u32 {
+    4000
+}
+
+fn migrationLiveMs() u32 {
+    300
+}
+
+fn migrationTile() i32 {
+    16
+}
+
+fn migrationActivateMs() u32 {
+    1000
+}
+
+// Returns the bus name an app instance that is not unique owns to
+// receive moves.
+fn MigrationAddressOf(appId String) String {
+    appId + ".Migration"
+}
+
+// Returns a path that means the same file on another device: inside the
+// home folder it starts with "~". A file without a path is kept as its
+// URI.
+fn MigrationPortablePath(path String) String {
+    const home = glib.GetHomeDir()
+    if path == home return "~"
+    if text.StartsWith(path, home + "/") {
+        return "~" + texts.Slice(path, text.ByteLen(home), text.ByteLen(path))
+    }
+    path + ""
+}
+
+// Returns where a portable path is on this device, as a path, or as the
+// URI it was kept as.
+fn MigrationLocalPath(portable String) String {
+    const home = glib.GetHomeDir()
+    if portable == "~" return home
+    if text.StartsWith(portable, "~/") {
+        return home + texts.Slice(portable, 1, text.ByteLen(portable))
+    }
+    portable + ""
+}
+
+fn migrationTileOf(pixel i32, width i32) i32 {
+    const tile = migrationTile()
+    const columns = (width + tile - 1) / tile
+    (pixel / width / tile) * columns + (pixel % width) / tile
+}
+
+fn liveHas(live vectors.Vec<bool>, tile i32) bool {
+    if tile < 0 || tile >= live.Len() return false
+    var found = false
+    live.Visit(
+        tile,
+        fn(value bool) void capture(&found) {
+            found = value
+        }
+    )
+    found
+}
+
+fn liveAdd(&live vectors.Vec<bool>, tile i32) void {
+    while live.Len() <= tile {
+        live.Push(false)
+    }
+    live.Put(tile, true)
+}
+
+fn liveCount(live vectors.Vec<bool>) i32 {
+    var count = 0
+    var index = 0
+    while index < live.Len() {
+        if liveHas(live, index) {
+            count = count + 1
+        }
+        index = index + 1
+    }
+    count
+}
+
+fn pixelDiffers(first bytes.Bytes, second bytes.Bytes, at u64) bool {
+    var offset u64 = 0
+    while offset < 4 {
+        const left = first.At(at + offset) else {
+            return true
+        }
+        const right = second.At(at + offset) else {
+            return true
+        }
+        if left != right return true
+        offset = offset + 1
+    }
+    false
+}
+
+// Holds the RGBA pixels of a window, or nothing when it could not be
+// painted.
+struct MigrationPicture {
+    // Tells whether the window was painted.
+    Painted bool
+    // Holds the pixels, four bytes each, row after row.
+    Pixels own bytes.Bytes
+}
+
+// Returns a picture of the given pixels.
+fn NewMigrationPicture($pixels own bytes.Bytes) MigrationPicture {
+    MigrationPicture { Painted = true Pixels = $pixels }
+}
+
+// Returns the picture of a window that could not be painted.
+fn MissingMigrationPicture() MigrationPicture {
+    MigrationPicture { Painted = false Pixels = bytes.FromText("") }
+}
+
+// Marks the tiles whose pixels differ between two pictures of the same
+// size as live.
+fn MigrationMarkLive(
+    first MigrationPicture,
+    second MigrationPicture,
+    width i32,
+    &live vectors.Vec<bool>
+) void {
+    if !first.Painted || !second.Painted return
+    markLiveBetween(first.Pixels, second.Pixels, width, &live)
+}
+
+fn markLiveBetween(
+    a bytes.Bytes,
+    b bytes.Bytes,
+    width i32,
+    &live vectors.Vec<bool>
+) void {
+    const size = a.Len() else {
+        return
+    }
+    const other = b.Len() else {
+        return
+    }
+    if size != other || width <= 0 return
+    var at u64 = 0
+    while at + 3 < size {
+        if pixelDiffers(a, b, at) {
+            const pixel = i32.From(at / 4) else {
+                return
+            }
+            liveAdd(&live, migrationTileOf(pixel, width))
+        }
+        at = at + 4
+    }
+}
+
+// Tells whether two pictures are the same, except in live tiles.
+fn MigrationSamePicture(
+    first MigrationPicture,
+    second MigrationPicture,
+    width i32,
+    live vectors.Vec<bool>
+) bool {
+    if !first.Painted || !second.Painted return false
+    samePictureOf(first.Pixels, second.Pixels, width, live)
+}
+
+fn samePictureOf(
+    a bytes.Bytes,
+    b bytes.Bytes,
+    width i32,
+    live vectors.Vec<bool>
+) bool {
+    const size = a.Len() else {
+        return false
+    }
+    const other = b.Len() else {
+        return false
+    }
+    if size != other return false
+    const anyLive = liveCount(live) > 0
+    var at u64 = 0
+    while at + 3 < size {
+        if pixelDiffers(a, b, at) {
+            if !anyLive return false
+            const pixel = i32.From(at / 4) else {
+                return false
+            }
+            if !liveHas(live, migrationTileOf(pixel, width)) return false
+        }
+        at = at + 4
+    }
+    true
+}
+
+fn windowIndexText(index i32) String {
+    const unsigned = u64.From(index) else {
+        return "0"
+    }
+    texts.FormatUnsigned(unsigned, 10)
+}
+
+// Compares two captured app states and lists what differs: the app
+// data, the windows, and every saved widget value except on live
+// widgets.
+fn MigrationCompare(
+    before Variant,
+    after Variant,
+    &differences texts.List
+) void {
+    const beforeWindows = before.At(4)
+    const afterWindows = after.At(4)
+    if !before.At(2).Equal(after.At(2)) {
+        differences.Append("the app data differs")
+    }
+    if beforeWindows.Len() != afterWindows.Len() {
+        differences.Append(
+            windowIndexText(beforeWindows.Len()) + " windows became " +
+            windowIndexText(afterWindows.Len())
+        )
+        return
+    }
+    var index = 0
+    while index < beforeWindows.Len() {
+        compareWindow(
+            index,
+            beforeWindows.At(index),
+            afterWindows.At(index),
+            &differences
+        )
+        index = index + 1
+    }
+}
+
+fn findWidget(widgets Variant, path String) Option<Variant> {
+    var index = 0
+    while index < widgets.Len() {
+        const entry = widgets.At(index)
+        index = index + 1
+        if entry.At(0).Text() == path return .Some(entry.At(1))
+    }
+    .None
+}
+
+fn compareWindow(
+    index i32,
+    before Variant,
+    after Variant,
+    &differences texts.List
+) void {
+    const label = "window " + windowIndexText(index)
+    if !before.At(1).Equal(after.At(1)) {
+        differences.Append(label + " data differs")
+    }
+    const beforeWidgets = before.At(2).Unboxed()
+    const afterWidgets = after.At(2).Unboxed()
+    var at = 0
+    while at < beforeWidgets.Len() {
+        const entry = beforeWidgets.At(at)
+        at = at + 1
+        const path = entry.At(0).Text()
+        const found = findWidget(afterWidgets, path)
+        match found {
+            Some(other): {
+                compareWidget(label, path, entry.At(1), other, &differences)
+            }
+            None: {
+                differences.Append(label + ": " + path + " is gone")
+            }
+        }
+    }
+}
+
+fn compareWidget(
+    label String,
+    path String,
+    before Variant,
+    after Variant,
+    &differences texts.List
+) void {
+    match after.Lookup("live") {
+        Some(_): {
+            return
+        }
+        None: {}
+    }
+    var index = 0
+    while index < before.Len() {
+        const entry = before.At(index)
+        index = index + 1
+        const key = entry.At(0).Text()
+        const value = entry.At(1).Unboxed()
+        const same = match after.Lookup(key) {
+            Some(then): then.Equal(value)
+            None: false
+        }
+        if !same {
+            differences.Append(label + ": " + path + " " + key + " differs")
+        }
+    }
+}
