@@ -1,0 +1,328 @@
+package sinty.textrecognition
+
+import sinty.i18n as i18n
+import sinty.system
+import sit.glib
+import std.process
+import std.text
+import texts
+
+// Why text recognition did not run.
+enum RecognitionErrorKind {
+    // No engine is installed.
+    Unavailable
+    // The engine ran and failed.
+    Failed
+}
+
+// A text recognition failure, with a message for people.
+struct RecognitionError {
+    // Why it failed.
+    Kind RecognitionErrorKind
+    // What to tell people.
+    Message String
+}
+
+fn unavailable(message String) RecognitionError {
+    RecognitionError { Kind = .Unavailable Message = message + "" }
+}
+
+fn failed(message String) RecognitionError {
+    RecognitionError { Kind = .Failed Message = message + "" }
+}
+
+// Which program an engine runs.
+enum EngineKind {
+    // Tesseract, run directly.
+    Tesseract
+    // A configured command line that prints Tesseract TSV.
+    Command
+}
+
+// A text recognition engine. Running it from a lowered background task
+// runs the engine at background priority too, since the child process
+// inherits the scheduling of the thread that starts it.
+struct Engine {
+    // Which program the engine runs.
+    Kind EngineKind
+    // The Tesseract program, by name or absolute path.
+    Program String
+    // Where Tesseract finds its language data; empty for its default.
+    DataDir String
+    // The command line of a command engine.
+    CommandLine String
+    // The command line that lists the languages of a command engine.
+    LanguagesCommand String
+    resolved String
+
+    // Names the engine for people.
+    fn Name(self) String {
+        match self.Kind {
+            Tesseract: "Tesseract"
+            Command: i18n.Tr("Text Recognition Service")
+        }
+    }
+
+    // Reports whether the engine's program is installed.
+    fn Available(self) bool {
+        match self.Kind {
+            Tesseract: self.resolved != ""
+            Command: commandAvailable(self.CommandLine)
+        }
+    }
+
+    // Lists the languages the engine can recognize.
+    fn ListLanguages(self) Result<texts.List, RecognitionError> {
+        match self.Kind {
+            Tesseract: self.tesseractLanguages()
+            Command: self.commandLanguages()
+        }
+    }
+
+    // Recognizes the image at imagePath and returns Tesseract TSV.
+    fn RecognizeTsv(
+        self,
+        imagePath String,
+        languages texts.List
+    ) Result<String, RecognitionError> {
+        match self.Kind {
+            Tesseract: self.tesseractTsv(imagePath, languages)
+            Command: runArgv(
+                expandCommand(self.CommandLine, imagePath, languages),
+                texts.NewList()
+            )
+        }
+    }
+
+    fn environment(self) texts.List {
+        var entries = texts.NewList()
+        if self.DataDir != "" {
+            entries.Append("TESSDATA_PREFIX=" + self.DataDir)
+        }
+        entries
+    }
+
+    fn notInstalled(self) RecognitionError {
+        unavailable(i18n.Tr("Tesseract is not installed"))
+    }
+
+    fn tesseractLanguages(self) Result<texts.List, RecognitionError> {
+        if self.resolved == "" return .Err(self.notInstalled())
+        var argv = texts.NewList()
+        argv.Append(self.resolved + "")
+        if self.DataDir != "" {
+            argv.Append("--tessdata-dir")
+            argv.Append(self.DataDir + "")
+        }
+        argv.Append("--list-langs")
+        const output = runArgv(argv, self.environment()) else error {
+            return .Err(error)
+        }
+        .Ok(TesseractLanguages(output))
+    }
+
+    fn tesseractTsv(
+        self,
+        imagePath String,
+        languages texts.List
+    ) Result<String, RecognitionError> {
+        if self.resolved == "" return .Err(self.notInstalled())
+        var argv = texts.NewList()
+        argv.Append(self.resolved + "")
+        argv.Append(imagePath + "")
+        argv.Append("stdout")
+        if self.DataDir != "" {
+            argv.Append("--tessdata-dir")
+            argv.Append(self.DataDir + "")
+        }
+        if languages.Len() > 0 {
+            argv.Append("-l")
+            argv.Append(joinLanguages(languages))
+        }
+        argv.Append("--psm")
+        argv.Append("3")
+        argv.Append("tsv")
+        runArgv(argv, self.environment())
+    }
+
+    fn commandLanguages(self) Result<texts.List, RecognitionError> {
+        if self.LanguagesCommand == "" return .Ok(texts.NewList())
+        const argv = expandCommand(self.LanguagesCommand, "", texts.NewList())
+        const output = runArgv(argv, texts.NewList()) else error {
+            return .Err(error)
+        }
+        var found = texts.NewList()
+        const lines = texts.Split(output, 10)
+        var index = 0
+        while index < lines.Len() {
+            const line = texts.Trim(lines.At(index))
+            index += 1
+            if line != "" {
+                found.Append($line)
+            }
+        }
+        .Ok(found)
+    }
+}
+
+// Reads the output of tesseract --list-langs, leaving out the header and
+// the orientation and equation models.
+fn TesseractLanguages(output String) texts.List {
+    var found = texts.NewList()
+    const lines = texts.Split(output, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        if line == "" || text.StartsWith(line, "List of") continue
+        if line == "osd" || line == "equ" || text.Contains(line, " ") continue
+        found.Append($line)
+    }
+    found
+}
+
+fn resolveProgram(program String) String {
+    if glib.PathIsAbsolute(program) {
+        if glib.FileTest(program, glib.FileTestIsExecutable()) {
+            return program + ""
+        }
+        return ""
+    }
+    glib.FindProgramInPath(program)
+}
+
+// Returns a Tesseract engine for program, a name or an absolute path,
+// with language data in dataDir or, when empty, Tesseract's own.
+fn NewTesseractEngine(program String, dataDir String) Engine {
+    Engine {
+        Kind = .Tesseract
+        Program = program + ""
+        DataDir = dataDir + ""
+        CommandLine = ""
+        LanguagesCommand = ""
+        resolved = resolveProgram(program)
+    }
+}
+
+// Returns an engine that runs a command line printing Tesseract TSV, with
+// %f standing for the image and %l for the languages joined with +.
+fn NewCommandEngine(command String, languagesCommand String) Engine {
+    Engine {
+        Kind = .Command
+        Program = ""
+        DataDir = ""
+        CommandLine = command + ""
+        LanguagesCommand = languagesCommand + ""
+        resolved = ""
+    }
+}
+
+fn commandAvailable(command String) bool {
+    const argv = match system.ShellParseArgv(command) {
+        Some(got): got
+        None: {
+            return false
+        }
+    }
+    if argv.Len() == 0 return false
+    const program = argv.At(0)
+    if glib.PathIsAbsolute(program) {
+        return glib.FileTest(program, glib.FileTestIsExecutable())
+    }
+    glib.FindProgramInPath(program) != ""
+}
+
+fn joinLanguages(languages texts.List) String {
+    var out = ""
+    var index = 0
+    while index < languages.Len() {
+        if index > 0 {
+            out += "+"
+        }
+        out += languages.At(index)
+        index += 1
+    }
+    out
+}
+
+fn expandCommand(
+    line String,
+    imagePath String,
+    languages texts.List
+) texts.List {
+    var argv = texts.NewList()
+    const parsed = match system.ShellParseArgv(line) {
+        Some(got): got
+        None: {
+            return argv
+        }
+    }
+    const joined = joinLanguages(languages)
+    var index = 0
+    while index < parsed.Len() {
+        const argument = texts.Replace(parsed.At(index), "%f", imagePath)
+        argv.Append(texts.Replace(argument, "%l", joined))
+        index += 1
+    }
+    argv
+}
+
+fn spawnFailed(program String, error process.Error) RecognitionError {
+    discard error
+    failed(program + ": " + i18n.Tr("could not be started"))
+}
+
+fn exitFailed(program String, output process.Output) RecognitionError {
+    var detail = ""
+    match output.StderrText() {
+        Ok(stderr): {
+            detail = texts.Trim(stderr)
+        }
+        Err(error): {
+            discard error
+        }
+    }
+    if detail == "" {
+        detail = i18n.Tr("exited with an error")
+    }
+    failed(program + ": " + detail)
+}
+
+fn runArgv(
+    argv texts.List,
+    environment texts.List
+) Result<String, RecognitionError> {
+    if argv.Len() == 0 return .Err(failed(i18n.Tr("No command to run")))
+    const program = argv.At(0)
+    const opened = process.Open(program, process.DefaultOptions()) else error {
+        return .Err(spawnFailed(program, error))
+    }
+    var command = opened
+    var index = 1
+    while index < argv.Len() {
+        command.AddArgument(argv.At(index)) else error {
+            return .Err(spawnFailed(program, error))
+        }
+        index += 1
+    }
+    index = 0
+    while index < environment.Len() {
+        command.AddEnvironment(environment.At(index)) else error {
+            return .Err(spawnFailed(program, error))
+        }
+        index += 1
+    }
+    const output = command.Capture() else error {
+        return .Err(spawnFailed(program, error))
+    }
+    if output.ExitCode != 0 return .Err(exitFailed(program, output))
+    match output.StdoutText() {
+        Ok(stdout): {
+            return .Ok(stdout + "")
+        }
+        Err(error): {
+            discard error
+            return .Ok("")
+        }
+    }
+}
