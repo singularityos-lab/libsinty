@@ -1,0 +1,263 @@
+package sinty
+
+import sinty.collections as vectors
+import sit
+import sit.gobject
+import std.text
+import texts
+
+fn migrationLiveKey() String {
+    "migration-live"
+}
+
+fn migrationSaveKey() String {
+    "migration-save"
+}
+
+fn migrationRestoreKey() String {
+    "migration-restore"
+}
+
+// Returns the type of the saved widgets of a window.
+fn MigrationWidgetsType() String {
+    "a{sa{sv}}"
+}
+
+// Marks a widget whose pixels change on their own, such as a clock or a
+// graph: a move does not compare what it and its children show.
+fn MarkMigrationLive(widget sit.IsWidget) void {
+    SetObjectNumber(widget.Pointer(), migrationLiveKey(), 1.0)
+}
+
+fn markedLive(widget sit.Widget) bool {
+    ObjectHas(widget.Pointer(), migrationLiveKey())
+}
+
+fn insideLive(widget sit.Widget) bool {
+    if markedLive(widget) return true
+    const parent = widget.GetParent()
+    match parent {
+        Some(found): {
+            return insideLive(found)
+        }
+        None: {
+            return false
+        }
+    }
+}
+
+// Lets a widget move with a state of its own: save returns it, or
+// nothing when there is nothing to keep, and restore puts it back.
+fn SetMigrationStateful(
+    widget sit.IsWidget,
+    $save fn() Option<Variant>,
+    $restore fn(Variant) void
+) void {
+    const pointer = widget.Pointer()
+    const saver = cCallback<
+    extern c fn(*void) *void
+    >(fn() *void capture($save) {
+        const saved = save()
+        match saved {
+            Some(value): {
+                // SAFETY: the caller adopts the reference taken here.
+                unsafe {
+                    return variantRef(value.Pointer())
+                }
+            }
+            None: {
+                return nullPointer()
+            }
+        }
+    })
+    const saving = $saver.IntoNative()
+    storeHandler(
+        pointer,
+        migrationSaveKey(),
+        pointerAddress(saving.Function),
+        saving.Data,
+        pointerAddress(saving.Destroy)
+    )
+    const restorer = cCallback<
+    extern c fn(*void, *void) void
+    >(
+        fn(value *void) void capture($restore) {
+            restore(VariantBorrowed(value))
+        },
+        userData = 2
+    )
+    const restoring = $restorer.IntoNative()
+    storeHandler(
+        pointer,
+        migrationRestoreKey(),
+        pointerAddress(restoring.Function),
+        restoring.Data,
+        pointerAddress(restoring.Destroy)
+    )
+}
+
+fn stateful(widget sit.Widget) bool {
+    handlerCount(widget.Pointer(), migrationSaveKey()) > 0
+}
+
+fn statefulSave(widget sit.Widget) Option<Variant> {
+    const count = handlerCount(widget.Pointer(), migrationSaveKey())
+    if count == 0 return .None
+    const block = handlerBlock(
+        widget.Pointer(),
+        migrationSaveKey(),
+        count - 1
+    )
+    if isNull(block) return .None
+    // SAFETY: the block holds a callback stored by SetMigrationStateful.
+    unsafe {
+        const handler = pointerFromAddress<extern c fn(*void) *void>(*block)
+        return VariantFromFull(handler(pointerFromAddress<*void>(*(block + 1))))
+    }
+}
+
+fn statefulRestore(widget sit.Widget, state Variant) void {
+    const count = handlerCount(widget.Pointer(), migrationRestoreKey())
+    if count == 0 return
+    const block = handlerBlock(
+        widget.Pointer(),
+        migrationRestoreKey(),
+        count - 1
+    )
+    if isNull(block) return
+    // SAFETY: the block holds a callback stored by SetMigrationStateful.
+    unsafe {
+        const handler = pointerFromAddress<
+        extern c fn(*void, *void) void
+        >(*block)
+        handler(state.Pointer(), pointerFromAddress<*void>(*(block + 1)))
+    }
+}
+
+fn isKind(widget sit.Widget, kind usize) bool {
+    gobject.IsA(widget, kind)
+}
+
+fn countText(value u64) String {
+    texts.FormatUnsigned(value, 10)
+}
+
+fn siblingMatches(
+    sibling sit.Widget,
+    named bool,
+    name String,
+    kind String
+) bool {
+    if named return sibling.GetName() == name
+    const other = gobject.TypeName(sibling)
+    if other != kind return false
+    const given = sibling.GetName()
+    given == "" || given == other
+}
+
+// Returns the step of a widget in a path: its name and its place among
+// the siblings that share it, or its type and its place among the
+// siblings of that type that have no name of their own.
+fn MigrationSegment(widget sit.Widget) String {
+    const kind = gobject.TypeName(widget)
+    const name = widget.GetName()
+    const named = name != "" && name != kind
+    var index u64 = 0
+    var sibling = widget.GetPrevSibling()
+    while true {
+        match sibling {
+            Some(found): {
+                if siblingMatches(found, named, name, kind) {
+                    index += 1
+                }
+                sibling = found.GetPrevSibling()
+            }
+            None: {
+                break
+            }
+        }
+    }
+    if named return "@" + name + "#" + countText(index)
+    kind + "#" + countText(index)
+}
+
+// Returns the path of a widget below a root, or "/" for the root.
+fn MigrationPathOf(root sit.Widget, widget sit.Widget) String {
+    var steps = texts.NewList()
+    var current = Option<sit.Widget>.Some(
+        sit.WidgetFrom(widget.Pointer(), false)
+    )
+    while true {
+        match current {
+            Some(found): {
+                if found.Pointer() == root.Pointer() break
+                steps.Append(MigrationSegment(found))
+                current = found.GetParent()
+            }
+            None: {
+                break
+            }
+        }
+    }
+    if steps.Len() == 0 return "/"
+    var path = ""
+    var index = steps.Len() - 1
+    while index >= 0 {
+        path = path + "/" + steps.At(index)
+        index -= 1
+    }
+    path
+}
+
+fn virtualRows(widget sit.Widget) bool {
+    isKind(widget, sit.ListViewType()) ||
+        isKind(widget, sit.GridViewType()) ||
+        isKind(widget, sit.ColumnViewType())
+}
+
+struct widgetAt implements vectors.Cloner<widgetAt> {
+    widget sit.Widget
+    path String
+
+    fn Clone(self) widgetAt {
+        widgetAt {
+            widget = sit.WidgetFrom(self.widget.Pointer(), false)
+            path = self.path + ""
+        }
+    }
+}
+
+fn collectWidgets(
+    widget sit.Widget,
+    path String,
+    &found vectors.Vec<widgetAt>
+) void {
+    const shown = if path == "" { "/" } else { path + "" }
+    found.Push(widgetAt {
+        widget = sit.WidgetFrom(widget.Pointer(), false)
+        path = shown
+    })
+    if virtualRows(widget) return
+    var child = widget.GetFirstChild()
+    while true {
+        match child {
+            Some(next): {
+                collectWidgets(
+                    next,
+                    path + "/" + MigrationSegment(next),
+                    &found
+                )
+                child = next.GetNextSibling()
+            }
+            None: {
+                return
+            }
+        }
+    }
+}
+
+fn widgetsOf(window sit.Window) vectors.Vec<widgetAt> {
+    var found = vectors.NewVec<widgetAt>()
+    collectWidgets(sit.WidgetFrom(window.Pointer(), false), "", &found)
+    found
+}

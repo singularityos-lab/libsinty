@@ -1,0 +1,412 @@
+package sinty
+
+import sinty.collections as vectors
+import sit
+import sit.gobject
+import std.text
+import texts
+
+extern c fn bufferSaveHistory(buffer *void) *void
+as sit_text_buffer_save_history
+
+extern c fn bufferRestoreHistory(buffer *void, history *void) i32
+as sit_text_buffer_restore_history
+
+extern c fn entrySaveHistory(entry *void) *void as sit_text_save_history
+
+extern c fn entryRestoreHistory(entry *void, history *void) i32
+as sit_text_restore_history
+
+struct pendingScroll {
+    scrolled sit.ScrolledWindow
+    horizontal f64
+    vertical f64
+}
+
+// Captures and restores the state a person sees inside the windows of
+// an app: text and its undo history, selections, scroll positions,
+// toggles, pages, and the focus. Widgets are found again by path.
+struct MigrationWidgets {
+    missing texts.List
+    adapted texts.List
+    unsupported texts.List
+    scrolls vectors.Vec<pendingScroll>
+    popovers vectors.Vec<sit.Popover>
+    focusWindow Option<sit.Window>
+    focusPath String
+    focusState Option<Variant>
+    buffers vectors.Vec<usize>
+
+    // Lists the saved widgets the last Apply did not find.
+    fn Missing(self) texts.List {
+        self.missing.Sorted()
+    }
+
+    // Lists the saved widgets the last Apply left out because the
+    // device has another form factor.
+    fn Adapted(self) texts.List {
+        self.adapted.Sorted()
+    }
+
+    // Lists the widgets whose undo history Capture could not save.
+    fn Unsupported(self) texts.List {
+        self.unsupported.Sorted()
+    }
+
+    // Saves every widget of a window that has state, by path.
+    fn Capture(&self, window sit.Window) Variant {
+        var all = NewVariantBuilder(MigrationWidgetsType())
+        self.buffers.Clear()
+        const found = widgetsOf(window)
+        var index = 0
+        while index < found.Len() {
+            const at = vectors.At(found, index)
+            index += 1
+            var values = NewVariantBuilder("a{sv}")
+            if !self.captureWidget(at.widget, &values, at.path) continue
+            if insideLive(at.widget) {
+                values.AddEntry("live", VariantBool(true))
+            }
+            var entry = NewVariantBuilder("{sa{sv}}")
+            entry.Add(VariantText(at.path))
+            entry.Add(values.End())
+            all.Add(entry.End())
+        }
+        all.End()
+    }
+
+    fn captureWidget(
+        &self,
+        widget sit.Widget,
+        &values VariantBuilder,
+        path String
+    ) bool {
+        var any = false
+        if stateful(widget) {
+            match statefulSave(widget) {
+                Some(state): {
+                    values.AddEntry("stateful", state)
+                    any = true
+                }
+                None: {}
+            }
+        }
+        if isKind(widget, sit.WindowType()) {
+            captureWindow(sit.WindowFrom(widget.Pointer(), false), &values)
+            any = true
+        }
+        if self.captureText(widget, &values, path) {
+            any = true
+        }
+        if captureValues(widget, &values) {
+            any = true
+        }
+        if captureContainers(widget, &values) {
+            any = true
+        }
+        if captureLists(widget, &values) {
+            any = true
+        }
+        any
+    }
+
+    fn captureText(
+        &self,
+        widget sit.Widget,
+        &values VariantBuilder,
+        path String
+    ) bool {
+        if isKind(widget, sit.TextViewType()) && !stateful(widget) {
+            const textView = sit.TextViewFrom(widget.Pointer(), false)
+            const buffer = textView.GetBuffer()
+            const address = pointerAddress(buffer.Pointer())
+            if usizeSeen(self.buffers, address) return false
+            self.buffers.Push(address)
+            self.captureBuffer(buffer, &values, path)
+            return true
+        }
+        if isKind(widget, sit.LabelType()) {
+            const label = sit.LabelFrom(widget.Pointer(), false)
+            if !label.GetSelectable() return false
+            values.AddEntry("selection", labelSelection(label))
+            return true
+        }
+        if !isKind(widget, sit.TextType()) return false
+        const entry = sit.TextFrom(widget.Pointer(), false)
+        values.AddEntry("text", VariantText(entry.GetText()))
+        values.AddEntry("position", VariantInt32(entry.GetPosition()))
+        values.AddEntry("selection", entrySelection(entry))
+        if !entry.GetEnableUndo() return true
+        // SAFETY: the entry is live and the history comes back owned.
+        unsafe {
+            const history = VariantFromFull(entrySaveHistory(entry.Pointer()))
+            match history {
+                Some(saved): {
+                    values.AddEntry("history", saved)
+                }
+                None: {
+                    self.unsupported.Append(text.Copy(path))
+                }
+            }
+        }
+        true
+    }
+
+    fn captureBuffer(
+        &self,
+        buffer sit.TextBuffer,
+        &values VariantBuilder,
+        path String
+    ) void {
+        const start = sit.TextBufferStartIter(buffer)
+        const end = sit.TextBufferEndIter(buffer)
+        const insert = sit.TextBufferIterAtMark(buffer, buffer.GetInsert())
+        const bound = sit.TextBufferIterAtMark(
+            buffer,
+            buffer.GetSelectionBound()
+        )
+        values.AddEntry(
+            "text",
+            VariantText(sit.TextBufferRangeText(buffer, start, end, true))
+        )
+        values.AddEntry(
+            "cursor",
+            VariantTuple2(
+                VariantInt32(sit.TextIterOffset(insert)),
+                VariantInt32(sit.TextIterOffset(bound))
+            )
+        )
+        values.AddEntry("modified", VariantBool(buffer.GetModified()))
+        values.AddEntry("tags", bufferTags(buffer))
+        if !buffer.GetEnableUndo() return
+        // SAFETY: the buffer is live and the history comes back owned.
+        unsafe {
+            const history = VariantFromFull(bufferSaveHistory(buffer.Pointer()))
+            match history {
+                Some(saved): {
+                    values.AddEntry("history", saved)
+                }
+                None: {
+                    self.unsupported.Append(text.Copy(path))
+                }
+            }
+        }
+    }
+
+    // Puts saved widget state back into a window, path by path, and
+    // records what it could not find. Scroll positions, open popovers
+    // and the focus that need the window laid out first wait for Settle.
+    fn Apply(&self, window sit.Window, state Variant) void {
+        self.missing = texts.NewList()
+        self.adapted = texts.NewList()
+        var found = texts.NewList()
+        const sameForm = sameFormFactor(state)
+        var focus = ""
+        var focusVisible = Option<bool>.None
+        const widgets = widgetsOf(window)
+        var index = 0
+        while index < widgets.Len() {
+            const at = vectors.At(widgets, index)
+            index += 1
+            const saved = findWidget(state, at.path)
+            match saved {
+                Some(values): {
+                    found.Append($text.Copy(at.path))
+                    if isKind(at.widget, sit.WindowType()) {
+                        focus = values.LookupText("focus", "")
+                        focusVisible = optionalBool(values, "focus-visible")
+                    }
+                    self.applyWidget(at.widget, values)
+                }
+                None: {}
+            }
+        }
+        self.recordMissing(state, found, sameForm)
+        self.focusWindow = .None
+        self.focusPath = ""
+        self.focusState = .None
+        if focus != "" {
+            if !grabPath(window, focus, findWidget(state, focus)) {
+                self.focusWindow = .Some(
+                    sit.WindowFrom(window.Pointer(), false)
+                )
+                self.focusPath = text.Copy(focus)
+                self.focusState = findWidget(state, focus)
+            }
+        }
+        match focusVisible {
+            Some(visible): {
+                if focus == "" {
+                    window.UnsetRootFocus()
+                }
+                window.SetFocusVisible(visible)
+            }
+            None: {}
+        }
+    }
+
+    fn recordMissing(&self, state Variant, found texts.List, same bool) void {
+        var index = 0
+        while index < state.Len() {
+            const path = state.At(index).At(0).Text()
+            index += 1
+            if found.Contains(path) continue
+            if same {
+                self.missing.Append($text.Copy(path))
+                continue
+            }
+            self.adapted.Append($text.Copy(path))
+        }
+    }
+
+    fn applyWidget(&self, widget sit.Widget, values Variant) void {
+        if isKind(widget, sit.WindowType()) {
+            applyWindow(sit.WindowFrom(widget.Pointer(), false), values)
+        }
+        applyText(widget, values)
+        applySelection(widget, values)
+        match values.Lookup("scroll") {
+            Some(scroll): {
+                if isKind(widget, sit.ScrolledWindowType()) {
+                    self.scrolls.Push(pendingScroll {
+                        scrolled = sit.ScrolledWindowFrom(
+                            widget.Pointer(),
+                            false
+                        )
+                        horizontal = scroll.At(0).Double()
+                        vertical = scroll.At(1).Double()
+                    })
+                }
+            }
+            None: {}
+        }
+        applyValues(widget, values)
+        applyContainers(widget, values)
+        if values.LookupBool("open", false) &&
+            isKind(widget, sit.PopoverType()) {
+            self.popovers.Push(sit.PopoverFrom(widget.Pointer(), false))
+        }
+        applyLists(widget, values)
+        match values.Lookup("stateful") {
+            Some(state): {
+                if stateful(widget) {
+                    statefulRestore(widget, state)
+                }
+            }
+            None: {}
+        }
+    }
+
+    // Moves pending scroll positions closer and opens pending popovers
+    // and focus once every scroll is in place. Returns true when nothing
+    // is left to do.
+    fn Settle(&self) bool {
+        var done = true
+        var kept = vectors.NewVec<pendingScroll>()
+        while self.scrolls.Len() > 0 {
+            const taken = self.scrolls.Pop()
+            match taken {
+                Some(scroll): {
+                    const horizontal = reachValue(
+                        scroll.scrolled.GetHadjustment(),
+                        scroll.horizontal
+                    )
+                    const vertical = reachValue(
+                        scroll.scrolled.GetVadjustment(),
+                        scroll.vertical
+                    )
+                    if !horizontal || !vertical {
+                        kept.Push($scroll)
+                        done = false
+                    }
+                }
+                None: {
+                    break
+                }
+            }
+        }
+        self.scrolls = $kept
+        if done {
+            while self.popovers.Len() > 0 {
+                const popover = self.popovers.Pop()
+                match popover {
+                    Some(shown): {
+                        shown.Popup()
+                    }
+                    None: {
+                        break
+                    }
+                }
+            }
+        }
+        if self.focusPath == "" return done
+        const window = replace self.focusWindow with .None
+        match window {
+            Some(target): {
+                if !grabPath(target, self.focusPath, self.focusState) {
+                    self.focusWindow = .Some(
+                        sit.WindowFrom(target.Pointer(), false)
+                    )
+                    return false
+                }
+            }
+            None: {}
+        }
+        self.focusPath = ""
+        self.focusState = .None
+        done
+    }
+}
+
+// Returns an empty widget state.
+fn NewMigrationWidgets() MigrationWidgets {
+    MigrationWidgets {
+        missing = texts.NewList()
+        adapted = texts.NewList()
+        unsupported = texts.NewList()
+        scrolls = vectors.NewVec<pendingScroll>()
+        popovers = vectors.NewVec<sit.Popover>()
+        focusWindow = .None
+        focusPath = ""
+        focusState = .None
+        buffers = vectors.NewVec<usize>()
+    }
+}
+
+fn usizeSeen(list vectors.Vec<usize>, value usize) bool {
+    var seen = false
+    list.Each(fn(index i32, item usize) void capture(&seen, value) {
+        discard index
+        if item == value {
+            seen = true
+        }
+    })
+    seen
+}
+
+fn optionalBool(values Variant, key String) Option<bool> {
+    const found = values.Lookup(key)
+    match found {
+        Some(value): {
+            if value.Is("b") return .Some(value.Bool())
+            return .None
+        }
+        None: {
+            return .None
+        }
+    }
+}
+
+fn sameFormFactor(state Variant) bool {
+    const root = findWidget(state, "/")
+    match root {
+        Some(values): {
+            const form = values.LookupText("form-factor", "")
+            if form == "" return true
+            return form == FormFactorKindId(FormFactorCurrent())
+        }
+        None: {
+            return true
+        }
+    }
+}

@@ -1,0 +1,402 @@
+package sinty
+
+import sinty.collections as vectors
+import sit
+import sit.glib
+import sit.gobject
+import texts
+
+methods MigrationService<A Migratable<A>> {
+    fn beginCertify(&self, &state A) void {
+        self.certifying = true
+        const settings = sit.SettingsGetDefault()
+        match settings {
+            Some(found): {
+                const pointer = found.Pointer()
+                self.blink = gobject.GetBoolProperty(pointer, blinkSetting())
+                self.animations = gobject.GetBoolProperty(
+                    pointer,
+                    animationSetting()
+                )
+                gobject.SetBoolProperty(pointer, blinkSetting(), false)
+                gobject.SetBoolProperty(pointer, animationSetting(), false)
+            }
+            None: {}
+        }
+        self.app.Hold()
+        refocusAll(self.app)
+        self.checked.Clear()
+        self.index = 0
+        self.stage = .Repainting
+        self.repaintNext(&state)
+    }
+
+    fn restoreSettings(&self) void {
+        const settings = sit.SettingsGetDefault()
+        match settings {
+            Some(found): {
+                const pointer = found.Pointer()
+                gobject.SetBoolProperty(pointer, blinkSetting(), self.blink)
+                gobject.SetBoolProperty(
+                    pointer,
+                    animationSetting(),
+                    self.animations
+                )
+            }
+            None: {}
+        }
+    }
+
+    fn repaintNext(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        if self.index >= shown.Len() {
+            self.captureBefore(&state)
+            return
+        }
+        const window = windowIn(shown, self.index)
+        self.token += 1
+        const emitter = self.emitter
+        const code = self.code + 1
+        const token = texts.FormatUnsigned(self.token, 10)
+        const surface = window.GetSurface()
+        match surface {
+            Some(found): {
+                const clock = found.GetFrameClock()
+                self.clockHandler = gobject.ConnectNotice(
+                    clock.Pointer(),
+                    "after-paint",
+                    fn() void capture(emitter, code, token) {
+                        emitter.EmitWith(code, NewTextItem(token))
+                    }
+                )
+                self.clock = .Some($clock)
+            }
+            None: {}
+        }
+        discard glib.TimeoutAddFull(
+            0,
+            migrationActivateMs(),
+            fn() bool capture(emitter, code, token) {
+                emitter.EmitWith(code, NewTextItem(token))
+                false
+            }
+        )
+        invalidateAll(sit.WidgetFrom(window.Pointer(), false))
+    }
+
+    fn forgetClock(&self) void {
+        if self.clockHandler == 0 return
+        const clock = replace self.clock with .None
+        match clock {
+            Some(found): {
+                gobject.Disconnect(found.Pointer(), self.clockHandler)
+            }
+            None: {}
+        }
+        self.clockHandler = 0
+    }
+
+    fn repaintedStep(&self, &state A) void {
+        self.forgetClock()
+        self.index += 1
+        self.repaintNext(&state)
+    }
+
+    fn captureBefore(&self, &state A) void {
+        match MigrationCapture(self.app, &state) {
+            Ok(captured): {
+                self.before = captured
+            }
+            Err(error): {
+                self.failRun(error.Failure, error.Message)
+                return
+            }
+        }
+        self.index = 0
+        self.startPainting(&state)
+    }
+
+    fn startPainting(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        if self.index >= shown.Len() {
+            self.moveAway(&state)
+            return
+        }
+        self.stage = .Painting
+        self.deadline = nowMs() + i64.From(migrationSettleMs())
+        self.paintingStep(&state)
+    }
+
+    fn paintingStep(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        if self.index >= shown.Len() {
+            self.moveAway(&state)
+            return
+        }
+        const window = windowIn(shown, self.index)
+        const picture = MigrationComparedPicture(window)
+        if !picture.Painted && nowMs() <= self.deadline {
+            self.later(16)
+            return
+        }
+        self.last = $picture
+        self.moving = vectors.NewVec<bool>()
+        self.stage = .Steadying
+        self.deadline = nowMs() + i64.From(migrationSettleMs())
+        self.later(migrationLiveMs())
+    }
+
+    fn steadyStep(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        if self.index >= shown.Len() {
+            self.moveAway(&state)
+            return
+        }
+        const window = windowIn(shown, self.index)
+        const now = MigrationComparedPicture(window)
+        var changed = vectors.NewVec<bool>()
+        MigrationMarkLive(self.last, now, window.GetWidth(), &changed)
+        const count = liveCount(changed)
+        const repeating = count > 0 && liveCovered(changed, self.moving)
+        liveMerge(&self.moving, changed)
+        const stable = count == 0 && samePictureSize(self.last, now)
+        if !stable && !repeating && nowMs() <= self.deadline {
+            self.last = $now
+            self.later(migrationLiveMs())
+            return
+        }
+        var live = vectors.NewVec<bool>()
+        if !stable {
+            liveMerge(&live, self.moving)
+        }
+        self.checked.Push(certifiedWindow {
+            picture = $now
+            live = $live
+            active = window.IsActive()
+        })
+        self.index += 1
+        self.startPainting(&state)
+    }
+
+    fn moveAway(&self, &state A) void {
+        const windows = MigrationWindowsOf(self.app)
+        var index = 0
+        while index < windows.Len() {
+            const window = windowIn(windows, index)
+            index += 1
+            state.ReleaseWindow(window)
+            window.Destroy()
+        }
+        const before = self.before.Copy()
+        self.beginRestore(&state, before)
+    }
+
+    fn afterRestore(&self, &state A) void {
+        var active = false
+        var index = 0
+        while index < self.checked.Len() {
+            self.checked.Visit(
+                index,
+                fn(window certifiedWindow) void capture(&active) {
+                    if window.active {
+                        active = true
+                    }
+                }
+            )
+            index += 1
+        }
+        if !active {
+            self.compareAfter(&state)
+            return
+        }
+        self.stage = .Activating
+        self.idled = false
+        self.deadline = nowMs() + i64.From(migrationActivateMs())
+        self.activatingStep(&state)
+    }
+
+    fn activatingStep(&self, &state A) void {
+        if self.idled || nowMs() > self.deadline {
+            self.compareAfter(&state)
+            return
+        }
+        if anyWindowActive(self.app) {
+            self.idled = true
+            self.idle()
+            return
+        }
+        self.later(16)
+    }
+
+    fn compareAfter(&self, &state A) void {
+        match MigrationCapture(self.app, &state) {
+            Ok(after): {
+                var differences = replace self.differences with texts.NewList()
+                MigrationCompare(self.before, after, &differences)
+                self.differences = $differences
+            }
+            Err(error): {
+                self.failRun(error.Failure, error.Message)
+                return
+            }
+        }
+        self.index = 0
+        self.startChecking(&state)
+    }
+
+    fn startChecking(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        while self.index < shown.Len() {
+            const window = windowIn(shown, self.index)
+            if self.index < self.checked.Len() &&
+                self.wasActive(self.index) == window.IsActive() {
+                self.stage = .Checking
+                self.deadline = nowMs() + i64.From(migrationSettleMs())
+                self.checkingStep(&state)
+                return
+            }
+            self.index += 1
+        }
+        self.finishCertify()
+    }
+
+    fn wasActive(self, index i32) bool {
+        var active = false
+        self.checked.Visit(
+            index,
+            fn(window certifiedWindow) void capture(&active) {
+                active = window.active
+            }
+        )
+        active
+    }
+
+    fn checkingStep(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        if self.index >= shown.Len() {
+            self.finishCertify()
+            return
+        }
+        const window = windowIn(shown, self.index)
+        const picture = MigrationComparedPicture(window)
+        if !picture.Painted && nowMs() <= self.deadline {
+            self.later(16)
+            return
+        }
+        self.last = $picture
+        self.sample = MigrationComparedPicture(window)
+        self.stage = .Sampling
+        self.later(migrationLiveMs())
+    }
+
+    fn samplingStep(&self, &state A) void {
+        const shown = visibleWindows(self.app)
+        if self.index >= shown.Len() {
+            self.finishCertify()
+            return
+        }
+        const window = windowIn(shown, self.index)
+        const second = MigrationComparedPicture(window)
+        const width = window.GetWidth()
+        var entry = self.checked.Take(self.index)
+        MigrationMarkLive(self.sample, second, width, &entry.live)
+        MigrationMarkLive(self.last, second, width, &entry.live)
+        const label = "window " + windowIndexText(self.index)
+        if !entry.picture.Painted {
+            self.differences.Append(
+                label + " had not been painted before the move"
+            )
+        }
+        if entry.picture.Painted &&
+            !MigrationSamePicture(entry.picture, self.last, width, entry.live) {
+            self.differences.Append(label + " looks different")
+        }
+        self.checked.Put(self.index, $entry)
+        self.index += 1
+        self.startChecking(&state)
+    }
+
+    fn finishCertify(&self) void {
+        self.restoreSettings()
+        self.app.Release()
+        self.certifying = false
+        self.stage = .Idle
+        const call = replace self.call with .None
+        match call {
+            Some(found): {
+                found.Invocation.Return(
+                    VariantTuple2(
+                        VariantBool(self.differences.Len() == 0),
+                        VariantStrings(self.differences)
+                    )
+                )
+            }
+            None: {}
+        }
+    }
+}
+
+fn blinkSetting() String {
+    "sit-cursor-blink"
+}
+
+fn animationSetting() String {
+    "sit-enable-animations"
+}
+
+fn refocusAll(app sit.Application) void {
+    const windows = MigrationWindowsOf(app)
+    var index = 0
+    while index < windows.Len() {
+        const window = windowIn(windows, index)
+        index += 1
+        const focused = window.RootGetFocus()
+        match focused {
+            Some(widget): {
+                window.UnsetRootFocus()
+                window.RootSetFocus(widget)
+            }
+            None: {}
+        }
+    }
+}
+
+fn anyWindowActive(app sit.Application) bool {
+    const windows = MigrationWindowsOf(app)
+    var index = 0
+    while index < windows.Len() {
+        if windowIn(windows, index).IsActive() return true
+        index += 1
+    }
+    false
+}
+
+fn samePictureSize(first MigrationPicture, second MigrationPicture) bool {
+    if !first.Painted || !second.Painted return false
+    const a = first.Pixels.Len() else {
+        return false
+    }
+    const b = second.Pixels.Len() else {
+        return false
+    }
+    a == b
+}
+
+fn liveCovered(changed vectors.Vec<bool>, moving vectors.Vec<bool>) bool {
+    var index = 0
+    while index < changed.Len() {
+        if liveHas(changed, index) && !liveHas(moving, index) return false
+        index += 1
+    }
+    true
+}
+
+fn liveMerge(&into vectors.Vec<bool>, from vectors.Vec<bool>) void {
+    var index = 0
+    while index < from.Len() {
+        if liveHas(from, index) {
+            liveAdd(&into, index)
+        }
+        index += 1
+    }
+}

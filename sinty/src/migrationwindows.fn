@@ -1,0 +1,440 @@
+package sinty
+
+import sinty.collections as vectors
+import sit
+import sit.display
+import sit.gobject
+import sit.render
+import reals
+import std.bytes
+
+fn migrationOrderKey() String {
+    "migration-order"
+}
+
+fn migrationCreatedKey() String {
+    "migration-created"
+}
+
+fn numberWindow(app *void, window *void) void {
+    if ObjectHas(window, migrationOrderKey()) return
+    const next = ObjectNumber(app, migrationCreatedKey(), 0.0) + 1.0
+    SetObjectNumber(app, migrationCreatedKey(), next)
+    SetObjectNumber(window, migrationOrderKey(), next)
+}
+
+struct windowAt implements vectors.Cloner<windowAt> {
+    window sit.Window
+
+    fn Clone(self) windowAt {
+        windowAt { window = sit.WindowFrom(self.window.Pointer(), false) }
+    }
+}
+
+fn windowIn(list vectors.Vec<windowAt>, index i32) sit.Window {
+    sit.WindowFrom(vectors.At(list, index).window.Pointer(), false)
+}
+
+fn windowOrder(window sit.Window) f64 {
+    ObjectNumber(window.Pointer(), migrationOrderKey(), 0.0)
+}
+
+// Numbers the windows of an application as they open, so a move keeps
+// them in the order they were created.
+fn TrackMigrationWindows(app sit.Application) void {
+    const pointer = app.Pointer()
+    discard MigrationWindowsOf(app)
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(source *void, window *void) void capture(pointer) {
+            discard source
+            numberWindow(pointer, window)
+        },
+        userData = 3
+    )
+    const native = $callback.IntoNative()
+    discard gobject.Connect(
+        pointer,
+        "window-added",
+        pointerAddress(native.Function),
+        native.Data,
+        pointerAddress(native.Destroy)
+    )
+}
+
+fn ownedBy(window sit.Window, app *void) bool {
+    const owner = window.GetApplication()
+    match owner {
+        Some(found): {
+            return found.Pointer() == app
+        }
+        None: {
+            return false
+        }
+    }
+}
+
+// Returns the windows of an application, oldest first.
+fn MigrationWindowsOf(app sit.Application) vectors.Vec<windowAt> {
+    const toplevels = sit.WindowGetToplevels()
+    var found = vectors.NewVec<windowAt>()
+    var index u32 = 0
+    while index < toplevels.GetNItems() {
+        const item = toplevels.GetObject(index)
+        index += 1
+        match item {
+            Some(object): {
+                const window = sit.WindowFrom(object.Pointer(), false)
+                if ownedBy(window, app.Pointer()) {
+                    numberWindow(app.Pointer(), window.Pointer())
+                    found.Push(windowAt { window = $window })
+                }
+            }
+            None: {}
+        }
+    }
+    found.Sort(fn(first windowAt, second windowAt) i32 {
+        const a = windowOrder(first.window)
+        const b = windowOrder(second.window)
+        if a < b return -1
+        if a > b return 1
+        0
+    })
+    found
+}
+
+// Returns the pixels of a window as it is drawn now, four bytes each.
+fn MigrationPictureOf(window sit.Window) MigrationPicture {
+    const width = window.GetWidth()
+    const height = window.GetHeight()
+    if width <= 0 || height <= 0 return MissingMigrationPicture()
+    const renderer = window.GetRenderer()
+    match renderer {
+        Some(found): {
+            return paintWindow(window, found, width, height)
+        }
+        None: {
+            return MissingMigrationPicture()
+        }
+    }
+}
+
+fn paintWindow(
+    window sit.Window,
+    renderer render.Renderer,
+    width i32,
+    height i32
+) MigrationPicture {
+    const paintable = sit.NewWidgetPaintable(window)
+    const snapshot = render.NewSnapshot()
+    const wide = reals.Of(i64.From(width))
+    const tall = reals.Of(i64.From(height))
+    const narrow = f32.From(wide) else {
+        return MissingMigrationPicture()
+    }
+    const short = f32.From(tall) else {
+        return MissingMigrationPicture()
+    }
+    paintable.Snapshot(snapshot, wide, tall)
+    const node = snapshot.ToNode()
+    match node {
+        Some(root): {
+            const texture = render.RendererRenderTexture(
+                renderer,
+                root,
+                render.Viewport {
+                    X = 0.0
+                    Y = 0.0
+                    Width = narrow
+                    Height = short
+                }
+            )
+            return packPixels(texture, width, height)
+        }
+        None: {
+            return MissingMigrationPicture()
+        }
+    }
+}
+
+fn packPixels(
+    texture display.Texture,
+    width i32,
+    height i32
+) MigrationPicture {
+    const downloaded = display.TextureDownloadBytes(
+        texture,
+        .R8G8B8A8
+    ) else {
+        return MissingMigrationPicture()
+    }
+    const row = u64.From(width * 4) else {
+        return MissingMigrationPicture()
+    }
+    const rows = u64.From(height) else {
+        return MissingMigrationPicture()
+    }
+    const made = bytes.NewBuilder(row * rows) else {
+        return MissingMigrationPicture()
+    }
+    var packed = $made
+    var line u64 = 0
+    while line < rows {
+        const start = line * downloaded.Stride
+        const slice = downloaded.Data.Slice(start, start + row) else {
+            return MissingMigrationPicture()
+        }
+        packed.Write(slice) else {
+            return MissingMigrationPicture()
+        }
+        line += 1
+    }
+    const pixels = packed.Finish() else {
+        return MissingMigrationPicture()
+    }
+    NewMigrationPicture($pixels)
+}
+
+struct migrationArea implements vectors.Cloner<migrationArea> {
+    left i32
+    top i32
+    right i32
+    bottom i32
+
+    fn Clone(self) migrationArea {
+        migrationArea {
+            left = self.left
+            top = self.top
+            right = self.right
+            bottom = self.bottom
+        }
+    }
+}
+
+fn transientAreas(
+    widget sit.Widget,
+    window sit.Window,
+    &areas vectors.Vec<migrationArea>
+) void {
+    if !widget.GetMapped() return
+    if transientWidget(widget) {
+        const bounds = WidgetBounds(widget, window)
+        match bounds {
+            Some(found): {
+                areas.Push(migrationArea {
+                    left = TruncateToInt(reals.Floor(found.X))
+                    top = TruncateToInt(reals.Floor(found.Y))
+                    right = CeilToInt(found.X + found.Width)
+                    bottom = CeilToInt(found.Y + found.Height)
+                })
+            }
+            None: {}
+        }
+        return
+    }
+    var child = widget.GetFirstChild()
+    while true {
+        match child {
+            Some(next): {
+                transientAreas(next, window, &areas)
+                child = next.GetNextSibling()
+            }
+            None: {
+                return
+            }
+        }
+    }
+}
+
+fn transientWidget(widget sit.Widget) bool {
+    if markedLive(widget) return true
+    if !isKind(widget, sit.ScrollbarType()) return false
+    const parent = widget.GetParent()
+    match parent {
+        Some(found): {
+            if !isKind(found, sit.ScrolledWindowType()) return false
+            const scrolled = sit.ScrolledWindowFrom(found.Pointer(), false)
+            return scrolled.GetOverlayScrolling()
+        }
+        None: {
+            return false
+        }
+    }
+}
+
+// Returns the picture of a window with live widgets and overlay
+// scrollbars blanked, so two pictures compare only what stays still.
+fn MigrationComparedPicture(window sit.Window) MigrationPicture {
+    const raw = MigrationPictureOf(window)
+    if !raw.Painted return raw
+    const width = window.GetWidth()
+    const height = window.GetHeight()
+    var areas = vectors.NewVec<migrationArea>()
+    transientAreas(
+        sit.WidgetFrom(window.Pointer(), false),
+        window,
+        &areas
+    )
+    if areas.Len() == 0 return raw
+    const size = raw.Pixels.Len() else {
+        return raw
+    }
+    const made = bytes.NewBuilder(size) else {
+        return raw
+    }
+    var blanked = $made
+    blanked.Write(raw.Pixels) else {
+        return raw
+    }
+    var index = 0
+    while index < areas.Len() {
+        const area = vectors.At(areas, index)
+        index += 1
+        blankArea(&blanked, area, width, height)
+    }
+    const pixels = blanked.Finish() else {
+        return raw
+    }
+    NewMigrationPicture($pixels)
+}
+
+fn blankArea(
+    &pixels bytes.Builder,
+    area migrationArea,
+    width i32,
+    height i32
+) void {
+    const left = if area.left < 0 { 0 } else { area.left }
+    const top = if area.top < 0 { 0 } else { area.top }
+    const right = if area.right > width { width } else { area.right }
+    const bottom = if area.bottom > height { height } else { area.bottom }
+    if right <= left return
+    var y = top
+    while y < bottom {
+        const start = u64.From((y * width + left) * 4) else {
+            return
+        }
+        const end = u64.From((y * width + right) * 4) else {
+            return
+        }
+        if !blankBytes(&pixels, start, end) return
+        y += 1
+    }
+}
+
+fn blankBytes(&pixels bytes.Builder, start u64, end u64) bool {
+    var at = start
+    while at < end {
+        pixels.SetByte(at, 0) else {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+// Captures the state of an app that implements Migratable: its data,
+// the files it uses, and every window it can rebuild, with the state
+// of their widgets and which window each one belongs to.
+fn MigrationCapture<A Migratable<A>>(
+    app sit.Application,
+    &state A
+) Result<Variant, MigrationError> {
+    state.PrepareMove() else error {
+        return .Err(error)
+    }
+    const windows = MigrationWindowsOf(app)
+    var kept = vectors.NewVec<windowAt>()
+    var index = 0
+    while index < windows.Len() {
+        const window = windowIn(windows, index)
+        index += 1
+        if window.GetVisible() && state.WindowKind(window) != "" {
+            kept.Push(windowAt { window = $window })
+        }
+    }
+    var built = NewVariantBuilder("a(svvi)")
+    index = 0
+    while index < kept.Len() {
+        const window = windowIn(kept, index)
+        index += 1
+        var widgets = NewMigrationWidgets()
+        const saved = widgets.Capture(window)
+        const unsupported = widgets.Unsupported()
+        if unsupported.Len() > 0 {
+            return .Err(MigrationError {
+                Failure = .Unsupported
+                Message = "the undo history of " + unsupported.At(0) +
+                    " cannot be saved"
+            })
+        }
+        var entry = NewVariantBuilder("(svvi)")
+        entry.Add(VariantText(state.WindowKind(window)))
+        entry.Add(VariantBoxed(state.SaveWindow(window)))
+        entry.Add(VariantBoxed(saved))
+        entry.Add(VariantInt32(parentIndex(kept, window)))
+        built.Add(entry.End())
+    }
+    var tuple = NewVariantBuilder(MigrationStateType())
+    tuple.Add(VariantUint32(MigrationVersion()))
+    tuple.Add(VariantText(app.GetApplicationId()))
+    tuple.Add(VariantBoxed(state.SaveModel()))
+    tuple.Add(VariantStrings(state.MigrationFiles()))
+    tuple.Add(built.End())
+    .Ok(tuple.End())
+}
+
+fn parentIndex(kept vectors.Vec<windowAt>, window sit.Window) i32 {
+    const parent = window.GetTransientFor()
+    match parent {
+        Some(found): {
+            var index = 0
+            while index < kept.Len() {
+                if windowIn(kept, index).Pointer() == found.Pointer() {
+                    return index
+                }
+                index += 1
+            }
+            return -1
+        }
+        None: {
+            return -1
+        }
+    }
+}
+
+// Returns a picture of every window that can move, for the preview a
+// device shows before it takes the app.
+fn MigrationSnapshot<A Migratable<A>>(app sit.Application, &state A) Variant {
+    var all = NewVariantBuilder("a(siiay)")
+    const windows = MigrationWindowsOf(app)
+    var index = 0
+    while index < windows.Len() {
+        const window = windowIn(windows, index)
+        index += 1
+        if !window.GetVisible() continue
+        const kind = state.WindowKind(window)
+        if kind == "" continue
+        const picture = MigrationPictureOf(window)
+        if !picture.Painted continue
+        var entry = NewVariantBuilder("(siiay)")
+        entry.Add(VariantText(kind))
+        entry.Add(VariantInt32(window.GetWidth()))
+        entry.Add(VariantInt32(window.GetHeight()))
+        entry.Add(VariantByteString(picture.Pixels))
+        all.Add(entry.End())
+    }
+    all.End()
+}
+
+// Lets go of every window an app can rebuild, after it moved away.
+fn MigrationRelease<A Migratable<A>>(app sit.Application, &state A) void {
+    const windows = MigrationWindowsOf(app)
+    var index = 0
+    while index < windows.Len() {
+        const window = windowIn(windows, index)
+        index += 1
+        if state.WindowKind(window) == "" continue
+        state.ReleaseWindow(window)
+        window.Destroy()
+    }
+}

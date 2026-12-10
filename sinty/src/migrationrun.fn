@@ -1,0 +1,515 @@
+package sinty
+
+import sinty.collections as vectors
+import sit
+import sit.display
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+enum migrationStage {
+    Idle
+    Content
+    Mapping
+    Waiting
+    Settling
+    Repainting
+    Painting
+    Steadying
+    Activating
+    Checking
+    Sampling
+}
+
+struct certifiedWindow {
+    picture MigrationPicture
+    live vectors.Vec<bool>
+    active bool
+}
+
+fn propertiesInterface() String {
+    "org.freedesktop.DBus.Properties"
+}
+
+fn migrationBusy() MigrationError {
+    MigrationError { Failure = .Failed Message = "another move is running" }
+}
+
+fn visibleWindows(app sit.Application) vectors.Vec<windowAt> {
+    const all = MigrationWindowsOf(app)
+    var shown = vectors.NewVec<windowAt>()
+    var index = 0
+    while index < all.Len() {
+        const window = windowIn(all, index)
+        index += 1
+        if window.GetVisible() {
+            shown.Push(windowAt { window = $window })
+        }
+    }
+    shown
+}
+
+fn invalidateAll(widget sit.Widget) void {
+    widget.QueueDraw()
+    var child = widget.GetFirstChild()
+    while true {
+        match child {
+            Some(next): {
+                invalidateAll(next)
+                child = next.GetNextSibling()
+            }
+            None: {
+                return
+            }
+        }
+    }
+}
+
+fn nowMs() i64 {
+    glib.GetMonotonicTime() / 1000
+}
+
+// Answers dev.sinty.Migration1 for an app, one move at a time. Calls
+// arrive as code from ExportMigration; the waits of a move arrive as
+// code + 1. Hand every message Owns accepts to Handle.
+struct MigrationService < A Migratable < A >> {
+    app sit.Application
+    emitter Emitter
+    code u64
+    stage migrationStage
+    call Option<Call>
+    certifying bool
+    token u64
+    deadline i64
+    saved Variant
+    next i32
+    built vectors.Vec<windowAt>
+    widgets vectors.Vec<MigrationWidgets>
+    differences texts.List
+    mapWindow Option<sit.Window>
+    mapHandler u64
+    idled bool
+    clock Option<display.FrameClock>
+    clockHandler u64
+    before Variant
+    checked vectors.Vec<certifiedWindow>
+    index i32
+    last MigrationPicture
+    sample MigrationPicture
+    moving vectors.Vec<bool>
+    blink bool
+    animations bool
+
+    // Tells whether a message belongs to the service.
+    fn Owns(self, code u64) bool {
+        code == self.code || code == self.code + 1
+    }
+
+    // Handles a message the service owns. Returns false for other codes.
+    fn Handle(&self, &state A, code u64, item Option<gobject.Object>) bool {
+        if !self.Owns(code) return false
+        match item {
+            Some(found): {
+                if code == self.code {
+                    self.answer(&state, $CallOf(found))
+                    return true
+                }
+                if ItemText(found) != texts.FormatUnsigned(self.token, 10) {
+                    return true
+                }
+                self.step(&state)
+            }
+            None: {
+                if code != self.code + 1 return true
+                match self.stage {
+                    Content: {
+                        self.restoreModel(&state)
+                    }
+                    Waiting: {
+                        self.windowReady(&state)
+                    }
+                    _: {}
+                }
+            }
+        }
+        true
+    }
+
+    fn resting(self) bool {
+        match self.stage {
+            Idle: true
+            _: false
+        }
+    }
+
+    fn answer(&self, &state A, $call Call) void {
+        if call.Invocation.Interface == propertiesInterface() {
+            answerProperty(call)
+            return
+        }
+        const method = text.Copy(call.Invocation.Method)
+        if method == "Capture" {
+            match MigrationCapture(self.app, &state) {
+                Ok(captured): {
+                    call.Invocation.Return(
+                        VariantTuple1(VariantBoxed(captured))
+                    )
+                }
+                Err(error): {
+                    failMigration(call, error)
+                }
+            }
+            return
+        }
+        if method == "Snapshot" {
+            const pictures = MigrationSnapshot(self.app, &state)
+            call.Invocation.Return(VariantTuple1(VariantBoxed(pictures)))
+            return
+        }
+        if method == "Release" {
+            MigrationRelease(self.app, &state)
+            call.Invocation.ReturnEmpty()
+            state.MovedAway()
+            return
+        }
+        if method != "Restore" && method != "Certify" {
+            call.Invocation.Fail(
+                BusErrorUnknownMethod(),
+                "no such method " + method
+            )
+            return
+        }
+        if !self.resting() {
+            failMigration(call, migrationBusy())
+            return
+        }
+        if method == "Restore" {
+            const saved = call.Parameters.At(0).Unboxed()
+            self.call = .Some($call)
+            self.certifying = false
+            self.beginRestore(&state, saved)
+            return
+        }
+        self.call = .Some($call)
+        self.beginCertify(&state)
+    }
+
+    fn later(&self, milliseconds u32) void {
+        self.token += 1
+        const emitter = self.emitter
+        const code = self.code + 1
+        const token = texts.FormatUnsigned(self.token, 10)
+        discard glib.TimeoutAddFull(
+            0,
+            milliseconds,
+            fn() bool capture(emitter, code, token) {
+                emitter.EmitWith(code, NewTextItem(token))
+                false
+            }
+        )
+    }
+
+    fn idle(&self) void {
+        self.token += 1
+        const emitter = self.emitter
+        const code = self.code + 1
+        const token = texts.FormatUnsigned(self.token, 10)
+        discard glib.IdleAddFull(
+            300,
+            fn() bool capture(emitter, code, token) {
+                emitter.EmitWith(code, NewTextItem(token))
+                false
+            }
+        )
+    }
+
+    fn step(&self, &state A) void {
+        match self.stage {
+            Idle: {}
+            Content: {}
+            Waiting: {}
+            Mapping: {
+                self.mappedStep(&state)
+            }
+            Settling: {
+                self.settleStep(&state)
+            }
+            Repainting: {
+                self.repaintedStep(&state)
+            }
+            Painting: {
+                self.paintingStep(&state)
+            }
+            Steadying: {
+                self.steadyStep(&state)
+            }
+            Activating: {
+                self.activatingStep(&state)
+            }
+            Checking: {
+                self.checkingStep(&state)
+            }
+            Sampling: {
+                self.samplingStep(&state)
+            }
+        }
+    }
+
+    fn beginRestore(&self, &state A, saved Variant) void {
+        if !saved.Is(MigrationStateType()) {
+            self.failRun(.Invalid, "this is not an app state")
+            return
+        }
+        if saved.At(0).Uint32() != MigrationVersion() {
+            self.failRun(.Invalid, "this app state version is not supported")
+            return
+        }
+        const owner = saved.At(1).Text()
+        if owner != self.app.GetApplicationId() {
+            self.failRun(.Invalid, "this state belongs to " + owner)
+            return
+        }
+        self.app.Hold()
+        self.saved = saved.Copy()
+        self.next = 0
+        self.built.Clear()
+        self.widgets.Clear()
+        self.differences = texts.NewList()
+        self.stage = .Content
+        if state.WaitForContent(self.code + 1) return
+        self.restoreModel(&state)
+    }
+
+    fn restoreModel(&self, &state A) void {
+        const model = self.saved.At(2).Unboxed()
+        state.RestoreModel(model) else error {
+            self.app.Release()
+            self.failRun(error.Failure, error.Message)
+            return
+        }
+        self.rebuildNext(&state)
+    }
+
+    fn rebuildNext(&self, &state A) void {
+        const windows = self.saved.At(4)
+        while self.next < windows.Len() {
+            const entry = windows.At(self.next)
+            const kind = entry.At(0).Text()
+            const made = state.RebuildWindow(kind, entry.At(1).Unboxed())
+            match made {
+                Some(window): {
+                    self.place(window, entry)
+                    return
+                }
+                None: {
+                    self.differences.Append(
+                        "window " + kind + " was not rebuilt"
+                    )
+                    self.next += 1
+                }
+            }
+        }
+        self.stage = .Settling
+        self.deadline = nowMs() + i64.From(migrationSettleMs())
+        self.settleStep(&state)
+    }
+
+    fn place(&self, window sit.Window, entry Variant) void {
+        const parent = entry.At(3).Int32()
+        if parent >= 0 && parent < self.built.Len() {
+            window.SetTransientFor(windowIn(self.built, parent))
+        }
+        self.built.Push(windowAt {
+            window = sit.WindowFrom(window.Pointer(), false)
+        })
+        var widgets = NewMigrationWidgets()
+        widgets.Apply(window, entry.At(2).Unboxed())
+        self.widgets.Push($widgets)
+        window.Present()
+        self.stage = .Mapping
+        self.idled = false
+        if window.GetMapped() {
+            self.idle()
+            self.idled = true
+            return
+        }
+        self.token += 1
+        const emitter = self.emitter
+        const code = self.code + 1
+        const token = texts.FormatUnsigned(self.token, 10)
+        self.mapHandler = gobject.ConnectNotice(
+            window.Pointer(),
+            "map",
+            fn() void capture(emitter, code, token) {
+                emitter.EmitWith(code, NewTextItem(token))
+            }
+        )
+        self.mapWindow = .Some(sit.WindowFrom(window.Pointer(), false))
+    }
+
+    fn mappedStep(&self, &state A) void {
+        self.forgetMap()
+        if !self.idled {
+            self.idled = true
+            self.idle()
+            return
+        }
+        const window = windowIn(self.built, self.built.Len() - 1)
+        self.stage = .Waiting
+        if state.WaitForWindow(window, self.code + 1) return
+        self.windowReady(&state)
+    }
+
+    fn windowReady(&self, &state A) void {
+        const entry = self.saved.At(4).At(self.next)
+        const kind = entry.At(0).Text()
+        const window = windowIn(self.built, self.built.Len() - 1)
+        const last = self.widgets.Len() - 1
+        var missing = texts.NewList()
+        self.widgets.Edit(
+            last,
+            fn(&widgets MigrationWidgets) void capture(
+                window,
+                entry,
+                &missing
+            ) {
+                widgets.Apply(window, entry.At(2).Unboxed())
+                missing = widgets.Missing()
+            }
+        )
+        var index = 0
+        while index < missing.Len() {
+            self.differences.Append(
+                kind + ": " + missing.At(index) + " is missing"
+            )
+            index += 1
+        }
+        self.next += 1
+        self.rebuildNext(&state)
+    }
+
+    fn forgetMap(&self) void {
+        if self.mapHandler == 0 return
+        const mapped = replace self.mapWindow with .None
+        match mapped {
+            Some(window): {
+                gobject.Disconnect(window.Pointer(), self.mapHandler)
+            }
+            None: {}
+        }
+        self.mapHandler = 0
+        self.mapWindow = .None
+    }
+
+    fn settleStep(&self, &state A) void {
+        var done = true
+        var index = 0
+        while index < self.widgets.Len() {
+            self.widgets.Edit(
+                index,
+                fn(&widgets MigrationWidgets) void capture(&done) {
+                    if !widgets.Settle() {
+                        done = false
+                    }
+                }
+            )
+            index += 1
+        }
+        if !done && nowMs() <= self.deadline {
+            self.later(16)
+            return
+        }
+        self.app.Release()
+        if self.certifying {
+            self.afterRestore(&state)
+            return
+        }
+        const call = replace self.call with .None
+        self.stage = .Idle
+        match call {
+            Some(found): {
+                found.Invocation.Return(
+                    VariantTuple1(VariantStrings(self.differences))
+                )
+            }
+            None: {}
+        }
+    }
+
+    fn failRun(&self, failure MigrationFailure, message String) void {
+        if self.certifying {
+            self.restoreSettings()
+            self.app.Release()
+        }
+        self.forgetMap()
+        self.stage = .Idle
+        self.certifying = false
+        const call = replace self.call with .None
+        match call {
+            Some(found): {
+                failMigration(
+                    found,
+                    MigrationError {
+                        Failure = failure
+                        Message = text.Copy(message)
+                    }
+                )
+            }
+            None: {}
+        }
+    }
+}
+
+fn answerProperty(call Call) void {
+    if call.Invocation.Method == "Get" {
+        call.Invocation.Return(VariantTuple1(VariantBoxed(VariantBool(true))))
+        return
+    }
+    if call.Invocation.Method == "GetAll" {
+        var all = NewVariantBuilder("a{sv}")
+        all.AddEntry("Available", VariantBool(true))
+        call.Invocation.Return(VariantTuple1(all.End()))
+        return
+    }
+    call.Invocation.Fail(BusErrorAccessDenied(), "the properties are read only")
+}
+
+// Starts serving moves for an app. Calls reach the loop as code and the
+// waits of a move as code + 1.
+fn NewMigrationService<A Migratable<A>>(
+    application Application,
+    emitter Emitter,
+    code u64
+) MigrationService<A> {
+    const app = sit.ApplicationFrom(application.Native.Pointer(), false)
+    TrackMigrationWindows(app)
+    MigrationService<A> {
+        app = $app
+        emitter = emitter
+        code = code
+        stage = .Idle
+        call = .None
+        certifying = false
+        token = 0
+        deadline = 0
+        saved = VariantTuple0()
+        next = 0
+        built = vectors.NewVec<windowAt>()
+        widgets = vectors.NewVec<MigrationWidgets>()
+        differences = texts.NewList()
+        mapWindow = .None
+        mapHandler = 0
+        idled = false
+        clock = .None
+        clockHandler = 0
+        before = VariantTuple0()
+        checked = vectors.NewVec<certifiedWindow>()
+        index = 0
+        last = MissingMigrationPicture()
+        sample = MissingMigrationPicture()
+        moving = vectors.NewVec<bool>()
+        blink = false
+        animations = false
+    }
+}
