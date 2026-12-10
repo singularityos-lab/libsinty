@@ -1,0 +1,975 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import std.text
+import texts
+
+// Holds one element of a document's structure tree.
+struct TagNode implements col.Cloner<TagNode> {
+    // Holds the reference to the element.
+    Reference i32
+    // Holds the element dictionary.
+    Dictionary i32
+    // Holds the structure type, such as P, H1 or Figure.
+    Role String
+    // Holds the page it sits on, or -1.
+    Page i32
+    // Holds the text it marks.
+    Text String
+    // Holds its alternate text.
+    Alt String
+    // Holds how deep it sits in the tree.
+    Depth i32
+
+    // Returns an independent copy.
+    fn Clone(self) TagNode {
+        TagNode {
+            Reference = self.Reference
+            Dictionary = self.Dictionary
+            Role = self.Role + ""
+            Page = self.Page
+            Text = self.Text + ""
+            Alt = self.Alt + ""
+            Depth = self.Depth
+        }
+    }
+}
+
+fn marginKey(value String) String {
+    var out = ""
+    const size = text.ByteLen(value)
+    var at u64 = 0
+    while at < size {
+        const rune = texts.RuneAt(value, at)
+        const piece = texts.Slice(value, at, at + rune.Width)
+        at += rune.Width
+        if texts.IsDigit(rune.Code) {
+            out = out + "#"
+            continue
+        }
+        if !texts.Blank(rune.Code) {
+            out = out + texts.Lower(piece)
+        }
+    }
+    out
+}
+
+fn inMargin(block TextBlock, box num.Numbers) bool {
+    const height = box.At(3) - box.At(1)
+    block.Box.Bottom > box.At(3) - height * 0.08 ||
+        block.Box.Top < box.At(1) + height * 0.08
+}
+
+struct marginCount {
+    Keys col.Vec<String>
+    Counts num.Numbers
+
+    fn Add(&self, key String) void {
+        var index = 0
+        while index < self.Keys.Len() {
+            if col.TextAt(self.Keys, index) == key {
+                self.Counts.Set(index, self.Counts.At(index) + 1.0)
+                return
+            }
+            index += 1
+        }
+        self.Keys.Push(text.Copy(key))
+        self.Counts.Push(1.0)
+    }
+}
+
+fn countPageMargins(
+    &document Document,
+    page i32,
+    blocks col.Vec<TextBlock>,
+    &counts marginCount
+) void {
+    const box = document.PageBox(page, "CropBox")
+    var seen = col.NewVec<String>()
+    var index = 0
+    while index < blocks.Len() {
+        const block = col.At(blocks, index)
+        index += 1
+        if !inMargin(block, box) {
+            continue
+        }
+        const key = marginKey(block.Text())
+        if key == "" || col.HasText(seen, key) {
+            continue
+        }
+        seen.Push(text.Copy(key))
+        counts.Add(key)
+    }
+}
+
+fn pageNumbering(key String) bool {
+    const digits = texts.Replace(key, "#", "")
+    if digits == "" return true
+    const words = texts.Replace(texts.Replace(digits, "page", ""), "of", "")
+    texts.Replace(words, "/", "") == ""
+}
+
+fn repeatedMargins(counts marginCount, pages i32) col.Vec<String> {
+    var out = col.NewVec<String>()
+    const needed = num.MaxInt(2, pages / 2)
+    var index = 0
+    while index < counts.Keys.Len() {
+        const key = col.TextAt(counts.Keys, index)
+        const count = num.Int(counts.Counts.At(index))
+        index += 1
+        const repeated = pages >= 2 && count >= needed
+        if repeated || pageNumbering(key) {
+            out.Push($key)
+        }
+    }
+    out
+}
+
+fn dropsMark(list Operations, index i32) bool {
+    const name = list.Name(index)
+    const tag = list.Operand(index, 0)
+    if list.Objects.IsName(tag, "Artifact") return true
+    if name == "BMC" {
+        const kept = list.Objects.IsName(tag, "Tx") ||
+            list.Objects.IsName(tag, "OC")
+        return !kept
+    }
+    const properties = list.Operand(index, 1)
+    if list.Objects.IsDictionary(properties) {
+        return list.Objects.Has(properties, "MCID")
+    }
+    list.Objects.Is(properties, .Name) && !list.Objects.IsName(tag, "OC")
+}
+
+fn stripMarks(&list Operations) void {
+    var drops = num.NewNumbers()
+    var stack = num.NewNumbers()
+    var index = 0
+    while index < list.Len() {
+        const name = list.Name(index)
+        if name == "BDC" || name == "BMC" {
+            const dropped = dropsMark(list, index)
+            stack.Push(boolNumber(dropped))
+            if dropped {
+                drops.Push(f64.From(index))
+            }
+        }
+        if name == "EMC" {
+            var dropped = true
+            if stack.Len() > 0 {
+                dropped = stack.At(stack.Len() - 1) > 0.0
+                stack.Remove(stack.Len() - 1, 1)
+            }
+            if dropped {
+                drops.Push(f64.From(index))
+            }
+        }
+        index += 1
+    }
+    var at = drops.Len() - 1
+    while at >= 0 {
+        list.RemoveAt(num.Int(drops.At(at)))
+        at -= 1
+    }
+}
+
+fn blockSizes(blocks col.Vec<TextBlock>, &sizes num.Numbers) void {
+    var index = 0
+    while index < blocks.Len() {
+        const block = col.At(blocks, index)
+        index += 1
+        const count = num.MinInt(runeCount(block.Text()), 200)
+        var at = 0
+        while at < count {
+            sizes.Push(block.Size)
+            at += 20
+        }
+    }
+}
+
+fn medianSize(sizes num.Numbers) f64 {
+    if sizes.Len() == 0 return 11.0
+    var sorted = sizes.Copy()
+    sorted.Sort()
+    sorted.At(sorted.Len() / 2)
+}
+
+fn strippedInterpreter(&document Document, page i32) Interpreter {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var content = interpreter.TakeContent(0)
+    var list = replace content.Operations with NewOperations()
+    const resources = content.Resources
+    interpreter.PutContent(0, $content)
+    stripMarks(&list)
+    interpreter.RunOperations(&document, $list, resources)
+    interpreter
+}
+
+struct tagSurvey {
+    Margins col.Vec<String>
+    Body f64
+}
+
+fn surveyPages(&document Document) tagSurvey {
+    var counts = marginCount {
+        Keys = col.NewVec<String>()
+        Counts = num.NewNumbers()
+    }
+    var sizes = num.NewNumbers()
+    var page = 0
+    while page < document.PageCount() {
+        var interpreter = strippedInterpreter(&document, page)
+        const blocks = BlocksFrom(interpreter, page)
+        interpreter.Close()
+        countPageMargins(&document, page, blocks, &counts)
+        blockSizes(blocks, &sizes)
+        page += 1
+    }
+    tagSurvey {
+        Margins = repeatedMargins(counts, document.PageCount())
+        Body = medianSize(sizes)
+    }
+}
+
+fn structElement(
+    &document Document,
+    role String,
+    parent i32,
+    page i32
+) i32 {
+    const element = document.Objects.Dictionary()
+    const elementType = document.Objects.Name("StructElem")
+    document.Objects.Set(element, "Type", elementType)
+    document.Objects.Set(element, "S", document.Objects.Name(role))
+    document.Objects.Set(element, "P", parent)
+    document.Objects.Set(element, "Pg", page)
+    document.Objects.Set(element, "K", document.Objects.Array())
+    document.AddReference(element)
+}
+
+fn blockRole(block TextBlock, body f64) String {
+    if block.Lines.Len() > 3 return "P"
+    if block.Size >= body * 1.5 return "H1"
+    if block.Size >= body * 1.18 return "H2"
+    "P"
+}
+
+struct markEdit implements col.Cloner<markEdit> {
+    Position i32
+    Rank i32
+    Sequence i32
+    Kind i32
+    Tag String
+    Mcid i32
+
+    fn Clone(self) markEdit {
+        markEdit {
+            Position = self.Position
+            Rank = self.Rank
+            Sequence = self.Sequence
+            Kind = self.Kind
+            Tag = self.Tag + ""
+            Mcid = self.Mcid
+        }
+    }
+}
+
+struct pageTagging {
+    Page i32
+    PageReference i32
+    Parent i32
+    Blocks num.Numbers
+    BlockRoles col.Vec<String>
+    Tops num.Numbers
+    TopBlocks num.Numbers
+    Wrapped num.Numbers
+    Extras num.Numbers
+    Marked num.Numbers
+    Edits col.Vec<markEdit>
+    Mcid i32
+    Title String
+
+    fn BlockOf(self, top i32) i32 {
+        var index = 0
+        while index < self.Tops.Len() {
+            if num.Int(self.Tops.At(index)) == top {
+                return num.Int(self.TopBlocks.At(index))
+            }
+            index += 1
+        }
+        - 2
+    }
+
+    fn Edit(&self, position i32, rank i32, kind i32, tag String) void {
+        self.Edits.Push(markEdit {
+            Position = position
+            Rank = rank
+            Sequence = self.Edits.Len()
+            Kind = kind
+            Tag = text.Copy(tag)
+            Mcid = self.Mcid
+        })
+    }
+}
+
+fn tagBlocks(
+    &document Document,
+    blocks col.Vec<TextBlock>,
+    survey tagSurvey,
+    &tagging pageTagging
+) void {
+    const box = document.PageBox(tagging.Page, "CropBox")
+    var index = 0
+    while index < blocks.Len() {
+        const block = col.At(blocks, index)
+        const margin = inMargin(block, box) &&
+            col.HasText(survey.Margins, marginKey(block.Text()))
+        var slot = index
+        if margin {
+            slot = -1
+        }
+        mapBlockItems(block, slot, &tagging)
+        index += 1
+        if margin {
+            tagging.Blocks.Push(-1.0)
+            tagging.BlockRoles.Push("")
+            continue
+        }
+        const role = blockRole(block, survey.Body)
+        if role == "H1" && tagging.Title == "" {
+            tagging.Title = texts.Replace(block.Text(), "\n", " ")
+        }
+        const element = structElement(
+            &document,
+            role,
+            tagging.Parent,
+            tagging.PageReference
+        )
+        tagging.Blocks.Push(f64.From(element))
+        tagging.BlockRoles.Push($role)
+    }
+}
+
+fn mapBlockItems(block TextBlock, slot i32, &tagging pageTagging) void {
+    const items = block.Items()
+    var index = 0
+    while index < items.Len() {
+        tagging.Tops.Push(f64.From(col.At(items, index).Top))
+        tagging.TopBlocks.Push(f64.From(slot))
+        index += 1
+    }
+}
+
+struct itemTag {
+    Element i32
+    Tag String
+}
+
+fn untaggedText(item Item, block i32) bool {
+    item.RenderMode == 3 && item.Content == 0 && block == -2
+}
+
+fn textTag(
+    &document Document,
+    item Item,
+    block i32,
+    &tagging pageTagging
+) itemTag {
+    if block >= 0 {
+        return itemTag {
+            Element = num.Int(tagging.Blocks.At(block))
+            Tag = col.TextAt(tagging.BlockRoles, block)
+        }
+    }
+    const blank = texts.Trim(item.Text()) == ""
+    if block != -2 || blank return itemTag { Element = -1 Tag = "Artifact" }
+    const element = structElement(
+        &document,
+        "P",
+        tagging.Parent,
+        tagging.PageReference
+    )
+    tagging.Extras.Push(f64.From(element))
+    itemTag { Element = element Tag = "P" }
+}
+
+fn figureTag(
+    &document Document,
+    item Item,
+    &tagging pageTagging
+) itemTag {
+    const element = structElement(
+        &document,
+        "Figure",
+        tagging.Parent,
+        tagging.PageReference
+    )
+    const dictionary = document.Resolve(element)
+    document.Objects.Set(dictionary, "Alt", document.Objects.Text(""))
+    const layout = document.Objects.Dictionary()
+    document.Objects.Set(layout, "O", document.Objects.Name("Layout"))
+    const box = document.Objects.Numbers(item.Box.Numbers())
+    document.Objects.Set(layout, "BBox", box)
+    document.Objects.Set(dictionary, "A", layout)
+    tagging.Extras.Push(f64.From(element))
+    itemTag { Element = element Tag = "Figure" }
+}
+
+fn isFigure(item Item) bool {
+    itemIsImage(item.Kind) && item.Box.Width() > 8.0 &&
+        item.Box.Height() > 8.0 && item.Content == 0
+}
+
+fn tagOf(
+    &document Document,
+    item Item,
+    &tagging pageTagging
+) itemTag {
+    if isText(item.Kind) {
+        return textTag(&document, item, tagging.BlockOf(item.Top), &tagging)
+    }
+    if isFigure(item) return figureTag(&document, item, &tagging)
+    itemTag { Element = -1 Tag = "Artifact" }
+}
+
+fn tagItem(&document Document, item Item, &tagging pageTagging) void {
+    const top = item.Top
+    if hasNumber(tagging.Wrapped, top) return
+    const skipped = isText(item.Kind) &&
+        untaggedText(item, tagging.BlockOf(top))
+    if skipped return
+    const found = tagOf(&document, item, &tagging)
+    var start = top
+    if isPath(item.Kind) && item.Content == 0 && item.Start >= 0 {
+        start = item.Start
+    }
+    if found.Element >= 0 {
+        const kids = document.Lookup(document.Resolve(found.Element), "K")
+        const mcid = i64.From(tagging.Mcid)
+        document.Objects.Add(kids, document.Objects.Integer(mcid))
+        tagging.Marked.Push(f64.From(found.Element))
+        tagging.Edit(start, 1, 0, found.Tag)
+        tagging.Mcid += 1
+    }
+    if found.Element < 0 {
+        tagging.Edit(start, 1, 1, "Artifact")
+    }
+    tagging.Edit(top + 1, 0, 2, "")
+    tagging.Wrapped.Push(f64.From(top))
+}
+
+fn editOrder(left markEdit, right markEdit) i32 {
+    if left.Position != right.Position return right.Position - left.Position
+    if left.Rank != right.Rank return right.Rank - left.Rank
+    right.Sequence - left.Sequence
+}
+
+fn insertMark(&list Operations, change markEdit) void {
+    if change.Kind == 2 {
+        list.Insert(change.Position, "EMC", num.NewNumbers())
+        return
+    }
+    var operands = num.NewNumbers()
+    operands.Push(f64.From(list.Objects.Name(change.Tag)))
+    if change.Kind == 0 {
+        const properties = list.Objects.Dictionary()
+        const mcid = list.Objects.Integer(i64.From(change.Mcid))
+        list.Objects.Set(properties, "MCID", mcid)
+        operands.Push(f64.From(properties))
+        list.Insert(change.Position, "BDC", operands)
+        return
+    }
+    list.Insert(change.Position, "BMC", operands)
+}
+
+fn applyMarks(&list Operations, edits col.Vec<markEdit>) void {
+    var sorted = col.CloneVec(edits)
+    sorted.Sort(editOrder)
+    var index = 0
+    while index < sorted.Len() {
+        insertMark(&list, col.At(sorted, index))
+        index += 1
+    }
+}
+
+fn newTagging(
+    &document Document,
+    page i32,
+    parent i32
+) pageTagging {
+    const references = document.PageReferences()
+    pageTagging {
+        Page = page
+        PageReference = num.Int(references.At(page))
+        Parent = parent
+        Blocks = num.NewNumbers()
+        BlockRoles = col.NewVec<String>()
+        Tops = num.NewNumbers()
+        TopBlocks = num.NewNumbers()
+        Wrapped = num.NewNumbers()
+        Extras = num.NewNumbers()
+        Marked = num.NewNumbers()
+        Edits = col.NewVec<markEdit>()
+        Mcid = 0
+        Title = ""
+    }
+}
+
+struct treeBuild {
+    Root i32
+    Parent i32
+    Kids i32
+    Numbers i32
+    Elements i32
+    Title String
+}
+
+fn keptBlocks(
+    &document Document,
+    tagging pageTagging,
+    &build treeBuild
+) void {
+    var index = 0
+    while index < tagging.Blocks.Len() {
+        const element = num.Int(tagging.Blocks.At(index))
+        index += 1
+        if element < 0 {
+            continue
+        }
+        const kids = document.Lookup(document.Resolve(element), "K")
+        if document.Objects.Len(kids) > 0 {
+            document.Objects.Add(build.Kids, element)
+            build.Elements += 1
+        }
+    }
+    var at = 0
+    while at < tagging.Extras.Len() {
+        const extra = num.Int(tagging.Extras.At(at))
+        document.Objects.Add(build.Kids, extra)
+        build.Elements += 1
+        at += 1
+    }
+}
+
+fn tagPage(
+    &document Document,
+    page i32,
+    survey tagSurvey,
+    &build treeBuild
+) void {
+    var interpreter = strippedInterpreter(&document, page)
+    const blocks = BlocksFrom(interpreter, page)
+    var tagging = newTagging(&document, page, build.Parent)
+    tagBlocks(&document, blocks, survey, &tagging)
+    const items = col.CloneVec(interpreter.Items)
+    var index = 0
+    while index < items.Len() {
+        tagItem(&document, col.At(items, index), &tagging)
+        index += 1
+    }
+    var content = interpreter.TakeContent(0)
+    applyMarks(&content.Operations, tagging.Edits)
+    interpreter.PutContent(0, $content)
+    CommitEdits(&document, &interpreter)
+    interpreter.Close()
+    finishPage(&document, tagging, &build)
+}
+
+fn finishPage(
+    &document Document,
+    tagging pageTagging,
+    &build treeBuild
+) void {
+    const dictionary = document.Page(tagging.Page)
+    const key = document.Objects.Integer(i64.From(tagging.Page))
+    document.Objects.Set(dictionary, "StructParents", key)
+    document.Objects.Set(dictionary, "Tabs", document.Objects.Name("S"))
+    const page = document.Objects.Integer(i64.From(tagging.Page))
+    document.Objects.Add(build.Numbers, page)
+    const parents = document.Objects.Array()
+    var index = 0
+    while index < tagging.Marked.Len() {
+        document.Objects.Add(parents, num.Int(tagging.Marked.At(index)))
+        index += 1
+    }
+    document.Objects.Add(build.Numbers, parents)
+    keptBlocks(&document, tagging, &build)
+    if build.Title == "" {
+        build.Title = tagging.Title + ""
+    }
+}
+
+fn newTree(&document Document) treeBuild {
+    const root = document.Objects.Dictionary()
+    const rootType = document.Objects.Name("StructTreeRoot")
+    document.Objects.Set(root, "Type", rootType)
+    const rootReference = document.AddReference(root)
+    const top = document.Objects.Dictionary()
+    document.Objects.Set(top, "Type", document.Objects.Name("StructElem"))
+    document.Objects.Set(top, "S", document.Objects.Name("Document"))
+    document.Objects.Set(top, "P", rootReference)
+    treeBuild {
+        Root = rootReference
+        Parent = document.AddReference(top)
+        Kids = document.Objects.Array()
+        Numbers = document.Objects.Array()
+        Elements = 0
+        Title = ""
+    }
+}
+
+fn finishTree(&document Document, build treeBuild, pages i32) void {
+    const top = document.Resolve(build.Parent)
+    document.Objects.Set(top, "K", build.Kids)
+    const root = document.Resolve(build.Root)
+    document.Objects.Set(root, "K", build.Parent)
+    const parentTree = document.Objects.Dictionary()
+    document.Objects.Set(parentTree, "Nums", build.Numbers)
+    const tree = document.AddReference(parentTree)
+    document.Objects.Set(root, "ParentTree", tree)
+    const next = document.Objects.Integer(i64.From(pages))
+    document.Objects.Set(root, "ParentTreeNextKey", next)
+    const catalog = document.Catalog()
+    document.Objects.Set(catalog, "StructTreeRoot", build.Root)
+    const mark = document.Objects.Dictionary()
+    document.Objects.Set(mark, "Marked", document.Objects.Boolean(true))
+    document.Objects.Set(catalog, "MarkInfo", mark)
+}
+
+fn describeTagged(
+    &document Document,
+    language String,
+    title String,
+    found String
+) void {
+    const catalog = document.Catalog()
+    if language != "" {
+        document.Objects.Set(catalog, "Lang", document.Objects.Text(language))
+    }
+    const preferences = document.SubDictionary(catalog, "ViewerPreferences")
+    const shown = document.Objects.Boolean(true)
+    document.Objects.Set(preferences, "DisplayDocTitle", shown)
+    const info = document.Info()
+    var chosen = text.Copy(title)
+    const current = texts.Trim(infoText(&document, info, "Title"))
+    if chosen == "" && current == "" {
+        chosen = text.Copy(found)
+    }
+    if chosen != "" {
+        document.Objects.Set(info, "Title", document.Objects.Text(chosen))
+    }
+    if document.Objects.Has(catalog, "Metadata") {
+        const part = PdfaPart(&document)
+        WriteXmp(&document, part, "", true)
+    }
+}
+
+// Tags a document for accessibility: builds a structure tree with
+// headings, paragraphs and figures from the page layout, marks headers
+// and footers repeated across pages as artifacts, and sets the language
+// and title. Returns how many structure elements it made.
+fn AutoTag(&document Document, language String, title String) i32 {
+    document.LoadAll()
+    const survey = surveyPages(&document)
+    var build = newTree(&document)
+    const pages = document.PageCount()
+    var page = 0
+    while page < pages {
+        tagPage(&document, page, survey, &build)
+        page += 1
+    }
+    finishTree(&document, build, pages)
+    describeTagged(&document, language, title, build.Title)
+    build.Elements
+}
+
+struct markedTexts {
+    Pages num.Numbers
+    Mcids num.Numbers
+    Texts col.Vec<String>
+
+    fn Add(&self, page i32, mcid i32, value String) void {
+        const at = self.Find(page, mcid)
+        if at >= 0 {
+            const joined = col.TextAt(self.Texts, at) + value
+            discard self.Texts.Take(at)
+            self.Texts.Put(at, $joined)
+            return
+        }
+        self.Pages.Push(f64.From(page))
+        self.Mcids.Push(f64.From(mcid))
+        self.Texts.Push(text.Copy(value))
+    }
+
+    fn Find(self, page i32, mcid i32) i32 {
+        var index = 0
+        while index < self.Pages.Len() {
+            const same = num.Int(self.Pages.At(index)) == page &&
+                num.Int(self.Mcids.At(index)) == mcid
+            if same return index
+            index += 1
+        }
+        - 1
+    }
+
+    fn TextAt(self, page i32, mcid i32) String {
+        const at = self.Find(page, mcid)
+        if at < 0 return ""
+        col.TextAt(self.Texts, at)
+    }
+}
+
+fn readMarkedTexts(&document Document) markedTexts {
+    var found = markedTexts {
+        Pages = num.NewNumbers()
+        Mcids = num.NewNumbers()
+        Texts = col.NewVec<String>()
+    }
+    var page = 0
+    while page < document.PageCount() {
+        var interpreter = NewInterpreter()
+        interpreter.RunPage(&document, page)
+        var index = 0
+        while index < interpreter.Items.Len() {
+            const item = col.At(interpreter.Items, index)
+            index += 1
+            if isText(item.Kind) && item.Mcid >= 0 {
+                found.Add(page, item.Mcid, item.Text())
+            }
+        }
+        interpreter.Close()
+        page += 1
+    }
+    found
+}
+
+struct tagWalk {
+    Nodes col.Vec<TagNode>
+    Seen num.Numbers
+    Texts markedTexts
+}
+
+fn kidList(&document Document, element i32) num.Numbers {
+    const kids = document.Lookup(element, "K")
+    if document.Objects.Is(kids, .Array) return document.Objects.Items(kids)
+    var single = num.NewNumbers()
+    if kids >= 0 && !document.Objects.Is(kids, .Null) {
+        single.Push(f64.From(document.Objects.Get(element, "K")))
+    }
+    single
+}
+
+fn pageOfEntry(&document Document, entry i32, fallback i32) i32 {
+    const page = document.Objects.Get(entry, "Pg")
+    if !document.Objects.Is(page, .Reference) return fallback
+    document.PageNumberOf(document.Objects.ReferenceNumber(page))
+}
+
+struct kidReading {
+    Text String
+    HasElements bool
+}
+
+fn readKid(
+    &document Document,
+    kid i32,
+    page i32,
+    walk tagWalk,
+    &reading kidReading
+) void {
+    if document.Objects.IsNumber(kid) {
+        const mcid = document.Objects.IntegerOf(kid, -1)
+        reading.Text = reading.Text + walk.Texts.TextAt(page, mcid)
+        return
+    }
+    const resolved = document.Resolve(kid)
+    if !document.Objects.IsDictionary(resolved) return
+    const kind = document.Lookup(resolved, "Type")
+    if document.Objects.IsName(kind, "MCR") {
+        const mcid = document.Lookup(resolved, "MCID")
+        const markedPage = pageOfEntry(&document, resolved, page)
+        const value = document.Objects.IntegerOf(mcid, -1)
+        reading.Text = reading.Text + walk.Texts.TextAt(markedPage, value)
+        return
+    }
+    const role = document.Lookup(resolved, "S")
+    const named = document.Objects.Is(kid, .Reference) &&
+        document.Objects.Is(role, .Name)
+    if named {
+        reading.HasElements = true
+    }
+}
+
+fn grouping(role String) bool {
+    role == "Document" || role == "Part" || role == "Sect" || role == "Div"
+}
+
+fn walkTags(
+    &document Document,
+    value i32,
+    page i32,
+    depth i32,
+    &walk tagWalk
+) void {
+    if value < 0 || depth > 64 return
+    if document.Objects.Is(value, .Array) {
+        const items = document.Objects.Items(value)
+        var index = 0
+        while index < items.Len() {
+            const item = num.Int(items.At(index))
+            walkTags(&document, item, page, depth, &walk)
+            index += 1
+        }
+        return
+    }
+    if !document.Objects.Is(value, .Reference) return
+    const number = document.Objects.ReferenceNumber(value)
+    if hasNumber(walk.Seen, number) return
+    walk.Seen.Push(f64.From(number))
+    visitElement(&document, value, page, depth, &walk)
+}
+
+fn visitElement(
+    &document Document,
+    value i32,
+    page i32,
+    depth i32,
+    &walk tagWalk
+) void {
+    const element = document.Resolve(value)
+    const role = document.Lookup(element, "S")
+    if !document.Objects.IsDictionary(element) return
+    if !document.Objects.Is(role, .Name) return
+    const placed = pageOfEntry(&document, element, page)
+    const kids = kidList(&document, element)
+    var reading = kidReading { Text = "" HasElements = false }
+    var index = 0
+    while index < kids.Len() {
+        const kid = num.Int(kids.At(index))
+        readKid(&document, kid, placed, walk, &reading)
+        index += 1
+    }
+    const node = tagNodeOf(&document, value, element, placed, depth, reading)
+    if !grouping(node.Role) || !reading.HasElements {
+        walk.Nodes.Push($node)
+    }
+    var at = 0
+    while at < kids.Len() {
+        const kid = num.Int(kids.At(at))
+        if document.Objects.Is(kid, .Reference) {
+            walkTags(&document, kid, placed, depth + 1, &walk)
+        }
+        at += 1
+    }
+}
+
+fn tagNodeOf(
+    &document Document,
+    reference i32,
+    element i32,
+    page i32,
+    depth i32,
+    reading kidReading
+) TagNode {
+    var shown = infoText(&document, element, "ActualText")
+    if shown == "" {
+        shown = reading.Text + ""
+    }
+    const role = document.Objects.WordOf(document.Lookup(element, "S"))
+    TagNode {
+        Reference = reference
+        Dictionary = element
+        Role = role
+        Page = page
+        Text = shown
+        Alt = infoText(&document, element, "Alt")
+        Depth = depth
+    }
+}
+
+// Reads the structure tree of a tagged document in reading order.
+fn ReadTags(&document Document) col.Vec<TagNode> {
+    const root = document.Lookup(document.Catalog(), "StructTreeRoot")
+    if !document.Objects.IsDictionary(root) return col.NewVec<TagNode>()
+    var walk = tagWalk {
+        Nodes = col.NewVec<TagNode>()
+        Seen = num.NewNumbers()
+        Texts = readMarkedTexts(&document)
+    }
+    const kids = document.Objects.Get(root, "K")
+    walkTags(&document, kids, -1, 0, &walk)
+    const nodes = replace walk.Nodes with col.NewVec<TagNode>()
+    nodes
+}
+
+// Sets the alternate text of an element; blank text removes it.
+fn SetTagAlt(&document Document, node TagNode, alt String) void {
+    if texts.Trim(alt) == "" {
+        document.Objects.Remove(node.Dictionary, "Alt")
+        return
+    }
+    document.Objects.Set(node.Dictionary, "Alt", document.Objects.Text(alt))
+}
+
+// Changes the structure type of an element; Artifact turns it into a
+// NonStruct element.
+fn SetTagRole(&document Document, node TagNode, role String) void {
+    var stored = text.Copy(role)
+    if role == "Artifact" {
+        stored = "NonStruct"
+    }
+    document.Objects.Set(node.Dictionary, "S", document.Objects.Name(stored))
+}
+
+// Puts the top level elements in a new reading order.
+fn ReorderTags(&document Document, order col.Vec<TagNode>) void {
+    const catalog = document.Catalog()
+    const root = document.Lookup(catalog, "StructTreeRoot")
+    if !document.Objects.IsDictionary(root) return
+    const listed = document.Objects.Get(root, "K")
+    const top = document.Resolve(listed)
+    const role = document.Lookup(top, "S")
+    var container = root
+    var parent = document.Objects.Get(catalog, "StructTreeRoot")
+    const wrapped = document.Objects.IsDictionary(top) &&
+        document.Objects.IsName(role, "Document")
+    if wrapped {
+        container = top
+        parent = listed
+    }
+    const kids = document.Objects.Array()
+    var index = 0
+    while index < order.Len() {
+        const node = col.At(order, index)
+        index += 1
+        document.Objects.Add(kids, node.Reference)
+        if parent >= 0 {
+            document.Objects.Set(node.Dictionary, "P", parent)
+        }
+    }
+    document.Objects.Set(container, "K", kids)
+}
+
+// Counts what a page draws that is neither tagged nor marked as an
+// artifact.
+fn UntaggedContent(&document Document, page i32) i32 {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var count = 0
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if item.Mcid >= 0 || item.Artifact {
+            continue
+        }
+        if isText(item.Kind) && texts.Trim(item.Text()) == "" {
+            continue
+        }
+        count += 1
+    }
+    interpreter.Close()
+    count
+}

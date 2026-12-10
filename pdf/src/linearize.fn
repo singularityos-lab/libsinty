@@ -1,0 +1,800 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import std.format
+
+struct bitWriter {
+    Out num.Octets
+    Current i32
+    Used i32
+
+    fn Write(&self, value i64, bits i32) void {
+        var at = bits - 1
+        while at >= 0 {
+            var bit = 0
+            if ((value >> i64.From(at)) & 1) != 0 {
+                bit = 1
+            }
+            self.Current = ((self.Current << 1) | bit) & 255
+            self.Used += 1
+            if self.Used == 8 {
+                self.Out.Push(self.Current)
+                self.Current = 0
+                self.Used = 0
+            }
+            at -= 1
+        }
+    }
+
+    fn Align(&self) void {
+        if self.Used == 0 return
+        self.Out.Push((self.Current << (8 - self.Used)) & 255)
+        self.Current = 0
+        self.Used = 0
+    }
+}
+
+fn newBitWriter() bitWriter {
+    bitWriter { Out = num.NewOctets(0) Current = 0 Used = 0 }
+}
+
+fn bitsFor(value i64) i32 {
+    var bits = 0
+    var rest = value
+    while rest > 0 {
+        bits += 1
+        rest = rest >> 1
+    }
+    bits
+}
+
+fn skippedLink(key String) bool {
+    key == "Parent" || key == "P" || key == "IRT" || key == "Popup"
+}
+
+fn pushEntries(&document Document, value i32, &stack num.Numbers) void {
+    const keys = document.Objects.Keys(value)
+    var index = 0
+    while index < keys.Len() {
+        const key = col.TextAt(keys, index)
+        index += 1
+        if !skippedLink(key) {
+            stack.Push(f64.From(document.Objects.Get(value, key)))
+        }
+    }
+}
+
+fn reachObjects(
+    &document Document,
+    start i32,
+    &found num.Numbers,
+    stop num.Numbers
+) void {
+    if start < 0 return
+    var stack = num.NewNumbers()
+    stack.Push(f64.From(start))
+    while stack.Len() > 0 {
+        const value = num.Int(stack.At(stack.Len() - 1))
+        stack.Remove(stack.Len() - 1, 1)
+        reachValue(&document, value, &found, stop, &stack)
+    }
+}
+
+fn reachValue(
+    &document Document,
+    value i32,
+    &found num.Numbers,
+    stop num.Numbers,
+    &stack num.Numbers
+) void {
+    if document.Objects.Is(value, .Reference) {
+        const number = document.Objects.ReferenceNumber(value)
+        const known = hasNumber(found, number) || hasNumber(stop, number)
+        if known return
+        found.Push(f64.From(number))
+        const target = document.Fetch(number)
+        if target >= 0 {
+            stack.Push(f64.From(target))
+        }
+        return
+    }
+    if document.Objects.Is(value, .Array) {
+        stack.Append(document.Objects.Items(value))
+        return
+    }
+    const nested = document.Objects.IsDictionary(value) ||
+        document.Objects.Is(value, .Stream)
+    if nested {
+        pushEntries(&document, value, &stack)
+    }
+}
+
+fn objectBytes(&document Document, number i32, value i32) num.Octets {
+    var out = newWriter()
+    out.text(format.I32(number) + " 0 obj\n")
+    if document.Objects.Is(value, .Stream) {
+        const data = document.Objects.Data(value)
+        const length = document.Objects.Integer(i64.From(data.Len()))
+        document.Objects.Set(value, "Length", length)
+        document.Objects.Write(value, &out.out)
+        out.text("\nstream\n")
+        out.out.AppendRange(data, 0, data.Len())
+        out.text("\nendstream")
+    }
+    if !document.Objects.Is(value, .Stream) {
+        document.Objects.Write(value, &out.out)
+    }
+    out.text("\nendobj\n")
+    out.bytes()
+}
+
+struct pieceRun {
+    Data num.Octets
+    Numbers num.Numbers
+    Lengths num.Numbers
+    Pages num.Numbers
+
+    fn Add(&self, number i32, bytes num.Octets, page i32) void {
+        self.Data.AppendRange(bytes, 0, bytes.Len())
+        self.Numbers.Push(f64.From(number))
+        self.Lengths.Push(f64.From(bytes.Len()))
+        self.Pages.Push(f64.From(page))
+    }
+
+    fn PageLength(self, page i32) i64 {
+        var total i64 = 0
+        var index = 0
+        while index < self.Pages.Len() {
+            if num.Int(self.Pages.At(index)) == page {
+                total += i64.From(num.Int(self.Lengths.At(index)))
+            }
+            index += 1
+        }
+        total
+    }
+
+    fn Place(self, &offsets num.Numbers, start i64) i64 {
+        var cursor = start
+        var index = 0
+        while index < self.Numbers.Len() {
+            const number = num.Int(self.Numbers.At(index))
+            setOffset(&offsets, number, i32Offset(cursor))
+            cursor += i64.From(num.Int(self.Lengths.At(index)))
+            index += 1
+        }
+        cursor
+    }
+}
+
+fn i32Offset(value i64) i32 {
+    const converted = i32.From(value) else {
+        return 0
+    }
+    converted
+}
+
+fn newRun() pieceRun {
+    pieceRun {
+        Data = num.NewOctets(0)
+        Numbers = num.NewNumbers()
+        Lengths = num.NewNumbers()
+        Pages = num.NewNumbers()
+    }
+}
+
+struct pageObjects implements col.Cloner<pageObjects> {
+    Numbers num.Numbers
+
+    fn Clone(self) pageObjects {
+        pageObjects { Numbers = self.Numbers.Copy() }
+    }
+}
+
+struct linearLayout {
+    Part4 num.Numbers
+    PageObjects col.Vec<pageObjects>
+    Rest num.Numbers
+    Assigned num.Numbers
+}
+
+fn catalogPart(&document Document, &layout linearLayout) void {
+    const catalog = document.Catalog()
+    const keys = [
+        "ViewerPreferences", "PageMode", "OpenAction", "AcroForm", "Threads"
+    ]
+    for key in keys {
+        const value = document.Objects.Get(catalog, key)
+        var found = num.NewNumbers()
+        var blocked = numbersOfPages(&document)
+        blocked.Append(layout.Assigned)
+        reachObjects(&document, value, &found, blocked)
+        layout.Part4.Append(found)
+        layout.Assigned.Append(found)
+    }
+}
+
+fn numbersOfPages(&document Document) num.Numbers {
+    const references = document.PageReferences()
+    var out = num.NewNumbers()
+    var index = 0
+    while index < references.Len() {
+        const reference = num.Int(references.At(index))
+        out.Push(f64.From(document.Objects.ReferenceNumber(reference)))
+        index += 1
+    }
+    out
+}
+
+fn pagePart(&document Document, page i32, &layout linearLayout) void {
+    const pages = numbersOfPages(&document)
+    const pageNumber = num.Int(pages.At(page))
+    var stop = layout.Assigned.Copy()
+    var index = 0
+    while index < pages.Len() {
+        if index != page {
+            stop.Push(pages.At(index))
+        }
+        index += 1
+    }
+    const references = document.PageReferences()
+    var found = num.NewNumbers()
+    reachObjects(&document, num.Int(references.At(page)), &found, stop)
+    var list = num.NewNumbers()
+    list.Push(f64.From(pageNumber))
+    var at = 0
+    while at < found.Len() {
+        if num.Int(found.At(at)) != pageNumber {
+            list.Push(found.At(at))
+        }
+        at += 1
+    }
+    layout.Assigned.Append(list)
+    layout.PageObjects.Push(pageObjects { Numbers = $list })
+}
+
+fn planLayout(&document Document) linearLayout {
+    var layout = linearLayout {
+        Part4 = num.NewNumbers()
+        PageObjects = col.NewVec<pageObjects>()
+        Rest = num.NewNumbers()
+        Assigned = num.NewNumbers()
+    }
+    const root = document.Objects.Get(document.Trailer, "Root")
+    const rootNumber = f64.From(document.Objects.ReferenceNumber(root))
+    layout.Part4.Push(rootNumber)
+    layout.Assigned.Push(rootNumber)
+    const pages = document.Objects.Get(document.Catalog(), "Pages")
+    if document.Objects.Is(pages, .Reference) {
+        const number = f64.From(document.Objects.ReferenceNumber(pages))
+        layout.Part4.Push(number)
+        layout.Assigned.Push(number)
+    }
+    catalogPart(&document, &layout)
+    var page = 0
+    while page < document.PageCount() {
+        pagePart(&document, page, &layout)
+        page += 1
+    }
+    const reachable = document.Reachable()
+    var index = 0
+    while index < reachable.Len() {
+        const number = num.Int(reachable.At(index))
+        if !hasNumber(layout.Assigned, number) {
+            layout.Rest.Push(f64.From(number))
+        }
+        index += 1
+    }
+    layout.Rest = sortedNumbers(layout.Rest)
+    layout
+}
+
+struct numbering {
+    Table num.Numbers
+    MainSize i32
+    LinearNumber i32
+    HintNumber i32
+    Total i32
+
+    fn Assign(&self, list num.Numbers, first i32) i32 {
+        var next = first
+        var index = 0
+        while index < list.Len() {
+            const number = num.Int(list.At(index))
+            while self.Table.Len() <= number {
+                self.Table.Push(0.0)
+            }
+            self.Table.Set(number, f64.From(next))
+            next += 1
+            index += 1
+        }
+        next
+    }
+
+    fn Of(self, number i32) i32 {
+        if number < 0 || number >= self.Table.Len() return 0
+        num.Int(self.Table.At(number))
+    }
+}
+
+fn numberLayout(layout linearLayout) numbering {
+    var order = numbering {
+        Table = num.NewNumbers()
+        MainSize = 0
+        LinearNumber = 0
+        HintNumber = 0
+        Total = 0
+    }
+    var next = 1
+    var page = 1
+    while page < layout.PageObjects.Len() {
+        next = order.Assign(col.At(layout.PageObjects, page).Numbers, next)
+        page += 1
+    }
+    next = order.Assign(layout.Rest, next)
+    order.MainSize = next
+    order.LinearNumber = next
+    next += 1
+    next = order.Assign(layout.Part4, next)
+    order.HintNumber = next
+    next += 1
+    next = order.Assign(col.At(layout.PageObjects, 0).Numbers, next)
+    order.Total = next
+    order
+}
+
+fn serializeList(
+    &document Document,
+    list num.Numbers,
+    order numbering,
+    page i32,
+    &run pieceRun
+) void {
+    var index = 0
+    while index < list.Len() {
+        const number = num.Int(list.At(index))
+        index += 1
+        const value = document.Fetch(number)
+        const remapped = remap(&document.Objects, value, order.Table)
+        const fresh = order.Of(number)
+        run.Add(fresh, objectBytes(&document, fresh, remapped), page)
+    }
+}
+
+struct linearParts {
+    Part4 pieceRun
+    Pages pieceRun
+    Rest pieceRun
+    LeastObjects i32
+    MostObjects i32
+    LeastLength i64
+    MostLength i64
+}
+
+fn serializeParts(
+    &document Document,
+    layout linearLayout,
+    order numbering
+) linearParts {
+    var parts = linearParts {
+        Part4 = newRun()
+        Pages = newRun()
+        Rest = newRun()
+        LeastObjects = 2147483647
+        MostObjects = 0
+        LeastLength = 9223372036854775807
+        MostLength = 0
+    }
+    serializeList(&document, layout.Part4, order, -1, &parts.Part4)
+    var page = 0
+    while page < layout.PageObjects.Len() {
+        const objects = col.At(layout.PageObjects, page)
+        const list = objects.Numbers.Copy()
+        serializeList(&document, list, order, page, &parts.Pages)
+        parts.LeastObjects = num.MinInt(parts.LeastObjects, list.Len())
+        parts.MostObjects = num.MaxInt(parts.MostObjects, list.Len())
+        const length = parts.Pages.PageLength(page)
+        if length < parts.LeastLength {
+            parts.LeastLength = length
+        }
+        if length > parts.MostLength {
+            parts.MostLength = length
+        }
+        page += 1
+    }
+    serializeList(&document, layout.Rest, order, -2, &parts.Rest)
+    parts
+}
+
+struct linearOffsets {
+    Hint i64
+    FirstPage i64
+    EndFirst i64
+    MainXref i64
+    TrailerAt i64
+    FileLength i64
+
+    fn Snapshot(self) linearOffsets {
+        linearOffsets {
+            Hint = self.Hint
+            FirstPage = self.FirstPage
+            EndFirst = self.EndFirst
+            MainXref = self.MainXref
+            TrailerAt = self.TrailerAt
+            FileLength = self.FileLength
+        }
+    }
+}
+
+fn pageHints(
+    &bits bitWriter,
+    parts linearParts,
+    offsets linearOffsets,
+    pages i32
+) void {
+    const objectBits = bitsFor(i64.From(parts.MostObjects - parts.LeastObjects))
+    const lengthBits = bitsFor(parts.MostLength - parts.LeastLength)
+    bits.Write(i64.From(parts.LeastObjects), 32)
+    bits.Write(offsets.FirstPage, 32)
+    bits.Write(i64.From(objectBits), 16)
+    bits.Write(parts.LeastLength, 32)
+    bits.Write(i64.From(lengthBits), 16)
+    bits.Write(0, 32)
+    bits.Write(0, 16)
+    bits.Write(0, 32)
+    bits.Write(0, 16)
+    bits.Write(0, 16)
+    bits.Write(0, 16)
+    bits.Write(0, 16)
+    bits.Write(1, 16)
+    var page = 0
+    while page < pages {
+        const count = pageObjectCount(parts.Pages, page)
+        bits.Write(i64.From(count - parts.LeastObjects), objectBits)
+        page += 1
+    }
+    bits.Align()
+    page = 0
+    while page < pages {
+        const length = parts.Pages.PageLength(page)
+        bits.Write(length - parts.LeastLength, lengthBits)
+        page += 1
+    }
+    bits.Align()
+}
+
+fn pageObjectCount(run pieceRun, page i32) i32 {
+    var count = 0
+    var index = 0
+    while index < run.Pages.Len() {
+        if num.Int(run.Pages.At(index)) == page {
+            count += 1
+        }
+        index += 1
+    }
+    count
+}
+
+fn firstPageLengths(run pieceRun) num.Numbers {
+    var out = num.NewNumbers()
+    var index = 0
+    while index < run.Pages.Len() {
+        if num.Int(run.Pages.At(index)) == 0 {
+            out.Push(run.Lengths.At(index))
+        }
+        index += 1
+    }
+    out
+}
+
+fn sharedHints(
+    &bits bitWriter,
+    parts linearParts,
+    offsets linearOffsets,
+    firstObject i32
+) void {
+    const lengths = firstPageLengths(parts.Pages)
+    const groups = i64.From(lengths.Len())
+    var least i64 = 9223372036854775807
+    var most i64 = 0
+    var index = 0
+    while index < lengths.Len() {
+        const length = i64.From(num.Int(lengths.At(index)))
+        if length < least {
+            least = length
+        }
+        if length > most {
+            most = length
+        }
+        index += 1
+    }
+    const groupBits = bitsFor(most - least)
+    bits.Write(i64.From(firstObject), 32)
+    bits.Write(offsets.FirstPage, 32)
+    bits.Write(groups, 32)
+    bits.Write(groups, 32)
+    bits.Write(0, 16)
+    bits.Write(least, 32)
+    bits.Write(i64.From(groupBits), 16)
+    index = 0
+    while index < lengths.Len() {
+        const length = i64.From(num.Int(lengths.At(index)))
+        bits.Write(length - least, groupBits)
+        index += 1
+    }
+    bits.Align()
+    index = 0
+    while index < lengths.Len() {
+        bits.Write(0, 1)
+        index += 1
+    }
+    bits.Align()
+}
+
+fn hintObject(
+    &document Document,
+    parts linearParts,
+    offsets linearOffsets,
+    order numbering,
+    firstObject i32
+) num.Octets {
+    var bits = newBitWriter()
+    const pages = document.PageCount()
+    pageHints(&bits, parts, offsets, pages)
+    const shared = bits.Out.Len()
+    sharedHints(&bits, parts, offsets, firstObject)
+    const dictionary = document.Objects.Dictionary()
+    const at = document.Objects.Integer(i64.From(shared))
+    document.Objects.Set(dictionary, "S", at)
+    const stream = document.Objects.Stream(
+        dictionary,
+        bits.Out,
+        0,
+        bits.Out.Len()
+    )
+    objectBytes(&document, order.HintNumber, stream)
+}
+
+fn byteCount(value String) i32 {
+    var out = newWriter()
+    out.text(value)
+    out.position()
+}
+
+fn xrefOffset(value i64) String {
+    zeroPadded(value, 10)
+}
+
+fn linearObject(
+    &document Document,
+    offsets linearOffsets,
+    hintLength i32,
+    order numbering,
+    firstObject i32
+) num.Octets {
+    const dictionary = document.Objects.Dictionary()
+    const objects = document.Objects.Integer(1)
+    document.Objects.Set(dictionary, "Linearized", objects)
+    const size = document.Objects.Keyword(xrefOffset(offsets.FileLength))
+    document.Objects.Set(dictionary, "L", size)
+    const hint = "[" + xrefOffset(offsets.Hint) + " " +
+        xrefOffset(i64.From(hintLength)) + "]"
+    document.Objects.Set(dictionary, "H", document.Objects.Keyword(hint))
+    const first = document.Objects.Integer(i64.From(firstObject))
+    document.Objects.Set(dictionary, "O", first)
+    const ending = document.Objects.Keyword(xrefOffset(offsets.EndFirst))
+    document.Objects.Set(dictionary, "E", ending)
+    const pages = document.Objects.Integer(i64.From(document.PageCount()))
+    document.Objects.Set(dictionary, "N", pages)
+    const trailer = document.Objects.Keyword(xrefOffset(offsets.TrailerAt))
+    document.Objects.Set(dictionary, "T", trailer)
+    objectBytes(&document, order.LinearNumber, dictionary)
+}
+
+fn linearTrailer(&document Document, order numbering) i32 {
+    const trailer = document.Objects.Dictionary()
+    const size = document.Objects.Integer(i64.From(order.Total))
+    document.Objects.Set(trailer, "Size", size)
+    const root = document.Objects.Get(document.Trailer, "Root")
+    const mapped = remap(&document.Objects, root, order.Table)
+    document.Objects.Set(trailer, "Root", mapped)
+    const info = document.Objects.Get(document.Trailer, "Info")
+    if document.Objects.Is(info, .Reference) {
+        const number = order.Of(document.Objects.ReferenceNumber(info))
+        if number > 0 {
+            const reference = document.Objects.Reference(number, 0)
+            document.Objects.Set(trailer, "Info", reference)
+        }
+    }
+    const ids = document.Objects.Get(document.Trailer, "ID")
+    if ids >= 0 {
+        document.Objects.Set(trailer, "ID", document.Objects.Clone(ids))
+    }
+    trailer
+}
+
+fn firstTrailer(
+    &document Document,
+    base i32,
+    offsets linearOffsets
+) num.Octets {
+    const trailer = document.Objects.Clone(base)
+    const previous = document.Objects.Keyword(xrefOffset(offsets.MainXref))
+    document.Objects.Set(trailer, "Prev", previous)
+    var out = newWriter()
+    out.text("trailer\n")
+    document.Objects.Write(trailer, &out.out)
+    out.text("\nstartxref\n0\n%%EOF\n")
+    out.bytes()
+}
+
+fn xrefRows(offsets num.Numbers, from i32, to i32) String {
+    var out = ""
+    var number = from
+    while number < to {
+        out = out + xrefOffset(i64.From(savedOffset(offsets, number))) +
+            " 00000 n \n"
+        number += 1
+    }
+    out
+}
+
+struct linearPass {
+    Header num.Octets
+    Linear num.Octets
+    FirstXref num.Octets
+    Hint num.Octets
+    Main num.Octets
+}
+
+fn placeObjects(
+    parts linearParts,
+    hintLength i32,
+    start i64,
+    &table num.Numbers,
+    &offsets linearOffsets,
+    order numbering
+) void {
+    var cursor = parts.Part4.Place(&table, start)
+    offsets.Hint = cursor
+    setOffset(&table, order.HintNumber, i32Offset(cursor))
+    cursor += i64.From(hintLength)
+    offsets.FirstPage = cursor
+    cursor = parts.Pages.Place(&table, cursor)
+    offsets.EndFirst = offsets.FirstPage + parts.Pages.PageLength(0)
+    cursor = parts.Rest.Place(&table, cursor)
+    offsets.MainXref = cursor
+}
+
+fn mainXref(
+    &document Document,
+    table num.Numbers,
+    order numbering,
+    startxref i64
+) num.Octets {
+    var out = newWriter()
+    out.text("xref\n0 " + format.I32(order.MainSize) + "\n")
+    out.text("0000000000 65535 f \n")
+    out.text(xrefRows(table, 1, order.MainSize))
+    const trailer = document.Objects.Dictionary()
+    const size = document.Objects.Integer(i64.From(order.MainSize))
+    document.Objects.Set(trailer, "Size", size)
+    out.text("trailer\n")
+    document.Objects.Write(trailer, &out.out)
+    out.text("\nstartxref\n" + format.I64(startxref) + "\n%%EOF\n")
+    out.bytes()
+}
+
+fn runPass(
+    &document Document,
+    parts linearParts,
+    order numbering,
+    base i32,
+    &offsets linearOffsets,
+    firstObject i32
+) linearPass {
+    var header = newWriter()
+    writeHeader(&header, "1.7")
+    const hint =
+        hintObject(&document, parts, offsets.Snapshot(), order, firstObject)
+    const linear =
+        linearObject(
+        &document,
+        offsets.Snapshot(),
+        hint.Len(),
+        order,
+        firstObject
+    )
+    const position = i64.From(header.out.Len() + linear.Len())
+    const count = order.Total - order.LinearNumber
+    const xrefHead = "xref\n" + format.I32(order.LinearNumber) + " " +
+        format.I32(count) + "\n"
+    const trailerBytes = firstTrailer(&document, base, offsets.Snapshot())
+    const firstLength =
+        i64.From(byteCount(xrefHead) + count * 20 + trailerBytes.Len())
+    var table = num.NewNumbers()
+    setOffset(&table, order.LinearNumber, header.out.Len())
+    const start = position + firstLength
+    placeObjects(parts, hint.Len(), start, &table, &offsets, order)
+    const mainHead = "xref\n0 " + format.I32(order.MainSize) + "\n"
+    offsets.TrailerAt = offsets.MainXref + i64.From(byteCount(mainHead)) - 1
+    var first = newWriter()
+    first.text(xrefHead + xrefRows(table, order.LinearNumber, order.Total))
+    first.out.AppendRange(trailerBytes, 0, trailerBytes.Len())
+    const main = mainXref(&document, table, order, position)
+    offsets.FileLength = offsets.MainXref + i64.From(main.Len())
+    linearPass {
+        Header = header.bytes()
+        Linear = linear
+        FirstXref = first.bytes()
+        Hint = hint
+        Main = main
+    }
+}
+
+fn assemble(pass linearPass, parts linearParts) num.Octets {
+    var out = num.NewOctets(0)
+    out.AppendRange(pass.Header, 0, pass.Header.Len())
+    out.AppendRange(pass.Linear, 0, pass.Linear.Len())
+    out.AppendRange(pass.FirstXref, 0, pass.FirstXref.Len())
+    out.AppendRange(parts.Part4.Data, 0, parts.Part4.Data.Len())
+    out.AppendRange(pass.Hint, 0, pass.Hint.Len())
+    out.AppendRange(parts.Pages.Data, 0, parts.Pages.Data.Len())
+    out.AppendRange(parts.Rest.Data, 0, parts.Rest.Data.Len())
+    out.AppendRange(pass.Main, 0, pass.Main.Len())
+    out
+}
+
+fn cleanCopy(&source Document) Result<Document, PdfError> {
+    var options = NewSaveOptions()
+    options.GarbageCollect = true
+    options.CompressStreams = true
+    const saved = Save(&source, options) else error {
+        return .Err(error)
+    }
+    OpenBytes(saved, "")
+}
+
+// Writes a document for fast web view: the first page and everything it
+// needs come first, with hint tables, so a viewer can show it before the
+// whole file has arrived.
+fn Linearize(&source Document) Result<num.Octets, PdfError> {
+    if source.Encrypted() {
+        return .Err(PdfError {
+            Kind = .Unsupported
+            Message =
+                "remove the password protection before saving for fast web view"
+        })
+    }
+    var document = match cleanCopy(&source) {
+        Ok(copied): copied
+        Err(error): {
+            return .Err(error)
+        }
+    }
+    document.LoadAll()
+    if document.PageCount() == 0 {
+        return .Err(malformed("the document has no pages"))
+    }
+    const layout = planLayout(&document)
+    const order = numberLayout(layout)
+    const parts = serializeParts(&document, layout, order)
+    const pages = numbersOfPages(&document)
+    const firstObject = order.Of(num.Int(pages.At(0)))
+    const base = linearTrailer(&document, order)
+    var offsets = linearOffsets {
+        Hint = 0
+        FirstPage = 0
+        EndFirst = 0
+        MainXref = 0
+        TrailerAt = 0
+        FileLength = 0
+    }
+    var pass = 0
+    while pass < 2 {
+        discard runPass(&document, parts, order, base, &offsets, firstObject)
+        pass += 1
+    }
+    const last = runPass(&document, parts, order, base, &offsets, firstObject)
+    .Ok(assemble(last, parts))
+}

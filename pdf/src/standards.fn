@@ -1,0 +1,1724 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.imaging as imaging
+import sinty.numeric as num
+import sit.glib as glib
+import std.bytes
+import std.env
+import std.format
+import std.fs
+import std.text
+import texts
+
+// Tells how much a compliance issue matters.
+enum Severity {
+    // Breaks conformance.
+    Error
+    // May cause trouble in some workflows.
+    Warning
+    // Is only worth knowing.
+    Information
+}
+
+// Holds one way a document breaks a standard such as PDF/A or PDF/X.
+struct ComplianceIssue implements col.Cloner<ComplianceIssue> {
+    // Holds the clause of the standard.
+    Rule String
+    // Holds how much it matters.
+    Level Severity
+    // Holds the page it is on, or -1 for the whole document.
+    Page i32
+    // Describes the issue.
+    Message String
+    // Tells whether a conversion can fix it.
+    Fixable bool
+
+    // Returns an independent copy.
+    fn Clone(self) ComplianceIssue {
+        ComplianceIssue {
+            Rule = self.Rule + ""
+            Level = self.Level
+            Page = self.Page
+            Message = self.Message + ""
+            Fixable = self.Fixable
+        }
+    }
+}
+
+// Holds the issues left after a conversion and the options the document
+// must be saved with to conform.
+struct Conversion {
+    // Holds what still breaks the standard.
+    Issues col.Vec<ComplianceIssue>
+    // Holds how to save the converted document.
+    Save SaveOptions
+}
+
+fn issue(rule String, page i32, message String, fixable bool) ComplianceIssue {
+    ComplianceIssue {
+        Rule = text.Copy(rule)
+        Level = .Error
+        Page = page
+        Message = text.Copy(message)
+        Fixable = fixable
+    }
+}
+
+fn warning(rule String, page i32, message String) ComplianceIssue {
+    ComplianceIssue {
+        Rule = text.Copy(rule)
+        Level = .Warning
+        Page = page
+        Message = text.Copy(message)
+        Fixable = false
+    }
+}
+
+fn xmlText(value String) String {
+    glib.MarkupEscapeText(value, -1)
+}
+
+fn isQuoteOrSpace(code u64) bool {
+    code == 61 || code == 34 || code == 62 || code == 32 || code == 39
+}
+
+fn valueAfter(source String, key String) String {
+    const found = match text.Find(source, key) {
+        Some(at): at
+        None: { return "" }
+    }
+    const size = text.ByteLen(source)
+    var at = found + text.ByteLen(key)
+    while at < size && isQuoteOrSpace(texts.ByteAt(source, at)) {
+        at += 1
+    }
+    if at >= size return ""
+    texts.Slice(source, at, at + 1)
+}
+
+// Returns the PDF/A level the XMP metadata declares, such as 2b, or
+// nothing.
+fn PdfaPart(&document Document) String {
+    const catalog = document.Catalog()
+    const metadata = document.Lookup(catalog, "Metadata")
+    if !document.Objects.Is(metadata, .Stream) return ""
+    const packet = DecodeText(document.StreamData(metadata))
+    const part = valueAfter(packet, "pdfaid:part")
+    if part == "" return ""
+    part + texts.Lower(valueAfter(packet, "pdfaid:conformance"))
+}
+
+struct fontWalk {
+    Fonts num.Numbers
+    Seen num.Numbers
+    Visited num.Numbers
+
+    fn Visit(&self, &document Document, value i32) bool {
+        if !document.Objects.Is(value, .Reference) return true
+        const number = document.Objects.ReferenceNumber(value)
+        if hasNumber(self.Visited, number) return false
+        self.Visited.Push(f64.From(number))
+        true
+    }
+
+    fn AddFont(&self, &document Document, value i32) bool {
+        if document.Objects.Is(value, .Reference) {
+            const number = document.Objects.ReferenceNumber(value)
+            if hasNumber(self.Seen, number) return false
+            self.Seen.Push(f64.From(number))
+        }
+        self.Fonts.Push(f64.From(value))
+        true
+    }
+}
+
+fn collectFonts(
+    &document Document,
+    resources i32,
+    &walk fontWalk,
+    depth i32
+) void {
+    if !document.Objects.IsDictionary(resources) || depth > 10 return
+    const fonts = document.Lookup(resources, "Font")
+    collectFontDictionary(&document, fonts, &walk, depth)
+    const objects = document.Lookup(resources, "XObject")
+    if !document.Objects.IsDictionary(objects) return
+    const keys = document.Objects.Keys(objects)
+    var index = 0
+    while index < keys.Len() {
+        const value = document.Objects.Get(objects, col.TextAt(keys, index))
+        index += 1
+        if !walk.Visit(&document, value) {
+            continue
+        }
+        const form = document.Resolve(value)
+        const subtype = document.Lookup(form, "Subtype")
+        if document.Objects.IsName(subtype, "Form") {
+            const inner = document.Lookup(form, "Resources")
+            collectFonts(&document, inner, &walk, depth + 1)
+        }
+    }
+}
+
+fn collectFontDictionary(
+    &document Document,
+    fonts i32,
+    &walk fontWalk,
+    depth i32
+) void {
+    if !document.Objects.IsDictionary(fonts) return
+    const keys = document.Objects.Keys(fonts)
+    var index = 0
+    while index < keys.Len() {
+        const value = document.Objects.Get(fonts, col.TextAt(keys, index))
+        index += 1
+        if !walk.AddFont(&document, value) {
+            continue
+        }
+        const font = document.Resolve(value)
+        const subtype = document.Lookup(font, "Subtype")
+        if document.Objects.IsName(subtype, "Type3") {
+            const inner = document.Lookup(font, "Resources")
+            collectFonts(&document, inner, &walk, depth + 1)
+        }
+    }
+}
+
+fn appearanceFonts(&document Document, look i32, &walk fontWalk) void {
+    if document.Objects.Is(look, .Stream) {
+        const resources = document.Lookup(look, "Resources")
+        collectFonts(&document, resources, &walk, 0)
+        return
+    }
+    if !document.Objects.IsDictionary(look) return
+    const states = document.Objects.Keys(look)
+    var index = 0
+    while index < states.Len() {
+        const state = document.Lookup(look, col.TextAt(states, index))
+        index += 1
+        const resources = document.Lookup(state, "Resources")
+        collectFonts(&document, resources, &walk, 0)
+    }
+}
+
+fn annotationFonts(&document Document, page i32, &walk fontWalk) void {
+    const annotations = ListAnnotations(&document, page)
+    var index = 0
+    while index < annotations.Len() {
+        const annotation = col.At(annotations, index)
+        index += 1
+        const looks = document.Lookup(annotation.Dictionary, "AP")
+        if !document.Objects.IsDictionary(looks) {
+            continue
+        }
+        const kinds = document.Objects.Keys(looks)
+        var at = 0
+        while at < kinds.Len() {
+            const look = document.Lookup(looks, col.TextAt(kinds, at))
+            at += 1
+            appearanceFonts(&document, look, &walk)
+        }
+    }
+}
+
+fn allFonts(&document Document) num.Numbers {
+    var walk = fontWalk {
+        Fonts = num.NewNumbers()
+        Seen = num.NewNumbers()
+        Visited = num.NewNumbers()
+    }
+    var page = 0
+    while page < document.PageCount() {
+        const resources = document.PageResources(page, false)
+        collectFonts(&document, resources, &walk, 0)
+        annotationFonts(&document, page, &walk)
+        page += 1
+    }
+    const form = AcroForm(&document)
+    if form >= 0 {
+        const shared = document.Lookup(form, "DR")
+        collectFonts(&document, shared, &walk, 0)
+    }
+    walk.Fonts.Copy()
+}
+
+fn descriptorOf(&document Document, font i32) i32 {
+    const subtype = document.Lookup(font, "Subtype")
+    if !document.Objects.IsName(subtype, "Type0") {
+        return document.Lookup(font, "FontDescriptor")
+    }
+    const descendants = document.Lookup(font, "DescendantFonts")
+    if !document.Objects.Is(descendants, .Array) return -1
+    const first = document.Resolve(document.Objects.At(descendants, 0))
+    document.Lookup(first, "FontDescriptor")
+}
+
+// Tells whether a font carries its program in the document.
+fn FontEmbedded(&document Document, reference i32) bool {
+    const font = document.Resolve(reference)
+    const subtype = document.Lookup(font, "Subtype")
+    if document.Objects.IsName(subtype, "Type3") return true
+    const descriptor = descriptorOf(&document, font)
+    if !document.Objects.IsDictionary(descriptor) return false
+    document.Objects.Has(descriptor, "FontFile") ||
+        document.Objects.Has(descriptor, "FontFile2") ||
+        document.Objects.Has(descriptor, "FontFile3")
+}
+
+// Returns the PostScript name a font declares.
+fn FontName(&document Document, reference i32) String {
+    const font = document.Resolve(reference)
+    const name = document.Lookup(font, "BaseFont")
+    if !document.Objects.Is(name, .Name) return "?"
+    document.Objects.WordOf(name)
+}
+
+fn substitutable(&document Document, font i32) bool {
+    const subtype = document.Lookup(font, "Subtype")
+    const simple = document.Objects.IsName(subtype, "TrueType") ||
+        document.Objects.IsName(subtype, "Type1") ||
+        document.Objects.IsName(subtype, "MMType1")
+    if !simple return false
+    const base = FontName(&document, font)
+    !text.Contains(base, "Symbol") && !text.Contains(base, "Dingbats")
+}
+
+fn codePoint(value String) u64 {
+    if value == "" return 0
+    texts.RuneAt(value, 0).Code
+}
+
+fn simpleWidths(&document Document, info FontInfo, file FontFile) i32 {
+    const scale = 1000.0 / f64.From(file.Upem())
+    const widths = document.Objects.Array()
+    var code = 32
+    while code <= 255 {
+        var width = info.Widths.Get(code)
+        if width < 0.0 {
+            width = glyphWidth(file, codePoint(info.Unicode(code)), scale)
+        }
+        document.Objects.Add(widths, document.Objects.Number(num.Round(width)))
+        code += 1
+    }
+    widths
+}
+
+fn glyphWidth(file FontFile, character u64, scale f64) f64 {
+    if character == 0 return 0.0
+    const point = u32.From(character) else {
+        return 0.0
+    }
+    const glyph = file.Glyph(point)
+    if glyph == 0 return 0.0
+    f64.From(file.Advance(glyph)) * scale
+}
+
+fn scaledMetric(file FontFile, which i32, scale f64) f64 {
+    num.Round(f64.From(file.Metric(which)) * scale)
+}
+
+fn substituteDescriptor(
+    &document Document,
+    file FontFile,
+    name String,
+    program num.Octets
+) i32 {
+    const scale = 1000.0 / f64.From(file.Upem())
+    const descriptor = document.Objects.Dictionary()
+    const typeValue = document.Objects.Name("FontDescriptor")
+    document.Objects.Set(descriptor, "Type", typeValue)
+    document.Objects.Set(descriptor, "FontName", document.Objects.Name(name))
+    document.Objects.Set(descriptor, "Flags", document.Objects.Integer(32))
+    const box = num.NumbersOf([
+            scaledMetric(file, 3, scale), scaledMetric(file, 4, scale),
+            scaledMetric(file, 5, scale), scaledMetric(file, 6, scale)
+        ])
+    document.Objects.Set(descriptor, "FontBBox", document.Objects.Numbers(box))
+    document.Objects.Set(descriptor, "ItalicAngle", document.Objects.Integer(0))
+    const ascentValue = document.Objects.Number(scaledMetric(file, 0, scale))
+    document.Objects.Set(descriptor, "Ascent", ascentValue)
+    const descentValue = document.Objects.Number(scaledMetric(file, 1, scale))
+    document.Objects.Set(descriptor, "Descent", descentValue)
+    const capHeightValue = document.Objects.Number(scaledMetric(file, 2, scale))
+    document.Objects.Set(descriptor, "CapHeight", capHeightValue)
+    document.Objects.Set(descriptor, "StemV", document.Objects.Integer(80))
+    const stream = document.MakeStream(program, true)
+    const length = i64.From(program.Len())
+    document.Objects.Set(stream, "Length1", document.Objects.Integer(length))
+    const embedded = document.AddReference(stream)
+    document.Objects.Set(descriptor, "FontFile2", embedded)
+    document.AddReference(descriptor)
+}
+
+fn simpleUnicodeMap(info FontInfo) String {
+    var pairs = col.NewVec<String>()
+    var code = 32
+    while code <= 255 {
+        const character = codePoint(info.Unicode(code))
+        if character != 0 && character < 65535 {
+            const point = i32.From(character) else {
+                code += 1
+                continue
+            }
+            pairs.Push("<" + hexByte(code) + "> <" + hex4(point) + ">")
+        }
+        code += 1
+    }
+    var out = "/CIDInit /ProcSet findresource begin\n12 dict begin\n" +
+        "begincmap\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n" +
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+    var start = 0
+    while start < pairs.Len() {
+        const end = num.MinInt(pairs.Len(), start + 100)
+        out = out + format.I32(end - start) + " beginbfchar\n"
+        var at = start
+        while at < end {
+            out = out + col.TextAt(pairs, at) + "\n"
+            at += 1
+        }
+        out = out + "endbfchar\n"
+        start = end
+    }
+    out + "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+}
+
+fn settleEncoding(&document Document, font i32) void {
+    const encoding = document.Lookup(font, "Encoding")
+    const named = document.Objects.IsName(encoding, "MacRomanEncoding")
+    const dictionary = document.Objects.IsDictionary(encoding)
+    var plain = !dictionary && !named
+    if dictionary {
+        const differences = document.Lookup(encoding, "Differences")
+        plain = !document.Objects.Is(differences, .Array)
+    }
+    if plain {
+        const winAnsi = document.Objects.Name("WinAnsiEncoding")
+        document.Objects.Set(font, "Encoding", winAnsi)
+    }
+}
+
+fn openSubstitute(info FontInfo) FontFile {
+    const found = MatchFont(info.FamilyHint())
+    if found.Path == "" return FontFile { handle = 0 }
+    OpenFontFile(found.Path, found.Index)
+}
+
+// Embeds a system font in place of a simple font the document does not
+// carry, keeping its widths so the text does not move. Returns false
+// when no usable font was found.
+fn EmbedSubstitute(&document Document, reference i32) bool {
+    const font = document.Resolve(reference)
+    if !substitutable(&document, font) return false
+    const info = LoadFont(&document, reference, "")
+    var file = openSubstitute(info)
+    if !file.Ready() || file.IsCff() {
+        file.Close()
+        return false
+    }
+    const program = file.Data()
+    const name = file.PostScriptName()
+    const widths = simpleWidths(&document, info, file)
+    const descriptor = substituteDescriptor(&document, file, name, program)
+    file.Close()
+    document.Objects.Set(font, "Subtype", document.Objects.Name("TrueType"))
+    document.Objects.Set(font, "BaseFont", document.Objects.Name(name))
+    document.Objects.Set(font, "FirstChar", document.Objects.Integer(32))
+    document.Objects.Set(font, "LastChar", document.Objects.Integer(255))
+    document.Objects.Set(font, "Widths", widths)
+    document.Objects.Set(font, "FontDescriptor", descriptor)
+    settleEncoding(&document, font)
+    if !document.Objects.Has(font, "ToUnicode") {
+        var data = num.NewOctets(0)
+        data.AppendText(simpleUnicodeMap(info))
+        const map = document.AddReference(document.MakeStream(data, true))
+        document.Objects.Set(font, "ToUnicode", map)
+    }
+    true
+}
+
+fn blendsState(&document Document, state i32) bool {
+    const mask = document.Lookup(state, "SMask")
+    const masked = mask >= 0 && !document.Objects.Is(mask, .Null) &&
+        !document.Objects.IsName(mask, "None")
+    if masked return true
+    const stroke = document.Objects.NumberOf(document.Lookup(state, "CA"), 1.0)
+    const fill = document.Objects.NumberOf(document.Lookup(state, "ca"), 1.0)
+    if stroke < 1.0 || fill < 1.0 return true
+    const mode = document.Lookup(state, "BM")
+    if !document.Objects.Is(mode, .Name) return false
+    const name = document.Objects.WordOf(mode)
+    name != "Normal" && name != "Compatible"
+}
+
+fn blendsPicture(&document Document, picture i32) bool {
+    const masked = document.Objects.Has(picture, "SMask") ||
+        document.Objects.Has(picture, "SMaskInData")
+    if masked return true
+    const group = document.Lookup(picture, "Group")
+    if !document.Objects.IsDictionary(group) return false
+    document.Objects.IsName(document.Lookup(group, "S"), "Transparency")
+}
+
+fn anyEntry(
+    &document Document,
+    dictionary i32,
+    test fn(&Document, i32) bool
+) bool {
+    if !document.Objects.IsDictionary(dictionary) return false
+    const keys = document.Objects.Keys(dictionary)
+    var index = 0
+    while index < keys.Len() {
+        const value = document.Lookup(dictionary, col.TextAt(keys, index))
+        if test(&document, value) return true
+        index += 1
+    }
+    false
+}
+
+fn usesTransparency(&document Document, page i32) bool {
+    const resources = document.PageResources(page, false)
+    const states = document.Lookup(resources, "ExtGState")
+    if anyEntry(&document, states, blendsState) return true
+    const objects = document.Lookup(resources, "XObject")
+    if anyEntry(&document, objects, blendsPicture) return true
+    const group = document.Lookup(document.Page(page), "Group")
+    document.Objects.IsDictionary(group)
+}
+
+fn namesLzw(&document Document, filter i32) bool {
+    if document.Objects.IsName(filter, "LZWDecode") return true
+    if document.Objects.IsName(filter, "LZW") return true
+    if !document.Objects.Is(filter, .Array) return false
+    var index = 0
+    while index < document.Objects.Len(filter) {
+        const item = document.Resolve(document.Objects.At(filter, index))
+        if document.Objects.IsName(item, "LZWDecode") return true
+        index += 1
+    }
+    false
+}
+
+fn hasLzw(&document Document) bool {
+    const numbers = document.Numbers()
+    var index = 0
+    while index < numbers.Len() {
+        const number = num.Int(numbers.At(index))
+        index += 1
+        if document.Deleted(number) {
+            continue
+        }
+        const stream = document.Fetch(number)
+        if stream < 0 || !document.Objects.Is(stream, .Stream) {
+            continue
+        }
+        const filter = document.Lookup(stream, "Filter")
+        if namesLzw(&document, filter) return true
+    }
+    false
+}
+
+fn hasOutputIntent(&document Document, subtype String) bool {
+    const intents = document.Lookup(document.Catalog(), "OutputIntents")
+    if !document.Objects.Is(intents, .Array) return false
+    var index = 0
+    while index < document.Objects.Len(intents) {
+        const intent = document.Resolve(document.Objects.At(intents, index))
+        index += 1
+        const kind = document.Lookup(intent, "S")
+        if document.Objects.IsName(kind, subtype) return true
+    }
+    false
+}
+
+fn forbiddenAction(&document Document, trigger i32) bool {
+    const kind = document.Lookup(trigger, "S")
+    if !document.Objects.Is(kind, .Name) return false
+    const name = document.Objects.WordOf(kind)
+    name == "JavaScript" || name == "Launch" || name == "Sound" ||
+        name == "Movie" || name == "ImportData" || name == "ResetForm"
+}
+
+fn fontIssues(
+    &document Document,
+    rule String,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const fonts = allFonts(&document)
+    var index = 0
+    while index < fonts.Len() {
+        const font = num.Int(fonts.At(index))
+        index += 1
+        if FontEmbedded(&document, font) {
+            continue
+        }
+        const message = i18n.Fill1(
+            i18n.Tr("The font {0} is not embedded"),
+            FontName(&document, font)
+        )
+        issues.Push(issue(rule, -1, message, true))
+    }
+}
+
+fn pdfaDocumentIssues(
+    &document Document,
+    level String,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const partThree = text.StartsWith(level, "3")
+    const trailer = document.Trailer
+    if document.Encrypted() || document.Objects.Has(trailer, "Encrypt") {
+        issues.Push(
+            issue(
+                "6.1.3",
+                -1,
+                i18n.Tr("The document is encrypted"),
+                true
+            )
+        )
+    }
+    if !document.Objects.Has(trailer, "ID") {
+        const message = i18n.Tr("The file identifier is missing")
+        issues.Push(issue("6.1.3", -1, message, true))
+    }
+    if PdfaPart(&document) != texts.Lower(level) {
+        const message = i18n.Fill1(
+            i18n.Tr("The XMP metadata does not declare PDF/A-{0}"),
+            upperText(level)
+        )
+        issues.Push(issue("6.7.11", -1, message, true))
+    }
+    if !hasOutputIntent(&document, "GTS_PDFA1") {
+        const message =
+            i18n.Tr("There is no PDF/A output intent with an ICC profile")
+        issues.Push(issue("6.2.2", -1, message, true))
+    }
+    fontIssues(&document, "6.3.4", &issues)
+    if hasLzw(&document) {
+        const message = i18n.Tr("LZW compression is not allowed")
+        issues.Push(issue("6.1.10", -1, message, true))
+    }
+    const catalog = document.Catalog()
+    const names = document.Lookup(catalog, "Names")
+    const scripted =
+        document.Objects.IsDictionary(document.Lookup(names, "JavaScript")) ||
+        document.Objects.Has(catalog, "AA")
+    if scripted {
+        const message = i18n.Tr("The document contains JavaScript")
+        issues.Push(issue("6.6.1", -1, message, true))
+    }
+    const files = document.Lookup(names, "EmbeddedFiles")
+    if !partThree && document.Objects.IsDictionary(files) {
+        const message =
+            i18n.Tr("Embedded files are not allowed in this conformance level")
+        issues.Push(issue("6.1.11", -1, message, true))
+    }
+    formIssues(&document, &issues)
+}
+
+fn upperText(value String) String {
+    var out = ""
+    const size = text.ByteLen(value)
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        var piece = texts.Slice(value, at, at + 1)
+        if code >= 97 && code <= 122 {
+            piece = texts.FromCode(code - 32)
+        }
+        out = out + piece
+        at += 1
+    }
+    out
+}
+
+fn formIssues(&document Document, &issues col.Vec<ComplianceIssue>) void {
+    const form = AcroForm(&document)
+    if form < 0 return
+    const needs = document.Lookup(form, "NeedAppearances")
+    if document.Objects.BooleanOf(needs, false) {
+        const message =
+            i18n.Tr("Form fields rely on the viewer to draw their appearance")
+        issues.Push(issue("6.9", -1, message, true))
+    }
+    const xfa = document.Lookup(form, "XFA")
+    if xfa >= 0 && !document.Objects.Is(xfa, .Null) {
+        issues.Push(
+            issue(
+                "6.9",
+                -1,
+                i18n.Tr("XFA forms are not allowed"),
+                true
+            )
+        )
+    }
+}
+
+fn annotationIssues(
+    &document Document,
+    page i32,
+    annotation AnnotationInfo,
+    level String,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const kind = text.Copy(annotation.Subtype)
+    if kind == "FileAttachment" && !text.StartsWith(level, "3") {
+        const message = i18n.Tr("File attachment annotations are not allowed")
+        issues.Push(issue("6.5.3", page, message, true))
+    }
+    const printed = (annotation.Flags & 4) != 0 && (annotation.Flags & 3) == 0
+    if !printed {
+        const message = i18n.Fill1(
+            i18n.Tr("A {0} annotation is not set to print"),
+            kind
+        )
+        issues.Push(issue("6.5.3", page, message, true))
+    }
+    const look = document.Lookup(annotation.Dictionary, "AP")
+    const drawn = document.Objects.IsDictionary(look)
+    if kind != "Link" && !drawn && annotation.Box.Width() > 0.0 {
+        const message = i18n.Fill1(
+            i18n.Tr("A {0} annotation has no appearance"),
+            kind
+        )
+        issues.Push(issue("6.5.3", page, message, true))
+    }
+    const opacity = document.Lookup(annotation.Dictionary, "CA")
+    const clear = document.Objects.NumberOf(opacity, 1.0) < 1.0
+    if clear && text.StartsWith(level, "1") {
+        const message = i18n.Fill1(
+            i18n.Tr("A {0} annotation is transparent"),
+            kind
+        )
+        issues.Push(issue("6.5.3", page, message, false))
+    }
+    actionIssues(&document, page, annotation, &issues)
+}
+
+fn actionIssues(
+    &document Document,
+    page i32,
+    annotation AnnotationInfo,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const trigger = document.Lookup(annotation.Dictionary, "A")
+    if forbiddenAction(&document, trigger) {
+        const message = i18n.Tr("An annotation uses a forbidden action")
+        issues.Push(issue("6.6.1", page, message, true))
+    }
+    if document.Objects.Has(annotation.Dictionary, "AA") {
+        const message = i18n.Tr("An annotation has additional actions")
+        issues.Push(issue("6.6.2", page, message, true))
+    }
+}
+
+fn pdfaPageIssues(
+    &document Document,
+    page i32,
+    level String,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const annotations = ListAnnotations(&document, page)
+    var index = 0
+    while index < annotations.Len() {
+        const annotation = col.At(annotations, index)
+        index += 1
+        if annotation.Subtype != "Popup" {
+            annotationIssues(&document, page, annotation, level, &issues)
+        }
+    }
+    const partOne = text.StartsWith(level, "1")
+    if partOne && usesTransparency(&document, page) {
+        const message = i18n.Tr("Transparency is not allowed in PDF/A-1")
+        issues.Push(issue("6.4", page, message, false))
+    }
+}
+
+// Lists how a document breaks a PDF/A level such as 1b, 2b, 2u or 3b.
+fn CheckPdfa(&document Document, level String) col.Vec<ComplianceIssue> {
+    document.LoadAll()
+    var issues = col.NewVec<ComplianceIssue>()
+    pdfaDocumentIssues(&document, level, &issues)
+    var page = 0
+    while page < document.PageCount() {
+        pdfaPageIssues(&document, page, level, &issues)
+        page += 1
+    }
+    issues
+}
+
+fn xmpDate(value String) String {
+    const seconds = ParseDate(value)
+    var moment = glib.LocalNow()
+    if seconds >= 0 {
+        moment = glib.LocalTimeAt(seconds)
+    }
+    glib.FormatLocalTime(moment, "%Y-%m-%dT%H:%M:%S%:z")
+}
+
+fn infoText(&document Document, info i32, key String) String {
+    const value = document.Lookup(info, key)
+    if !document.Objects.Is(value, .Text) return ""
+    document.Objects.TextOf(value)
+}
+
+fn xmpNamespaces(pdfaLevel String, pdfxVersion String, pdfua bool) String {
+    var out = "<rdf:Description rdf:about=\"\" " +
+        "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
+        "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" " +
+        "xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" " +
+        "xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\""
+    if pdfaLevel != "" {
+        out = out + " xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\""
+    }
+    if pdfxVersion != "" {
+        out = out + " xmlns:pdfxid=\"http://www.npes.org/pdfx/ns/id/\"" +
+            " xmlns:pdfx=\"http://ns.adobe.com/pdfx/1.3/\""
+    }
+    if pdfua {
+        out = out + " xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\""
+    }
+    out + ">\n"
+}
+
+fn alternative(tag String, value String) String {
+    if value == "" return ""
+    "<" + tag + "><rdf:Alt><rdf:li xml:lang=\"x-default\">" + xmlText(value) +
+        "</rdf:li></rdf:Alt></" + tag + ">\n"
+}
+
+fn element(tag String, value String) String {
+    if value == "" return ""
+    "<" + tag + ">" + xmlText(value) + "</" + tag + ">\n"
+}
+
+fn describedInfo(&document Document, info i32) String {
+    const author = infoText(&document, info, "Author")
+    var out = "<dc:format>application/pdf</dc:format>\n" +
+        alternative("dc:title", infoText(&document, info, "Title"))
+    if author != "" {
+        out = out + "<dc:creator><rdf:Seq><rdf:li>" + xmlText(author) +
+            "</rdf:li></rdf:Seq></dc:creator>\n"
+    }
+    out + alternative("dc:description", infoText(&document, info, "Subject")) +
+        element("pdf:Keywords", infoText(&document, info, "Keywords")) +
+        element("pdf:Producer", "Sinty PDF") +
+        element("xmp:CreatorTool", infoText(&document, info, "Creator"))
+}
+
+fn conformanceIds(pdfaLevel String, pdfxVersion String, pdfua bool) String {
+    var out = ""
+    if pdfaLevel != "" {
+        out = element("pdfaid:part", texts.Slice(pdfaLevel, 0, 1))
+        const size = text.ByteLen(pdfaLevel)
+        if size > 1 {
+            const conformance = upperText(texts.Slice(pdfaLevel, 1, size))
+            out = out + element("pdfaid:conformance", conformance)
+        }
+    }
+    if pdfxVersion != "" {
+        out = out + element("pdfx:GTS_PDFXVersion", pdfxVersion)
+        if text.Contains(pdfxVersion, "X-4") {
+            out = out + element("pdfxid:GTS_PDFXVersion", pdfxVersion)
+        }
+    }
+    if pdfua {
+        out = out + "<pdfuaid:part>1</pdfuaid:part>\n"
+    }
+    out
+}
+
+fn xmpPadding() String {
+    const line =
+        "                                                                \n"
+    var out = ""
+    var index = 0
+    while index < 25 {
+        out = out + line
+        index += 1
+    }
+    out
+}
+
+// Writes fresh XMP metadata from the document information, declaring a
+// PDF/A level, a PDF/X version and PDF/UA when given.
+fn WriteXmp(
+    &document Document,
+    pdfaLevel String,
+    pdfxVersion String,
+    pdfua bool
+) void {
+    const info = document.Info()
+    const now = DateNow()
+    document.Objects.Set(info, "Producer", document.Objects.Text("Sinty PDF"))
+    if !document.Objects.Has(info, "CreationDate") {
+        document.Objects.Set(info, "CreationDate", document.Objects.Text(now))
+    }
+    document.Objects.Set(info, "ModDate", document.Objects.Text(now))
+    const created = xmpDate(infoText(&document, info, "CreationDate"))
+    const modified = xmpDate(now)
+    const packet = "<?xpacket begin=\"" + texts.FromCode(65279) + "\" " +
+        "id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n" +
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n" +
+        "<rdf:RDF xmlns:rdf=" +
+        "\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n" +
+        xmpNamespaces(pdfaLevel, pdfxVersion, pdfua) +
+        describedInfo(&document, info) + element("xmp:CreateDate", created) +
+        element("xmp:ModifyDate", modified) +
+        element("xmp:MetadataDate", modified) +
+        element("xmpMM:DocumentID", "uuid:" + glib.UuidStringRandom()) +
+        conformanceIds(pdfaLevel, pdfxVersion, pdfua) +
+        "</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n" + xmpPadding() +
+        "<?xpacket end=\"w\"?>"
+    var data = num.NewOctets(0)
+    data.AppendText(packet)
+    const stream = document.MakeStream(data, false)
+    document.Objects.Set(stream, "Type", document.Objects.Name("Metadata"))
+    document.Objects.Set(stream, "Subtype", document.Objects.Name("XML"))
+    const catalog = document.Catalog()
+    document.Objects.Set(catalog, "Metadata", document.AddReference(stream))
+}
+
+fn profileOctets(profile imaging.IccProfile) num.Octets {
+    const data = profile.ToData() else error {
+        discard error
+        return num.NewOctets(0)
+    }
+    const octets = num.OctetsOf(data) else error {
+        discard error
+        return num.NewOctets(0)
+    }
+    octets
+}
+
+fn iccStream(&document Document, data num.Octets, channels i32) i32 {
+    const stream = document.MakeStream(data, true)
+    const count = document.Objects.Integer(i64.From(channels))
+    document.Objects.Set(stream, "N", count)
+    document.AddReference(stream)
+}
+
+fn addIntent(&document Document, intent i32) void {
+    const catalog = document.Catalog()
+    const intents = document.SubArray(catalog, "OutputIntents")
+    document.Objects.Add(intents, document.AddReference(intent))
+}
+
+// Adds an sRGB output intent of a subtype, such as GTS_PDFA1.
+fn AddSrgbIntent(&document Document, subtype String) void {
+    const data = profileOctets(imaging.SrgbProfile())
+    if data.Len() == 0 return
+    const profile = iccStream(&document, data, 3)
+    const intent = document.Objects.Dictionary()
+    const name = "sRGB IEC61966-2.1"
+    document.Objects.Set(intent, "Type", document.Objects.Name("OutputIntent"))
+    document.Objects.Set(intent, "S", document.Objects.Name(subtype))
+    const conditionValue = document.Objects.Text(name)
+    document.Objects.Set(intent, "OutputConditionIdentifier", conditionValue)
+    document.Objects.Set(intent, "Info", document.Objects.Text(name))
+    const registryNameValue = document.Objects.Text("http://www.color.org")
+    document.Objects.Set(intent, "RegistryName", registryNameValue)
+    document.Objects.Set(intent, "DestOutputProfile", profile)
+    addIntent(&document, intent)
+}
+
+fn dropAnnotationActions(&document Document, page i32) void {
+    document.Objects.Remove(document.Page(page), "AA")
+    const annotations = ListAnnotations(&document, page)
+    var index = 0
+    while index < annotations.Len() {
+        const annotation = col.At(annotations, index)
+        index += 1
+        document.Objects.Remove(annotation.Dictionary, "AA")
+        const trigger = document.Lookup(annotation.Dictionary, "A")
+        if forbiddenAction(&document, trigger) {
+            document.Objects.Remove(annotation.Dictionary, "A")
+        }
+    }
+}
+
+fn dropForbiddenActions(&document Document) void {
+    const catalog = document.Catalog()
+    const names = document.Lookup(catalog, "Names")
+    if document.Objects.IsDictionary(names) {
+        document.Objects.Remove(names, "JavaScript")
+    }
+    document.Objects.Remove(catalog, "AA")
+    const opening = document.Lookup(catalog, "OpenAction")
+    const kind = document.Lookup(opening, "S")
+    const jump = document.Objects.IsName(kind, "GoTo")
+    if document.Objects.IsDictionary(opening) && !jump {
+        document.Objects.Remove(catalog, "OpenAction")
+    }
+    var page = 0
+    while page < document.PageCount() {
+        dropAnnotationActions(&document, page)
+        page += 1
+    }
+}
+
+fn embedMissingFonts(&document Document) void {
+    const fonts = allFonts(&document)
+    var index = 0
+    while index < fonts.Len() {
+        const font = num.Int(fonts.At(index))
+        index += 1
+        if !FontEmbedded(&document, font) {
+            discard EmbedSubstitute(&document, font)
+        }
+    }
+}
+
+fn removeAttachmentAnnotations(&document Document) void {
+    var page = 0
+    while page < document.PageCount() {
+        const annotations = ListAnnotations(&document, page)
+        var index = 0
+        while index < annotations.Len() {
+            const annotation = col.At(annotations, index)
+            index += 1
+            if annotation.Subtype == "FileAttachment" {
+                RemoveAnnotation(&document, page, annotation.Reference)
+            }
+        }
+        page += 1
+    }
+}
+
+fn settleAttachments(&document Document, partThree bool) void {
+    if partThree {
+        const attachments = ListAttachments(&document)
+        var index = 0
+        while index < attachments.Len() {
+            const spec = col.At(attachments, index).Spec
+            index += 1
+            if !document.Objects.Has(spec, "AFRelationship") {
+                const unknown = document.Objects.Name("Unspecified")
+                document.Objects.Set(spec, "AFRelationship", unknown)
+            }
+        }
+        return
+    }
+    const catalog = document.Catalog()
+    const names = document.Lookup(catalog, "Names")
+    if document.Objects.IsDictionary(names) {
+        document.Objects.Remove(names, "EmbeddedFiles")
+    }
+    document.Objects.Remove(catalog, "AF")
+    removeAttachmentAnnotations(&document)
+}
+
+fn settleForm(&document Document) void {
+    const form = AcroForm(&document)
+    if form < 0 return
+    const needs = document.Lookup(form, "NeedAppearances")
+    const needed = document.Objects.BooleanOf(needs, false)
+    document.Objects.Remove(form, "NeedAppearances")
+    document.Objects.Remove(form, "XFA")
+    if !needed return
+    var fields = ListFields(&document)
+    var index = 0
+    while index < fields.Len() {
+        var field = fields.Take(index)
+        GenerateAppearance(&document, &field)
+        fields.Put(index, $field)
+        index += 1
+    }
+}
+
+fn settleAnnotations(&document Document, partOne bool) void {
+    var page = 0
+    while page < document.PageCount() {
+        const annotations = ListAnnotations(&document, page)
+        var index = 0
+        while index < annotations.Len() {
+            const annotation = col.At(annotations, index)
+            index += 1
+            if annotation.Subtype != "Popup" {
+                settleAnnotation(&document, annotation, partOne)
+            }
+        }
+        page += 1
+    }
+}
+
+fn settleAnnotation(
+    &document Document,
+    annotation AnnotationInfo,
+    partOne bool
+) void {
+    const dictionary = annotation.Dictionary
+    const flags = (annotation.Flags | 4) & (255 - 1 - 2 - 32)
+    const value = document.Objects.Integer(i64.From(flags))
+    document.Objects.Set(dictionary, "F", value)
+    const look = document.Lookup(dictionary, "AP")
+    const drawn = document.Objects.IsDictionary(look)
+    if annotation.Subtype != "Link" && !drawn {
+        RegenerateAppearance(&document, dictionary)
+    }
+    if partOne {
+        document.Objects.Remove(dictionary, "CA")
+    }
+}
+
+fn reuseIntent(&document Document) void {
+    const intents = document.Lookup(document.Catalog(), "OutputIntents")
+    if !document.Objects.Is(intents, .Array) return
+    var index = 0
+    while index < document.Objects.Len(intents) {
+        const intent = document.Resolve(document.Objects.At(intents, index))
+        index += 1
+        const profile = document.Lookup(intent, "DestOutputProfile")
+        if document.Objects.Is(profile, .Stream) {
+            const copy = document.Objects.Clone(intent)
+            const kind = document.Objects.Name("GTS_PDFA1")
+            document.Objects.Set(copy, "S", kind)
+            document.Objects.Add(intents, document.AddReference(copy))
+            return
+        }
+    }
+}
+
+fn settleIntent(&document Document) void {
+    if hasOutputIntent(&document, "GTS_PDFA1") return
+    reuseIntent(&document)
+    if !hasOutputIntent(&document, "GTS_PDFA1") {
+        AddSrgbIntent(&document, "GTS_PDFA1")
+    }
+}
+
+fn conversionSave(version String) SaveOptions {
+    var save = NewSaveOptions()
+    save.Mode = .Full
+    save.RemoveSecurity = true
+    save.GarbageCollect = true
+    save.Version = text.Copy(version)
+    save
+}
+
+fn unpackLzw(&document Document) void {
+    var options = NewOptimizeOptions()
+    options.RecompressLzw = true
+    options.Compress = false
+    discard recompress(&document, options)
+}
+
+fn savedAway(found ComplianceIssue) bool {
+    found.Rule == "6.1.3"
+}
+
+// Converts a document to a PDF/A level: embeds missing fonts, removes
+// scripts and forbidden content, adds an output intent and metadata.
+// Returns what still breaks the level and how to save the result.
+fn ConvertPdfa(&document Document, level String) Conversion {
+    const lowered = texts.Lower(level)
+    const partOne = text.StartsWith(lowered, "1")
+    var version = "1.7"
+    if partOne {
+        version = "1.4"
+    }
+    embedMissingFonts(&document)
+    dropForbiddenActions(&document)
+    settleAttachments(&document, text.StartsWith(lowered, "3"))
+    settleForm(&document)
+    settleAnnotations(&document, partOne)
+    settleIntent(&document)
+    document.LoadAll()
+    unpackLzw(&document)
+    WriteXmp(&document, lowered, "", false)
+    document.Version = text.Copy(version)
+    const remaining = CheckPdfa(&document, lowered)
+    var issues = col.NewVec<ComplianceIssue>()
+    var index = 0
+    while index < remaining.Len() {
+        const found = col.At(remaining, index)
+        index += 1
+        if !savedAway(found) {
+            issues.Push($found)
+        }
+    }
+    Conversion { Issues = issues Save = conversionSave(version) }
+}
+
+struct iccSearch {
+    Best String
+    Fallback String
+}
+
+fn cmykProfileAt(path String) bool {
+    const data = fs.ReadBytesSync(path, 67108864) else error {
+        discard error
+        return false
+    }
+    const profile = imaging.IccProfileFromData(data) else error {
+        discard error
+        return false
+    }
+    profile.Channels() == 4
+}
+
+fn isProfileName(name String) bool {
+    const lowered = texts.Lower(name)
+    text.EndsWith(lowered, ".icc") || text.EndsWith(lowered, ".icm")
+}
+
+fn considerProfile(path String, name String, &search iccSearch) void {
+    if !isProfileName(name) || !cmykProfileAt(path) return
+    const lowered = texts.Lower(name)
+    if text.Contains(lowered, "fogra39") || text.Contains(lowered, "coated") {
+        search.Best = text.Copy(path)
+        return
+    }
+    if search.Fallback == "" {
+        search.Fallback = text.Copy(path)
+    }
+}
+
+fn searchIcc(directory String, depth i32, &search iccSearch) void {
+    if depth > 3 || search.Best != "" return
+    var reader = match fs.OpenDir(directory) {
+        Ok(opened): opened
+        Err(error): {
+            discard error
+            return
+        }
+    }
+    while search.Best == "" {
+        const next = reader.Next() else error {
+            discard error
+            break
+        }
+        const name = match next {
+            Some(found): found
+            None: { break }
+        }
+        searchEntry(directory + "/" + name, name, depth, &search)
+    }
+    match reader.Close() {
+        Ok(closed): {
+            discard closed
+        }
+        Err(error): {
+            discard error
+        }
+    }
+}
+
+fn searchEntry(path String, name String, depth i32, &search iccSearch) void {
+    const folder = fs.IsDirectory(path) else error {
+        discard error
+        return
+    }
+    if folder {
+        searchIcc(path, depth + 1, &search)
+        return
+    }
+    considerProfile(path, name, &search)
+}
+
+fn dataDirectories() texts.List {
+    var out = texts.NewList()
+    out.Append(glib.GetUserDataDir())
+    var system = "/usr/local/share:/usr/share"
+    match env.Get("XDG_DATA_DIRS") {
+        Ok(listed): {
+            match listed {
+                Some(found): {
+                    if found != "" {
+                        system = text.Copy(found)
+                    }
+                }
+                None: {}
+            }
+        }
+        Err(error): {
+            discard error
+        }
+    }
+    const parts = texts.Split(system, 58)
+    var index = 0
+    while index < parts.Len() {
+        out.Append(parts.At(index))
+        index += 1
+    }
+    out
+}
+
+// Returns the path of a CMYK output profile installed on the system,
+// preferring a FOGRA39 or coated one, or nothing when there is none.
+fn CmykProfilePath() String {
+    var search = iccSearch { Best = "" Fallback = "" }
+    const directories = dataDirectories()
+    var index = 0
+    while index < directories.Len() && search.Best == "" {
+        searchIcc(directories.At(index) + "/color/icc", 0, &search)
+        index += 1
+    }
+    if search.Best != "" return text.Copy(search.Best)
+    text.Copy(search.Fallback)
+}
+
+fn rgbSpace(&document Document, space i32) bool {
+    if document.Objects.IsName(space, "DeviceRGB") return true
+    if !document.Objects.Is(space, .Array) return false
+    if document.Objects.Len(space) < 2 return false
+    const based = document.Resolve(document.Objects.At(space, 1))
+    document.Objects.IntegerOf(document.Lookup(based, "N"), 0) == 3
+}
+
+fn rgbOperator(name String) bool {
+    name == "rg" || name == "RG"
+}
+
+fn pageUsesRgb(&document Document, page i32) bool {
+    const operations = ParseContent(document.PageContent(page))
+    var index = 0
+    while index < operations.Len() {
+        if rgbOperator(operations.Name(index)) return true
+        index += 1
+    }
+    const resources = document.PageResources(page, false)
+    const objects = document.Lookup(resources, "XObject")
+    anyEntry(&document, objects, rgbPicture)
+}
+
+fn rgbPicture(&document Document, picture i32) bool {
+    const space = document.Lookup(picture, "ColorSpace")
+    rgbSpace(&document, space)
+}
+
+fn trimIssues(
+    &document Document,
+    page i32,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const dictionary = document.Page(page)
+    var key = "CropBox"
+    if document.Objects.Has(dictionary, "TrimBox") {
+        key = "TrimBox"
+    }
+    const trim = RectFrom(document.PageBox(page, key))
+    const annotations = ListAnnotations(&document, page)
+    var index = 0
+    while index < annotations.Len() {
+        const annotation = col.At(annotations, index)
+        index += 1
+        if !printsOnSheet(annotation) {
+            continue
+        }
+        if annotation.Box.Intersects(trim) {
+            const message = i18n.Fill1(
+                i18n.Tr("A {0} annotation prints inside the trim area"),
+                annotation.Subtype
+            )
+            issues.Push(warning("PDF/X", page, message))
+        }
+    }
+}
+
+fn printsOnSheet(annotation AnnotationInfo) bool {
+    const kind = text.Copy(annotation.Subtype)
+    const technical = kind == "Link" || kind == "Popup" ||
+        kind == "TrapNet" || kind == "PrinterMark"
+    !technical && (annotation.Flags & 4) != 0
+}
+
+fn pdfxPageIssues(
+    &document Document,
+    page i32,
+    version String,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const dictionary = document.Page(page)
+    const boxed = document.Objects.Has(dictionary, "TrimBox") ||
+        document.Objects.Has(dictionary, "ArtBox")
+    if !boxed {
+        const message = i18n.Tr("The page has no trim box")
+        issues.Push(issue("PDF/X", page, message, true))
+    }
+    const plain = text.Contains(texts.Lower(version), "1a")
+    if plain && pageUsesRgb(&document, page) {
+        const message = i18n.Tr("The page uses RGB color")
+        issues.Push(issue("PDF/X-1a", page, message, true))
+    }
+    const four = text.Contains(version, "4")
+    if !four && usesTransparency(&document, page) {
+        const message = i18n.Tr("Transparency requires PDF/X-4")
+        issues.Push(issue("PDF/X", page, message, false))
+    }
+    trimIssues(&document, page, &issues)
+}
+
+fn pdfxDocumentIssues(
+    &document Document,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    if document.Encrypted() {
+        const message = i18n.Tr("The document is encrypted")
+        issues.Push(issue("PDF/X", -1, message, true))
+    }
+    if !hasOutputIntent(&document, "GTS_PDFX") {
+        const message = i18n.Tr("There is no PDF/X output intent")
+        issues.Push(issue("PDF/X", -1, message, true))
+    }
+    const info = document.InfoIfPresent()
+    if infoText(&document, info, "GTS_PDFXVersion") == "" {
+        const message = i18n.Tr("The PDF/X version is not declared")
+        issues.Push(issue("PDF/X", -1, message, true))
+    }
+    if !trappingDeclared(&document, info) {
+        const message = i18n.Tr("The trapping state is not declared")
+        issues.Push(issue("PDF/X", -1, message, true))
+    }
+    fontIssues(&document, "PDF/X", &issues)
+}
+
+fn trappingDeclared(&document Document, info i32) bool {
+    const trapped = document.Lookup(info, "Trapped")
+    document.Objects.IsName(trapped, "True") ||
+        document.Objects.IsName(trapped, "False")
+}
+
+// Lists how a document breaks a PDF/X version such as 1a, 3 or 4.
+fn CheckPdfx(&document Document, version String) col.Vec<ComplianceIssue> {
+    document.LoadAll()
+    var issues = col.NewVec<ComplianceIssue>()
+    pdfxDocumentIssues(&document, &issues)
+    var page = 0
+    while page < document.PageCount() {
+        pdfxPageIssues(&document, page, version, &issues)
+        page += 1
+    }
+    issues
+}
+
+fn convertOperation(
+    &list Operations,
+    index i32,
+    transform imaging.CmykTransform
+) void {
+    var rgb = num.NewOctets(3)
+    var channel = 0
+    while channel < 3 {
+        const value = num.Clamp(list.Number(index, channel), 0.0, 1.0)
+        rgb.Set(channel, num.Int(value * 255.0))
+        channel += 1
+    }
+    const cmyk = transform.Convert(rgb)
+    var operands = num.NewNumbers()
+    channel = 0
+    while channel < 4 {
+        const share = f64.From(cmyk.At(channel)) / 255.0
+        const rounded = num.Round(share * 1000.0) / 1000.0
+        operands.Push(f64.From(list.Objects.Number(rounded)))
+        channel += 1
+    }
+    var name = "K"
+    if list.Name(index) == "rg" {
+        name = "k"
+    }
+    list.Replace(index, name, operands)
+}
+
+fn convertPageColors(
+    &document Document,
+    page i32,
+    transform imaging.CmykTransform
+) void {
+    var operations = ParseContent(document.PageContent(page))
+    var changed = false
+    var index = 0
+    while index < operations.Len() {
+        const usable = rgbOperator(operations.Name(index)) &&
+            operations.Count(index) >= 3
+        if usable {
+            convertOperation(&operations, index, transform)
+            changed = true
+        }
+        index += 1
+    }
+    if changed {
+        const data = operations.Serialize(num.NewNumbers())
+        document.SetPageContent(page, data)
+    }
+}
+
+fn cmykPicture(
+    &document Document,
+    picture i32,
+    transform imaging.CmykTransform
+) Option<i32> {
+    const subtype = document.Lookup(picture, "Subtype")
+    if !document.Objects.IsName(subtype, "Image") return .None
+    const space = document.Lookup(picture, "ColorSpace")
+    if !rgbSpace(&document, space) {
+        return .None
+    }
+    const decoded = match DecodeImage(&document, picture) {
+        Some(raster): raster
+        None: { return .None }
+    }
+    const rgb = RgbRaster(decoded)
+    const cmyk = transform.Convert(rgb.Pixels)
+    const fresh = document.MakeStream(cmyk, true)
+    document.Objects.Set(fresh, "Type", document.Objects.Name("XObject"))
+    document.Objects.Set(fresh, "Subtype", document.Objects.Name("Image"))
+    const widthValue = document.Objects.Integer(i64.From(rgb.Width))
+    document.Objects.Set(fresh, "Width", widthValue)
+    const heightValue = document.Objects.Integer(i64.From(rgb.Height))
+    document.Objects.Set(fresh, "Height", heightValue)
+    document.Objects.Set(fresh, "BitsPerComponent", document.Objects.Integer(8))
+    const colorSpaceValue = document.Objects.Name("DeviceCMYK")
+    document.Objects.Set(fresh, "ColorSpace", colorSpaceValue)
+    const mask = document.Objects.Get(picture, "SMask")
+    if mask >= 0 {
+        document.Objects.Set(fresh, "SMask", mask)
+    }
+    .Some(fresh)
+}
+
+fn convertPagePictures(
+    &document Document,
+    page i32,
+    transform imaging.CmykTransform
+) void {
+    const resources = document.PageResources(page, false)
+    const objects = document.Lookup(resources, "XObject")
+    if !document.Objects.IsDictionary(objects) return
+    const keys = document.Objects.Keys(objects)
+    var index = 0
+    while index < keys.Len() {
+        const key = col.TextAt(keys, index)
+        index += 1
+        const listed = document.Objects.Get(objects, key)
+        const picture = document.Resolve(listed)
+        match cmykPicture(&document, picture, transform) {
+            Some(fresh): replacePicture(&document, objects, key, listed, fresh)
+            None: {}
+        }
+    }
+}
+
+fn replacePicture(
+    &document Document,
+    objects i32,
+    key String,
+    listed i32,
+    fresh i32
+) void {
+    if document.Objects.Is(listed, .Reference) {
+        const number = document.Objects.ReferenceNumber(listed)
+        document.Replace(number, fresh)
+        return
+    }
+    document.Objects.Set(objects, key, document.AddReference(fresh))
+}
+
+struct cmykTarget {
+    Data num.Octets
+    Description String
+    Transform imaging.CmykTransform
+}
+
+fn loadCmykTarget() cmykTarget {
+    var target = cmykTarget {
+        Data = num.NewOctets(0)
+        Description = "FOGRA39"
+        Transform = imaging.DeviceCmykTransform()
+    }
+    const path = CmykProfilePath()
+    if path == "" return target
+    const data = fs.ReadBytesSync(path, 67108864) else error {
+        discard error
+        return target
+    }
+    const profile = imaging.IccProfileFromData(data) else error {
+        discard error
+        return target
+    }
+    const octets = num.OctetsOf(data) else error {
+        discard error
+        return target
+    }
+    target.Data = octets
+    target.Description = text.Copy(profile.Description)
+    if target.Description == "" {
+        target.Description = "CMYK"
+    }
+    target.Transform = imaging.NewCmykTransform(
+        imaging.SrgbProfile(),
+        profile,
+        .RelativeColorimetric,
+        true
+    )
+    target
+}
+
+fn addPdfxIntent(&document Document, target cmykTarget) void {
+    if hasOutputIntent(&document, "GTS_PDFX") return
+    const intent = document.Objects.Dictionary()
+    var condition = "FOGRA39"
+    const custom = target.Data.Len() > 0 &&
+        !text.Contains(target.Description, "FOGRA39")
+    if custom {
+        condition = "Custom"
+    }
+    document.Objects.Set(intent, "Type", document.Objects.Name("OutputIntent"))
+    document.Objects.Set(intent, "S", document.Objects.Name("GTS_PDFX"))
+    const conditionValue = document.Objects.Text(condition)
+    document.Objects.Set(intent, "OutputConditionIdentifier", conditionValue)
+    const outputConditionValue = document.Objects.Text(target.Description)
+    document.Objects.Set(intent, "OutputCondition", outputConditionValue)
+    const infoValue = document.Objects.Text(target.Description)
+    document.Objects.Set(intent, "Info", infoValue)
+    const registryNameValue = document.Objects.Text("http://www.color.org")
+    document.Objects.Set(intent, "RegistryName", registryNameValue)
+    if target.Data.Len() > 0 {
+        const profile = iccStream(&document, target.Data, 4)
+        document.Objects.Set(intent, "DestOutputProfile", profile)
+    }
+    addIntent(&document, intent)
+}
+
+fn pdfxName(version String) String {
+    if text.Contains(texts.Lower(version), "1a") return "PDF/X-1a:2003"
+    if text.Contains(version, "4") return "PDF/X-4"
+    "PDF/X-3:2003"
+}
+
+fn declarePdfx(&document Document, name String, plain bool) void {
+    const info = document.Info()
+    document.Objects.Set(info, "GTS_PDFXVersion", document.Objects.Text(name))
+    if plain {
+        const conformanceValue = document.Objects.Text("PDF/X-1a:2003")
+        document.Objects.Set(info, "GTS_PDFXConformance", conformanceValue)
+    }
+    if !trappingDeclared(&document, info) {
+        document.Objects.Set(info, "Trapped", document.Objects.Name("False"))
+    }
+    if !document.Objects.Has(info, "Title") {
+        document.Objects.Set(info, "Title", document.Objects.Text(""))
+    }
+}
+
+fn settleTrimBox(&document Document, page i32) void {
+    const dictionary = document.Page(page)
+    const boxed = document.Objects.Has(dictionary, "TrimBox") ||
+        document.Objects.Has(dictionary, "ArtBox")
+    if boxed return
+    const crop = document.PageBox(page, "CropBox")
+    document.Objects.Set(dictionary, "TrimBox", document.Objects.Numbers(crop))
+}
+
+// Converts a document to a PDF/X version: embeds fonts, sets trim boxes,
+// turns RGB into CMYK for PDF/X-1a and declares the output intent.
+// Returns what still breaks the version and how to save the result.
+fn ConvertPdfx(&document Document, version String) Conversion {
+    const plain = text.Contains(texts.Lower(version), "1a")
+    var saved = "1.4"
+    if !plain && text.Contains(version, "4") {
+        saved = "1.6"
+    }
+    embedMissingFonts(&document)
+    const target = loadCmykTarget()
+    var page = 0
+    while page < document.PageCount() {
+        settleTrimBox(&document, page)
+        if plain {
+            convertPageColors(&document, page, target.Transform)
+            convertPagePictures(&document, page, target.Transform)
+        }
+        page += 1
+    }
+    addPdfxIntent(&document, target)
+    const name = pdfxName(version)
+    declarePdfx(&document, name, plain)
+    WriteXmp(&document, "", name, false)
+    document.Version = text.Copy(saved)
+    Conversion {
+        Issues = CheckPdfx(&document, version)
+        Save = conversionSave(saved)
+    }
+}
+
+fn pdfuaDocumentIssues(
+    &document Document,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const catalog = document.Catalog()
+    const mark = document.Lookup(catalog, "MarkInfo")
+    if !document.Objects.BooleanOf(document.Lookup(mark, "Marked"), false) {
+        const message = i18n.Tr("The document is not marked as tagged")
+        issues.Push(issue("7.1", -1, message, true))
+    }
+    const tree = document.Lookup(catalog, "StructTreeRoot")
+    if !document.Objects.IsDictionary(tree) {
+        const message = i18n.Tr("The document has no structure tree")
+        issues.Push(issue("7.1", -1, message, true))
+    }
+    if infoText(&document, catalog, "Lang") == "" {
+        const message = i18n.Tr("The document language is not set")
+        issues.Push(issue("7.2", -1, message, true))
+    }
+    const info = document.InfoIfPresent()
+    if texts.Trim(infoText(&document, info, "Title")) == "" {
+        const message = i18n.Tr("The document has no title")
+        issues.Push(issue("7.1", -1, message, true))
+    }
+    const preferences = document.Lookup(catalog, "ViewerPreferences")
+    const shown = document.Lookup(preferences, "DisplayDocTitle")
+    if !document.Objects.BooleanOf(shown, false) {
+        const message = i18n.Tr("The title is not shown in the window")
+        issues.Push(issue("7.1", -1, message, true))
+    }
+    fontIssues(&document, "7.21", &issues)
+}
+
+fn figureIssues(&document Document, &issues col.Vec<ComplianceIssue>) void {
+    const nodes = ReadTags(&document)
+    var index = 0
+    while index < nodes.Len() {
+        const node = col.At(nodes, index)
+        index += 1
+        if node.Role == "Figure" && texts.Trim(node.Alt) == "" {
+            const message = i18n.Tr("A figure has no alternate text")
+            issues.Push(issue("7.3", node.Page, message, true))
+        }
+    }
+}
+
+fn pdfuaPageIssues(
+    &document Document,
+    page i32,
+    &issues col.Vec<ComplianceIssue>
+) void {
+    const tabs = document.Lookup(document.Page(page), "Tabs")
+    const annotated = ListAnnotations(&document, page).Len() > 0
+    if annotated && !document.Objects.IsName(tabs, "S") {
+        const message = i18n.Tr("The tab order does not follow the structure")
+        issues.Push(issue("7.18", page, message, true))
+    }
+    const untagged = UntaggedContent(&document, page)
+    if untagged > 0 {
+        const message = i18n.Fill1(
+            i18n.Tr("{0} content items are neither tagged nor artifacts"),
+            format.I32(untagged)
+        )
+        issues.Push(issue("7.1", page, message, true))
+    }
+}
+
+// Lists how a document breaks PDF/UA-1.
+fn CheckPdfua(&document Document) col.Vec<ComplianceIssue> {
+    var issues = col.NewVec<ComplianceIssue>()
+    pdfuaDocumentIssues(&document, &issues)
+    figureIssues(&document, &issues)
+    var page = 0
+    while page < document.PageCount() {
+        pdfuaPageIssues(&document, page, &issues)
+        page += 1
+    }
+    issues
+}
+
