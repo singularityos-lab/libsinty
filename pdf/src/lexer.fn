@@ -104,6 +104,20 @@ struct Lexer {
             return .Err(malformed("unexpected end of data"))
         }
         const code = data.At(self.Position)
+        if opensValue(code) return self.parseOpened(data, &objects, code)
+        if closesValue(code) {
+            self.Position += 1
+            return .Ok(objects.Null())
+        }
+        .Ok(self.parseWord(data, &objects))
+    }
+
+    fn parseOpened(
+        &self,
+        data num.Octets,
+        &objects Objects,
+        code i32
+    ) Result<i32, PdfError> {
         if code == 47 {
             self.Position += 1
             return .Ok(objects.Name(self.ReadName(data)))
@@ -112,42 +126,39 @@ struct Lexer {
             var literal = self.ReadLiteral(data)
             return .Ok(objects.String(literal, 0, literal.Len(), false))
         }
-        if code == 60 {
-            if self.Position + 1 < self.End &&
-                data.At(self.Position + 1) == 60 {
-                self.Position += 2
-                return self.readDictionary(data, &objects)
-            }
-            var hex = self.ReadHex(data)
-            return .Ok(objects.String(hex, 0, hex.Len(), true))
-        }
         if code == 91 {
             self.Position += 1
             return self.readArray(data, &objects)
         }
-        if code == 93 || code == 41 || code == 62 || code == 123 ||
-            code == 125 {
-            self.Position += 1
-            return .Ok(objects.Null())
+        const doubled = self.Position + 1 < self.End &&
+            data.At(self.Position + 1) == 60
+        if doubled {
+            self.Position += 2
+            return self.readDictionary(data, &objects)
         }
+        var hex = self.ReadHex(data)
+        .Ok(objects.String(hex, 0, hex.Len(), true))
+    }
+
+    fn parseWord(&self, data num.Octets, &objects Objects) i32 {
         const start = self.Position
         const word = self.Word(data)
         if word == "" {
             self.Position = start + 1
-            return .Ok(objects.Null())
+            return objects.Null()
         }
-        if word == "true" return .Ok(objects.Boolean(true))
-        if word == "false" return .Ok(objects.Boolean(false))
-        if word == "null" return .Ok(objects.Null())
+        if word == "true" return objects.Boolean(true)
+        if word == "false" return objects.Boolean(false)
+        if word == "null" return objects.Null()
         match ParseInteger(word) {
-            Some(
-                number
-            ): { return .Ok(self.integerOrReference(data, &objects, number)) }
+            Some(number): {
+                return self.integerOrReference(data, &objects, number)
+            }
             None: {}
         }
         match ParseReal(word) {
-            Some(real): .Ok(objects.Real(real))
-            None: .Ok(objects.Keyword(word))
+            Some(real): objects.Real(real)
+            None: objects.Keyword(word)
         }
     }
 
@@ -216,45 +227,76 @@ struct Lexer {
                 break
             }
             if data.At(self.Position) == 62 {
-                self.Position += 1
-                if self.Position < self.End && data.At(self.Position) == 62 {
-                    self.Position += 1
-                }
+                self.closeDictionary(data)
                 break
             }
             if data.At(self.Position) != 47 {
-                const before = self.Position
-                const skipped = self.Parse(data, &objects) else error {
+                const skipped = self.skipValue(data, &objects) else error {
                     return .Err(error)
                 }
                 discard skipped
-                if self.Position == before {
-                    self.Position += 1
-                }
                 continue
             }
-            self.Position += 1
-            const key = self.ReadName(data)
-            self.SkipSpace(data)
-            if self.Position < self.End && data.At(self.Position) == 62 {
-                objects.Set(dictionary, key, objects.Null())
-                continue
-            }
-            const valueRead = self.Parse(data, &objects) else error {
+            const more = self.readEntry(data, &objects, dictionary) else error {
                 return .Err(error)
             }
-            var value = valueRead
-            if objects.IsKeyword(value, "") {
-                const word = objects.WordOf(value)
-                if word == "endobj" || word == "stream" {
-                    self.Position -= wordLength(word)
-                    break
-                }
-                value = objects.Null()
+            if !more {
+                break
             }
-            objects.Set(dictionary, key, value)
         }
         .Ok(dictionary)
+    }
+
+    fn closeDictionary(&self, data num.Octets) void {
+        self.Position += 1
+        if self.Position < self.End && data.At(self.Position) == 62 {
+            self.Position += 1
+        }
+    }
+
+    fn skipValue(
+        &self,
+        data num.Octets,
+        &objects Objects
+    ) Result<bool, PdfError> {
+        const before = self.Position
+        const skipped = self.Parse(data, &objects) else error {
+            return .Err(error)
+        }
+        discard skipped
+        if self.Position == before {
+            self.Position += 1
+        }
+        .Ok(true)
+    }
+
+    fn readEntry(
+        &self,
+        data num.Octets,
+        &objects Objects,
+        dictionary i32
+    ) Result<bool, PdfError> {
+        self.Position += 1
+        const key = self.ReadName(data)
+        self.SkipSpace(data)
+        if self.Position < self.End && data.At(self.Position) == 62 {
+            objects.Set(dictionary, key, objects.Null())
+            return .Ok(true)
+        }
+        const value = self.Parse(data, &objects) else error {
+            return .Err(error)
+        }
+        if !objects.IsKeyword(value, "") {
+            objects.Set(dictionary, key, value)
+            return .Ok(true)
+        }
+        const word = objects.WordOf(value)
+        if word == "endobj" || word == "stream" {
+            self.Position -= wordLength(word)
+            return .Ok(false)
+        }
+        objects.Set(dictionary, key, objects.Null())
+        .Ok(true)
     }
 
     // Reads a name after its slash, decoding #xx escapes.
@@ -336,50 +378,64 @@ struct Lexer {
     fn readEscape(&self, data num.Octets, &out num.Octets) void {
         const escaped = data.At(self.Position)
         self.Position += 1
-        if escaped == 110 {
-            out.Push(10)
-            return
-        }
-        if escaped == 114 {
-            out.Push(13)
-            return
-        }
-        if escaped == 116 {
-            out.Push(9)
-            return
-        }
-        if escaped == 98 {
-            out.Push(8)
-            return
-        }
-        if escaped == 102 {
-            out.Push(12)
+        const simple = simpleEscape(escaped)
+        if simple >= 0 {
+            out.Push(simple)
             return
         }
         if escaped == 13 {
-            if self.Position < self.End && data.At(self.Position) == 10 {
-                self.Position += 1
-            }
+            self.skipLineFeed(data)
             return
         }
         if escaped == 10 return
-        if escaped < 48 || escaped > 55 {
+        if !isOctal(escaped) {
             out.Push(escaped)
             return
         }
-        var value = escaped - 48
+        out.Push(self.readOctal(data, escaped - 48) & 255)
+    }
+
+    fn skipLineFeed(&self, data num.Octets) void {
+        if self.Position < self.End && data.At(self.Position) == 10 {
+            self.Position += 1
+        }
+    }
+
+    fn readOctal(&self, data num.Octets, first i32) i32 {
+        var value = first
         var digits = 0
         while digits < 2 && self.Position < self.End {
             const next = data.At(self.Position)
-            if next < 48 || next > 55 {
+            if !isOctal(next) {
                 break
             }
             value = value * 8 + next - 48
             self.Position += 1
             digits += 1
         }
-        out.Push(value & 255)
+        value
     }
+}
+
+fn opensValue(code i32) bool {
+    code == 47 || code == 40 || code == 60 || code == 91
+}
+
+fn closesValue(code i32) bool {
+    code == 93 || code == 41 || code == 62 || code == 123 || code == 125
+}
+
+fn isOctal(code i32) bool {
+    code >= 48 && code <= 55
+}
+
+fn simpleEscape(code i32) i32 {
+    if code == 110 return 10
+    if code == 114 return 13
+    if code == 116 return 9
+    if code == 98 return 8
+    if code == 102 return 12
+    - 1
 }
 
 // Makes a lexer over a part of a byte run; end -1 means to the end.
@@ -460,33 +516,44 @@ fn WordInteger(word String) i32 {
 fn ParseReal(word String) Option<f64> {
     const size = text.ByteLen(word)
     if size == 0 return .None
-    var digit = false
-    var dots = 0
-    var cut = size
+    var shape = realShape { Digit = false Dots = 0 Cut = size Valid = true }
     var index u64 = 0
-    while index < size {
-        const code = texts.ByteAt(word, index)
-        if code >= 48 && code <= 57 {
-            digit = true
-        } else {
-            if code == 46 {
-                dots += 1
-            } else {
-                const sign = code == 43 || code == 45
-                if !sign return .None
-                if index > 0 && code == 43 return .None
-                if index > 0 && cut == size {
-                    cut = index
-                }
-            }
-        }
+    while index < size && shape.Valid {
+        shape.Take(texts.ByteAt(word, index), index, size)
         index += 1
     }
-    if !digit && dots >= 1 return .Some(0.0)
-    if !digit || dots > 1 return .None
-    const scanned = reals.Scan(texts.Slice(word, 0, cut))
+    if !shape.Valid return .None
+    if !shape.Digit && shape.Dots >= 1 return .Some(0.0)
+    if !shape.Digit || shape.Dots > 1 return .None
+    const scanned = reals.Scan(texts.Slice(word, 0, shape.Cut))
     if scanned.Used == 0 return .None
     .Some(scanned.Value)
+}
+
+struct realShape {
+    Digit bool
+    Dots i32
+    Cut u64
+    Valid bool
+
+    fn Take(&self, code u64, index u64, size u64) void {
+        if code >= 48 && code <= 57 {
+            self.Digit = true
+            return
+        }
+        if code == 46 {
+            self.Dots += 1
+            return
+        }
+        const sign = code == 43 || code == 45
+        if !sign || (index > 0 && code == 43) {
+            self.Valid = false
+            return
+        }
+        if index > 0 && self.Cut == size {
+            self.Cut = index
+        }
+    }
 }
 
 // Finds a run of text in bytes from a position, before a limit when it is

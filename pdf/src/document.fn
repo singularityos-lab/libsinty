@@ -115,22 +115,14 @@ struct Document {
     }
 
     fn load(&self, password String) Result<void, PdfError> {
-        var header = Find(self.data, "%PDF-", 0, 4096)
-        if header < 0 {
-            header = Find(self.data, "%FDF-", 0, 4096)
-        }
+        const header = self.headerAt()
         if header < 0 return .Err(malformed("this is not a PDF file"))
         var lexer = NewLexer(self.data, header + 5, -1)
         const word = lexer.Word(self.data)
         if text.ByteLen(word) >= 3 {
             self.Version = texts.Slice(word, 0, 3)
         }
-        var read = self.readXrefChain()
-        if read && !self.Objects.IsDictionary(
-            self.Resolve(self.Objects.Get(self.Trailer, "Root"))
-        ) {
-            read = false
-        }
+        const read = self.readXrefChain() && self.hasCatalog()
         if !read {
             self.clearEntries()
             self.Trailer = self.Objects.Dictionary()
@@ -142,15 +134,29 @@ struct Document {
         self.openSecurity(password) else error {
             return .Err(error)
         }
+        self.adoptCatalogVersion()
+        .Ok
+    }
+
+    fn headerAt(self) i32 {
+        const pdf = Find(self.data, "%PDF-", 0, 4096)
+        if pdf >= 0 return pdf
+        Find(self.data, "%FDF-", 0, 4096)
+    }
+
+    fn hasCatalog(&self) bool {
+        const root = self.Resolve(self.Objects.Get(self.Trailer, "Root"))
+        self.Objects.IsDictionary(root)
+    }
+
+    fn adoptCatalogVersion(&self) void {
         const root = self.Catalog()
         const stated = self.Objects.Get(root, "Version")
-        if self.Objects.IsName(stated, "") {
-            const named = self.Objects.WordOf(stated)
-            if text.Compare(named, self.Version) > 0 {
-                self.Version = named
-            }
+        if !self.Objects.IsName(stated, "") return
+        const named = self.Objects.WordOf(stated)
+        if text.Compare(named, self.Version) > 0 {
+            self.Version = named
         }
-        .Ok
     }
 
     fn openSecurity(&self, password String) Result<void, PdfError> {
@@ -327,48 +333,50 @@ struct Document {
         self.lastXref = offset
         var seen = num.NewNumbers()
         var first = true
-        while offset >= 0 && offset < self.data.Len() &&
-            !hasNumber(seen, offset) {
+        while self.freshOffset(seen, offset) {
             seen.Push(f64.From(offset))
             const section = self.readXrefAt(offset)
             if section < 0 {
                 if first return false
                 break
             }
-            const keys = self.Objects.Keys(section)
-            var index = 0
-            while index < keys.Len() {
-                const key = col.TextAt(keys, index)
-                index += 1
-                if first && !sectionOnly(key) {
-                    self.Objects.Set(
-                        self.Trailer,
-                        key,
-                        self.Objects.Get(section, key)
-                    )
-                    continue
-                }
-                if !first && !self.Objects.Has(self.Trailer, key) &&
-                    carried(key) {
-                    self.Objects.Set(
-                        self.Trailer,
-                        key,
-                        self.Objects.Get(section, key)
-                    )
-                }
-            }
+            self.mergeSection(section, first)
             first = false
             const stream = self.Objects.Get(section, "XRefStm")
             if self.Objects.IsNumber(stream) {
                 self.readXrefAt(self.Objects.IntegerOf(stream, -1))
             }
-            const previous = self.Objects.Get(section, "Prev")
-            offset = -1
-            if self.Objects.IsNumber(previous) {
-                offset = self.Objects.IntegerOf(previous, -1)
-            }
+            offset = self.previousSection(section)
         }
         self.Objects.Has(self.Trailer, "Root")
+    }
+
+    fn freshOffset(self, seen num.Numbers, offset i32) bool {
+        offset >= 0 && offset < self.data.Len() && !hasNumber(seen, offset)
+    }
+
+    fn previousSection(&self, section i32) i32 {
+        const previous = self.Objects.Get(section, "Prev")
+        if !self.Objects.IsNumber(previous) return -1
+        self.Objects.IntegerOf(previous, -1)
+    }
+
+    fn mergeSection(&self, section i32, first bool) void {
+        const keys = self.Objects.Keys(section)
+        var index = 0
+        while index < keys.Len() {
+            const key = col.TextAt(keys, index)
+            index += 1
+            if self.takesKey(key, first) {
+                const value = self.Objects.Get(section, key)
+                self.Objects.Set(self.Trailer, key, value)
+            }
+        }
+    }
+
+    fn takesKey(&self, key String, first bool) bool {
+        if first return !sectionOnly(key)
+        !self.Objects.Has(self.Trailer, key) && carried(key)
     }
 
     fn readXrefAt(&self, offset i32) i32 {
@@ -410,28 +418,7 @@ struct Document {
                 lexer.Position = at + 7
                 break
             }
-            var index = 0
-            while index < count {
-                const offsetWord = lexer.Word(self.data)
-                const generationWord = lexer.Word(self.data)
-                const kindWord = lexer.Word(self.data)
-                const at = WordInteger(offsetWord)
-                const revision = WordInteger(generationWord)
-                if at < 0 || revision < 0 return -1
-                const number = first + index
-                index += 1
-                if self.Known(number) {
-                    continue
-                }
-                var kind = 0
-                if kindWord == "n" && !(at == 0 && number != 0) {
-                    kind = 1
-                }
-                self.setEntry(number, kind, revision)
-                if self.Known(number) {
-                    self.offsets.Set(number, f64.From(at))
-                }
-            }
+            if !self.readXrefRows(&lexer, first, count) return -1
         }
         const trailer = self.parseWith(&lexer) else {
             return -1
@@ -440,35 +427,43 @@ struct Document {
         trailer
     }
 
+    fn readXrefRows(&self, &lexer Lexer, first i32, count i32) bool {
+        var index = 0
+        while index < count {
+            const offsetWord = lexer.Word(self.data)
+            const generationWord = lexer.Word(self.data)
+            const kindWord = lexer.Word(self.data)
+            const at = WordInteger(offsetWord)
+            const revision = WordInteger(generationWord)
+            if at < 0 || revision < 0 return false
+            const number = first + index
+            index += 1
+            if !self.Known(number) {
+                self.recordRow(number, at, revision, kindWord)
+            }
+        }
+        true
+    }
+
+    fn recordRow(&self, number i32, at i32, revision i32, kind String) void {
+        var code = 0
+        if kind == "n" && !(at == 0 && number != 0) {
+            code = 1
+        }
+        self.setEntry(number, code, revision)
+        if self.Known(number) {
+            self.offsets.Set(number, f64.From(at))
+        }
+    }
+
     fn readXrefStream(&self, stream i32) i32 {
         const decoded = self.decodeRaw(stream) else {
             return -1
         }
-        const widths = self.Objects.Get(stream, "W")
-        if !self.Objects.Is(widths, .Array) || self.Objects.Len(widths) < 3 {
-            return -1
-        }
-        const first = self.Objects.IntegerOf(self.Objects.At(widths, 0), 0)
-        const second = self.Objects.IntegerOf(self.Objects.At(widths, 1), 0)
-        const third = self.Objects.IntegerOf(self.Objects.At(widths, 2), 0)
-        const row = first + second + third
-        if row <= 0 || first < 0 || second < 0 || third < 0 return -1
-        const size = self.Objects.IntegerOf(self.Objects.Get(stream, "Size"), 0)
-        var ranges = num.NewNumbers()
-        const index = self.Objects.Get(stream, "Index")
-        if self.Objects.Is(index, .Array) {
-            const items = self.Objects.Items(index)
-            var at = 0
-            while at + 1 < items.Len() {
-                ranges.Push(self.Objects.NumberOf(num.Int(items.At(at)), 0.0))
-                ranges.Push(
-                    self.Objects.NumberOf(num.Int(items.At(at + 1)), 0.0)
-                )
-                at += 2
-            }
-        } else {
-            ranges.Push2(0.0, f64.From(size))
-        }
+        const widths = self.xrefWidths(stream)
+        if widths.Len() != 3 return -1
+        const row = num.Int(widths.At(0) + widths.At(1) + widths.At(2))
+        const ranges = self.xrefRanges(stream)
         var position = 0
         var span = 0
         while span + 1 < ranges.Len() {
@@ -477,86 +472,89 @@ struct Document {
             span += 2
             var item = 0
             while item < count && position + row <= decoded.Len() {
-                var kind = 1
-                if first > 0 {
-                    kind = readBigEndian(decoded, position, first)
-                }
-                const middle = readBigEndian(decoded, position + first, second)
-                const last = readBigEndian(
-                    decoded,
-                    position + first + second,
-                    third
-                )
+                self.readXrefRow(decoded, position, widths, start + item)
                 position += row
-                const number = start + item
                 item += 1
-                if self.Known(number) {
-                    continue
-                }
-                self.setEntry(number, kind, 0)
-                if !self.Known(number) {
-                    continue
-                }
-                if kind == 1 {
-                    self.offsets.Set(number, f64.From(middle))
-                    self.generations.Set(number, f64.From(last))
-                }
-                if kind == 2 {
-                    self.containers.Set(number, f64.From(middle))
-                    self.places.Set(number, f64.From(last))
-                }
             }
         }
         stream
     }
 
-    fn reconstruct(&self) Result<void, PdfError> {
-        var position = 0
-        var lastTrailer = -1
-        while position < self.data.Len() {
-            const next = Find(self.data, "obj", position, -1)
-            const trailerAt = Find(self.data, "trailer", position, -1)
-            if trailerAt >= 0 && (next < 0 || trailerAt < next) {
-                var lexer = NewLexer(self.data, trailerAt + 7, -1)
-                match self.parseWith(&lexer) {
-                    Ok(found): {
-                        if self.Objects.IsDictionary(found) {
-                            lastTrailer = found
-                        }
-                    }
-                    Err(error): { discard error }
-                }
-                position = trailerAt + 7
-                continue
-            }
-            if next < 0 {
-                break
-            }
-            position = next + 3
-            if next + 3 < self.data.Len() && isRegular(self.data.At(next + 3)) {
-                continue
-            }
-            self.recordObjectAt(next)
+    fn xrefWidths(&self, stream i32) num.Numbers {
+        var out = num.NewNumbers()
+        const widths = self.Objects.Get(stream, "W")
+        const usable = self.Objects.Is(widths, .Array) &&
+            self.Objects.Len(widths) >= 3
+        if !usable return out
+        var total = 0
+        var index = 0
+        while index < 3 {
+            const width = self.Objects.At(widths, index)
+            const value = self.Objects.IntegerOf(width, 0)
+            if value < 0 return num.NewNumbers()
+            total += value
+            out.Push(f64.From(value))
+            index += 1
         }
+        if total <= 0 return num.NewNumbers()
+        out
+    }
+
+    fn xrefRanges(&self, stream i32) num.Numbers {
+        var ranges = num.NewNumbers()
+        const index = self.Objects.Get(stream, "Index")
+        if !self.Objects.Is(index, .Array) {
+            const sizeValue = self.Objects.Get(stream, "Size")
+            const size = self.Objects.IntegerOf(sizeValue, 0)
+            ranges.Push2(0.0, f64.From(size))
+            return ranges
+        }
+        const items = self.Objects.Items(index)
+        var at = 0
+        while at + 1 < items.Len() {
+            ranges.Push(self.Objects.NumberOf(num.Int(items.At(at)), 0.0))
+            ranges.Push(self.Objects.NumberOf(num.Int(items.At(at + 1)), 0.0))
+            at += 2
+        }
+        ranges
+    }
+
+    fn readXrefRow(
+        &self,
+        decoded num.Octets,
+        position i32,
+        widths num.Numbers,
+        number i32
+    ) void {
+        if self.Known(number) return
+        const first = num.Int(widths.At(0))
+        const second = num.Int(widths.At(1))
+        var kind = 1
+        if first > 0 {
+            kind = readBigEndian(decoded, position, first)
+        }
+        const middle = readBigEndian(decoded, position + first, second)
+        const lastAt = position + first + second
+        const last = readBigEndian(decoded, lastAt, num.Int(widths.At(2)))
+        self.setEntry(number, kind, 0)
+        if !self.Known(number) return
+        if kind == 1 {
+            self.offsets.Set(number, f64.From(middle))
+            self.generations.Set(number, f64.From(last))
+        }
+        if kind == 2 {
+            self.containers.Set(number, f64.From(middle))
+            self.places.Set(number, f64.From(last))
+        }
+    }
+
+    fn reconstruct(&self) Result<void, PdfError> {
+        const lastTrailer = self.scanObjects()
         if lastTrailer >= 0 {
-            const keys = self.Objects.Keys(lastTrailer)
-            var index = 0
-            while index < keys.Len() {
-                const key = col.TextAt(keys, index)
-                index += 1
-                if key != "Prev" && key != "XRefStm" {
-                    self.Objects.Set(
-                        self.Trailer,
-                        key,
-                        self.Objects.Get(lastTrailer, key)
-                    )
-                }
-            }
+            self.adoptTrailer(lastTrailer)
         }
         self.indexRecovered()
-        if !self.Objects.IsDictionary(
-            self.Resolve(self.Objects.Get(self.Trailer, "Root"))
-        ) {
+        if !self.hasCatalog() {
             self.findCatalog()
         }
         if !self.Objects.Has(self.Trailer, "Root") {
@@ -565,25 +563,63 @@ struct Document {
         .Ok
     }
 
+    fn scanObjects(&self) i32 {
+        var position = 0
+        var lastTrailer = -1
+        while position < self.data.Len() {
+            const next = Find(self.data, "obj", position, -1)
+            const trailerAt = Find(self.data, "trailer", position, -1)
+            if trailerAt >= 0 && (next < 0 || trailerAt < next) {
+                const found = self.trailerAt(trailerAt + 7)
+                if found >= 0 {
+                    lastTrailer = found
+                }
+                position = trailerAt + 7
+                continue
+            }
+            if next < 0 {
+                break
+            }
+            position = next + 3
+            if !self.gluedKeyword(next + 3) {
+                self.recordObjectAt(next)
+            }
+        }
+        lastTrailer
+    }
+
+    fn gluedKeyword(self, after i32) bool {
+        after < self.data.Len() && isRegular(self.data.At(after))
+    }
+
+    fn trailerAt(&self, at i32) i32 {
+        var lexer = NewLexer(self.data, at, -1)
+        const found = self.parseWith(&lexer) else {
+            return -1
+        }
+        if !self.Objects.IsDictionary(found) return -1
+        found
+    }
+
+    fn adoptTrailer(&self, trailer i32) void {
+        const keys = self.Objects.Keys(trailer)
+        var index = 0
+        while index < keys.Len() {
+            const key = col.TextAt(keys, index)
+            index += 1
+            if key != "Prev" && key != "XRefStm" {
+                const value = self.Objects.Get(trailer, key)
+                self.Objects.Set(self.Trailer, key, value)
+            }
+        }
+    }
+
     fn recordObjectAt(&self, keyword i32) void {
-        var at = keyword - 1
-        while at >= 0 && IsSpace(self.data.At(at)) {
-            at -= 1
-        }
-        const generationEnd = at + 1
-        while at >= 0 && isDigit(self.data.At(at)) {
-            at -= 1
-        }
-        const generationStart = at + 1
+        const generationEnd = self.skipSpaceBack(keyword - 1) + 1
+        const generationStart = self.skipDigitsBack(generationEnd - 1) + 1
         if generationStart == generationEnd return
-        while at >= 0 && IsSpace(self.data.At(at)) {
-            at -= 1
-        }
-        const numberEnd = at + 1
-        while at >= 0 && isDigit(self.data.At(at)) {
-            at -= 1
-        }
-        const numberStart = at + 1
+        const numberEnd = self.skipSpaceBack(generationStart - 1) + 1
+        const numberStart = self.skipDigitsBack(numberEnd - 1) + 1
         if numberStart == numberEnd return
         const object = WordInteger(Slice(self.data, numberStart, numberEnd))
         const revision = WordInteger(
@@ -594,6 +630,22 @@ struct Document {
         if self.Known(object) {
             self.offsets.Set(object, f64.From(numberStart))
         }
+    }
+
+    fn skipSpaceBack(self, from i32) i32 {
+        var at = from
+        while at >= 0 && IsSpace(self.data.At(at)) {
+            at -= 1
+        }
+        at
+    }
+
+    fn skipDigitsBack(self, from i32) i32 {
+        var at = from
+        while at >= 0 && isDigit(self.data.At(at)) {
+            at -= 1
+        }
+        at
     }
 
     fn indexRecovered(&self) void {
@@ -699,39 +751,49 @@ struct Document {
             lexer.Position = saved
             return dictionary
         }
-        var start = lexer.Position
-        if start < self.data.Len() && self.data.At(start) == 13 {
-            start += 1
-        }
-        if start < self.data.Len() && self.data.At(start) == 10 {
-            start += 1
-        }
+        const start = self.afterLineEnd(lexer.Position)
         var length = self.streamLength(dictionary, number)
-        var valid = length >= 0 && start + length <= self.data.Len()
-        if valid {
-            var check = NewLexer(self.data, start + length, -1)
-            check.SkipSpace(self.data)
-            const at = check.Position
-            valid = Find(self.data, "endstream", at, at + 9) == at
-        }
-        if !valid {
-            var ending = Find(self.data, "endstream", start, -1)
-            if ending < 0 {
-                ending = self.data.Len()
-            }
-            if ending > start && self.data.At(ending - 1) == 10 {
-                ending -= 1
-            }
-            if ending > start && self.data.At(ending - 1) == 13 {
-                ending -= 1
-            }
-            length = ending - start
+        if !self.endsStream(start, length) {
+            length = self.measuredLength(start)
         }
         const stream = self.Objects.Stream(dictionary, self.data, start, length)
         if decrypt && number != self.encryptNumber {
             self.decryptStream(stream, number, generation)
         }
         stream
+    }
+
+    fn afterLineEnd(self, from i32) i32 {
+        var start = from
+        if start < self.data.Len() && self.data.At(start) == 13 {
+            start += 1
+        }
+        if start < self.data.Len() && self.data.At(start) == 10 {
+            start += 1
+        }
+        start
+    }
+
+    fn endsStream(self, start i32, length i32) bool {
+        if length < 0 || start + length > self.data.Len() return false
+        var check = NewLexer(self.data, start + length, -1)
+        check.SkipSpace(self.data)
+        const at = check.Position
+        Find(self.data, "endstream", at, at + 9) == at
+    }
+
+    fn measuredLength(self, start i32) i32 {
+        var ending = Find(self.data, "endstream", start, -1)
+        if ending < 0 {
+            ending = self.data.Len()
+        }
+        if ending > start && self.data.At(ending - 1) == 10 {
+            ending -= 1
+        }
+        if ending > start && self.data.At(ending - 1) == 13 {
+            ending -= 1
+        }
+        ending - start
     }
 
     fn decodeRaw(&self, stream i32) Result<num.Octets, PdfError> {
@@ -1244,42 +1306,45 @@ struct Document {
         const page = self.Page(index)
         const existing = self.Objects.Get(page, "Contents")
         const list = self.Objects.Array()
-        var opening = num.NewOctets(0)
-        opening.AppendText("q\n")
-        var closing = num.NewOctets(0)
-        closing.AppendText("\nQ\n")
-        const save = self.AddReference(self.MakeStream(opening, false))
-        const restore = self.AddReference(self.MakeStream(closing, false))
         const extra = self.AddReference(self.MakeStream(content, true))
         if prepend {
             self.Objects.Add(list, extra)
+            self.addContents(list, existing)
+            self.Objects.Set(page, "Contents", list)
+            return
         }
         if existing >= 0 {
-            const resolved = self.Resolve(existing)
-            if !prepend {
-                self.Objects.Add(list, save)
-            }
-            if self.Objects.Is(resolved, .Array) {
-                const items = self.Objects.Items(resolved)
-                var at = 0
-                while at < items.Len() {
-                    self.Objects.Add(list, num.Int(items.At(at)))
-                    at += 1
-                }
-            } else {
-                if self.Objects.Is(existing, .Reference) ||
-                    self.Objects.Is(resolved, .Stream) {
-                    self.Objects.Add(list, existing)
-                }
-            }
-            if !prepend {
-                self.Objects.Add(list, restore)
-            }
+            var opening = num.NewOctets(0)
+            opening.AppendText("q\n")
+            var closing = num.NewOctets(0)
+            closing.AppendText("\nQ\n")
+            const save = self.AddReference(self.MakeStream(opening, false))
+            const restore = self.AddReference(self.MakeStream(closing, false))
+            self.Objects.Add(list, save)
+            self.addContents(list, existing)
+            self.Objects.Add(list, restore)
         }
-        if !prepend {
-            self.Objects.Add(list, extra)
-        }
+        self.Objects.Add(list, extra)
         self.Objects.Set(page, "Contents", list)
+    }
+
+    fn addContents(&self, list i32, existing i32) void {
+        if existing < 0 return
+        const resolved = self.Resolve(existing)
+        if self.Objects.Is(resolved, .Array) {
+            const items = self.Objects.Items(resolved)
+            var at = 0
+            while at < items.Len() {
+                self.Objects.Add(list, num.Int(items.At(at)))
+                at += 1
+            }
+            return
+        }
+        const single = self.Objects.Is(existing, .Reference) ||
+            self.Objects.Is(resolved, .Stream)
+        if single {
+            self.Objects.Add(list, existing)
+        }
     }
 
     // Reads every object.

@@ -379,10 +379,41 @@ fn saveIncremental(&document Document) num.Octets {
     var handler = document.security.Copy()
     var out = newWriter()
     out.out.AppendRange(document.data, 0, document.data.Len())
-    if document.data.Len() > 0 &&
-        document.data.At(document.data.Len() - 1) != 10 {
+    const size = document.data.Len()
+    if size > 0 && document.data.At(size - 1) != 10 {
         out.text("\n")
     }
+    const changed = changedNumbers(&document)
+    var offsets = writeChanged(&document, &out, changed, &handler)
+    const trailer = incrementalTrailer(&document)
+    const xrefAt = out.position()
+    const listing = incrementalListing {
+        Trailer = trailer
+        Changed = changed.Copy()
+        Size = document.NextNumber()
+        At = xrefAt
+    }
+    if document.usesXrefStream {
+        writeIncrementalStream(&document, &out, listing, &offsets)
+    }
+    if !document.usesXrefStream {
+        writeIncrementalTable(&document, &out, listing, offsets)
+    }
+    out.text("startxref\n" + format.I32(xrefAt) + "\n%%EOF\n")
+    document.lastXref = xrefAt
+    document.data = out.out.Slice(0, out.out.Len())
+    const written = replace out.out with num.NewOctets(0)
+    written
+}
+
+struct incrementalListing {
+    Trailer i32
+    Changed num.Numbers
+    Size i32
+    At i32
+}
+
+fn changedNumbers(&document Document) num.Numbers {
     var changed = num.NewNumbers()
     var number = 0
     while number < document.types.Len() {
@@ -391,6 +422,15 @@ fn saveIncremental(&document Document) num.Octets {
         }
         number += 1
     }
+    changed
+}
+
+fn writeChanged(
+    &document Document,
+    &out writer,
+    changed num.Numbers,
+    &handler Security
+) num.Numbers {
     var offsets = num.NewNumbers()
     var index = 0
     while index < changed.Len() {
@@ -417,140 +457,145 @@ fn saveIncremental(&document Document) num.Octets {
         const print = document.fingerprint(value)
         document.originals.Put(object, $print)
     }
-    var size = document.NextNumber()
+    offsets
+}
+
+fn incrementalTrailer(&document Document) i32 {
     const trailer = document.Objects.Dictionary()
     const keys = document.Objects.Keys(document.Trailer)
-    index = 0
+    var index = 0
     while index < keys.Len() {
         const key = col.TextAt(keys, index)
         index += 1
         if key != "Prev" && key != "XRefStm" && key != "Size" {
-            document.Objects.Set(
-                trailer,
-                key,
-                document.Objects.Get(document.Trailer, key)
-            )
+            const value = document.Objects.Get(document.Trailer, key)
+            document.Objects.Set(trailer, key, value)
         }
     }
     if document.lastXref >= 0 {
-        document.Objects.Set(
-            trailer,
-            "Prev",
-            document.Objects.Integer(i64.From(document.lastXref))
-        )
+        const previous = document.Objects.Integer(i64.From(document.lastXref))
+        document.Objects.Set(trailer, "Prev", previous)
     }
-    const xrefAt = out.position()
-    if document.usesXrefStream {
-        const stream = size
-        size += 1
-        setOffset(&offsets, stream, xrefAt)
-        var listed = changed.Copy()
-        listed.Push(f64.From(stream))
-        const ordered = sortedNumbers(listed)
-        const spans = runs(ordered)
-        var rows = num.NewOctets(0)
-        const index = document.Objects.Array()
-        var span = 0
-        while span < spans.Len() {
-            const start = num.Int(spans.At(span))
-            const count = num.Int(spans.At(span + 1))
-            span += 2
-            document.Objects.Add(
-                index,
-                document.Objects.Integer(i64.From(start))
-            )
-            document.Objects.Add(
-                index,
-                document.Objects.Integer(i64.From(count))
-            )
-            var item = 0
-            while item < count {
-                const object = start + item
-                item += 1
-                const offset = savedOffset(offsets, object)
-                if offset > 0 {
-                    var generation = 0
-                    if object != stream {
-                        generation = document.Generation(object)
-                    }
-                    rows.Push(1)
-                    pushOffset(&rows, offset, 4)
-                    rows.Push(generation)
-                    continue
-                }
-                rows.Push(0)
-                pushOffset(&rows, 0, 4)
-                rows.Push(1)
-            }
+    trailer
+}
+
+fn setInteger(&document Document, target i32, key String, value i32) void {
+    document.Objects.Set(target, key, document.Objects.Integer(i64.From(value)))
+}
+
+fn writeIncrementalStream(
+    &document Document,
+    &out writer,
+    listing incrementalListing,
+    &offsets num.Numbers
+) void {
+    const stream = listing.Size
+    setOffset(&offsets, stream, listing.At)
+    var listed = listing.Changed.Copy()
+    listed.Push(f64.From(stream))
+    const spans = runs(sortedNumbers(listed))
+    const index = document.Objects.Array()
+    var rows = num.NewOctets(0)
+    var span = 0
+    while span < spans.Len() {
+        const start = num.Int(spans.At(span))
+        const count = num.Int(spans.At(span + 1))
+        span += 2
+        document.Objects.Add(index, document.Objects.Integer(i64.From(start)))
+        document.Objects.Add(index, document.Objects.Integer(i64.From(count)))
+        var item = 0
+        while item < count {
+            const object = start + item
+            item += 1
+            incrementalRow(&document, &rows, offsets, object, stream)
         }
-        document.Objects.Set(
-            trailer,
-            "Size",
-            document.Objects.Integer(i64.From(size))
-        )
-        document.Objects.Set(trailer, "Type", document.Objects.Name("XRef"))
-        document.Objects.Set(
-            trailer,
-            "W",
-            document.Objects.Numbers(num.NumbersOf([1.0, 4.0, 1.0]))
-        )
-        document.Objects.Set(trailer, "Index", index)
-        document.Objects.Set(
-            trailer,
-            "Length",
-            document.Objects.Integer(i64.From(rows.Len()))
-        )
-        out.text(format.I32(stream) + " 0 obj\n")
-        document.Objects.Write(trailer, &out.out)
-        out.text("\nstream\n")
-        out.out.AppendRange(rows, 0, rows.Len())
-        out.text("\nendstream\nendobj\n")
-    } else {
-        document.Objects.Set(
-            trailer,
-            "Size",
-            document.Objects.Integer(i64.From(size))
-        )
-        const ordered = sortedNumbers(changed)
-        const spans = runs(ordered)
-        out.text("xref\n")
-        if ordered.Len() == 0 {
-            out.text("0 0\n")
-        }
-        var span = 0
-        while span < spans.Len() {
-            const start = num.Int(spans.At(span))
-            const count = num.Int(spans.At(span + 1))
-            span += 2
-            out.text(format.I32(start) + " " + format.I32(count) + "\n")
-            var item = 0
-            while item < count {
-                const object = start + item
-                item += 1
-                const offset = savedOffset(offsets, object)
-                const generation = document.Generation(object)
-                if offset > 0 {
-                    const at = zeroPadded(i64.From(offset), 10)
-                    out.text(
-                        at + " " + zeroPadded(i64.From(generation), 5) + " n \n"
-                    )
-                    continue
-                }
-                const next = num.MinInt(65535, generation + 1)
-                out.text(
-                    "0000000000 " + zeroPadded(i64.From(next), 5) + " f \n"
-                )
-            }
-        }
-        out.text("trailer\n")
-        document.Objects.Write(trailer, &out.out)
-        out.text("\n")
     }
-    out.text("startxref\n" + format.I32(xrefAt) + "\n%%EOF\n")
-    document.lastXref = xrefAt
-    document.data = out.out.Slice(0, out.out.Len())
-    const written = replace out.out with num.NewOctets(0)
-    written
+    const trailer = listing.Trailer
+    setInteger(&document, trailer, "Size", listing.Size + 1)
+    document.Objects.Set(trailer, "Type", document.Objects.Name("XRef"))
+    const widths = document.Objects.Numbers(num.NumbersOf([1.0, 4.0, 1.0]))
+    document.Objects.Set(trailer, "W", widths)
+    document.Objects.Set(trailer, "Index", index)
+    setInteger(&document, trailer, "Length", rows.Len())
+    writeStreamObject(&document, &out, stream, trailer, rows)
+}
+
+fn incrementalRow(
+    &document Document,
+    &rows num.Octets,
+    offsets num.Numbers,
+    object i32,
+    stream i32
+) void {
+    const offset = savedOffset(offsets, object)
+    if offset <= 0 {
+        rows.Push(0)
+        pushOffset(&rows, 0, 4)
+        rows.Push(1)
+        return
+    }
+    var generation = 0
+    if object != stream {
+        generation = document.Generation(object)
+    }
+    rows.Push(1)
+    pushOffset(&rows, offset, 4)
+    rows.Push(generation)
+}
+
+fn writeStreamObject(
+    &document Document,
+    &out writer,
+    number i32,
+    dictionary i32,
+    data num.Octets
+) void {
+    out.text(format.I32(number) + " 0 obj\n")
+    document.Objects.Write(dictionary, &out.out)
+    out.text("\nstream\n")
+    out.out.AppendRange(data, 0, data.Len())
+    out.text("\nendstream\nendobj\n")
+}
+
+fn writeIncrementalTable(
+    &document Document,
+    &out writer,
+    listing incrementalListing,
+    offsets num.Numbers
+) void {
+    setInteger(&document, listing.Trailer, "Size", listing.Size)
+    const ordered = sortedNumbers(listing.Changed)
+    const spans = runs(ordered)
+    out.text("xref\n")
+    if ordered.Len() == 0 {
+        out.text("0 0\n")
+    }
+    var span = 0
+    while span < spans.Len() {
+        const start = num.Int(spans.At(span))
+        const count = num.Int(spans.At(span + 1))
+        span += 2
+        out.text(format.I32(start) + " " + format.I32(count) + "\n")
+        var item = 0
+        while item < count {
+            const object = start + item
+            item += 1
+            const generation = document.Generation(object)
+            out.text(tableRow(savedOffset(offsets, object), generation))
+        }
+    }
+    out.text("trailer\n")
+    document.Objects.Write(listing.Trailer, &out.out)
+    out.text("\n")
+}
+
+fn tableRow(offset i32, generation i32) String {
+    if offset > 0 {
+        const at = zeroPadded(i64.From(offset), 10)
+        return at + " " + zeroPadded(i64.From(generation), 5) + " n \n"
+    }
+    const next = num.MinInt(65535, generation + 1)
+    "0000000000 " + zeroPadded(i64.From(next), 5) + " f \n"
 }
 
 fn setOffset(&offsets num.Numbers, number i32, offset i32) void {
@@ -576,75 +621,13 @@ fn saveFull(
     options SaveOptions
 ) Result<num.Octets, PdfError> {
     document.LoadAll()
-    var security = NoSecurity()
-    var sealed = false
-    if options.Encrypt {
-        security = options.NewSecurity.Copy()
-        sealed = true
-    } else {
-        if !options.RemoveSecurity && options.KeepEncryption &&
-            document.secured {
-            security = document.security.Copy()
-            sealed = true
-        }
-    }
-    var kept = num.NewNumbers()
-    if options.GarbageCollect {
-        kept = document.Reachable()
-    } else {
-        kept = document.Numbers()
-    }
-    var chosen = num.NewNumbers()
-    var index = 0
-    while index < kept.Len() {
-        const number = num.Int(kept.At(index))
-        index += 1
-        if number == document.encryptNumber || document.Deleted(number) {
-            continue
-        }
-        const value = num.Int(document.values.At(number))
-        if value < 0 {
-            continue
-        }
-        const kind = document.Objects.Get(value, "Type")
-        const packed = document.Objects.IsName(kind, "XRef") ||
-            document.Objects.IsName(kind, "ObjStm")
-        if document.Objects.Is(value, .Stream) && packed {
-            continue
-        }
-        chosen.Push(f64.From(number))
-    }
-    const sorted = sortedNumbers(chosen)
-    var table = num.NewNumbers()
-    var next = 1
-    index = 0
-    while index < sorted.Len() {
-        const number = num.Int(sorted.At(index))
-        while table.Len() <= number {
-            table.Push(0.0)
-        }
-        table.Set(number, f64.From(next))
-        next += 1
-        index += 1
-    }
-    var remapped = num.NewNumbers()
-    remapped.Push(-1.0)
-    index = 0
-    while index < sorted.Len() {
-        const number = num.Int(sorted.At(index))
-        const value = num.Int(document.values.At(number))
-        const mapped = remap(&document.Objects, value, table)
-        remapped.Push(f64.From(mapped))
-        index += 1
-    }
-    const oldTrailer = document.Trailer
-    const trailer = remap(&document.Objects, oldTrailer, table)
-    removeKeys(
-        &document.Objects,
-        trailer,
-        "Prev XRefStm Encrypt DecodeParms Filter Type W Index Length"
-    )
-    document.Objects.Set(trailer, "ID", freshId(&document))
+    const sealed = sealsOnSave(&document, options)
+    var security = saveSecurity(&document, options)
+    const sorted = sortedNumbers(chosenNumbers(&document, options))
+    const table = renumberTable(sorted)
+    var remapped = remappedValues(&document, sorted, table)
+    var next = sorted.Len() + 1
+    const trailer = fullTrailer(&document, table)
     var encryptAt = -1
     var version = options.Version + ""
     if version == "" {
@@ -654,19 +637,200 @@ fn saveFull(
         encryptAt = next
         next += 1
         version = savedVersion(version, security)
-        const ids = document.Objects.Get(trailer, "ID")
-        const first = document.Objects.Data(document.Objects.At(ids, 0))
-        security.SetFirstId(first)
-        if security.Revision < 5 && !security.PublicKey && options.Encrypt {
-            return .Err(PdfError {
-                Kind = .Unsupported
-                Message = "new encryption must use AES-256"
-            })
+        sealTrailer(&document, &security, trailer, options) else error {
+            return .Err(error)
         }
     }
     const savedEncrypt = document.encryptNumber
     document.encryptNumber = encryptAt
     var out = newWriter()
+    writeHeader(&out, version)
+    const plan = fullPlan {
+        Sealed = sealed
+        EncryptAt = encryptAt
+        Compact = saveModeCode(options.Mode) == 2
+        Compress = options.CompressStreams ||
+            saveModeCode(options.Mode) == 2
+        Level = options.DeflateLevel
+    }
+    var pack = newPacking(next)
+    var total = next
+    if plan.Compact {
+        total = packObjects(&document, &remapped, &pack, next, encryptAt)
+    }
+    var offsets =
+        writeBodies(&document, &out, remapped, pack, total, plan, &security)
+    if encryptAt > 0 {
+        const reference = document.Objects.Reference(encryptAt, 0)
+        document.Objects.Set(trailer, "Encrypt", reference)
+    }
+    const xrefAt = out.position()
+    const finished =
+        finishXref(&document, &out, trailer, offsets, pack, total, plan.Compact)
+    finished else error {
+        document.encryptNumber = savedEncrypt
+        return .Err(error)
+    }
+    out.text("startxref\n" + format.I32(xrefAt) + "\n%%EOF\n")
+    document.encryptNumber = savedEncrypt
+    const written = replace out.out with num.NewOctets(0)
+    .Ok(written)
+}
+
+fn sealTrailer(
+    &document Document,
+    &security Security,
+    trailer i32,
+    options SaveOptions
+) Result<void, PdfError> {
+    const ids = document.Objects.Get(trailer, "ID")
+    security.SetFirstId(document.Objects.Data(document.Objects.At(ids, 0)))
+    const weak = security.Revision < 5 && !security.PublicKey
+    if weak && options.Encrypt {
+        return .Err(PdfError {
+            Kind = .Unsupported
+            Message = "new encryption must use AES-256"
+        })
+    }
+    .Ok
+}
+
+fn finishXref(
+    &document Document,
+    &out writer,
+    trailer i32,
+    offsets num.Numbers,
+    pack packing,
+    total i32,
+    compact bool
+) Result<void, PdfError> {
+    if !compact {
+        writeFullTable(&document, &out, trailer, offsets, total)
+        return .Ok
+    }
+    var rows = offsets.Copy()
+    setOffset(&rows, total, out.position())
+    const packed = fullRows(rows, pack, total + 1)
+    writeFullStream(&document, &out, trailer, packed, total)
+}
+
+struct fullPlan {
+    Sealed bool
+    EncryptAt i32
+    Compact bool
+    Compress bool
+    Level i32
+}
+
+struct packing {
+    Containers num.Numbers
+    Places num.Numbers
+
+    fn Packed(self, number i32) bool {
+        number < self.Containers.Len() && self.Containers.At(number) > 0.0
+    }
+
+    fn Grow(&self, size i32) void {
+        while self.Containers.Len() < size {
+            self.Containers.Push(0.0)
+            self.Places.Push(0.0)
+        }
+    }
+}
+
+fn newPacking(size i32) packing {
+    var pack = packing {
+        Containers = num.NewNumbers()
+        Places = num.NewNumbers()
+    }
+    pack.Grow(size)
+    pack
+}
+
+fn sealsOnSave(&document Document, options SaveOptions) bool {
+    if options.Encrypt return true
+    !options.RemoveSecurity && options.KeepEncryption && document.secured
+}
+
+fn saveSecurity(&document Document, options SaveOptions) Security {
+    if options.Encrypt return options.NewSecurity.Copy()
+    if sealsOnSave(&document, options) return document.security.Copy()
+    NoSecurity()
+}
+
+fn chosenNumbers(&document Document, options SaveOptions) num.Numbers {
+    var kept = document.Numbers()
+    if options.GarbageCollect {
+        kept = document.Reachable()
+    }
+    var chosen = num.NewNumbers()
+    var index = 0
+    while index < kept.Len() {
+        const number = num.Int(kept.At(index))
+        index += 1
+        if savedObject(&document, number) {
+            chosen.Push(f64.From(number))
+        }
+    }
+    chosen
+}
+
+fn savedObject(&document Document, number i32) bool {
+    if number == document.encryptNumber || document.Deleted(number) {
+        return false
+    }
+    const value = num.Int(document.values.At(number))
+    if value < 0 return false
+    if !document.Objects.Is(value, .Stream) return true
+    const kind = document.Objects.Get(value, "Type")
+    !document.Objects.IsName(kind, "XRef") &&
+        !document.Objects.IsName(kind, "ObjStm")
+}
+
+fn renumberTable(sorted num.Numbers) num.Numbers {
+    var table = num.NewNumbers()
+    var index = 0
+    while index < sorted.Len() {
+        const number = num.Int(sorted.At(index))
+        while table.Len() <= number {
+            table.Push(0.0)
+        }
+        table.Set(number, f64.From(index + 1))
+        index += 1
+    }
+    table
+}
+
+fn remappedValues(
+    &document Document,
+    sorted num.Numbers,
+    table num.Numbers
+) num.Numbers {
+    var remapped = num.NewNumbers()
+    remapped.Push(-1.0)
+    var index = 0
+    while index < sorted.Len() {
+        const number = num.Int(sorted.At(index))
+        const value = num.Int(document.values.At(number))
+        remapped.Push(f64.From(remap(&document.Objects, value, table)))
+        index += 1
+    }
+    remapped
+}
+
+fn fullTrailer(&document Document, table num.Numbers) i32 {
+    const oldTrailer = document.Trailer
+    const trailer = remap(&document.Objects, oldTrailer, table)
+    removeKeys(
+        &document.Objects,
+        trailer,
+        "Prev XRefStm Encrypt DecodeParms Filter Type W Index Length"
+    )
+    document.Objects.Set(trailer, "ID", freshId(&document))
+    trailer
+}
+
+fn writeHeader(&out writer, version String) void {
     out.text("%PDF-" + version + "\n")
     out.out.Push(37)
     out.out.Push(226)
@@ -674,255 +838,261 @@ fn saveFull(
     out.out.Push(207)
     out.out.Push(211)
     out.out.Push(10)
-    var total = next
-    const compact = saveModeCode(options.Mode) == 2
-    var containers = num.NewNumbers()
-    var places = num.NewNumbers()
-    while containers.Len() < total {
-        containers.Push(0.0)
-        places.Push(0.0)
-    }
-    if compact {
-        var candidates = num.NewNumbers()
-        var number = 1
-        while number < next {
-            if number != encryptAt && number < remapped.Len() {
-                const value = num.Int(remapped.At(number))
-                if value >= 0 && !document.Objects.Is(value, .Stream) {
-                    candidates.Push(f64.From(number))
-                }
-            }
-            number += 1
-        }
-        var chunk = 0
-        while chunk < candidates.Len() {
-            const end = num.MinInt(candidates.Len(), chunk + 100)
-            var head = ""
-            var body = num.NewOctets(0)
-            const container = total
-            total += 1
-            var at = chunk
-            while at < end {
-                const member = num.Int(candidates.At(at))
-                head = head + format.I32(member) + " " +
-                    format.I32(body.Len()) + " "
-                document.Objects.Write(num.Int(remapped.At(member)), &body)
-                body.Push(10)
-                containers.Set(member, f64.From(container))
-                places.Set(member, f64.From(at - chunk))
-                at += 1
-            }
-            var content = num.NewOctets(0)
-            content.AppendText(head)
-            const first = content.Len()
-            content.AppendRange(body, 0, body.Len())
-            const dictionary = document.Objects.Dictionary()
-            document.Objects.Set(
-                dictionary,
-                "Type",
-                document.Objects.Name("ObjStm")
-            )
-            document.Objects.Set(
-                dictionary,
-                "N",
-                document.Objects.Integer(i64.From(end - chunk))
-            )
-            document.Objects.Set(
-                dictionary,
-                "First",
-                document.Objects.Integer(i64.From(first))
-            )
-            while remapped.Len() <= container {
-                remapped.Push(-1.0)
-            }
-            remapped.Set(
-                container,
-                f64.From(
-                    document.Objects.Stream(
-                        dictionary,
-                        content,
-                        0,
-                        content.Len()
-                    )
-                )
-            )
-            while containers.Len() <= container {
-                containers.Push(0.0)
-                places.Push(0.0)
-            }
-            chunk = end
-        }
-    }
-    var offsets = num.NewNumbers()
+}
+
+fn packCandidates(
+    &document Document,
+    remapped num.Numbers,
+    next i32,
+    encryptAt i32
+) num.Numbers {
+    var candidates = num.NewNumbers()
     var number = 1
-    while number < total {
-        const current = number
+    while number < next {
+        const usable = number != encryptAt && number < remapped.Len()
+        if usable && packable(&document, num.Int(remapped.At(number))) {
+            candidates.Push(f64.From(number))
+        }
         number += 1
-        if current < containers.Len() && containers.At(current) > 0.0 {
-            continue
-        }
-        var value = -1
-        if current == encryptAt {
-            if sealed {
-                value = security.ToDictionary(&document.Objects)
-            }
-        } else {
-            if current < remapped.Len() {
-                value = num.Int(remapped.At(current))
-            }
-        }
-        if value < 0 {
-            continue
-        }
-        setOffset(&offsets, current, out.position())
-        const kind = document.Objects.Get(value, "Type")
-        if compact && document.Objects.Is(value, .Stream) &&
-            document.Objects.IsName(kind, "ObjStm") {
-            const copy = document.Objects.Clone(value)
-            match Deflate(document.Objects.Data(copy), options.DeflateLevel) {
-                Ok(packed): {
-                    document.Objects.SetData(copy, packed)
-                    document.Objects.Set(
-                        copy,
-                        "Filter",
-                        document.Objects.Name("FlateDecode")
-                    )
-                }
-                Err(error): { discard error }
-            }
-            if sealed {
-                document.Objects.SetData(
-                    copy,
-                    security.Encrypt(
-                        document.Objects.Data(copy),
-                        current,
-                        0,
-                        false
-                    )
-                )
-            }
-            out.text(format.I32(current) + " 0 obj\n")
-            document.Objects.Set(
-                copy,
-                "Length",
-                document.Objects.Integer(
-                    i64.From(document.Objects.DataLength(copy))
-                )
-            )
-            document.Objects.Write(copy, &out.out)
-            out.text("\nstream\n")
-            out.out.AppendRange(
-                document.Objects.Data(copy),
-                0,
-                document.Objects.DataLength(copy)
-            )
-            out.text("\nendstream\nendobj\n")
-            continue
-        }
-        const sealing = sealed && current != encryptAt
-        const compress = options.CompressStreams || compact
-        writeObject(
-            &document,
-            &out,
-            current,
-            0,
-            value,
-            &security,
-            sealing,
-            compress,
-            options.DeflateLevel
-        )
     }
-    if encryptAt > 0 {
-        document.Objects.Set(
-            trailer,
-            "Encrypt",
-            document.Objects.Reference(encryptAt, 0)
-        )
-    }
-    const xrefAt = out.position()
-    if compact {
-        const stream = total
+    candidates
+}
+
+fn packable(&document Document, value i32) bool {
+    value >= 0 && !document.Objects.Is(value, .Stream)
+}
+
+fn packObjects(
+    &document Document,
+    &remapped num.Numbers,
+    &pack packing,
+    next i32,
+    encryptAt i32
+) i32 {
+    const candidates = packCandidates(&document, remapped, next, encryptAt)
+    var total = next
+    var chunk = 0
+    while chunk < candidates.Len() {
+        const end = num.MinInt(candidates.Len(), chunk + 100)
+        const container = total
         total += 1
-        setOffset(&offsets, stream, xrefAt)
-        var rows = num.NewOctets(0)
-        var row = 0
-        while row < total {
-            if row == 0 {
-                rows.Push(0)
-                pushOffset(&rows, 0, 4)
-                rows.Push(255)
-                rows.Push(255)
-            } else {
-                if row < containers.Len() && containers.At(row) > 0.0 {
-                    rows.Push(2)
-                    pushOffset(&rows, num.Int(containers.At(row)), 4)
-                    pushOffset(&rows, num.Int(places.At(row)), 2)
-                } else {
-                    rows.Push(1)
-                    pushOffset(&rows, savedOffset(offsets, row), 4)
-                    rows.Push(0)
-                    rows.Push(0)
-                }
-            }
-            row += 1
+        const group = packGroup {
+            Start = chunk
+            End = end
+            Container = container
         }
-        document.Objects.Set(trailer, "Type", document.Objects.Name("XRef"))
-        document.Objects.Set(
-            trailer,
-            "Size",
-            document.Objects.Integer(i64.From(total))
-        )
-        document.Objects.Set(
-            trailer,
-            "W",
-            document.Objects.Numbers(num.NumbersOf([1.0, 4.0, 2.0]))
-        )
-        const packed = Deflate(rows, 9) else error {
-            document.encryptNumber = savedEncrypt
-            return .Err(error)
+        const stream =
+            objectStream(&document, remapped, &pack, candidates, group)
+        while remapped.Len() <= container {
+            remapped.Push(-1.0)
         }
-        document.Objects.Set(
-            trailer,
-            "Filter",
-            document.Objects.Name("FlateDecode")
-        )
-        document.Objects.Set(
-            trailer,
-            "Length",
-            document.Objects.Integer(i64.From(packed.Len()))
-        )
-        out.text(format.I32(stream) + " 0 obj\n")
-        document.Objects.Write(trailer, &out.out)
-        out.text("\nstream\n")
-        out.out.AppendRange(packed, 0, packed.Len())
-        out.text("\nendstream\nendobj\n")
-    } else {
-        out.text("xref\n0 " + format.I32(total) + "\n")
-        out.text("0000000000 65535 f \n")
-        var row = 1
-        while row < total {
-            const offset = savedOffset(offsets, row)
-            if offset > 0 {
-                out.text(zeroPadded(i64.From(offset), 10) + " 00000 n \n")
-            } else {
-                out.text("0000000000 00001 f \n")
-            }
-            row += 1
-        }
-        document.Objects.Set(
-            trailer,
-            "Size",
-            document.Objects.Integer(i64.From(total))
-        )
-        out.text("trailer\n")
-        document.Objects.Write(trailer, &out.out)
-        out.text("\n")
+        remapped.Set(container, f64.From(stream))
+        pack.Grow(container + 1)
+        chunk = end
     }
-    out.text("startxref\n" + format.I32(xrefAt) + "\n%%EOF\n")
-    document.encryptNumber = savedEncrypt
-    const written = replace out.out with num.NewOctets(0)
-    .Ok(written)
+    total
+}
+
+struct packGroup {
+    Start i32
+    End i32
+    Container i32
+}
+
+fn objectStream(
+    &document Document,
+    remapped num.Numbers,
+    &pack packing,
+    candidates num.Numbers,
+    group packGroup
+) i32 {
+    var head = ""
+    var body = num.NewOctets(0)
+    var at = group.Start
+    while at < group.End {
+        const member = num.Int(candidates.At(at))
+        head = head + format.I32(member) + " " + format.I32(body.Len()) + " "
+        document.Objects.Write(num.Int(remapped.At(member)), &body)
+        body.Push(10)
+        pack.Containers.Set(member, f64.From(group.Container))
+        pack.Places.Set(member, f64.From(at - group.Start))
+        at += 1
+    }
+    var content = num.NewOctets(0)
+    content.AppendText(head)
+    const first = content.Len()
+    content.AppendRange(body, 0, body.Len())
+    const dictionary = document.Objects.Dictionary()
+    document.Objects.Set(dictionary, "Type", document.Objects.Name("ObjStm"))
+    setInteger(&document, dictionary, "N", group.End - group.Start)
+    setInteger(&document, dictionary, "First", first)
+    document.Objects.Stream(dictionary, content, 0, content.Len())
+}
+
+fn writeBodies(
+    &document Document,
+    &out writer,
+    remapped num.Numbers,
+    pack packing,
+    total i32,
+    plan fullPlan,
+    &security Security
+) num.Numbers {
+    var offsets = num.NewNumbers()
+    var current = 1
+    while current < total {
+        const value = bodyValue(&document, remapped, current, plan, &security)
+        if value >= 0 && !pack.Packed(current) {
+            setOffset(&offsets, current, out.position())
+            writeBody(&document, &out, current, value, plan, &security)
+        }
+        current += 1
+    }
+    offsets
+}
+
+fn bodyValue(
+    &document Document,
+    remapped num.Numbers,
+    current i32,
+    plan fullPlan,
+    &security Security
+) i32 {
+    if current == plan.EncryptAt {
+        if !plan.Sealed return -1
+        return security.ToDictionary(&document.Objects)
+    }
+    if current >= remapped.Len() return -1
+    num.Int(remapped.At(current))
+}
+
+fn writeBody(
+    &document Document,
+    &out writer,
+    current i32,
+    value i32,
+    plan fullPlan,
+    &security Security
+) void {
+    const kind = document.Objects.Get(value, "Type")
+    const packedStream = plan.Compact &&
+        document.Objects.Is(value, .Stream) &&
+        document.Objects.IsName(kind, "ObjStm")
+    if packedStream {
+        writeObjectStream(&document, &out, current, value, plan, &security)
+        return
+    }
+    const sealing = plan.Sealed && current != plan.EncryptAt
+    writeObject(
+        &document,
+        &out,
+        current,
+        0,
+        value,
+        &security,
+        sealing,
+        plan.Compress,
+        plan.Level
+    )
+}
+
+fn writeObjectStream(
+    &document Document,
+    &out writer,
+    current i32,
+    value i32,
+    plan fullPlan,
+    &security Security
+) void {
+    const copy = document.Objects.Clone(value)
+    match Deflate(document.Objects.Data(copy), plan.Level) {
+        Ok(packed): {
+            document.Objects.SetData(copy, packed)
+            const filter = document.Objects.Name("FlateDecode")
+            document.Objects.Set(copy, "Filter", filter)
+        }
+        Err(error): { discard error }
+    }
+    if plan.Sealed {
+        const plain = document.Objects.Data(copy)
+        const sealedData = security.Encrypt(plain, current, 0, false)
+        document.Objects.SetData(copy, sealedData)
+    }
+    const length = document.Objects.DataLength(copy)
+    setInteger(&document, copy, "Length", length)
+    const data = document.Objects.Data(copy)
+    writeStreamObject(&document, &out, current, copy, data)
+}
+
+fn fullRows(offsets num.Numbers, pack packing, total i32) num.Octets {
+    var rows = num.NewOctets(0)
+    rows.Push(0)
+    pushOffset(&rows, 0, 4)
+    rows.Push(255)
+    rows.Push(255)
+    var row = 1
+    while row < total {
+        if pack.Packed(row) {
+            rows.Push(2)
+            pushOffset(&rows, num.Int(pack.Containers.At(row)), 4)
+            pushOffset(&rows, num.Int(pack.Places.At(row)), 2)
+        }
+        if !pack.Packed(row) {
+            rows.Push(1)
+            pushOffset(&rows, savedOffset(offsets, row), 4)
+            rows.Push(0)
+            rows.Push(0)
+        }
+        row += 1
+    }
+    rows
+}
+
+fn writeFullStream(
+    &document Document,
+    &out writer,
+    trailer i32,
+    rows num.Octets,
+    stream i32
+) Result<void, PdfError> {
+    document.Objects.Set(trailer, "Type", document.Objects.Name("XRef"))
+    setInteger(&document, trailer, "Size", stream + 1)
+    const widths = document.Objects.Numbers(num.NumbersOf([1.0, 4.0, 2.0]))
+    document.Objects.Set(trailer, "W", widths)
+    const packed = Deflate(rows, 9) else error {
+        return .Err(error)
+    }
+    const filter = document.Objects.Name("FlateDecode")
+    document.Objects.Set(trailer, "Filter", filter)
+    setInteger(&document, trailer, "Length", packed.Len())
+    writeStreamObject(&document, &out, stream, trailer, packed)
+    .Ok
+}
+
+fn writeFullTable(
+    &document Document,
+    &out writer,
+    trailer i32,
+    offsets num.Numbers,
+    total i32
+) void {
+    out.text("xref\n0 " + format.I32(total) + "\n")
+    out.text("0000000000 65535 f \n")
+    var row = 1
+    while row < total {
+        const offset = savedOffset(offsets, row)
+        if offset > 0 {
+            out.text(zeroPadded(i64.From(offset), 10) + " 00000 n \n")
+        }
+        if offset <= 0 {
+            out.text("0000000000 00001 f \n")
+        }
+        row += 1
+    }
+    setInteger(&document, trailer, "Size", total)
+    out.text("trailer\n")
+    document.Objects.Write(trailer, &out.out)
+    out.text("\n")
 }
 
 // Copies a value from another document into this one, with every object

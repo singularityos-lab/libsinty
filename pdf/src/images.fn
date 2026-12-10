@@ -68,31 +68,35 @@ fn ReadJpegHeader(data num.Octets) Option<JpegHeader> {
             continue
         }
         const marker = data.At(position + 1)
-        const standalone = marker == 216 || marker == 1 ||
-            (marker >= 208 && marker <= 215)
-        if standalone {
+        if standaloneMarker(marker) {
             position += 2
             continue
         }
-        const length = (data.At(position + 2) << 8) | data.At(position + 3)
         if marker == 238 && position + 9 < size && isAdobe(data, position + 4) {
             adobe = true
         }
-        if isFrameMarker(marker) {
-            if position + 9 >= size return .None
-            const height = (data.At(position + 5) << 8) | data.At(position + 6)
-            const width = (data.At(position + 7) << 8) | data.At(position + 8)
-            if width <= 0 || height <= 0 return .None
-            return .Some(JpegHeader {
-                Width = width
-                Height = height
-                Components = data.At(position + 9)
-                Adobe = adobe
-            })
-        }
+        if isFrameMarker(marker) return jpegFrame(data, position, adobe)
+        const length = (data.At(position + 2) << 8) | data.At(position + 3)
         position += 2 + length
     }
     .None
+}
+
+fn standaloneMarker(marker i32) bool {
+    marker == 216 || marker == 1 || (marker >= 208 && marker <= 215)
+}
+
+fn jpegFrame(data num.Octets, position i32, adobe bool) Option<JpegHeader> {
+    if position + 9 >= data.Len() return .None
+    const height = (data.At(position + 5) << 8) | data.At(position + 6)
+    const width = (data.At(position + 7) << 8) | data.At(position + 8)
+    if width <= 0 || height <= 0 return .None
+    .Some(JpegHeader {
+        Width = width
+        Height = height
+        Components = data.At(position + 9)
+        Adobe = adobe
+    })
 }
 
 fn isAdobe(data num.Octets, at i32) bool {
@@ -346,32 +350,17 @@ struct sampleLayout {
 }
 
 fn layoutOf(&document Document, image i32) Option<sampleLayout> {
+    const bits = document.Lookup(image, "BitsPerComponent")
     var layout = sampleLayout {
         Components = 1
-        Bits = document.Objects.IntegerOf(
-            document.Lookup(image, "BitsPerComponent"),
-            8
-        )
+        Bits = document.Objects.IntegerOf(bits, 8)
         Base = "DeviceGray"
         Palette = num.NewOctets(0)
         PaletteComponents = 3
-        Invert = false
+        Invert = decodeInverted(&document, image)
     }
-    const decode = document.Lookup(image, "Decode")
-    const ranged = document.Objects.Is(decode, .Array) &&
-        document.Objects.Len(decode) >= 2
-    if ranged {
-        const lowValue = document.Objects.At(decode, 0)
-        const low = document.Objects.NumberOf(lowValue, 0.0)
-        const highValue = document.Objects.At(decode, 1)
-        const high = document.Objects.NumberOf(highValue, 1.0)
-        layout.Invert = low > high
-    }
-    const mask = document.Objects.BooleanOf(
-        document.Lookup(image, "ImageMask"),
-        false
-    )
-    if mask {
+    const maskValue = document.Lookup(image, "ImageMask")
+    if document.Objects.BooleanOf(maskValue, false) {
         layout.Bits = 1
         layout.Invert = !layout.Invert
         return .Some(layout)
@@ -385,27 +374,46 @@ fn layoutOf(&document Document, image i32) Option<sampleLayout> {
     if !document.Objects.Is(space, .Array) || document.Objects.Len(space) == 0 {
         return .Some(layout)
     }
-    const kind = document.Objects.WordOf(
-        document.Resolve(document.Objects.At(space, 0))
-    )
-    if kind == "ICCBased" {
-        const profile = document.Resolve(document.Objects.At(space, 1))
-        layout.Components = document.Objects.IntegerOf(
-            document.Lookup(profile, "N"),
-            3
-        )
-        layout.Base = deviceSpaceFor(layout.Components)
-        return .Some(layout)
-    }
+    const family = document.Resolve(document.Objects.At(space, 0))
+    const kind = document.Objects.WordOf(family)
     if kind == "Indexed" && document.Objects.Len(space) >= 4 {
         return .Some(indexedLayout(&document, space, $layout))
     }
-    if kind == "CalRGB" || kind == "Lab" {
-        layout.Components = 3
-        layout.Base = "DeviceRGB"
-        return .Some(layout)
+    spaceLayout(&document, space, kind, $layout)
+}
+
+fn decodeInverted(&document Document, image i32) bool {
+    const decode = document.Lookup(image, "Decode")
+    const ranged = document.Objects.Is(decode, .Array) &&
+        document.Objects.Len(decode) >= 2
+    if !ranged return false
+    const lowValue = document.Objects.At(decode, 0)
+    const low = document.Objects.NumberOf(lowValue, 0.0)
+    const highValue = document.Objects.At(decode, 1)
+    const high = document.Objects.NumberOf(highValue, 1.0)
+    low > high
+}
+
+fn spaceLayout(
+    &document Document,
+    space i32,
+    kind String,
+    $layout sampleLayout
+) Option<sampleLayout> {
+    var out = layout
+    if kind == "ICCBased" {
+        const profile = document.Resolve(document.Objects.At(space, 1))
+        const count = document.Lookup(profile, "N")
+        out.Components = document.Objects.IntegerOf(count, 3)
+        out.Base = deviceSpaceFor(out.Components)
+        return .Some(out)
     }
-    if kind == "CalGray" return .Some(layout)
+    if kind == "CalRGB" || kind == "Lab" {
+        out.Components = 3
+        out.Base = "DeviceRGB"
+        return .Some(out)
+    }
+    if kind == "CalGray" return .Some(out)
     .None
 }
 
@@ -454,13 +462,13 @@ fn deviceSpaceFor(components i32) String {
 fn DecodeImage(&document Document, value i32) Option<imaging.Raster> {
     const image = document.Resolve(value)
     if !document.Objects.Is(image, .Stream) return .None
-    const width = document.Objects.IntegerOf(document.Lookup(image, "Width"), 0)
-    const height = document.Objects.IntegerOf(
-        document.Lookup(image, "Height"),
-        0
-    )
-    if width <= 0 || height <= 0 return .None
-    if i64.From(width) * i64.From(height) > 80000000 return .None
+    const widthValue = document.Lookup(image, "Width")
+    const width = document.Objects.IntegerOf(widthValue, 0)
+    const heightValue = document.Lookup(image, "Height")
+    const height = document.Objects.IntegerOf(heightValue, 0)
+    const sized = width > 0 && height > 0 &&
+        i64.From(width) * i64.From(height) <= 80000000
+    if !sized return .None
     const filter = lastFilter(&document, image)
     if filter == "DCTDecode" || filter == "DCT" {
         return imaging.DecodeRaster(document.StreamData(image))
@@ -473,6 +481,16 @@ fn DecodeImage(&document Document, value i32) Option<imaging.Raster> {
     const data = document.StreamData(image)
     const stride = (width * layout.Components * layout.Bits + 7) / 8
     if data.Len() < stride * height return .None
+    .Some(rasterOf(data, layout, width, height, stride))
+}
+
+fn rasterOf(
+    data num.Octets,
+    layout sampleLayout,
+    width i32,
+    height i32,
+    stride i32
+) imaging.Raster {
     var raster = imaging.NewRaster(width, height, 3, 0)
     var y = 0
     while y < height {
@@ -487,7 +505,7 @@ fn DecodeImage(&document Document, value i32) Option<imaging.Raster> {
         }
         y += 1
     }
-    .Some(raster)
+    raster
 }
 
 struct pixelColor {

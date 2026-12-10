@@ -83,30 +83,35 @@ fn Unpredict(data num.Octets, objects Objects, parameters i32) num.Octets {
     const colors = parameter(objects, parameters, "Colors", 1)
     const depth = parameter(objects, parameters, "BitsPerComponent", 8)
     const columns = parameter(objects, parameters, "Columns", 1)
-    const odd = colors < 1 || colors > 32 || depth < 1 || depth > 16
+    const odd = colors < 1 || colors > 32 || depth < 1 || depth > 16 ||
+        columns < 1 || columns > 16777216
     if odd return octetsCopy(data)
-    if columns < 1 || columns > 16777216 return octetsCopy(data)
     const pixel = num.MaxInt(1, (colors * depth + 7) / 8)
     const row = (colors * depth * columns + 7) / 8
+    if predictor != 2 return unpredictRows(data, row, pixel)
+    if depth != 8 return octetsCopy(data)
+    unpredictTiff(data, row, pixel)
+}
+
+fn unpredictTiff(data num.Octets, row i32, pixel i32) num.Octets {
     var out = num.NewOctets(0)
-    if predictor == 2 {
-        if depth != 8 return octetsCopy(data)
-        var start = 0
-        while start + row <= data.Len() {
-            const base = out.Len()
-            out.AppendRange(data, start, row)
-            var index = pixel
-            while index < row {
-                out.Set(
-                    base + index,
-                    out.At(base + index) + out.At(base + index - pixel)
-                )
-                index += 1
-            }
-            start += row
+    var start = 0
+    while start + row <= data.Len() {
+        const base = out.Len()
+        out.AppendRange(data, start, row)
+        var index = pixel
+        while index < row {
+            const sum = out.At(base + index) + out.At(base + index - pixel)
+            out.Set(base + index, sum)
+            index += 1
         }
-        return out
+        start += row
     }
+    out
+}
+
+fn unpredictRows(data num.Octets, row i32, pixel i32) num.Octets {
+    var out = num.NewOctets(0)
     var position = 0
     var previous = -1
     while position < data.Len() {
@@ -123,36 +128,44 @@ fn Unpredict(data num.Octets, objects Objects, parameters i32) num.Octets {
         position += size
         index = 0
         while index < row {
-            var left = 0
-            var corner = 0
-            var up = 0
-            if index >= pixel {
-                left = out.At(base + index - pixel)
-            }
-            if previous >= 0 {
-                up = out.At(previous + index)
-                if index >= pixel {
-                    corner = out.At(previous + index - pixel)
-                }
-            }
-            const current = out.At(base + index)
-            if kind == 1 {
-                out.Set(base + index, current + left)
-            }
-            if kind == 2 {
-                out.Set(base + index, current + up)
-            }
-            if kind == 3 {
-                out.Set(base + index, current + (left + up) / 2)
-            }
-            if kind == 4 {
-                out.Set(base + index, current + paeth(left, up, corner))
-            }
+            unpredictByte(&out, kind, base, previous, index, pixel)
             index += 1
         }
         previous = base
     }
     out
+}
+
+fn unpredictByte(
+    &out num.Octets,
+    kind i32,
+    base i32,
+    previous i32,
+    index i32,
+    pixel i32
+) void {
+    var left = 0
+    var corner = 0
+    var up = 0
+    if index >= pixel {
+        left = out.At(base + index - pixel)
+    }
+    if previous >= 0 {
+        up = out.At(previous + index)
+    }
+    if previous >= 0 && index >= pixel {
+        corner = out.At(previous + index - pixel)
+    }
+    const current = out.At(base + index)
+    out.Set(base + index, current + predicted(kind, left, up, corner))
+}
+
+fn predicted(kind i32, left i32, up i32, corner i32) i32 {
+    if kind == 1 return left
+    if kind == 2 return up
+    if kind == 3 return (left + up) / 2
+    if kind == 4 return paeth(left, up, corner)
+    0
 }
 
 // Decodes ASCIIHexDecode data.
@@ -208,14 +221,11 @@ fn Ascii85(data num.Octets) num.Octets {
         if code == 126 {
             break
         }
-        if IsSpace(code) {
-            continue
-        }
         if code == 122 && count == 0 {
             pushWord(&out, 0, 4)
             continue
         }
-        if code < 33 || code > 117 {
+        if !isAscii85(code) {
             continue
         }
         word = word * 85 + i64.From(code - 33)
@@ -227,12 +237,21 @@ fn Ascii85(data num.Octets) num.Octets {
         }
     }
     if count > 1 {
-        var padded = count
-        while padded < 5 {
-            word = word * 85 + 84
-            padded += 1
-        }
-        pushWord(&out, word & 4294967295, count - 1)
+        pushWord(&out, padded85(word, count) & 4294967295, count - 1)
+    }
+    out
+}
+
+fn isAscii85(code i32) bool {
+    code >= 33 && code <= 117
+}
+
+fn padded85(word i64, count i32) i64 {
+    var out = word
+    var padded = count
+    while padded < 5 {
+        out = out * 85 + 84
+        padded += 1
     }
     out
 }
@@ -328,64 +347,74 @@ fn newLzwTable() lzwTable {
 fn Lzw(data num.Octets, early i32) num.Octets {
     var out = num.NewOctets(0)
     var table = newLzwTable()
-    var width = 9
-    var buffer i64 = 0
-    var bits = 0
-    var position = 0
+    var reader = lzwReader { buffer = 0 bits = 0 position = 0 width = 9 }
     var previous = -1
     while true {
-        while bits < width && position < data.Len() {
-            buffer = ((buffer << 8) | i64.From(data.At(position))) & 16777215
-            position += 1
-            bits += 8
-        }
-        if bits < width {
+        const code = reader.Next(data)
+        if code < 0 || code == 257 {
             break
         }
-        const shift = i64.From(bits - width)
-        const mask = i64.From((1 << width) - 1)
-        const code = narrowOf((buffer >> shift) & mask)
-        bits -= width
         if code == 256 {
             table.Truncate(258)
-            width = 9
+            reader.width = 9
             previous = -1
             continue
         }
-        if code == 257 {
+        const entry = lzwEntry(&table, code, previous)
+        if entry < 0 {
             break
-        }
-        var entry = code
-        if code < table.Len() {
-            if previous >= 0 && table.Len() < 4096 {
-                table.Add(previous, table.First(code))
-            }
-        } else {
-            if previous < 0 {
-                break
-            }
-            table.Add(previous, table.First(previous))
-            entry = table.Len() - 1
         }
         table.Emit(entry, &out)
         if out.Len() > maxDecoded() {
             break
         }
         previous = entry
-        const size = table.Len() + early
-        if size >= 2048 {
-            width = 12
-        } else {
-            if size >= 1024 {
-                width = 11
-            } else {
-                if size >= 512 {
-                    width = 10
-                }
-            }
-        }
+        reader.width = lzwWidth(table.Len() + early)
     }
     out
+}
+
+struct lzwReader {
+    buffer i64
+    bits i32
+    position i32
+    width i32
+
+    fn Next(&self, data num.Octets) i32 {
+        const width = self.width
+        while self.bits < width && self.position < data.Len() {
+            const next = i64.From(data.At(self.position))
+            const shifted = (self.buffer << 8) | next
+            self.buffer = shifted & 16777215
+            self.position += 1
+            self.bits += 8
+        }
+        if self.bits < width return -1
+        const shift = i64.From(self.bits - width)
+        const mask = i64.From((1 << width) - 1)
+        const value = (self.buffer >> shift) & mask
+        self.bits -= width
+        narrowOf(value)
+    }
+}
+
+fn lzwEntry(&table lzwTable, code i32, previous i32) i32 {
+    if code < table.Len() {
+        if previous >= 0 && table.Len() < 4096 {
+            table.Add(previous, table.First(code))
+        }
+        return code
+    }
+    if previous < 0 return -1
+    table.Add(previous, table.First(previous))
+    table.Len() - 1
+}
+
+fn lzwWidth(size i32) i32 {
+    if size >= 2048 return 12
+    if size >= 1024 return 11
+    if size >= 512 return 10
+    9
 }
 
 // Tells whether a filter is an image codec that the image code decodes.
