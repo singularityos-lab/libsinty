@@ -1,0 +1,651 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.imaging as imaging
+import reals
+import sinty.numeric as num
+import std.format
+import std.text
+
+// Describes a signature to add to a document.
+struct SignatureRequest {
+    // Holds the name of the signature field to sign or make.
+    FieldName String
+    // Holds the page of a new field, or -1 for the first page.
+    Page i32
+    // Holds the rectangle of a new field; an empty one makes it invisible.
+    Box Rect
+    // Holds the name of the signer.
+    Signer String
+    // Holds the reason for signing.
+    Reason String
+    // Holds where the document was signed.
+    Location String
+    // Holds how to reach the signer.
+    Contact String
+    // Holds the signature format, such as ETSI.CAdES.detached.
+    SubFilter String
+    // Holds how many bytes are kept for the signature.
+    Reserve i32
+    // Tells whether this is a document time stamp rather than a signature.
+    TimestampOnly bool
+    // Holds the lines of text the visible signature shows.
+    AppearanceLines col.Vec<String>
+    // Tells whether Picture holds a picture for the visible signature.
+    HasPicture bool
+    // Holds a picture shown on the left of the visible signature.
+    Picture imaging.Raster
+    // Holds the DocMDP permission level of a certification, or 0.
+    CertifyPermissions i32
+}
+
+// Makes a request for an invisible CAdES signature in Signature1.
+fn NewSignatureRequest() SignatureRequest {
+    SignatureRequest {
+        FieldName = "Signature1"
+        Page = -1
+        Box = RectOf(0.0, 0.0, 0.0, 0.0)
+        Signer = ""
+        Reason = ""
+        Location = ""
+        Contact = ""
+        SubFilter = "ETSI.CAdES.detached"
+        Reserve = 20000
+        TimestampOnly = false
+        AppearanceLines = col.NewVec<String>()
+        HasPicture = false
+        Picture = imaging.NewRaster(1, 1, 3, 255)
+        CertifyPermissions = 0
+    }
+}
+
+fn hexCode(value i32) i32 {
+    if value < 10 return 48 + value
+    87 + value
+}
+
+// Holds a document saved with room for a signature, waiting for the
+// signature bytes.
+struct PreparedSignature {
+    // Holds the whole file.
+    Data num.Octets
+    // Holds the four byte range numbers: two runs that leave out the
+    // signature.
+    ByteRange num.Numbers
+    // Holds where the hexadecimal signature starts.
+    ContentsOffset i32
+    // Holds how many hexadecimal digits fit.
+    ContentsLength i32
+
+    // Returns the bytes the signature must cover.
+    fn SignedBytes(self) num.Octets {
+        SignedRange(self.Data, self.ByteRange)
+    }
+
+    // Writes the signature into its place and returns the signed file.
+    fn Finish(&self, signature num.Octets) Result<num.Octets, PdfError> {
+        if signature.Len() * 2 > self.ContentsLength {
+            return .Err(
+                PdfError {
+                Kind = .Failed
+                Message = "the signature is larger than the reserved space"
+            }
+            )
+        }
+        var index = 0
+        while index < signature.Len() {
+            const value = signature.At(index)
+            const at = self.ContentsOffset + index * 2
+            self.Data.Set(at, hexCode(value / 16))
+            self.Data.Set(at + 1, hexCode(value % 16))
+            index += 1
+        }
+        .Ok(self.Data.Slice(0, self.Data.Len()))
+    }
+}
+
+// Holds what a signature in a document says.
+struct SignatureInfo implements col.Cloner<SignatureInfo> {
+    // Holds the name of the signature field.
+    Field String
+    // Holds the name of the signer.
+    Signer String
+    // Holds the reason for signing.
+    Reason String
+    // Holds where the document was signed.
+    Location String
+    // Holds the signing date as the PDF writes it.
+    Date String
+    // Holds the signature format.
+    SubFilter String
+    // Holds the four byte range numbers.
+    ByteRange num.Numbers
+    // Holds the signature bytes without trailing padding.
+    Contents num.Octets
+    // Tells whether the signature covers the file up to its end.
+    CoversWholeFile bool
+    // Holds where the signed revision ends.
+    RevisionEnd i64
+    // Tells whether this is a document time stamp.
+    IsTimestamp bool
+    // Holds the page of the signature widget, or -1.
+    Page i32
+    // Holds the rectangle of the signature widget.
+    Box Rect
+    // Tells whether this signature certifies the document.
+    Certification bool
+    // Holds the DocMDP permission level of a certification.
+    DocMdp i32
+
+    // Returns an independent copy.
+    fn Clone(self) SignatureInfo {
+        SignatureInfo {
+            Field = self.Field + ""
+            Signer = self.Signer + ""
+            Reason = self.Reason + ""
+            Location = self.Location + ""
+            Date = self.Date + ""
+            SubFilter = self.SubFilter + ""
+            ByteRange = self.ByteRange.Copy()
+            Contents = octetsCopy(self.Contents)
+            CoversWholeFile = self.CoversWholeFile
+            RevisionEnd = self.RevisionEnd
+            IsTimestamp = self.IsTimestamp
+            Page = self.Page
+            Box = self.Box
+            Certification = self.Certification
+            DocMdp = self.DocMdp
+        }
+    }
+}
+
+fn rangeMark() String {
+    "/ByteRange[0 1111111111 2222222222 3333333333]"
+}
+
+fn spacedRangeMark() String {
+    "/ByteRange [0 1111111111 2222222222 3333333333]"
+}
+
+fn signFailure(message String) PdfError {
+    PdfError { Kind = .Failed Message = message + "" }
+}
+
+fn setTextIf(&document Document, dictionary i32, key String, value String) void {
+    if value == "" return
+    document.Objects.Set(dictionary, key, document.Objects.Text(value))
+}
+
+fn certifyReference(&document Document, permissions i32) i32 {
+    const reference = document.Objects.Dictionary()
+    document.Objects.Set(reference, "Type", document.Objects.Name("SigRef"))
+    const method = document.Objects.Name("DocMDP")
+    document.Objects.Set(reference, "TransformMethod", method)
+    const parameters = document.Objects.Dictionary()
+    const kind = document.Objects.Name("TransformParams")
+    document.Objects.Set(parameters, "Type", kind)
+    const level = document.Objects.Integer(i64.From(permissions))
+    document.Objects.Set(parameters, "P", level)
+    document.Objects.Set(parameters, "V", document.Objects.Name("1.2"))
+    document.Objects.Set(reference, "TransformParams", parameters)
+    const list = document.Objects.Array()
+    document.Objects.Add(list, reference)
+    list
+}
+
+fn zeroDigits(count i32) String {
+    var out = ""
+    var index = 0
+    while index < count {
+        out = out + "0"
+        index += 1
+    }
+    out
+}
+
+fn signatureDictionary(&document Document, request SignatureRequest) i32 {
+    const signature = document.Objects.Dictionary()
+    var kind = "Sig"
+    var subFilter = request.SubFilter + ""
+    if request.TimestampOnly {
+        kind = "DocTimeStamp"
+        subFilter = "ETSI.RFC3161"
+    }
+    document.Objects.Set(signature, "Type", document.Objects.Name(kind))
+    const filter = document.Objects.Name("Adobe.PPKLite")
+    document.Objects.Set(signature, "Filter", filter)
+    document.Objects.Set(signature, "SubFilter", document.Objects.Name(subFilter))
+    if !request.TimestampOnly {
+        document.Objects.Set(signature, "M", document.Objects.Text(DateNow()))
+        setTextIf(&document, signature, "Name", request.Signer)
+        setTextIf(&document, signature, "Reason", request.Reason)
+        setTextIf(&document, signature, "Location", request.Location)
+        setTextIf(&document, signature, "ContactInfo", request.Contact)
+    }
+    if request.CertifyPermissions > 0 {
+        const list = certifyReference(&document, request.CertifyPermissions)
+        document.Objects.Set(signature, "Reference", list)
+    }
+    const placeholder = "[0 1111111111 2222222222 3333333333]"
+    const byteRange = document.Objects.Keyword(placeholder)
+    document.Objects.Set(signature, "ByteRange", byteRange)
+    const room = document.Objects.Keyword("<" + zeroDigits(request.Reserve * 2) + ">")
+    document.Objects.Set(signature, "Contents", room)
+    document.AddReference(signature)
+}
+
+fn emptySignatureField(&document Document, name String) Option<FieldInfo> {
+    const fields = ListFields(&document)
+    var found = -1
+    var index = 0
+    while index < fields.Len() {
+        const field = col.At(fields, index)
+        const open = kindIs(field.Kind, .Signature) && field.Name == name &&
+            field.Value == ""
+        if open {
+            found = index
+        }
+        index += 1
+    }
+    if found < 0 return .None
+    .Some(col.At(fields, found))
+}
+
+fn newSignatureWidget(
+    &document Document,
+    form i32,
+    request SignatureRequest,
+    signature i32
+) i32 {
+    var page = 0
+    if request.Page >= 0 {
+        page = request.Page
+    }
+    const name = uniqueFieldName(&document, request.FieldName)
+    const widget = document.Objects.Dictionary()
+    document.Objects.Set(widget, "Type", document.Objects.Name("Annot"))
+    document.Objects.Set(widget, "Subtype", document.Objects.Name("Widget"))
+    document.Objects.Set(widget, "FT", document.Objects.Name("Sig"))
+    document.Objects.Set(widget, "T", document.Objects.Text(name))
+    var flags = 132
+    if request.Box.Width() > 0.0 {
+        flags = 4
+    }
+    document.Objects.Set(widget, "F", document.Objects.Integer(i64.From(flags)))
+    const corners = document.Objects.Numbers(request.Box.Numbers())
+    document.Objects.Set(widget, "Rect", corners)
+    const references = document.PageReferences()
+    document.Objects.Set(widget, "P", num.Int(references.At(page)))
+    document.Objects.Set(widget, "V", signature)
+    const reference = document.AddReference(widget)
+    const fields = document.Lookup(form, "Fields")
+    document.Objects.Add(fields, reference)
+    const pageObject = document.Page(page)
+    const annotations = document.SubArray(pageObject, "Annots")
+    document.Objects.Add(annotations, reference)
+    widget
+}
+
+fn signatureWidget(
+    &document Document,
+    form i32,
+    request SignatureRequest,
+    signature i32
+) i32 {
+    const existing = match emptySignatureField(&document, request.FieldName) {
+        Some(found): found
+        None: {
+            return newSignatureWidget(&document, form, request, signature)
+        }
+    }
+    document.Objects.Set(existing.Dictionary, "V", signature)
+    if existing.Widgets.Len() > 0 return col.At(existing.Widgets, 0).Dictionary
+    existing.Dictionary
+}
+
+fn pictureOperations(
+    &document Document,
+    request SignatureRequest,
+    resources i32,
+    width f64,
+    height f64
+) String {
+    if !request.HasPicture return ""
+    const image = match RasterImage(&document, request.Picture, 90) {
+        Ok(reference): reference
+        Err(error): {
+            discard error
+            return ""
+        }
+    }
+    const objects = document.Objects.Dictionary()
+    document.Objects.Set(objects, "Im0", image)
+    document.Objects.Set(resources, "XObject", objects)
+    const pictureWidth = width * 0.45
+    const ratio = f64.From(request.Picture.Height) /
+        num.Max(1.0, f64.From(request.Picture.Width))
+    const pictureHeight = num.Min(height, pictureWidth * ratio)
+    "q " + shortNumber(pictureWidth) + " 0 0 " + shortNumber(pictureHeight) +
+        " 0 " + shortNumber((height - pictureHeight) / 2.0) + " cm /Im0 Do Q\n"
+}
+
+fn textOperations(
+    &document Document,
+    request SignatureRequest,
+    resources i32,
+    width f64,
+    height f64
+) String {
+    const count = request.AppearanceLines.Len()
+    if count == 0 return ""
+    var font = FontForPattern(&document, "sans-serif")
+    if !font.Ready return ""
+    const fonts = document.Objects.Dictionary()
+    document.Objects.Set(fonts, "F1", font.Reference)
+    document.Objects.Set(resources, "Font", fonts)
+    var x = 2.0
+    if request.HasPicture {
+        x = width * 0.5
+    }
+    const size = num.Min(10.0, height / (f64.From(count) * 1.3 + 0.5))
+    var y = height - size * 1.2
+    var out = "BT 0 g\n"
+    var index = 0
+    while index < count {
+        const line = col.TextAt(request.AppearanceLines, index)
+        out = out + "/F1 " + shortNumber(size) + " Tf 1 0 0 1 " +
+            shortNumber(x) + " " + shortNumber(y) + " Tm " +
+            font.Hex(&document, line) + " Tj\n"
+        y -= size * 1.3
+        index += 1
+    }
+    FinishFonts(&document)
+    out + "ET\n"
+}
+
+fn signatureAppearance(
+    &document Document,
+    box Rect,
+    request SignatureRequest
+) i32 {
+    const resources = document.Objects.Dictionary()
+    const width = box.Width()
+    const height = box.Height()
+    var out = pictureOperations(&document, request, resources, width, height)
+    out = out + textOperations(&document, request, resources, width, height)
+    Appearance(&document, RectOf(0.0, 0.0, width, height), out, resources)
+}
+
+fn placeholderAt(data num.Octets) num.Numbers {
+    var mark = FindLast(data, rangeMark(), data.Len() - 1)
+    var length = text.ByteLen(rangeMark())
+    if mark < 0 {
+        mark = FindLast(data, spacedRangeMark(), data.Len() - 1)
+        length = text.ByteLen(spacedRangeMark())
+    }
+    var out = num.NewNumbers()
+    out.Push2(f64.From(mark), reals.OfUnsigned(length))
+    out
+}
+
+fn contentsStart(data num.Octets, mark i32) i32 {
+    const tight = Find(data, "/Contents<", mark, -1)
+    if tight >= 0 return tight + 10
+    const spaced = Find(data, "/Contents <", mark, -1)
+    if spaced >= 0 return spaced + 11
+    - 1
+}
+
+fn writeRange(
+    &data num.Octets,
+    mark i32,
+    length i32,
+    byteRange num.Numbers
+) bool {
+    var written = "/ByteRange[0 " + format.I64(i64.From(num.Int(byteRange.At(1)))) +
+        " " + format.I64(i64.From(num.Int(byteRange.At(2)))) + " " +
+        format.I64(i64.From(num.Int(byteRange.At(3)))) + "]"
+    if num.Int(reals.OfUnsigned(text.ByteLen(written))) > length return false
+    while num.Int(reals.OfUnsigned(text.ByteLen(written))) < length {
+        written = written + " "
+    }
+    var bytes = num.NewOctets(0)
+    bytes.AppendText(written)
+    var index = 0
+    while index < bytes.Len() {
+        data.Set(mark + index, bytes.At(index))
+        index += 1
+    }
+    true
+}
+
+fn markWidget(&document Document, widget i32, request SignatureRequest) void {
+    const corners = document.Lookup(widget, "Rect")
+    const known = document.Objects.Is(corners, .Array) &&
+        document.Objects.Len(corners) >= 4
+    if !known return
+    const box = RectFrom(document.Objects.Items(corners))
+    if box.Width() <= 1.0 || box.Height() <= 1.0 return
+    const appearance = signatureAppearance(&document, box, request)
+    document.Objects.Set(widget, "AP", appearance)
+}
+
+fn addSignatureObjects(&document Document, request SignatureRequest) void {
+    FinishFonts(&document)
+    const form = EnsureAcroForm(&document)
+    document.Objects.Set(form, "SigFlags", document.Objects.Integer(3))
+    const signature = signatureDictionary(&document, request)
+    if request.CertifyPermissions > 0 {
+        const permissions = document.Objects.Dictionary()
+        document.Objects.Set(permissions, "DocMDP", signature)
+        document.Objects.Set(document.Catalog(), "Perms", permissions)
+    }
+    const widget = signatureWidget(&document, form, request, signature)
+    markWidget(&document, widget, request)
+}
+
+// Saves a document incrementally with an empty signature in place, ready
+// for SignedBytes to be signed and Finish to write the signature. A
+// document never saved before is saved and read back first.
+fn PrepareSignature(
+    &document Document,
+    request SignatureRequest
+) Result<PreparedSignature, PdfError> {
+    if document.Data().Len() == 0 {
+        const saved = match Save(&document, NewSaveOptions()) {
+            Ok(bytes): bytes
+            Err(error): { return .Err(error) }
+        }
+        var fresh = match OpenBytes(saved, "") {
+            Ok(opened): opened
+            Err(error): { return .Err(error) }
+        }
+        return PrepareSignature(&fresh, request)
+    }
+    addSignatureObjects(&document, request)
+    var options = NewSaveOptions()
+    options.Mode = .Incremental
+    var data = match Save(&document, options) {
+        Ok(bytes): bytes
+        Err(error): { return .Err(error) }
+    }
+    const placeholder = placeholderAt(data)
+    const mark = num.Int(placeholder.At(0))
+    const length = num.Int(placeholder.At(1))
+    if mark < 0 {
+        return .Err(signFailure("the signature placeholder was not written"))
+    }
+    const start = contentsStart(data, mark)
+    if start < 0 {
+        return .Err(signFailure("the signature placeholder was not written"))
+    }
+    const before = start - 1
+    const after = start + request.Reserve * 2 + 1
+    var byteRange = num.NewNumbers()
+    byteRange.Push2(0.0, f64.From(before))
+    byteRange.Push2(f64.From(after), f64.From(data.Len() - after))
+    if !writeRange(&data, mark, length, byteRange) {
+        return .Err(signFailure("the byte byteRange does not fit"))
+    }
+    .Ok(PreparedSignature {
+        Data = data
+        ByteRange = byteRange
+        ContentsOffset = start
+        ContentsLength = request.Reserve * 2
+    })
+}
+
+fn tailIsEnd(data num.Octets, end i64) bool {
+    const start = i32.From(end) else {
+        return false
+    }
+    var index = start
+    while index < data.Len() {
+        const value = data.At(index)
+        const blank = value == 10 || value == 13 || value == 32 || value == 0
+        if !blank return false
+        index += 1
+    }
+    true
+}
+
+fn trimmedContents(data num.Octets) num.Octets {
+    var end = data.Len()
+    while end > 0 && data.At(end - 1) == 0 {
+        end -= 1
+    }
+    data.Slice(0, end)
+}
+
+fn rangeOf(&document Document, signature i32) num.Numbers {
+    var byteRange = num.NewNumbers()
+    const list = document.Lookup(signature, "ByteRange")
+    const items = document.Objects.Items(list)
+    var index = 0
+    while index < items.Len() {
+        const item = document.Resolve(num.Int(items.At(index)))
+        byteRange.Push(num.Trunc(document.Objects.NumberOf(item, 0.0)))
+        index += 1
+    }
+    byteRange
+}
+
+fn certificationLevel(&document Document, signatureReference i32) i32 {
+    const permissions = document.Lookup(document.Catalog(), "Perms")
+    if !document.Objects.IsDictionary(permissions) return -1
+    const raw = document.Objects.Get(permissions, "DocMDP")
+    if raw < 0 || !sameReference(&document, raw, signatureReference) return -1
+    const certified = document.Resolve(raw)
+    const references = document.Lookup(certified, "Reference")
+    if document.Objects.Len(references) == 0 return 2
+    const first = document.Resolve(document.Objects.At(references, 0))
+    const parameters = document.Lookup(first, "TransformParams")
+    const level = document.Lookup(parameters, "P")
+    document.Objects.IntegerOf(level, 2)
+}
+
+fn signatureOf(
+    &document Document,
+    field FieldInfo,
+    signature i32
+) SignatureInfo {
+    const byteRange = rangeOf(&document, signature)
+    const contents = document.Lookup(signature, "Contents")
+    var raw = num.NewOctets(0)
+    if document.Objects.Is(contents, .Text) {
+        raw = document.Objects.Data(contents)
+    }
+    const name = document.Lookup(signature, "Name")
+    const reason = document.Lookup(signature, "Reason")
+    const location = document.Lookup(signature, "Location")
+    const date = document.Lookup(signature, "M")
+    const subFilter = document.Lookup(signature, "SubFilter")
+    const kind = document.Lookup(signature, "Type")
+    var info = SignatureInfo {
+        Field = field.Name + ""
+        Signer = textOr(&document, name)
+        Reason = textOr(&document, reason)
+        Location = textOr(&document, location)
+        Date = textOr(&document, date)
+        SubFilter = textOr(&document, subFilter)
+        ByteRange = byteRange.Copy()
+        Contents = trimmedContents(raw)
+        CoversWholeFile = false
+        RevisionEnd = 0
+        IsTimestamp = document.Objects.IsName(kind, "DocTimeStamp")
+        Page = -1
+        Box = EmptyRect()
+        Certification = false
+        DocMdp = 0
+    }
+    if byteRange.Len() == 4 {
+        info.RevisionEnd = i64.From(num.Int(byteRange.At(2) + byteRange.At(3)))
+        const size = i64.From(document.Data().Len())
+        info.CoversWholeFile = info.RevisionEnd == size ||
+            (info.RevisionEnd + 2 >= size &&
+            tailIsEnd(document.Data(), info.RevisionEnd))
+    }
+    if field.Widgets.Len() > 0 {
+        const widget = col.At(field.Widgets, 0)
+        info.Page = widget.Page
+        info.Box = widget.Box
+    }
+    const reference = document.Objects.Get(field.Dictionary, "V")
+    const level = certificationLevel(&document, reference)
+    if level >= 0 {
+        info.Certification = true
+        info.DocMdp = level
+    }
+    info
+}
+
+// Lists the signatures in a document, in field order.
+fn ListSignatures(&document Document) col.Vec<SignatureInfo> {
+    var result = col.NewVec<SignatureInfo>()
+    const fields = ListFields(&document)
+    var index = 0
+    while index < fields.Len() {
+        const field = col.At(fields, index)
+        index += 1
+        if !kindIs(field.Kind, .Signature) {
+            continue
+        }
+        const signature = document.Lookup(field.Dictionary, "V")
+        if !document.Objects.IsDictionary(signature) {
+            continue
+        }
+        var info = signatureOf(&document, field, signature)
+        result.Push($info)
+    }
+    result
+}
+
+// Returns the bytes a byte byteRange covers, or nothing when the byteRange is
+// not four numbers inside the data.
+fn SignedRange(data num.Octets, byteRange num.Numbers) num.Octets {
+    var out = num.NewOctets(0)
+    if byteRange.Len() != 4 return out
+    const first = num.Int(byteRange.At(0))
+    const firstLength = num.Int(byteRange.At(1))
+    const second = num.Int(byteRange.At(2))
+    const secondLength = num.Int(byteRange.At(3))
+    const inside = first + firstLength <= data.Len() &&
+        second + secondLength <= data.Len()
+    if !inside return out
+    out.AppendRange(data, first, firstLength)
+    out.AppendRange(data, second, secondLength)
+    out
+}
+
+// Returns the file as it was when a revision ended.
+fn RevisionBytes(data num.Octets, end i64) num.Octets {
+    const size = i64.From(data.Len())
+    var last = end
+    if size < last {
+        last = size
+    }
+    const cut = i32.From(last) else {
+        return data.Slice(0, data.Len())
+    }
+    data.Slice(0, cut)
+}
