@@ -1,0 +1,286 @@
+package sinty.imaging
+
+import sinty.numeric as num
+import std.bytes
+
+extern c fn codecDecode(data *const u8, size u64) u64 as sinty_codec_decode
+extern c fn codecRaster(
+    width i32,
+    height i32,
+    channels i32,
+    pixels *const u8
+) u64 as sinty_codec_raster
+extern c fn codecWidth(handle u64) i32 as sinty_codec_width
+extern c fn codecHeight(handle u64) i32 as sinty_codec_height
+extern c fn codecChannels(handle u64) i32 as sinty_codec_channels
+extern c fn codecPixels(handle u64) *const u8 as sinty_codec_pixels
+extern c fn codecFree(handle u64) void as sinty_codec_free
+extern c fn codecScale(
+    handle u64,
+    width i32,
+    height i32
+) u64 as sinty_codec_scale
+extern c fn codecEncodeJpeg(
+    handle u64,
+    quality i32
+) u64 as sinty_codec_encode_jpeg
+extern c fn codecEncodePng(handle u64) u64 as sinty_codec_encode_png
+extern c fn codecBlobData(handle u64) *const u8 as sinty_codec_blob_data
+extern c fn codecBlobSize(handle u64) u64 as sinty_codec_blob_size
+extern c fn codecBlobFree(handle u64) void as sinty_codec_blob_free
+extern c fn codecOrientation(
+    data *const u8,
+    size u64
+) i32 as sinty_codec_orientation
+extern c fn codecScratch(size u64) *u8 as sinty_codec_scratch
+extern c fn codecScratchFree(data *u8) void as sinty_codec_scratch_free
+
+// Holds 8-bit pixels row by row: 1 channel for grey, 3 for RGB, 4 for
+// RGBA.
+struct Raster {
+    // Holds the width in pixels.
+    Width i32
+    // Holds the height in pixels.
+    Height i32
+    // Holds the number of bytes per pixel.
+    Channels i32
+    // Holds Width * Height * Channels bytes.
+    Pixels num.Octets
+
+    // Returns a copy scaled to a new size by averaging the pixels each
+    // target pixel covers.
+    fn Scaled(self, width i32, height i32) Option<Raster> {
+        if width <= 0 || height <= 0 return .None
+        const source = nativeRaster(self)
+        if source == 0 return .None
+        var scaled u64 = 0
+        // SAFETY: source is a live raster released once below.
+        unsafe {
+            scaled = codecScale(source, width, height)
+            codecFree(source)
+        }
+        rasterOf(scaled)
+    }
+
+    // Returns the pixels without the alpha channel.
+    fn Opaque(self) Raster {
+        if self.Channels != 4 return self.Copy()
+        var out = num.NewOctets(self.Width * self.Height * 3)
+        var index = 0
+        while index < self.Width * self.Height {
+            out.Set(index * 3, self.Pixels.At(index * 4))
+            out.Set(index * 3 + 1, self.Pixels.At(index * 4 + 1))
+            out.Set(index * 3 + 2, self.Pixels.At(index * 4 + 2))
+            index += 1
+        }
+        Raster {
+            Width = self.Width
+            Height = self.Height
+            Channels = 3
+            Pixels = out
+        }
+    }
+
+    // Returns one channel as a grey raster.
+    fn Channel(self, channel i32) Raster {
+        var out = num.NewOctets(self.Width * self.Height)
+        var index = 0
+        while index < self.Width * self.Height {
+            out.Set(index, self.Pixels.At(index * self.Channels + channel))
+            index += 1
+        }
+        Raster {
+            Width = self.Width
+            Height = self.Height
+            Channels = 1
+            Pixels = out
+        }
+    }
+
+    // Returns an independent copy.
+    fn Copy(self) Raster {
+        Raster {
+            Width = self.Width
+            Height = self.Height
+            Channels = self.Channels
+            Pixels = self.Pixels.Slice(0, self.Pixels.Len())
+        }
+    }
+}
+
+// Makes a raster of a colour: every byte set to value.
+fn NewRaster(width i32, height i32, channels i32, value i32) Raster {
+    var pixels = num.NewOctets(width * height * channels)
+    if value != 0 {
+        var index = 0
+        while index < pixels.Len() {
+            pixels.Set(index, value)
+            index += 1
+        }
+    }
+    Raster {
+        Width = width
+        Height = height
+        Channels = channels
+        Pixels = pixels
+    }
+}
+
+// Decodes a JPEG or PNG file held in memory. JPEG files are turned
+// upright as their EXIF orientation asks; CMYK JPEG files come out as RGB.
+fn DecodeRaster(data num.Octets) Option<Raster> {
+    const size = data.Len()
+    const raw = data.ToBytes() else {
+        return .None
+    }
+    const length = u64.From(size) else {
+        return .None
+    }
+    var handle u64 = 0
+    // SAFETY: the scratch buffer holds length bytes and is freed once.
+    unsafe {
+        const scratch = codecScratch(length)
+        match raw.CopyToRaw(scratch, length) {
+            Ok: {
+                handle = codecDecode(scratch, length)
+            }
+            Err(error): {
+                discard error
+            }
+        }
+        codecScratchFree(scratch)
+    }
+    rasterOf(handle)
+}
+
+// Returns the EXIF orientation of a JPEG file, from 1 (upright) to 8; 1
+// for other files.
+fn JpegOrientation(data num.Octets) i32 {
+    const raw = data.ToBytes() else {
+        return 1
+    }
+    const length = u64.From(data.Len()) else {
+        return 1
+    }
+    var orientation = 1
+    // SAFETY: the scratch buffer holds length bytes and is freed once.
+    unsafe {
+        const scratch = codecScratch(length)
+        match raw.CopyToRaw(scratch, length) {
+            Ok: {
+                orientation = codecOrientation(scratch, length)
+            }
+            Err(error): {
+                discard error
+            }
+        }
+        codecScratchFree(scratch)
+    }
+    orientation
+}
+
+// Encodes a grey or RGB raster as a JPEG file; quality goes from 1 to 100.
+fn EncodeJpeg(raster Raster, quality i32) Option<num.Octets> {
+    const source = nativeRaster(raster)
+    if source == 0 return .None
+    var blob u64 = 0
+    // SAFETY: source is a live raster released once below.
+    unsafe {
+        blob = codecEncodeJpeg(source, quality)
+        codecFree(source)
+    }
+    blobOctets(blob)
+}
+
+// Encodes a raster as a PNG file.
+fn EncodePng(raster Raster) Option<num.Octets> {
+    const source = nativeRaster(raster)
+    if source == 0 return .None
+    var blob u64 = 0
+    // SAFETY: source is a live raster released once below.
+    unsafe {
+        blob = codecEncodePng(source)
+        codecFree(source)
+    }
+    blobOctets(blob)
+}
+
+fn nativeRaster(raster Raster) u64 {
+    const expected = raster.Width * raster.Height * raster.Channels
+    if expected <= 0 || raster.Pixels.Len() < expected return 0
+    const raw = raster.Pixels.ToBytes() else {
+        return 0
+    }
+    const length = u64.From(expected) else {
+        return 0
+    }
+    var handle u64 = 0
+    // SAFETY: the scratch buffer holds length bytes and is freed once.
+    unsafe {
+        const scratch = codecScratch(length)
+        match raw.CopyToRaw(scratch, length) {
+            Ok: {
+                handle = codecRaster(
+                    raster.Width,
+                    raster.Height,
+                    raster.Channels,
+                    scratch
+                )
+            }
+            Err(error): {
+                discard error
+            }
+        }
+        codecScratchFree(scratch)
+    }
+    handle
+}
+
+fn rasterOf(handle u64) Option<Raster> {
+    if handle == 0 return .None
+    var made Option<Raster> = .None
+    // SAFETY: handle is a live raster released once below.
+    unsafe {
+        const width = codecWidth(handle)
+        const height = codecHeight(handle)
+        const channels = codecChannels(handle)
+        const length = u64.From(width * height * channels) else {
+            codecFree(handle)
+            return .None
+        }
+        const copied = bytes.CopyFromRaw(codecPixels(handle), length) else {
+            codecFree(handle)
+            return .None
+        }
+        codecFree(handle)
+        const pixels = num.OctetsOf(copied) else {
+            return .None
+        }
+        made = .Some(Raster {
+            Width = width
+            Height = height
+            Channels = channels
+            Pixels = pixels
+        })
+    }
+    made
+}
+
+fn blobOctets(blob u64) Option<num.Octets> {
+    if blob == 0 return .None
+    // SAFETY: blob holds its bytes until it is freed once below.
+    unsafe {
+        const copied = bytes.CopyFromRaw(
+            codecBlobData(blob),
+            codecBlobSize(blob)
+        ) else {
+            codecBlobFree(blob)
+            return .None
+        }
+        codecBlobFree(blob)
+        const octets = num.OctetsOf(copied) else {
+            return .None
+        }
+        return .Some(octets)
+    }
+}
