@@ -1,0 +1,826 @@
+package sinty.charts
+
+import sinty.collections as col
+import sinty.numeric as num
+import sit.cairo as cairo
+import std.text
+import texts
+
+fn trimZeros(value String) String {
+    if !text.Contains(value, ".") return value + ""
+    var end = text.ByteLen(value)
+    while end > 0 && texts.ByteAt(value, end - 1) == 48 {
+        end -= 1
+    }
+    if end > 0 && texts.ByteAt(value, end - 1) == 46 {
+        end -= 1
+    }
+    texts.Slice(value, 0, end)
+}
+
+fn wholePercent(value f64) String {
+    num.Fixed(value * 100.0, 0) + "%"
+}
+
+fn topLevel(label String) String {
+    var index u64 = 0
+    while index < text.ByteLen(label) {
+        if texts.ByteAt(label, index) == 31 return texts.Slice(label, 0, index)
+        index += 1
+    }
+    label + ""
+}
+
+fn leafLevel(label String) String {
+    var found u64 = 0
+    var seen = false
+    var index u64 = 0
+    while index < text.ByteLen(label) {
+        if texts.ByteAt(label, index) == 31 {
+            found = index
+            seen = true
+        }
+        index += 1
+    }
+    if !seen return label + ""
+    texts.Slice(label, found + 1, text.ByteLen(label))
+}
+
+fn hasLevels(label String) bool {
+    topLevel(label) != label
+}
+
+fn pickReal(condition bool, yes f64, no f64) f64 {
+    if condition return yes
+    no
+}
+
+fn real(value i32) f64 {
+    num.Real(value)
+}
+
+fn wrapIndex(value i32, count i32) i32 {
+    value - (value / count) * count
+}
+
+struct chartBox {
+    X f64
+    Y f64
+    W f64
+    H f64
+}
+
+struct extent {
+    Lo f64
+    Hi f64
+}
+
+fn emptyExtent() extent {
+    extent { Lo = num.Infinity() Hi = -num.Infinity() }
+}
+
+fn widened(bounds extent, low f64, high f64) extent {
+    extent { Lo = num.Min(bounds.Lo, low) Hi = num.Max(bounds.Hi, high) }
+}
+
+struct chartRange {
+    Lo f64
+    Hi f64
+    Step f64
+    Log bool
+    LogBase f64
+
+    fn Frac(self, value f64) f64 {
+        if !self.Log return (value - self.Lo) / (self.Hi - self.Lo)
+        if value <= 0.0 return 0.0
+        const unit = num.Log(self.LogBase)
+        const from = num.Log(self.Lo) / unit
+        const to = num.Log(self.Hi) / unit
+        (num.Log(value) / unit - from) / (to - from)
+    }
+
+    fn Ticks(self) num.Numbers {
+        if self.Log return self.logTicks()
+        var found = num.NewNumbers()
+        var index = 0
+        while found.Len() <= 60 {
+            const value = self.Lo + real(index) * self.Step
+            if value > self.Hi + self.Step * 0.000001 break
+            const tiny = num.Abs(value) < self.Step * 0.000000001
+            found.Push(pickReal(tiny, 0.0, value))
+            index += 1
+        }
+        found
+    }
+
+    fn logTicks(self) num.Numbers {
+        var found = num.NewNumbers()
+        var value = self.Lo
+        while value <= self.Hi * 1.0001 && found.Len() < 40 {
+            found.Push(value)
+            value *= self.LogBase
+        }
+        found
+    }
+}
+
+fn niceStep(span f64, target i32) f64 {
+    if span <= 0.0 return 1.0
+    const raw = span / real(target)
+    const magnitude = num.Pow(10.0, num.Floor(num.Log10(raw)))
+    const ratio = raw / magnitude
+    if ratio <= 1.0 return magnitude
+    if ratio <= 2.0 return 2.0 * magnitude
+    if ratio <= 2.5 return 2.5 * magnitude
+    if ratio <= 5.0 return 5.0 * magnitude
+    10.0 * magnitude
+}
+
+fn makeRange(
+    low f64,
+    high f64,
+    axis Axis,
+    target i32,
+    zeroBased bool
+) chartRange {
+    var bounds = extent { Lo = low Hi = high }
+    if !num.IsFinite(bounds.Lo) {
+        bounds = extent { Lo = 0.0 Hi = 1.0 }
+    }
+    if axis.LogBase > 1.0 return logRange(bounds, axis)
+    if zeroBased {
+        bounds = widened(bounds, 0.0, 0.0)
+    }
+    linearRange(bounds, axis, target)
+}
+
+fn logRange(bounds extent, axis Axis) chartRange {
+    const base = axis.LogBase
+    const smallest = pickReal(bounds.Lo > 0.0, bounds.Lo, 1.0)
+    var from = axis.Min
+    if num.IsNaN(from) {
+        from = num.Pow(base, num.Floor(num.Log(smallest) / num.Log(base)))
+    }
+    var to = axis.Max
+    if num.IsNaN(to) {
+        const top = num.Max(bounds.Hi, from * base)
+        to = num.Pow(base, num.Ceil(num.Log(top) / num.Log(base)))
+    }
+    if to <= from {
+        to = from * base
+    }
+    chartRange { Lo = from Hi = to Step = base Log = true LogBase = base }
+}
+
+fn rangeStep(lo f64, hi f64, unit f64, target i32) f64 {
+    var step = unit
+    if num.IsNaN(step) || step <= 0.0 {
+        step = niceStep(hi - lo, target)
+    }
+    if (hi - lo) / step > 200.0 {
+        step = niceStep(hi - lo, target)
+    }
+    step
+}
+
+fn linearRange(bounds extent, axis Axis, target i32) chartRange {
+    const lo = pickReal(num.IsNaN(axis.Min), bounds.Lo, axis.Min)
+    var hi = pickReal(num.IsNaN(axis.Max), bounds.Hi, axis.Max)
+    if hi <= lo {
+        hi = lo + 1.0
+    }
+    const step = rangeStep(lo, hi, axis.MajorUnit, target)
+    var from = lo
+    if num.IsNaN(axis.Min) {
+        from = num.Floor(lo / step) * step
+    }
+    var to = hi
+    if num.IsNaN(axis.Max) {
+        to = num.Ceil(hi / step - 0.000000001) * step
+    }
+    if to <= from {
+        to = from + step
+    }
+    chartRange { Lo = from Hi = to Step = step Log = false LogBase = 0.0 }
+}
+
+fn emptyRange() chartRange {
+    chartRange { Lo = 0.0 Hi = 1.0 Step = 1.0 Log = false LogBase = 0.0 }
+}
+
+fn valuesOf(spec ChartSpec, index i32) num.Numbers {
+    var values = num.NewNumbers()
+    values.Append(col.At(spec.Series, index).Values)
+    values
+}
+
+fn pointAt(spec ChartSpec, series i32, point i32) f64 {
+    var found = notANumber()
+    spec.Series.Visit(
+        series,
+        fn(item Series) void capture(point, &found) {
+            if point >= 0 && point < item.Values.Len() {
+                found = item.Values.At(point)
+            }
+        }
+    )
+    found
+}
+
+fn lengthOf(spec ChartSpec, series i32) i32 {
+    var found = 0
+    spec.Series.Visit(
+        series,
+        fn(item Series) void capture(&found) {
+            found = item.Values.Len()
+        }
+    )
+    found
+}
+
+fn onSecondary(spec ChartSpec, series i32) bool {
+    var found = false
+    spec.Series.Visit(
+        series,
+        fn(item Series) void capture(&found) {
+            found = item.Secondary
+        }
+    )
+    found
+}
+
+fn typeAt(spec ChartSpec, series i32) ChartType {
+    var found = spec.Kind
+    spec.Series.Visit(
+        series,
+        fn(item Series) void capture(&found) {
+            if item.HasType {
+                found = item.Kind
+            }
+        }
+    )
+    found
+}
+
+fn sameKind(left ChartType, right ChartType) bool {
+    ChartTypeId(left) == ChartTypeId(right)
+}
+
+fn kindIs(kind ChartType, id String) bool {
+    ChartTypeId(kind) == id
+}
+
+fn isBarKind(kind ChartType) bool {
+    kindIs(kind, ChartTypeId(.Column)) || kindIs(kind, ChartTypeId(.Bar))
+}
+
+fn isStackable(kind ChartType) bool {
+    isBarKind(kind) || kindIs(kind, ChartTypeId(.Area))
+}
+
+fn isClustered(grouping Grouping) bool {
+    GroupingId(grouping) == GroupingId(.Clustered)
+}
+
+fn isPercent(grouping Grouping) bool {
+    GroupingId(grouping) == GroupingId(.Percent)
+}
+
+fn seriesHasData(spec ChartSpec, index i32) bool {
+    var point = 0
+    while point < lengthOf(spec, index) {
+        if !num.IsNaN(pointAt(spec, index, point)) return true
+        point += 1
+    }
+    false
+}
+
+fn hasData(spec ChartSpec) bool {
+    var index = 0
+    while index < spec.Series.Len() {
+        if seriesHasData(spec, index) return true
+        index += 1
+    }
+    false
+}
+
+fn errorSpread(series Series, point i32) f64 {
+    const bars = match cloneErrorBars(series.Errors) {
+        Some(found): found
+        None: { return 0.0 }
+    }
+    var value = 0.0
+    if point < series.Values.Len() {
+        value = series.Values.At(point)
+    }
+    match bars.Kind {
+        None: 0.0
+        Fixed: bars.Amount
+        Percentage: num.Abs(value) * bars.Amount / 100.0
+        StdDev: Stdev(series.Values) * bars.Amount
+        StdErr: standardError(series.Values)
+    }
+}
+
+fn standardError(values num.Numbers) f64 {
+    const finite = Finite(values)
+    if finite.Len() == 0 return 0.0
+    Stdev(values) / num.Sqrt(real(finite.Len()))
+}
+
+fn sameStack(spec ChartSpec, index i32, other i32) bool {
+    onSecondary(spec, other) == onSecondary(spec, index) &&
+        sameKind(typeAt(spec, other), typeAt(spec, index))
+}
+
+fn stackedBase(spec ChartSpec, index i32, point i32, positive bool) f64 {
+    var total = 0.0
+    var other = 0
+    while other < index {
+        const value = pointAt(spec, other, point)
+        const counts = !num.IsNaN(value) && (value >= 0.0) == positive
+        if counts && sameStack(spec, index, other) {
+            total += value
+        }
+        other += 1
+    }
+    total
+}
+
+fn stackTotal(spec ChartSpec, index i32, point i32) f64 {
+    var total = 0.0
+    var other = 0
+    while other < spec.Series.Len() {
+        const value = pointAt(spec, other, point)
+        if !num.IsNaN(value) && sameStack(spec, index, other) {
+            total += num.Abs(value)
+        }
+        other += 1
+    }
+    total
+}
+
+fn isTopSegment(spec ChartSpec, index i32, point i32, positive bool) bool {
+    var other = index + 1
+    while other < spec.Series.Len() {
+        const value = pointAt(spec, other, point)
+        const counts = !num.IsNaN(value) && value != 0.0 &&
+            (value >= 0.0) == positive
+        if counts && sameStack(spec, index, other) return false
+        other += 1
+    }
+    true
+}
+
+fn seriesHasNegative(spec ChartSpec, index i32) bool {
+    var point = 0
+    while point < lengthOf(spec, index) {
+        if pointAt(spec, index, point) < 0.0 return true
+        point += 1
+    }
+    false
+}
+
+fn percentExtent(spec ChartSpec, secondary bool) extent {
+    var index = 0
+    while index < spec.Series.Len() {
+        const mine = onSecondary(spec, index) == secondary
+        if mine && seriesHasNegative(spec, index) {
+            return extent { Lo = -1.0 Hi = 1.0 }
+        }
+        index += 1
+    }
+    extent { Lo = 0.0 Hi = 1.0 }
+}
+
+fn pointExtent(
+    spec ChartSpec,
+    secondary bool,
+    stacked bool,
+    point i32,
+    bounds extent
+) extent {
+    var result = bounds
+    var stack = extent { Lo = 0.0 Hi = 0.0 }
+    var index = 0
+    while index < spec.Series.Len() {
+        const value = pointAt(spec, index, point)
+        const counted = onSecondary(spec, index) == secondary &&
+            !num.IsNaN(value)
+        const stacks = stacked && isStackable(typeAt(spec, index))
+        if counted && stacks {
+            stack.Hi += pickReal(value >= 0.0, value, 0.0)
+            stack.Lo += pickReal(value < 0.0, value, 0.0)
+        }
+        if counted && !stacks {
+            const spread = errorSpread(col.At(spec.Series, index), point)
+            result = widened(result, value - spread, value + spread)
+        }
+        index += 1
+    }
+    if stack.Lo != 0.0 || stack.Hi != 0.0 {
+        result = widened(result, stack.Lo, stack.Hi)
+    }
+    result
+}
+
+fn stackExtent(spec ChartSpec, secondary bool, grouping Grouping) extent {
+    if isPercent(grouping) return percentExtent(spec, secondary)
+    var bounds = emptyExtent()
+    const count = spec.CategoryLabels().Len()
+    const stacked = !isClustered(grouping)
+    var point = 0
+    while point < count {
+        bounds = pointExtent(spec, secondary, stacked, point, bounds)
+        point += 1
+    }
+    bounds
+}
+
+fn valueExtent(spec ChartSpec) extent {
+    var bounds = emptyExtent()
+    var index = 0
+    while index < spec.Series.Len() {
+        var point = 0
+        while point < lengthOf(spec, index) {
+            const value = pointAt(spec, index, point)
+            if !num.IsNaN(value) {
+                bounds = widened(bounds, value, value)
+            }
+            point += 1
+        }
+        index += 1
+    }
+    bounds
+}
+
+fn primaryValueExtent(spec ChartSpec, bounds extent) extent {
+    var result = bounds
+    var index = 0
+    while index < spec.Series.Len() {
+        var point = 0
+        while point < lengthOf(spec, index) && !onSecondary(spec, index) {
+            const value = pointAt(spec, index, point)
+            if !num.IsNaN(value) {
+                result = widened(result, value, value)
+            }
+            point += 1
+        }
+        index += 1
+    }
+    result
+}
+
+fn xValueAt(series Series, point i32) f64 {
+    if point < series.XValues.Len() return series.XValues.At(point)
+    real(point + 1)
+}
+
+fn xExtent(spec ChartSpec) extent {
+    var bounds = emptyExtent()
+    var index = 0
+    while index < spec.Series.Len() {
+        const series = col.At(spec.Series, index)
+        var point = 0
+        while point < series.Values.Len() {
+            const x = xValueAt(series, point)
+            if !num.IsNaN(x) {
+                bounds = widened(bounds, x, x)
+            }
+            point += 1
+        }
+        index += 1
+    }
+    bounds
+}
+
+fn anyBars(spec ChartSpec) bool {
+    var index = 0
+    while index < spec.Series.Len() {
+        if isBarKind(typeAt(spec, index)) return true
+        index += 1
+    }
+    false
+}
+
+fn bubbleScale(spec ChartSpec) f64 {
+    var largest = 0.0
+    var index = 0
+    while index < spec.Series.Len() {
+        const series = col.At(spec.Series, index)
+        var point = 0
+        while point < series.Sizes.Len() {
+            const size = series.Sizes.At(point)
+            if !num.IsNaN(size) {
+                largest = num.Max(largest, num.Abs(size))
+            }
+            point += 1
+        }
+        index += 1
+    }
+    largest
+}
+
+fn ordered(values num.Numbers) col.Vec<i32> {
+    var order = col.NewVec<i32>()
+    var index = 0
+    while index < values.Len() {
+        order.Push(index)
+        index += 1
+    }
+    var first = 0
+    while first < order.Len() {
+        var second = first + 1
+        while second < order.Len() {
+            const a = values.At(col.IntAt(order, first))
+            const b = values.At(col.IntAt(order, second))
+            if b > a {
+                order.Swap(first, second)
+            }
+            second += 1
+        }
+        first += 1
+    }
+    order
+}
+
+fn zeroNaN(value f64) f64 {
+    if num.IsNaN(value) return 0.0
+    value
+}
+
+fn positiveSum(values num.Numbers) f64 {
+    var total = 0.0
+    var index = 0
+    while index < values.Len() {
+        const value = values.At(index)
+        if !num.IsNaN(value) && value > 0.0 {
+            total += value
+        }
+        index += 1
+    }
+    total
+}
+
+fn largestOf(values num.Numbers) f64 {
+    var largest = 0.0
+    var index = 0
+    while index < values.Len() {
+        if !num.IsNaN(values.At(index)) {
+            largest = num.Max(largest, values.At(index))
+        }
+        index += 1
+    }
+    largest
+}
+
+fn sumOf(values num.Numbers) f64 {
+    var total = 0.0
+    var index = 0
+    while index < values.Len() {
+        total += values.At(index)
+        index += 1
+    }
+    total
+}
+
+struct treeItem implements col.Cloner<treeItem> {
+    Label String
+    Value f64
+    Color i32
+    X f64
+    Y f64
+    W f64
+    H f64
+
+    fn Clone(self) treeItem {
+        treeItem {
+            Label = self.Label + ""
+            Value = self.Value
+            Color = self.Color
+            X = self.X
+            Y = self.Y
+            W = self.W
+            H = self.H
+        }
+    }
+}
+
+fn valueFrom(items col.Vec<treeItem>, start i32, end i32) f64 {
+    var total = 0.0
+    var index = start
+    while index < end {
+        total += col.At(items, index).Value
+        index += 1
+    }
+    total
+}
+
+fn rowWorst(
+    items col.Vec<treeItem>,
+    start i32,
+    end i32,
+    scale f64,
+    rowLength f64
+) f64 {
+    var worst = 0.0
+    var index = start
+    while index <= end {
+        const length = col.At(items, index).Value * scale / rowLength
+        const ratio = num.Max(rowLength / length, length / rowLength)
+        worst = num.Max(worst, ratio)
+        index += 1
+    }
+    worst
+}
+
+fn rowEnd(items col.Vec<treeItem>, start i32, area chartBox) i32 {
+    const side = pickReal(area.W >= area.H, area.H, area.W)
+    const scale = area.W * area.H / valueFrom(items, start, items.Len())
+    var end = start
+    var sum = 0.0
+    var best = num.Infinity()
+    while end < items.Len() {
+        const trial = sum + col.At(items, end).Value
+        const worst = rowWorst(items, start, end, scale, trial * scale / side)
+        if worst > best break
+        best = worst
+        sum = trial
+        end += 1
+    }
+    end
+}
+
+fn placed(
+    $item treeItem,
+    area chartBox,
+    wide bool,
+    offset f64,
+    thickness f64,
+    length f64
+) treeItem {
+    var result = item
+    if wide {
+        result.X = area.X
+        result.Y = area.Y + offset
+        result.W = thickness
+        result.H = length
+        return result
+    }
+    result.X = area.X + offset
+    result.Y = area.Y
+    result.W = length
+    result.H = thickness
+    result
+}
+
+fn placeRow(
+    &items col.Vec<treeItem>,
+    start i32,
+    end i32,
+    &area chartBox
+) void {
+    const frame = chartBox { X = area.X Y = area.Y W = area.W H = area.H }
+    const wide = frame.W >= frame.H
+    const side = pickReal(wide, frame.H, frame.W)
+    const scale = frame.W * frame.H / valueFrom(items, start, items.Len())
+    const thickness = valueFrom(items, start, end) * scale / side
+    var offset = 0.0
+    var index = start
+    while index < end {
+        const item = col.At(items, index)
+        const length = item.Value * scale / thickness
+        items.Put(index, placed($item, frame, wide, offset, thickness, length))
+        offset += length
+        index += 1
+    }
+    if wide {
+        area.X += thickness
+        area.W -= thickness
+        return
+    }
+    area.Y += thickness
+    area.H -= thickness
+}
+
+fn squarify(&items col.Vec<treeItem>, box chartBox) void {
+    if items.Len() == 0 || valueFrom(items, 0, items.Len()) <= 0.0 return
+    var area = box
+    var start = 0
+    while start < items.Len() {
+        const end = rowEnd(items, start, area)
+        placeRow(&items, start, end, &area)
+        start = end
+    }
+}
+
+fn roundedRect(
+    cr cairo.Context,
+    x f64,
+    y f64,
+    w f64,
+    h f64,
+    corner f64
+) void {
+    const r = num.Min(corner, num.Min(w, h) / 2.0)
+    if r <= 0.0 {
+        cr.Rectangle(x, y, w, h)
+        return
+    }
+    const quarter = num.Pi() / 2.0
+    cr.NewSubPath()
+    cr.Arc(x + w - r, y + r, r, -quarter, 0.0)
+    cr.Arc(x + w - r, y + h - r, r, 0.0, quarter)
+    cr.Arc(x + r, y + h - r, r, quarter, num.Pi())
+    cr.Arc(x + r, y + r, r, num.Pi(), 3.0 * quarter)
+    cr.ClosePath()
+}
+
+fn upperRounded(cr cairo.Context, box chartBox, r f64) void {
+    const quarter = num.Pi() / 2.0
+    cr.MoveTo(box.X, box.Y + box.H)
+    cr.LineTo(box.X, box.Y + r)
+    cr.Arc(box.X + r, box.Y + r, r, num.Pi(), 3.0 * quarter)
+    cr.Arc(box.X + box.W - r, box.Y + r, r, -quarter, 0.0)
+    cr.LineTo(box.X + box.W, box.Y + box.H)
+}
+
+fn lowerRounded(cr cairo.Context, box chartBox, r f64) void {
+    const quarter = num.Pi() / 2.0
+    const bottom = box.Y + box.H - r
+    cr.MoveTo(box.X, box.Y)
+    cr.LineTo(box.X + box.W, box.Y)
+    cr.Arc(box.X + box.W - r, bottom, r, 0.0, quarter)
+    cr.Arc(box.X + r, bottom, r, quarter, num.Pi())
+}
+
+fn rightRounded(cr cairo.Context, box chartBox, r f64) void {
+    const quarter = num.Pi() / 2.0
+    const right = box.X + box.W - r
+    cr.MoveTo(box.X, box.Y)
+    cr.Arc(right, box.Y + r, r, -quarter, 0.0)
+    cr.Arc(right, box.Y + box.H - r, r, 0.0, quarter)
+    cr.LineTo(box.X, box.Y + box.H)
+}
+
+fn leftRounded(cr cairo.Context, box chartBox, r f64) void {
+    const quarter = num.Pi() / 2.0
+    cr.MoveTo(box.X + box.W, box.Y)
+    cr.LineTo(box.X + box.W, box.Y + box.H)
+    cr.Arc(box.X + r, box.Y + box.H - r, r, quarter, num.Pi())
+    cr.Arc(box.X + r, box.Y + r, r, num.Pi(), 3.0 * quarter)
+}
+
+fn endRounded(
+    cr cairo.Context,
+    box chartBox,
+    corner f64,
+    horizontal bool,
+    positive bool
+) void {
+    const r = num.Min(corner, num.Min(box.W, box.H) / 2.0)
+    if r <= 0.5 {
+        cr.Rectangle(box.X, box.Y, box.W, box.H)
+        return
+    }
+    cr.NewSubPath()
+    if !horizontal && positive {
+        upperRounded(cr, box, r)
+    }
+    if !horizontal && !positive {
+        lowerRounded(cr, box, r)
+    }
+    if horizontal && positive {
+        rightRounded(cr, box, r)
+    }
+    if horizontal && !positive {
+        leftRounded(cr, box, r)
+    }
+    cr.ClosePath()
+}
+
+fn radarAngle(corner i32, count i32) f64 {
+    -num.Pi() / 2.0 + 2.0 * num.Pi() * real(corner) / real(count)
+}
+
+fn automaticMarker(index i32, xy bool) MarkerStyle {
+    if !xy return .Circle
+    const slot = wrapIndex(index, 4)
+    if slot == 0 return .Circle
+    if slot == 1 return .Square
+    if slot == 2 return .Diamond
+    .Triangle
+}
+
+fn rgb(cr cairo.Context, hex String, alpha f64) void {
+    if text.ByteLen(hex) != 7 {
+        cr.SetSourceRgba(0.5, 0.5, 0.5, alpha)
+        return
+    }
+    cr.SetSourceRgba(
+        real(HexPair(hex, 1)) / 255.0,
+        real(HexPair(hex, 3)) / 255.0,
+        real(HexPair(hex, 5)) / 255.0,
+        alpha
+    )
+}

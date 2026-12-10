@@ -1,0 +1,3027 @@
+package sinty.charts
+
+import sinty.collections as col
+import sinty.i18n
+import sinty.numeric as num
+import sit.cairo as cairo
+import sit.glib
+import sit.pango as pango
+import std.format
+import std.text
+import texts
+
+extern c fn chartScientific(value f64) *const u8 as sinty_charts_scientific
+
+// Writes a number in a chart format, such as 0.00 or a date code. The
+// painter calls it for every axis, data and total label whose format is
+// neither empty nor General.
+contract NumberFormatter {
+    // Writes a value in a format.
+    fn FormatNumber(self, value f64, numberFormat String) String
+}
+
+// Writes every number in the general format: short, with K, M and B for
+// thousands, millions and billions, and whole percents for formats that
+// end in %.
+struct GeneralNumbers implements NumberFormatter {
+    // Writes a value; formats other than percent are written as General.
+    fn FormatNumber(self, value f64, numberFormat String) String {
+        if text.EndsWith(numberFormat, "%") return wholePercent(value)
+        GeneralNumber(value)
+    }
+}
+
+// Returns the eight colours of the chart palette for a light or a dark
+// surface.
+fn PaletteColor(index i32, dark bool) String {
+    const slot = num.ClampInt(wrapIndex(index, 8), 0, 7)
+    var palette = "#2a78d6 #eb6834 #1baf7a #eda100 " +
+        "#e87ba4 #008300 #4a3aa7 #e34948"
+    if dark {
+        palette = "#3987e5 #d95926 #199e70 #c98500 " +
+            "#d55181 #008300 #9085e9 #e66767"
+    }
+    texts.Split(palette, 32).At(slot)
+}
+
+fn hexDigit(code u64) i32 {
+    var digit u64 = 0
+    if code >= 48 && code <= 57 {
+        digit = code - 48
+    }
+    if code >= 97 && code <= 102 {
+        digit = code - 87
+    }
+    if code >= 65 && code <= 70 {
+        digit = code - 55
+    }
+    const value = i32.From(digit) else {
+        return 0
+    }
+    value
+}
+
+// Reads the two hexadecimal digits of a colour such as #2a78d6 that start
+// at a byte offset.
+fn HexPair(hex String, at u64) i32 {
+    if text.ByteLen(hex) < at + 2 return 0
+    const high = hexDigit(texts.ByteAt(hex, at))
+    high * 16 + hexDigit(texts.ByteAt(hex, at + 1))
+}
+
+// Writes a number the way chart labels show it when no format is set.
+fn GeneralNumber(value f64) String {
+    const size = num.Abs(value)
+    if size >= 1000000000.0 {
+        return trimZeros(num.Fixed(value / 1000000000.0, 1)) + "B"
+    }
+    if size >= 1000000.0 {
+        return trimZeros(num.Fixed(value / 1000000.0, 1)) + "M"
+    }
+    if size >= 10000.0 return trimZeros(num.Fixed(value / 1000.0, 1)) + "K"
+    if size != 0.0 && size < 0.0001 {
+        // SAFETY: the formatter returns a thread-local text that is copied.
+        unsafe {
+            return glib.TextFromPointer(chartScientific(value))
+        }
+    }
+    const written = trimZeros(num.Fixed(value, 6))
+    if written == "-0" return "0"
+    written
+}
+
+struct chartTheme {
+    Surface String
+    Ink String
+    Ink2 String
+    Grid String
+}
+
+fn themeFor(dark bool) chartTheme {
+    if dark {
+        return chartTheme {
+            Surface = "#1a1a19"
+            Ink = "#ffffff"
+            Ink2 = "#c3c2b7"
+            Grid = "#34332f"
+        }
+    }
+    chartTheme {
+        Surface = "#fcfcfb"
+        Ink = "#0b0b0b"
+        Ink2 = "#52514e"
+        Grid = "#e6e5e0"
+    }
+}
+
+struct plotArea {
+    Left f64
+    Top f64
+    Bottom f64
+    Width f64
+    Height f64
+    Band f64
+    Count i32
+    XY bool
+    X chartRange
+}
+
+struct cartesianScale {
+    Primary chartRange
+    Other chartRange
+    Secondary bool
+    PrimaryFormat String
+}
+
+struct barShape {
+    Range chartRange
+    Horizontal bool
+}
+
+struct barLayout {
+    Start f64
+    Width f64
+}
+
+struct textSpot {
+    X f64
+    Y f64
+    Color String
+    Bold bool
+    Align f64
+    Valign f64
+}
+
+fn spot(x f64, y f64, color String) textSpot {
+    textSpot {
+        X = x
+        Y = y
+        Color = color + ""
+        Bold = false
+        Align = 0.0
+        Valign = 0.0
+    }
+}
+
+fn aligned(at textSpot, align f64, valign f64) textSpot {
+    textSpot {
+        X = at.X
+        Y = at.Y
+        Color = at.Color + ""
+        Bold = at.Bold
+        Align = align
+        Valign = valign
+    }
+}
+
+fn bold(at textSpot) textSpot {
+    textSpot {
+        X = at.X
+        Y = at.Y
+        Color = at.Color + ""
+        Bold = true
+        Align = at.Align
+        Valign = at.Valign
+    }
+}
+
+struct linePoints {
+    Xs num.Numbers
+    Ys num.Numbers
+}
+
+fn noPoints() linePoints {
+    linePoints { Xs = num.NewNumbers() Ys = num.NewNumbers() }
+}
+
+struct legendFlow {
+    Xs num.Numbers
+    Ys num.Numbers
+    Rows num.Numbers
+    RowHeight f64
+    Used f64
+}
+
+fn trendName(line Trendline, series String) String {
+    match line.Kind {
+        Linear: i18n.Fill1(i18n.Tr("Linear (%s)"), series)
+        Exponential: i18n.Fill1(i18n.Tr("Expon. (%s)"), series)
+        Logarithmic: i18n.Fill1(i18n.Tr("Log. (%s)"), series)
+        Polynomial: i18n.Fill1(i18n.Tr("Poly. (%s)"), series)
+        Power: i18n.Fill1(i18n.Tr("Power (%s)"), series)
+        MovingAverage: i18n.Fill2(
+            i18n.Tr("%d per. Mov. Avg. (%s)"),
+            format.I32(line.Period),
+            series
+        )
+        None: series + ""
+    }
+}
+
+fn legendName(series Series, index i32) String {
+    if series.Name != "" return series.Name + ""
+    i18n.Fill1(i18n.Tr("Series %d"), format.I32(index + 1))
+}
+
+fn byPoint(spec ChartSpec) bool {
+    match spec.Kind {
+        Pie: true
+        Doughnut: true
+        Funnel: true
+        Treemap: true
+        Sunburst: true
+        _: spec.VaryColors && spec.Series.Len() == 1
+    }
+}
+
+fn isHierarchy(kind ChartType) bool {
+    kindIs(kind, ChartTypeId(.Treemap)) ||
+        kindIs(kind, ChartTypeId(.Sunburst))
+}
+
+fn trendDrawn(series Series) Option<Trendline> {
+    const line = match cloneTrendline(series.Trend) {
+        Some(found): found
+        None: { return .None }
+    }
+    if TrendTypeId(line.Kind) == TrendTypeId(.None) return .None
+    .Some(line)
+}
+
+fn errorsDrawn(series Series) bool {
+    match cloneErrorBars(series.Errors) {
+        Some(bars): ErrorBarTypeId(bars.Kind) != ErrorBarTypeId(.None)
+        None: false
+    }
+}
+
+fn legendVertical(position LegendPosition) bool {
+    match position {
+        Left: true
+        Right: true
+        _: false
+    }
+}
+
+fn legendHidden(position LegendPosition) bool {
+    LegendPositionId(position) == LegendPositionId(.None)
+}
+
+fn laneOf(bars col.Vec<i32>, index i32) i32 {
+    var at = 0
+    while at < bars.Len() {
+        if col.IntAt(bars, at) == index return at
+        at += 1
+    }
+    - 1
+}
+
+fn rowWidthAt(rows num.Numbers, row i32) f64 {
+    if row < rows.Len() return rows.At(row)
+    0.0
+}
+
+fn pointX(spec ChartSpec, series Series, point i32, plot plotArea) f64 {
+    if plot.XY {
+        return plot.Left + plot.X.Frac(xValueAt(series, point)) * plot.Width
+    }
+    var slot = point
+    if spec.XAxis.Reverse {
+        slot = plot.Count - 1 - point
+    }
+    plot.Left + plot.Band * real(slot) + plot.Band / 2.0
+}
+
+fn plotY(plot plotArea, range chartRange, value f64) f64 {
+    plot.Bottom - range.Frac(value) * plot.Height
+}
+
+fn categoryText(categories texts.List, index i32) String {
+    if index < categories.Len() return categories.At(index) + ""
+    format.I32(index + 1)
+}
+
+fn markerPath(
+    cr cairo.Context,
+    style MarkerStyle,
+    x f64,
+    y f64,
+    size f64
+) void {
+    match style {
+        Square: cr.Rectangle(x - size, y - size, size * 2.0, size * 2.0)
+        Diamond: {
+            cr.MoveTo(x, y - size * 1.3)
+            cr.LineTo(x + size * 1.3, y)
+            cr.LineTo(x, y + size * 1.3)
+            cr.LineTo(x - size * 1.3, y)
+            cr.ClosePath()
+        }
+        Triangle: {
+            cr.MoveTo(x, y - size * 1.3)
+            cr.LineTo(x + size * 1.2, y + size)
+            cr.LineTo(x - size * 1.2, y + size)
+            cr.ClosePath()
+        }
+        _: cr.Arc(x, y, size, 0.0, 2.0 * num.Pi())
+    }
+}
+
+fn ringSegment(
+    cr cairo.Context,
+    center chartBox,
+    outer f64,
+    inner f64,
+    from f64,
+    to f64
+) void {
+    cr.NewPath()
+    cr.Arc(center.X, center.Y, outer, from, to)
+    cr.ArcNegative(center.X, center.Y, inner, to, from)
+    cr.ClosePath()
+}
+
+fn polyline(cr cairo.Context, points linePoints) void {
+    var index = 0
+    while index < points.Xs.Len() {
+        const x = points.Xs.At(index)
+        const y = points.Ys.At(index)
+        if index == 0 {
+            cr.MoveTo(x, y)
+        } else {
+            cr.LineTo(x, y)
+        }
+        index += 1
+    }
+}
+
+fn hline(cr cairo.Context, x0 f64, x1 f64, y f64) void {
+    cr.MoveTo(x0, y)
+    cr.LineTo(x1, y)
+}
+
+fn vline(cr cairo.Context, x f64, y0 f64, y1 f64) void {
+    cr.MoveTo(x, y0)
+    cr.LineTo(x, y1)
+}
+
+fn stroke(cr cairo.Context, width f64) void {
+    cr.SetLineWidth(width)
+    cr.Stroke()
+}
+
+// Draws charts with cairo and pango in the look of the Singularity
+// Desktop. The formatter writes numbers whose format is set.
+struct ChartPainter < F NumberFormatter > {
+    // Draws for a dark surface.
+    Dark bool
+    // Draws the frame in the accent colour, as for a selected chart.
+    Selected bool
+    // Draws the rounded surface and border around the chart.
+    Frame bool
+    // Multiplies every text size.
+    FontScale f64
+    // The font family, as pango parses it.
+    FontFamily String
+    // Writes numbers that have a format.
+    Formatter F
+
+    // Returns the colour of a series: its own when set, else the palette.
+    fn SeriesColor(self, spec ChartSpec, index i32) String {
+        if index >= 0 && index < spec.Series.Len() {
+            const series = col.At(spec.Series, index)
+            const chosen = series.Color + ""
+            if text.ByteLen(chosen) == 7 return chosen
+        }
+        PaletteColor(index, self.Dark)
+    }
+
+    // Writes a value in a format; empty and General use GeneralNumber.
+    fn FormatValue(self, value f64, numberFormat String) String {
+        if numberFormat != "" && numberFormat != "General" {
+            return self.Formatter.FormatNumber(value, numberFormat)
+        }
+        GeneralNumber(value)
+    }
+
+    fn valueLabel(self, value f64, numberFormat String) String {
+        if numberFormat == "0%" return wholePercent(value)
+        self.FormatValue(value, numberFormat)
+    }
+
+    fn layout(
+        self,
+        cr cairo.Context,
+        value String,
+        size f64,
+        heavy bool
+    ) own pango.Layout {
+        var result = pango.CreateLayout(cr)
+        const font = pango.ParseFontDescription(self.FontFamily)
+        font.SetAbsoluteSize(size * self.FontScale * real(pango.Scale()))
+        if heavy {
+            font.SetWeight(.Semibold)
+        }
+        result.SetFontDescription(font)
+        result.SetText(value)
+        result
+    }
+
+    fn write(
+        self,
+        cr cairo.Context,
+        value String,
+        size f64,
+        at textSpot
+    ) void {
+        const written = self.layout(cr, value, size, at.Bold)
+        const extent = written.PixelSize()
+        cr.MoveTo(
+            at.X - real(extent.Width) * at.Align,
+            at.Y - real(extent.Height) * at.Valign
+        )
+        rgb(cr, at.Color, 1.0)
+        pango.ShowLayout(cr, written)
+    }
+
+    fn textWidth(self, cr cairo.Context, value String, size f64) i32 {
+        const written = self.layout(cr, value, size, false)
+        written.PixelSize().Width
+    }
+
+    fn widestCategory(self, cr cairo.Context, categories texts.List) i32 {
+        var widest = 0
+        var index = 0
+        while index < categories.Len() {
+            const width = self.textWidth(cr, categories.At(index), 10.0)
+            widest = num.MaxInt(widest, num.MinInt(width, 120))
+            index += 1
+        }
+        widest
+    }
+
+    // Draws a chart into a box of a width and height at the origin.
+    fn Draw(self, cr cairo.Context, spec ChartSpec, w f64, h f64) void {
+        const theme = themeFor(self.Dark)
+        cr.Save()
+        if self.Frame {
+            self.drawFrame(cr, theme, w, h)
+        }
+        var box = chartBox { X = 16.0 Y = 14.0 W = w - 32.0 H = h - 26.0 }
+        if spec.Title != "" {
+            self.drawTitle(cr, spec.Title, theme, &box)
+        }
+        if !hasData(spec) {
+            self.write(
+                cr,
+                i18n.Tr("No numbers to chart in the selected cells"),
+                12.0,
+                aligned(spot(w / 2.0, h / 2.0, theme.Ink2), 0.5, 0.5)
+            )
+            cr.Restore()
+            return
+        }
+        self.drawLegend(cr, spec, theme, &box)
+        if box.W >= 30.0 && box.H >= 30.0 {
+            self.drawKind(cr, spec, theme, box)
+        }
+        cr.Restore()
+    }
+
+    fn drawFrame(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        w f64,
+        h f64
+    ) void {
+        roundedRect(cr, 0.0, 0.0, w, h, 12.0)
+        rgb(cr, theme.Surface, 1.0)
+        cr.FillPreserve()
+        if self.Selected {
+            rgb(cr, PaletteColor(0, self.Dark), 1.0)
+            cr.SetLineWidth(2.0)
+        } else {
+            rgb(cr, theme.Ink, 0.12)
+            cr.SetLineWidth(1.0)
+        }
+        cr.Stroke()
+        roundedRect(cr, 0.0, 0.0, w, h, 12.0)
+        cr.Clip()
+    }
+
+    fn drawTitle(
+        self,
+        cr cairo.Context,
+        title String,
+        theme chartTheme,
+        &box chartBox
+    ) void {
+        var written = self.layout(cr, title, 14.0, true)
+        written.SetWidth(num.Int(box.W * real(pango.Scale())))
+        written.SetAlignment(.Center)
+        written.SetEllipsize(.End)
+        const size = written.PixelSize()
+        cr.MoveTo(box.X, box.Y)
+        rgb(cr, theme.Ink, 1.0)
+        pango.ShowLayout(cr, written)
+        box.Y += real(size.Height) + 8.0
+        box.H -= real(size.Height) + 8.0
+    }
+
+    fn drawKind(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        match spec.Kind {
+            Pie: self.drawPie(cr, spec, theme, box)
+            Doughnut: self.drawPie(cr, spec, theme, box)
+            Radar: self.drawRadar(cr, spec, theme, box)
+            Treemap: self.drawTreemap(cr, spec, box)
+            Sunburst: self.drawSunburst(cr, spec, theme, box)
+            Funnel: self.drawFunnel(cr, spec, theme, box)
+            Histogram: self.drawHistogram(cr, spec, theme, box)
+            Pareto: self.drawHistogram(cr, spec, theme, box)
+            BoxWhisker: self.drawBox(cr, spec, theme, box)
+            Waterfall: self.drawWaterfall(cr, spec, theme, box)
+            Stock: self.drawStock(cr, spec, theme, box)
+            _: self.drawCartesian(cr, spec, theme, box)
+        }
+    }
+
+    // Draws a chart into a new image of a size in pixels times a scale.
+    fn RenderImage(
+        self,
+        spec ChartSpec,
+        width i32,
+        height i32,
+        scale f64
+    ) own cairo.Surface {
+        const surface = cairo.NewImageSurface(
+            num.Int(real(width) * scale),
+            num.Int(real(height) * scale)
+        )
+        const cr = cairo.NewContext(surface)
+        cr.Scale(scale, scale)
+        self.Draw(cr, spec, real(width), real(height))
+        surface
+    }
+
+    fn pointLegend(
+        self,
+        spec ChartSpec,
+        &labels texts.List,
+        &colors texts.List
+    ) void {
+        const categories = spec.CategoryLabels()
+        const levels = isHierarchy(spec.Kind)
+        var index = 0
+        while index < categories.Len() {
+            var label = categories.At(index) + ""
+            index += 1
+            if levels {
+                label = topLevel(label)
+            }
+            if levels && labels.Contains(label) continue
+            colors.Append(PaletteColor(labels.Len(), self.Dark))
+            labels.Append($label)
+        }
+    }
+
+    fn trendLegend(
+        self,
+        spec ChartSpec,
+        index i32,
+        &labels texts.List,
+        &colors texts.List
+    ) void {
+        const series = col.At(spec.Series, index)
+        const line = match trendDrawn(series) {
+            Some(found): found
+            None: { return }
+        }
+        var label = line.Name + ""
+        if label == "" {
+            label = trendName(line, legendName(series, index))
+        }
+        labels.Append($label)
+        colors.Append(self.SeriesColor(spec, index))
+    }
+
+    fn seriesLegend(
+        self,
+        spec ChartSpec,
+        &labels texts.List,
+        &colors texts.List
+    ) void {
+        var index = 0
+        while index < spec.Series.Len() {
+            labels.Append(legendName(col.At(spec.Series, index), index))
+            colors.Append(self.SeriesColor(spec, index))
+            self.trendLegend(spec, index, &labels, &colors)
+            index += 1
+        }
+        if kindIs(spec.Kind, ChartTypeId(.Pareto)) {
+            labels.Append(i18n.Tr("Cumulative %"))
+            colors.Append(PaletteColor(1, self.Dark))
+        }
+    }
+
+    fn legendEntries(
+        self,
+        spec ChartSpec,
+        &labels texts.List,
+        &colors texts.List
+    ) void {
+        if kindIs(spec.Kind, ChartTypeId(.Waterfall)) {
+            labels.Append(i18n.Tr("Increase"))
+            labels.Append(i18n.Tr("Decrease"))
+            colors.Append(PaletteColor(2, self.Dark))
+            colors.Append(PaletteColor(7, self.Dark))
+            return
+        }
+        if byPoint(spec) {
+            self.pointLegend(spec, &labels, &colors)
+            return
+        }
+        self.seriesLegend(spec, &labels, &colors)
+    }
+
+    fn drawLegend(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        &box chartBox
+    ) void {
+        if legendHidden(spec.Legend) return
+        var labels = texts.NewList()
+        var colors = texts.NewList()
+        self.legendEntries(spec, &labels, &colors)
+        const single = spec.Series.Len() == 1 && labels.Len() <= 1
+        if labels.Len() == 0 || single return
+        const shown = num.MinInt(labels.Len(), 12)
+        if legendVertical(spec.Legend) {
+            const right = LegendPositionId(spec.Legend) ==
+                LegendPositionId(.Right)
+            self.verticalLegend(cr, theme, labels, colors, shown, right, &box)
+            return
+        }
+        const top = LegendPositionId(spec.Legend) == LegendPositionId(.Top)
+        self.flowLegend(cr, theme, labels, colors, shown, top, &box)
+    }
+
+    fn legendMeasure(
+        self,
+        cr cairo.Context,
+        labels texts.List,
+        shown i32,
+        limit f64
+    ) extent {
+        var widest = 0.0
+        var lineHeight = 0.0
+        var index = 0
+        while index < shown {
+            const entry = self.layout(cr, labels.At(index), 11.0, false)
+            const size = entry.PixelSize()
+            widest = num.Max(widest, num.Min(real(size.Width), limit))
+            lineHeight = real(size.Height)
+            index += 1
+        }
+        extent { Lo = widest Hi = lineHeight }
+    }
+
+    fn swatch(self, cr cairo.Context, x f64, y f64, color String) void {
+        roundedRect(cr, x, y, 8.0, 8.0, 2.0)
+        rgb(cr, color, 1.0)
+        cr.Fill()
+    }
+
+    fn verticalLegend(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        labels texts.List,
+        colors texts.List,
+        shown i32,
+        right bool,
+        &box chartBox
+    ) void {
+        const measure = self.legendMeasure(cr, labels, shown, box.W * 0.3)
+        const lineHeight = measure.Hi
+        const width = measure.Lo + 20.0
+        const total = real(shown) * (lineHeight + 6.0)
+        const x = pickReal(right, box.X + box.W - width, box.X)
+        var y = box.Y + num.Max(0.0, (box.H - total) / 2.0)
+        var index = 0
+        while index < shown {
+            self.swatch(cr, x, y + lineHeight / 2.0 - 4.0, colors.At(index))
+            var entry = self.layout(cr, labels.At(index), 11.0, false)
+            entry.SetWidth(num.Int(measure.Lo * real(pango.Scale())))
+            entry.SetEllipsize(.End)
+            cr.MoveTo(x + 13.0, y)
+            rgb(cr, theme.Ink2, 1.0)
+            pango.ShowLayout(cr, entry)
+            y += lineHeight + 6.0
+            index += 1
+        }
+        box.W -= width + 10.0
+        if !right {
+            box.X += width + 10.0
+        }
+    }
+
+    fn legendLayout(
+        self,
+        cr cairo.Context,
+        labels texts.List,
+        shown i32,
+        box chartBox
+    ) legendFlow {
+        var flow = legendFlow {
+            Xs = num.NewNumbers()
+            Ys = num.NewNumbers()
+            Rows = num.NewNumbers()
+            RowHeight = 0.0
+            Used = 0.0
+        }
+        var x = box.X
+        var y = 0.0
+        var index = 0
+        while index < shown {
+            const entry = self.layout(cr, labels.At(index), 11.0, false)
+            const size = entry.PixelSize()
+            flow.RowHeight = real(size.Height)
+            if x + 14.0 + real(size.Width) > box.X + box.W && x > box.X {
+                flow.Rows.Push(x - box.X)
+                x = box.X
+                y += real(size.Height) + 6.0
+            }
+            flow.Xs.Push(x)
+            flow.Ys.Push(y)
+            x += 13.0 + real(size.Width) + 14.0
+            index += 1
+        }
+        flow.Rows.Push(x - box.X)
+        flow.Used = y + flow.RowHeight + 8.0
+        flow
+    }
+
+    fn flowLegend(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        labels texts.List,
+        colors texts.List,
+        shown i32,
+        top bool,
+        &box chartBox
+    ) void {
+        const frame = chartBox { X = box.X Y = box.Y W = box.W H = box.H }
+        const flow = self.legendLayout(cr, labels, shown, frame)
+        const baseY = pickReal(top, box.Y, box.Y + box.H - flow.Used + 8.0)
+        const step = flow.RowHeight + 6.0
+        var index = 0
+        while index < flow.Xs.Len() {
+            const row = num.Int(flow.Ys.At(index) / step + 0.5)
+            const free = box.W - rowWidthAt(flow.Rows, row)
+            const at = flow.Xs.At(index) + num.Max(0.0, free / 2.0)
+            const line = baseY + flow.Ys.At(index)
+            const middle = line + flow.RowHeight / 2.0 - 4.0
+            self.swatch(cr, at, middle, colors.At(index))
+            const where = spot(at + 13.0, line, theme.Ink2)
+            self.write(cr, labels.At(index), 11.0, where)
+            index += 1
+        }
+        if top {
+            box.Y += flow.Used
+        }
+        box.H -= flow.Used
+    }
+
+    fn drawPie(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const values = valuesOf(spec, 0)
+        const total = positiveSum(values)
+        if total <= 0.0 return
+        const doughnut = kindIs(spec.Kind, ChartTypeId(.Doughnut))
+        const radius = num.Min(box.W, box.H) / 2.0 - 4.0
+        const share = real(num.ClampInt(spec.HoleSize, 10, 90)) / 100.0
+        const hole = pickReal(doughnut, radius * share, 0.0)
+        const first = real(spec.FirstSliceAngle) * num.Pi() / 180.0
+        var angle = -num.Pi() / 2.0 + first
+        var index = 0
+        while index < values.Len() {
+            const value = values.At(index)
+            if !num.IsNaN(value) && value > 0.0 {
+                const sweep = value / total * 2.0 * num.Pi()
+                const slice = extent { Lo = angle Hi = angle + sweep }
+                self.pieSlice(cr, spec, theme, box, index, slice, hole)
+                angle += sweep
+            }
+            index += 1
+        }
+    }
+
+    fn pieSlice(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox,
+        index i32,
+        slice extent,
+        hole f64
+    ) void {
+        const radius = num.Min(box.W, box.H) / 2.0 - 4.0
+        const center = chartBox {
+            X = box.X + box.W / 2.0
+            Y = box.Y + box.H / 2.0
+            W = 0.0
+            H = 0.0
+        }
+        if hole > 0.0 {
+            ringSegment(cr, center, radius, hole, slice.Lo, slice.Hi)
+        } else {
+            cr.NewPath()
+            cr.MoveTo(center.X, center.Y)
+            cr.Arc(center.X, center.Y, radius, slice.Lo, slice.Hi)
+            cr.ClosePath()
+        }
+        rgb(cr, PaletteColor(index, self.Dark), 1.0)
+        cr.FillPreserve()
+        rgb(cr, theme.Surface, 1.0)
+        stroke(cr, 2.0)
+        const series = col.At(spec.Series, 0)
+        if !spec.DataLabels && !series.Labels return
+        const reach = pickReal(hole > 0.0, (radius + hole) / 2.0, radius * 0.65)
+        self.sliceLabel(cr, spec, index, slice, center, reach)
+    }
+
+    fn sliceLabel(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        index i32,
+        slice extent,
+        center chartBox,
+        reach f64
+    ) void {
+        const sweep = slice.Hi - slice.Lo
+        const middle = slice.Lo + sweep / 2.0
+        var label = wholePercent(sweep / (2.0 * num.Pi()))
+        const categories = spec.CategoryLabels()
+        if index < categories.Len() && sweep > 0.5 {
+            label = categories.At(index) + "\n" + label
+        }
+        var written = self.layout(cr, label, 10.0, true)
+        written.SetAlignment(.Center)
+        const size = written.PixelSize()
+        cr.MoveTo(
+            center.X + num.Cos(middle) * reach - real(size.Width) / 2.0,
+            center.Y + num.Sin(middle) * reach - real(size.Height) / 2.0
+        )
+        rgb(cr, "#ffffff", 1.0)
+        pango.ShowLayout(cr, written)
+    }
+
+    fn drawAxisTitle(
+        self,
+        cr cairo.Context,
+        title String,
+        x f64,
+        y f64,
+        vertical bool,
+        theme chartTheme
+    ) void {
+        if title == "" return
+        const written = self.layout(cr, title, 11.0, true)
+        const size = written.PixelSize()
+        cr.Save()
+        if vertical {
+            cr.Translate(x, y)
+            cr.Rotate(-num.Pi() / 2.0)
+            cr.MoveTo(-real(size.Width) / 2.0, 0.0)
+        } else {
+            cr.MoveTo(x - real(size.Width) / 2.0, y)
+        }
+        rgb(cr, theme.Ink2, 1.0)
+        pango.ShowLayout(cr, written)
+        cr.Restore()
+    }
+
+    fn maxLabelWidth(
+        self,
+        cr cairo.Context,
+        ticks num.Numbers,
+        numberFormat String
+    ) i32 {
+        var widest = 0
+        var index = 0
+        while index < ticks.Len() {
+            const label = self.valueLabel(ticks.At(index), numberFormat)
+            widest = num.MaxInt(widest, self.textWidth(cr, label, 10.0))
+            index += 1
+        }
+        widest
+    }
+
+    fn gridColor(self, cr cairo.Context, theme chartTheme, tick f64) void {
+        if tick == 0.0 {
+            rgb(cr, theme.Ink2, 0.5)
+            return
+        }
+        rgb(cr, theme.Grid, 1.0)
+    }
+
+    fn scaleFor(self, spec ChartSpec, horizontal bool, xy bool) cartesianScale {
+        const bars = anyBars(spec)
+        var first = stackExtent(spec, false, spec.Grouping)
+        if xy {
+            first = primaryValueExtent(spec, first)
+        }
+        if !num.IsFinite(first.Lo) {
+            first = extent { Lo = 0.0 Hi = 1.0 }
+        }
+        const zero = bars || kindIs(spec.Kind, ChartTypeId(.Area))
+        const wide = (first.Hi - first.Lo) > first.Hi * 0.5
+        if !zero && first.Lo > 0.0 && wide {
+            first.Lo = 0.0
+        }
+        var target = 5
+        if horizontal {
+            target = 4
+        }
+        var scale = cartesianScale {
+            Primary = makeRange(first.Lo, first.Hi, spec.YAxis, target, zero)
+            Other = emptyRange()
+            Secondary = spec.HasSecondary()
+            PrimaryFormat = spec.YAxis.NumberFormat + ""
+        }
+        if scale.Secondary {
+            scale.Other = secondaryRange(spec, bars)
+        }
+        if isPercent(spec.Grouping) && scale.PrimaryFormat == "" {
+            scale.PrimaryFormat = "0%"
+        }
+        scale
+    }
+
+    fn rightGutter(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        scale cartesianScale
+    ) f64 {
+        if !scale.Secondary return 4.0
+        const width = self.maxLabelWidth(
+            cr,
+            scale.Other.Ticks(),
+            spec.Y2Axis.NumberFormat
+        )
+        real(width) + 10.0 + pickReal(spec.Y2Axis.Title != "", 18.0, 0.0)
+    }
+
+    fn cartesianPlot(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        box chartBox,
+        scale cartesianScale,
+        horizontal bool
+    ) plotArea {
+        const categories = spec.CategoryLabels()
+        var gutter = real(
+            self.maxLabelWidth(cr, scale.Primary.Ticks(), scale.PrimaryFormat)
+        )
+        if horizontal {
+            gutter = real(self.widestCategory(cr, categories))
+        }
+        const titled = pickReal(spec.YAxis.Title != "", 18.0, 0.0)
+        const left = box.X + gutter + 8.0 + titled
+        const top = box.Y + 4.0
+        const under = pickReal(spec.XAxis.Title != "", 18.0, 0.0)
+        const bottom = box.Y + box.H - 22.0 - under
+        const count = num.MaxInt(categories.Len(), 1)
+        const width = box.X + box.W - self.rightGutter(cr, spec, scale) - left
+        const length = pickReal(horizontal, bottom - top, width)
+        plotArea {
+            Left = left
+            Top = top
+            Bottom = bottom
+            Width = width
+            Height = bottom - top
+            Band = length / real(count)
+            Count = count
+            XY = false
+            X = emptyRange()
+        }
+    }
+
+    fn drawCartesian(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const horizontal = kindIs(spec.Kind, ChartTypeId(.Bar))
+        const xy = kindIs(spec.Kind, ChartTypeId(.Scatter)) ||
+            kindIs(spec.Kind, ChartTypeId(.Bubble))
+        const scale = self.scaleFor(spec, horizontal, xy)
+        var plot = self.cartesianPlot(cr, spec, box, scale, horizontal)
+        if plot.Width < 20.0 || plot.Height < 20.0 return
+        if xy {
+            plot.XY = true
+            plot.X = xRangeOf(spec)
+        }
+        self.drawCartesianTitles(cr, spec, theme, box, plot, horizontal)
+        self.drawValueTicks(cr, spec, theme, scale, plot, horizontal)
+        self.drawOtherTicks(cr, spec, theme, scale, plot)
+        if xy {
+            self.drawXTicks(cr, spec, theme, plot)
+        } else {
+            self.drawCategoryTicks(cr, spec, theme, box, plot, horizontal)
+        }
+        self.drawSeriesPasses(cr, spec, theme, scale, plot, horizontal)
+        if !horizontal {
+            self.drawOverlays(cr, spec, theme, scale, plot)
+        }
+    }
+
+    fn drawCartesianTitles(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox,
+        plot plotArea,
+        horizontal bool
+    ) void {
+        const middleY = plot.Top + plot.Height / 2.0
+        const middleX = plot.Left + plot.Width / 2.0
+        const under = box.Y + box.H - 16.0
+        var across = spec.XAxis.Title + ""
+        var upright = spec.YAxis.Title + ""
+        if horizontal {
+            across = spec.YAxis.Title + ""
+            upright = spec.XAxis.Title + ""
+        }
+        self.drawAxisTitle(cr, upright, box.X + 2.0, middleY, true, theme)
+        self.drawAxisTitle(cr, across, middleX, under, false, theme)
+        if !spec.HasSecondary() return
+        const right = box.X + box.W - 14.0
+        self.drawAxisTitle(cr, spec.Y2Axis.Title, right, middleY, true, theme)
+    }
+
+    fn drawValueTicks(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        scale cartesianScale,
+        plot plotArea,
+        horizontal bool
+    ) void {
+        const ticks = scale.Primary.Ticks()
+        var index = 0
+        while index < ticks.Len() {
+            const tick = ticks.At(index)
+            const fraction = scale.Primary.Frac(tick)
+            if spec.YAxis.Gridlines || tick == 0.0 {
+                self.valueGrid(cr, theme, tick, fraction, plot, horizontal)
+            }
+            if spec.YAxis.Visible {
+                const label = self.valueLabel(tick, scale.PrimaryFormat)
+                const at = valueTickSpot(fraction, plot, horizontal, theme)
+                self.write(cr, label, 10.0, at)
+            }
+            index += 1
+        }
+    }
+
+    fn valueGrid(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        tick f64,
+        fraction f64,
+        plot plotArea,
+        horizontal bool
+    ) void {
+        if horizontal {
+            const gx = num.Round(plot.Left + fraction * plot.Width) + 0.5
+            vline(cr, gx, plot.Top, plot.Bottom)
+        } else {
+            const gy = num.Round(plot.Bottom - fraction * plot.Height) + 0.5
+            hline(cr, plot.Left, plot.Left + plot.Width, gy)
+        }
+        self.gridColor(cr, theme, tick)
+        stroke(cr, 1.0)
+    }
+
+    fn drawOtherTicks(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        scale cartesianScale,
+        plot plotArea
+    ) void {
+        if !scale.Secondary return
+        const ticks = scale.Other.Ticks()
+        const x = plot.Left + plot.Width + 8.0
+        var index = 0
+        while index < ticks.Len() {
+            const tick = ticks.At(index)
+            const gy = num.Round(plotY(plot, scale.Other, tick)) + 0.5
+            const label = self.valueLabel(tick, spec.Y2Axis.NumberFormat)
+            const at = aligned(spot(x, gy, theme.Ink2), 0.0, 0.5)
+            self.write(cr, label, 10.0, at)
+            index += 1
+        }
+    }
+
+    fn drawXTicks(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        plot plotArea
+    ) void {
+        const ticks = plot.X.Ticks()
+        var index = 0
+        while index < ticks.Len() {
+            const tick = ticks.At(index)
+            const offset = plot.X.Frac(tick) * plot.Width
+            const gx = num.Round(plot.Left + offset) + 0.5
+            if spec.XAxis.Gridlines {
+                vline(cr, gx, plot.Top, plot.Bottom)
+                rgb(cr, theme.Grid, 1.0)
+                stroke(cr, 1.0)
+            }
+            const label = self.valueLabel(tick, spec.XAxis.NumberFormat)
+            const at = spot(gx, plot.Bottom + 6.0, theme.Ink2)
+            self.write(cr, label, 10.0, aligned(at, 0.5, 0.0))
+            index += 1
+        }
+    }
+
+    fn drawCategoryTicks(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox,
+        plot plotArea,
+        horizontal bool
+    ) void {
+        const categories = spec.CategoryLabels()
+        const length = pickReal(horizontal, plot.Height, plot.Width)
+        const fit = num.CeilInt(real(plot.Count) * 46.0 / length)
+        var every = num.MaxInt(1, fit)
+        var space = plot.Band * real(every) - 4.0
+        if horizontal {
+            every = 1
+            space = real(self.widestCategory(cr, categories))
+        }
+        var at = 0
+        while at < categories.Len() {
+            var shown = at
+            if spec.XAxis.Reverse {
+                shown = categories.Len() - 1 - at
+            }
+            const name = leafLevel(categories.At(shown))
+            self.categoryTick(cr, theme, name, space, at, box, plot, horizontal)
+            at += every
+        }
+    }
+
+    fn categoryTick(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        name String,
+        space f64,
+        at i32,
+        box chartBox,
+        plot plotArea,
+        horizontal bool
+    ) void {
+        var label = self.layout(cr, name, 10.0, false)
+        label.SetEllipsize(.End)
+        label.SetWidth(num.Int(space * real(pango.Scale())))
+        const size = label.PixelSize()
+        const offset = plot.Band * real(at)
+        if horizontal {
+            const free = plot.Band - real(size.Height)
+            cr.MoveTo(box.X, plot.Top + offset + free / 2.0)
+        } else {
+            const free = plot.Band - real(size.Width)
+            cr.MoveTo(plot.Left + offset + free / 2.0, plot.Bottom + 6.0)
+        }
+        rgb(cr, theme.Ink2, 1.0)
+        pango.ShowLayout(cr, label)
+    }
+
+    fn drawSeriesPasses(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        scale cartesianScale,
+        plot plotArea,
+        horizontal bool
+    ) void {
+        var pass = 0
+        while pass < 3 {
+            var index = 0
+            while index < spec.Series.Len() {
+                const range = rangeFor(spec, scale, index)
+                const shape = barShape { Range = range Horizontal = horizontal }
+                self.drawPass(cr, spec, theme, shape, plot, pass, index)
+                index += 1
+            }
+            pass += 1
+        }
+    }
+
+    fn drawPass(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        shape barShape,
+        plot plotArea,
+        pass i32,
+        index i32
+    ) void {
+        var kind = typeAt(spec, index)
+        if plot.XY {
+            kind = spec.Kind
+        }
+        if pass == 0 && kindIs(kind, ChartTypeId(.Area)) {
+            self.drawAreaSeries(cr, spec, index, shape.Range, plot)
+        }
+        if pass == 1 && isBarKind(kind) && !plot.XY {
+            self.drawBarSeries(cr, spec, theme, index, shape, plot)
+        }
+        const line = kindIs(kind, ChartTypeId(.Line))
+        if pass == 2 && (line || plot.XY) {
+            self.drawLineSeries(cr, spec, theme, index, shape.Range, plot)
+        }
+    }
+
+    fn drawOverlays(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        scale cartesianScale,
+        plot plotArea
+    ) void {
+        const flat = isClustered(spec.Grouping)
+        var index = 0
+        while index < spec.Series.Len() {
+            const series = col.At(spec.Series, index)
+            const range = rangeFor(spec, scale, index)
+            match trendDrawn(series) {
+                Some(line): self.drawTrend(cr, spec, index, line, range, plot)
+                None: {}
+            }
+            if flat && errorsDrawn(series) {
+                self.drawErrorBars(cr, spec, theme, index, range, plot)
+            }
+            index += 1
+        }
+    }
+
+    fn drawBarSeries(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        index i32,
+        shape barShape,
+        plot plotArea
+    ) void {
+        const values = valuesOf(spec, index)
+        const geometry = barGeometry(spec, index, plot.Band)
+        const color = self.SeriesColor(spec, index)
+        var point = 0
+        while point < plot.Count && point < values.Len() {
+            const value = values.At(point)
+            const span = barSpan(spec, index, point, value)
+            const empty = span.Hi == span.Lo && isPercent(spec.Grouping)
+            if !num.IsNaN(value) && !empty {
+                rgb(cr, color, 1.0)
+                const rect = barRect(
+                    spec,
+                    index,
+                    point,
+                    span,
+                    geometry,
+                    shape,
+                    plot
+                )
+                endRounded(
+                    cr,
+                    rect,
+                    barCorner(spec, index, point, value),
+                    shape.Horizontal,
+                    value >= 0.0
+                )
+                cr.Fill()
+                self.barLabel(
+                    cr,
+                    spec,
+                    theme,
+                    index,
+                    value,
+                    span,
+                    rect,
+                    shape.Horizontal
+                )
+            }
+            point += 1
+        }
+    }
+
+    fn barLabel(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        index i32,
+        value f64,
+        span extent,
+        rect chartBox,
+        horizontal bool
+    ) void {
+        const series = col.At(spec.Series, index)
+        if !spec.DataLabels && !series.Labels return
+        var label = self.FormatValue(value, spec.YAxis.NumberFormat)
+        if isPercent(spec.Grouping) {
+            label = wholePercent(span.Hi - span.Lo)
+        }
+        if horizontal {
+            const middle = rect.Y + rect.H / 2.0
+            const at = spot(rect.X + rect.W + 4.0, middle, theme.Ink2)
+            self.write(cr, label, 9.0, aligned(at, 0.0, 0.5))
+            return
+        }
+        const at = spot(rect.X + rect.W / 2.0, rect.Y - 2.0, theme.Ink2)
+        self.write(cr, label, 9.0, aligned(at, 0.5, 1.0))
+    }
+
+    fn marker(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        style MarkerStyle,
+        center chartBox,
+        color String
+    ) void {
+        if MarkerStyleId(style) == MarkerStyleId(.None) return
+        cr.NewPath()
+        markerPath(cr, style, center.X, center.Y, center.W)
+        rgb(cr, color, 1.0)
+        cr.FillPreserve()
+        rgb(cr, theme.Surface, 1.0)
+        stroke(cr, 1.5)
+    }
+
+    fn drawLineSeries(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        index i32,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const series = col.At(spec.Series, index)
+        const color = self.SeriesColor(spec, index)
+        const points = seriesPoints(spec, index, range, plot)
+        if kindIs(spec.Kind, ChartTypeId(.Bubble)) {
+            drawBubbles(cr, spec, series, points, color, plot)
+            return
+        }
+        if !plot.XY || spec.LinesOnScatter || series.Smooth {
+            strokeSeries(cr, series.Smooth || spec.Smooth, points)
+            rgb(cr, color, 1.0)
+            cr.SetLineJoin(.Round)
+            cr.SetLineCap(.Round)
+            stroke(cr, pickReal(series.LineWidth > 0.0, series.LineWidth, 2.0))
+        }
+        self.drawMarkers(cr, spec, theme, index, points, color, plot.XY)
+        if spec.DataLabels || series.Labels {
+            self.pointLabels(cr, spec, theme, series, points)
+        }
+    }
+
+    fn drawMarkers(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        index i32,
+        points linePoints,
+        color String,
+        xy bool
+    ) void {
+        const chosen = col.At(spec.Series, index).Marker
+        const automatic = MarkerStyleId(chosen) == MarkerStyleId(.Auto)
+        const few = spec.Markers && points.Xs.Len() <= 60
+        if !xy && !few && automatic return
+        var style = chosen
+        if automatic {
+            style = automaticMarker(index, xy)
+        }
+        var point = 0
+        while point < points.Xs.Len() {
+            const x = points.Xs.At(point)
+            if !num.IsNaN(x) {
+                const at = chartBox {
+                    X = x
+                    Y = points.Ys.At(point)
+                    W = 3.5
+                    H = 0.0
+                }
+                self.marker(cr, theme, style, at, color)
+            }
+            point += 1
+        }
+    }
+
+    fn pointLabels(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        series Series,
+        points linePoints
+    ) void {
+        const numberFormat = spec.YAxis.NumberFormat + ""
+        var point = 0
+        while point < points.Xs.Len() {
+            const x = points.Xs.At(point)
+            if !num.IsNaN(x) {
+                const value = series.Values.At(point)
+                const label = self.FormatValue(value, numberFormat)
+                const at = spot(x, points.Ys.At(point) - 6.0, theme.Ink2)
+                self.write(cr, label, 9.0, aligned(at, 0.5, 1.0))
+            }
+            point += 1
+        }
+    }
+
+    fn drawAreaSeries(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        index i32,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const stacked = !isClustered(spec.Grouping)
+        const color = self.SeriesColor(spec, index)
+        const tops = areaEdge(spec, index, range, plot, true)
+        const bases = areaEdge(spec, index, range, plot, false)
+        if tops.Xs.Len() == 0 return
+        cr.NewPath()
+        polyline(cr, tops)
+        var point = bases.Xs.Len() - 1
+        while point >= 0 {
+            cr.LineTo(bases.Xs.At(point), bases.Ys.At(point))
+            point -= 1
+        }
+        cr.ClosePath()
+        rgb(cr, color, pickReal(stacked, 0.75, 0.35))
+        cr.Fill()
+        polyline(cr, tops)
+        rgb(cr, color, 1.0)
+        stroke(cr, 2.0)
+    }
+
+    fn drawTrend(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        index i32,
+        line Trendline,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const series = col.At(spec.Series, index)
+        const color = self.SeriesColor(spec, index)
+        var points = noPoints()
+        var label = ""
+        if TrendTypeId(line.Kind) == TrendTypeId(.MovingAverage) {
+            points = movingPoints(spec, series, line, range, plot)
+        } else {
+            const xs = trendXs(series, plot.XY)
+            const fit = Fit(line.Kind, xs, series.Values, line.Order)
+            if !fit.Valid return
+            points = fitPoints(series, line, fit, range, plot)
+            label = trendLabel(line, fit)
+        }
+        cr.Save()
+        cr.Rectangle(plot.Left, plot.Top, plot.Width, plot.Height)
+        cr.Clip()
+        if label != "" {
+            self.trendBadge(cr, label, index, color, plot)
+        }
+        cr.NewPath()
+        polyline(cr, points)
+        rgb(cr, color, 1.0)
+        cr.SetLineWidth(1.5)
+        const dashes = num.NumbersOf([5.0, 4.0])
+        cr.SetDash(dashes.Data(), 2, 0.0)
+        cr.Stroke()
+        cr.Restore()
+    }
+
+    fn trendBadge(
+        self,
+        cr cairo.Context,
+        label String,
+        index i32,
+        color String,
+        plot plotArea
+    ) void {
+        const written = self.layout(cr, label, 10.0, false)
+        const size = written.PixelSize()
+        const width = real(size.Width)
+        const height = real(size.Height)
+        const x = plot.Left + 8.0
+        const y = plot.Top + 4.0 + real(index) * (height + 4.0)
+        cr.NewPath()
+        roundedRect(cr, x - 4.0, y - 2.0, width + 8.0, height + 4.0, 4.0)
+        rgb(cr, themeFor(self.Dark).Surface, 0.85)
+        cr.Fill()
+        cr.MoveTo(x, y)
+        rgb(cr, color, 1.0)
+        pango.ShowLayout(cr, written)
+    }
+
+    fn drawErrorBars(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        index i32,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const series = col.At(spec.Series, index)
+        rgb(cr, theme.Ink2, 1.0)
+        cr.SetLineWidth(1.0)
+        var point = 0
+        while point < series.Values.Len() && (plot.XY || point < plot.Count) {
+            const value = series.Values.At(point)
+            if !num.IsNaN(value) {
+                const spread = errorSpread(series, point)
+                const x = errorX(spec, series, index, point, plot)
+                const y0 = plotY(plot, range, value - spread)
+                const y1 = plotY(plot, range, value + spread)
+                vline(cr, x, y0, y1)
+                hline(cr, x - 4.0, x + 4.0, y0)
+                hline(cr, x - 4.0, x + 4.0, y1)
+                cr.Stroke()
+            }
+            point += 1
+        }
+    }
+
+    fn simpleValueAxis(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        range chartRange,
+        numberFormat String,
+        plot plotArea
+    ) void {
+        const ticks = range.Ticks()
+        var index = 0
+        while index < ticks.Len() {
+            const tick = ticks.At(index)
+            const gy = num.Round(plotY(plot, range, tick)) + 0.5
+            hline(cr, plot.Left, plot.Left + plot.Width, gy)
+            self.gridColor(cr, theme, tick)
+            stroke(cr, 1.0)
+            const label = self.valueLabel(tick, numberFormat)
+            const at = spot(plot.Left - 8.0, gy, theme.Ink2)
+            self.write(cr, label, 10.0, aligned(at, 1.0, 0.5))
+            index += 1
+        }
+    }
+
+    fn categoryLabels(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        categories texts.List,
+        plot plotArea
+    ) void {
+        const count = num.MaxInt(categories.Len(), 1)
+        const band = plot.Width / real(count)
+        const fit = num.CeilInt(real(count) * 46.0 / plot.Width)
+        const every = num.MaxInt(1, fit)
+        const space = (band * real(every) - 4.0) * real(pango.Scale())
+        var index = 0
+        while index < categories.Len() {
+            var label = self.layout(cr, categories.At(index), 10.0, false)
+            label.SetEllipsize(.End)
+            label.SetWidth(num.Int(space))
+            const size = label.PixelSize()
+            const free = band - real(size.Width)
+            const x = plot.Left + band * real(index) + free / 2.0
+            cr.MoveTo(x, plot.Bottom + 6.0)
+            rgb(cr, theme.Ink2, 1.0)
+            pango.ShowLayout(cr, label)
+            index += every
+        }
+    }
+
+    fn valuePlot(
+        self,
+        cr cairo.Context,
+        box chartBox,
+        range chartRange,
+        numberFormat String,
+        rightSpace f64
+    ) plotArea {
+        const width = self.maxLabelWidth(cr, range.Ticks(), numberFormat)
+        const left = box.X + real(width) + 8.0
+        const top = box.Y + 4.0
+        const bottom = box.Y + box.H - 22.0
+        plotArea {
+            Left = left
+            Top = top
+            Bottom = bottom
+            Width = box.X + box.W - rightSpace - left
+            Height = bottom - top
+            Band = 0.0
+            Count = 0
+            XY = false
+            X = emptyRange()
+        }
+    }
+
+    fn valueFrame(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox,
+        range chartRange,
+        rightSpace f64
+    ) Option<plotArea> {
+        const numberFormat = spec.YAxis.NumberFormat + ""
+        const plot = self.valuePlot(cr, box, range, numberFormat, rightSpace)
+        if plot.Width < 20.0 || plot.Height < 20.0 return .None
+        self.simpleValueAxis(cr, theme, range, numberFormat, plot)
+        .Some(plot)
+    }
+
+    fn drawHistogram(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const all = allValues(spec)
+        const edges = BinEdges(all, spec.Bins, spec.BinWidth)
+        if edges.Len() < 2 return
+        const counts = Histogram(all, edges)
+        const labels = self.binLabels(spec, edges, counts.Len())
+        if !kindIs(spec.Kind, ChartTypeId(.Pareto)) {
+            self.drawSimpleColumns(cr, spec, theme, box, counts, labels, false)
+            return
+        }
+        const given = spec.CategoryLabels()
+        if spec.Series.Len() > 0 && given.Len() == lengthOf(spec, 0) {
+            self.drawParetoCategories(cr, spec, theme, box)
+            return
+        }
+        const order = ordered(counts)
+        const values = orderedValues(counts, order)
+        const sorted = orderedLabels(labels, order)
+        self.drawSimpleColumns(cr, spec, theme, box, values, sorted, true)
+    }
+
+    fn binLabels(
+        self,
+        spec ChartSpec,
+        edges num.Numbers,
+        count i32
+    ) texts.List {
+        var labels = texts.NewList()
+        const numberFormat = spec.XAxis.NumberFormat + ""
+        var bin = 0
+        while bin < count {
+            var written = "("
+            if bin == 0 {
+                written = "["
+            }
+            written += self.FormatValue(edges.At(bin), numberFormat) + ", "
+            written += self.FormatValue(edges.At(bin + 1), numberFormat) + "]"
+            labels.Append($written)
+            bin += 1
+        }
+        labels
+    }
+
+    fn drawParetoCategories(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const source = valuesOf(spec, 0)
+        var cleaned = num.NewNumbers()
+        var index = 0
+        while index < source.Len() {
+            cleaned.Push(zeroNaN(source.At(index)))
+            index += 1
+        }
+        const order = ordered(cleaned)
+        const values = orderedValues(cleaned, order)
+        var names = texts.NewList()
+        const categories = spec.CategoryLabels()
+        index = 0
+        while index < order.Len() {
+            names.Append(categoryText(categories, col.IntAt(order, index)))
+            index += 1
+        }
+        self.drawSimpleColumns(cr, spec, theme, box, values, names, true)
+    }
+
+    fn drawSimpleColumns(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox,
+        values num.Numbers,
+        labels texts.List,
+        cumulative bool
+    ) void {
+        const range = makeRange(0.0, largestOf(values), spec.YAxis, 5, true)
+        const space = pickReal(cumulative, 40.0, 4.0)
+        const found = self.valueFrame(cr, spec, theme, box, range, space)
+        const plot = match found {
+            Some(area): area
+            None: { return }
+        }
+        self.categoryLabels(cr, theme, labels, plot)
+        const band = plot.Width / real(num.MaxInt(values.Len(), 1))
+        var index = 0
+        while index < values.Len() {
+            const y0 = plotY(plot, range, values.At(index))
+            const rect = chartBox {
+                X = plot.Left + band * real(index) + band * 0.02
+                Y = y0
+                W = band * 0.96
+                H = plot.Bottom - y0
+            }
+            self.simpleColumn(cr, spec, theme, rect, values.At(index))
+            index += 1
+        }
+        if cumulative {
+            self.drawCumulative(cr, theme, values, plot, band)
+        }
+    }
+
+    fn simpleColumn(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        rect chartBox,
+        value f64
+    ) void {
+        rgb(cr, self.SeriesColor(spec, 0), 1.0)
+        endRounded(cr, rect, 2.0, false, true)
+        cr.Fill()
+        if !spec.DataLabels return
+        const at = spot(rect.X + rect.W / 2.0, rect.Y - 2.0, theme.Ink2)
+        self.write(cr, self.FormatValue(value, ""), 9.0, aligned(at, 0.5, 1.0))
+    }
+
+    fn drawCumulative(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        values num.Numbers,
+        plot plotArea,
+        band f64
+    ) void {
+        const total = sumOf(values)
+        if total <= 0.0 return
+        const points = cumulativePoints(values, total, plot, band)
+        const accent = PaletteColor(1, self.Dark)
+        cr.NewPath()
+        polyline(cr, points)
+        rgb(cr, accent, 1.0)
+        stroke(cr, 2.0)
+        var index = 0
+        while index < points.Xs.Len() {
+            const at = chartBox {
+                X = points.Xs.At(index)
+                Y = points.Ys.At(index)
+                W = 3.0
+                H = 0.0
+            }
+            self.marker(cr, theme, .Circle, at, accent)
+            index += 1
+        }
+        const x = plot.Left + plot.Width + 8.0
+        var quarter = 0
+        while quarter <= 4 {
+            const y = plot.Bottom - real(quarter) / 4.0 * plot.Height
+            const label = format.I32(quarter * 25) + "%"
+            const at = aligned(spot(x, y, theme.Ink2), 0.0, 0.5)
+            self.write(cr, label, 10.0, at)
+            quarter += 1
+        }
+    }
+
+    fn drawWaterfall(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const values = valuesOf(spec, 0)
+        const bounds = runningExtent(values)
+        const range = makeRange(bounds.Lo, bounds.Hi, spec.YAxis, 5, true)
+        const found = self.valueFrame(cr, spec, theme, box, range, 4.0)
+        var plot = match found {
+            Some(area): area
+            None: { return }
+        }
+        self.categoryLabels(cr, theme, spec.CategoryLabels(), plot)
+        plot.Band = plot.Width / real(num.MaxInt(values.Len(), 1))
+        const gap = real(num.ClampInt(spec.GapWidth, 0, 500)) / 100.0
+        const width = plot.Band / (1.0 + gap)
+        var running = 0.0
+        var previous = notANumber()
+        var index = 0
+        while index < values.Len() {
+            const value = values.At(index)
+            if !num.IsNaN(value) {
+                const free = (plot.Band - width) / 2.0
+                const step = chartBox {
+                    X = plot.Left + plot.Band * real(index) + free
+                    Y = running
+                    W = width
+                    H = value
+                }
+                self.waterfallStep(cr, spec, theme, step, previous, range, plot)
+                running += value
+                previous = plotY(plot, range, running)
+            }
+            index += 1
+        }
+    }
+
+    fn waterfallStep(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        step chartBox,
+        previous f64,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const finish = step.Y + step.H
+        const y0 = plotY(plot, range, num.Max(step.Y, finish))
+        const y1 = plotY(plot, range, num.Min(step.Y, finish))
+        var slot = 7
+        if step.H >= 0.0 {
+            slot = 2
+        }
+        rgb(cr, PaletteColor(slot, self.Dark), 1.0)
+        cr.Rectangle(step.X, y0, step.W, num.Max(y1 - y0, 1.0))
+        cr.Fill()
+        if !num.IsNaN(previous) {
+            const level = num.Round(previous) + 0.5
+            hline(cr, step.X - (plot.Band - step.W), step.X, level)
+            rgb(cr, theme.Ink2, 0.6)
+            stroke(cr, 1.0)
+        }
+        if !spec.DataLabels return
+        const at = spot(step.X + step.W / 2.0, y0 - 2.0, theme.Ink2)
+        const label = self.FormatValue(step.H, spec.YAxis.NumberFormat)
+        self.write(cr, label, 9.0, aligned(at, 0.5, 1.0))
+    }
+
+    fn drawFunnel(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const values = valuesOf(spec, 0)
+        const largest = largestOf(values)
+        if largest <= 0.0 return
+        const names = spec.CategoryLabels()
+        const categoryWidth = real(self.widestCategory(cr, names))
+        const band = box.H / real(num.MaxInt(values.Len(), 1))
+        var index = 0
+        while index < values.Len() {
+            const value = values.At(index)
+            if !num.IsNaN(value) && value >= 0.0 {
+                const row = chartBox {
+                    X = box.X + categoryWidth + 10.0
+                    Y = box.Y + band * real(index) + band * 0.1
+                    W = box.W - categoryWidth - 10.0
+                    H = band * 0.8
+                }
+                self.funnelRow(cr, spec, theme, box, row, index, largest)
+            }
+            index += 1
+        }
+    }
+
+    fn funnelRow(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox,
+        row chartBox,
+        index i32,
+        largest f64
+    ) void {
+        const value = pointAt(spec, 0, index)
+        const barWidth = num.Max(value / largest * row.W, 1.0)
+        var slot = 0
+        if spec.VaryColors {
+            slot = index
+        }
+        rgb(cr, PaletteColor(slot, self.Dark), 1.0)
+        const x = row.X + (row.W - barWidth) / 2.0
+        roundedRect(cr, x, row.Y, barWidth, row.H, 3.0)
+        cr.Fill()
+        const middle = row.Y + row.H / 2.0
+        const label = self.FormatValue(value, spec.YAxis.NumberFormat)
+        const inside = spot(row.X + row.W / 2.0, middle, "#ffffff")
+        self.write(cr, label, 10.0, bold(aligned(inside, 0.5, 0.5)))
+        const categories = spec.CategoryLabels()
+        if index >= categories.Len() return
+        const at = aligned(spot(box.X, middle, theme.Ink2), 0.0, 0.5)
+        self.write(cr, categories.At(index), 10.0, at)
+    }
+
+    fn drawBox(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const bounds = valueExtent(spec)
+        if !num.IsFinite(bounds.Lo) return
+        const range = makeRange(bounds.Lo, bounds.Hi, spec.YAxis, 5, false)
+        const found = self.valueFrame(cr, spec, theme, box, range, 4.0)
+        var plot = match found {
+            Some(area): area
+            None: { return }
+        }
+        self.categoryLabels(cr, theme, seriesNames(spec), plot)
+        plot.Band = plot.Width / real(num.MaxInt(spec.Series.Len(), 1))
+        var index = 0
+        while index < spec.Series.Len() {
+            const sorted = Sorted(col.At(spec.Series, index).Values)
+            if sorted.Len() > 0 {
+                self.boxPlot(cr, spec, theme, index, sorted, range, plot)
+            }
+            index += 1
+        }
+    }
+
+    fn boxPlot(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        index i32,
+        sorted num.Numbers,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const cx = plot.Left + plot.Band * real(index) + plot.Band / 2.0
+        const half = plot.Band * 0.225
+        const q1 = QuartileExc(sorted, 0.25)
+        const q3 = QuartileExc(sorted, 0.75)
+        const whiskers = whiskerExtent(sorted, q1, q3)
+        const color = self.SeriesColor(spec, index)
+        const y1 = plotY(plot, range, q1)
+        const y3 = plotY(plot, range, q3)
+        rgb(cr, color, 0.3)
+        cr.Rectangle(cx - half, y3, half * 2.0, y1 - y3)
+        cr.FillPreserve()
+        rgb(cr, color, 1.0)
+        stroke(cr, 1.5)
+        const high = plotY(plot, range, whiskers.Hi)
+        const low = plotY(plot, range, whiskers.Lo)
+        hline(
+            cr,
+            cx - half,
+            cx + half,
+            plotY(plot, range, QuartileExc(sorted, 0.5))
+        )
+        vline(cr, cx, y3, high)
+        vline(cr, cx, y1, low)
+        hline(cr, cx - half / 2.0, cx + half / 2.0, high)
+        hline(cr, cx - half / 2.0, cx + half / 2.0, low)
+        cr.Stroke()
+        meanCross(cr, cx, plotY(plot, range, Mean(sorted)))
+        const column = chartBox { X = cx Y = 0.0 W = 2.5 H = 0.0 }
+        self.outliers(cr, theme, sorted, whiskers, column, color, range, plot)
+    }
+
+    fn outliers(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        sorted num.Numbers,
+        whiskers extent,
+        column chartBox,
+        color String,
+        range chartRange,
+        plot plotArea
+    ) void {
+        var point = 0
+        while point < sorted.Len() {
+            const value = sorted.At(point)
+            if value < whiskers.Lo || value > whiskers.Hi {
+                const at = chartBox {
+                    X = column.X
+                    Y = plotY(plot, range, value)
+                    W = column.W
+                    H = 0.0
+                }
+                self.marker(cr, theme, .Circle, at, color)
+            }
+            point += 1
+        }
+    }
+
+    fn drawStock(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        if spec.Series.Len() < 3 {
+            self.drawCartesian(cr, spec, theme, box)
+            return
+        }
+        const bounds = valueExtent(spec)
+        const range = makeRange(bounds.Lo, bounds.Hi, spec.YAxis, 5, false)
+        const found = self.valueFrame(cr, spec, theme, box, range, 4.0)
+        var plot = match found {
+            Some(area): area
+            None: { return }
+        }
+        const categories = spec.CategoryLabels()
+        self.categoryLabels(cr, theme, categories, plot)
+        plot.Count = num.MaxInt(categories.Len(), 1)
+        plot.Band = plot.Width / real(plot.Count)
+        var point = 0
+        while point < plot.Count {
+            self.stockPoint(cr, spec, theme, point, range, plot)
+            point += 1
+        }
+    }
+
+    fn stockPoint(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        point i32,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const ohlc = spec.Series.Len() >= 4
+        var shift = 0
+        if ohlc {
+            shift = 1
+        }
+        const x = plot.Left + plot.Band * real(point) + plot.Band / 2.0
+        const high = pointAt(spec, shift, point)
+        const low = pointAt(spec, shift + 1, point)
+        const close = pointAt(spec, shift + 2, point)
+        if !num.IsNaN(high) && !num.IsNaN(low) {
+            const top = plotY(plot, range, high)
+            vline(cr, num.Round(x) + 0.5, top, plotY(plot, range, low))
+            rgb(cr, theme.Ink2, 1.0)
+            stroke(cr, 1.0)
+        }
+        if num.IsNaN(close) return
+        const opening = pointAt(spec, 0, point)
+        if ohlc && !num.IsNaN(opening) {
+            self.candle(cr, x, opening, close, range, plot)
+            return
+        }
+        hline(cr, x, x + plot.Band * 0.25, plotY(plot, range, close))
+        rgb(cr, PaletteColor(0, self.Dark), 1.0)
+        stroke(cr, 2.0)
+    }
+
+    fn candle(
+        self,
+        cr cairo.Context,
+        x f64,
+        opening f64,
+        close f64,
+        range chartRange,
+        plot plotArea
+    ) void {
+        const yo = plotY(plot, range, opening)
+        const yc = plotY(plot, range, close)
+        const width = plot.Band * 0.5
+        const height = num.Max(num.Abs(yc - yo), 1.0)
+        cr.Rectangle(x - width / 2.0, num.Min(yo, yc), width, height)
+        var slot = 7
+        if close >= opening {
+            slot = 2
+        }
+        rgb(cr, PaletteColor(slot, self.Dark), 1.0)
+        cr.Fill()
+    }
+
+    fn drawRadar(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const categories = spec.CategoryLabels()
+        if categories.Len() < 3 {
+            self.drawCartesian(cr, spec, theme, box)
+            return
+        }
+        const bounds = widened(valueExtent(spec), 0.0, 0.0)
+        const range = makeRange(bounds.Lo, bounds.Hi, spec.YAxis, 4, true)
+        const center = chartBox {
+            X = box.X + box.W / 2.0
+            Y = box.Y + box.H / 2.0
+            W = num.Min(box.W, box.H) / 2.0 - 22.0
+            H = 0.0
+        }
+        const count = categories.Len()
+        self.radarGrid(cr, spec, theme, range, center, count)
+        self.radarSpokes(cr, theme, categories, center)
+        var index = 0
+        while index < spec.Series.Len() {
+            self.radarSeries(cr, spec, index, range, center, count)
+            index += 1
+        }
+    }
+
+    fn radarGrid(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        range chartRange,
+        center chartBox,
+        count i32
+    ) void {
+        const ticks = range.Ticks()
+        const numberFormat = spec.YAxis.NumberFormat + ""
+        var index = 0
+        while index < ticks.Len() {
+            const reach = range.Frac(ticks.At(index)) * center.W
+            cr.NewPath()
+            polyline(cr, radarPolygon(center, count, reach))
+            rgb(cr, theme.Grid, 1.0)
+            stroke(cr, 1.0)
+            const label = self.valueLabel(ticks.At(index), numberFormat)
+            const at = spot(center.X + 3.0, center.Y - reach, theme.Ink2)
+            self.write(cr, label, 9.0, aligned(at, 0.0, 0.5))
+            index += 1
+        }
+    }
+
+    fn radarSpokes(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        categories texts.List,
+        center chartBox
+    ) void {
+        const count = categories.Len()
+        const outside = center.W + 10.0
+        var index = 0
+        while index < count {
+            const angle = radarAngle(index, count)
+            const cosine = num.Cos(angle)
+            const sine = num.Sin(angle)
+            cr.MoveTo(center.X, center.Y)
+            cr.LineTo(center.X + cosine * center.W, center.Y + sine * center.W)
+            rgb(cr, theme.Grid, 1.0)
+            cr.Stroke()
+            const x = center.X + cosine * outside
+            const at = spot(x, center.Y + sine * outside, theme.Ink2)
+            const align = spokeAlign(cosine)
+            self.write(cr, categories.At(index), 10.0, aligned(at, align, 0.5))
+            index += 1
+        }
+    }
+
+    fn radarSeries(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        index i32,
+        range chartRange,
+        center chartBox,
+        count i32
+    ) void {
+        const color = self.SeriesColor(spec, index)
+        var points = noPoints()
+        var corner = 0
+        while corner <= count {
+            const slot = wrapIndex(corner, count)
+            var value = pointAt(spec, index, slot)
+            if num.IsNaN(value) {
+                value = range.Lo
+            }
+            const angle = radarAngle(slot, count)
+            const reach = range.Frac(value) * center.W
+            points.Xs.Push(center.X + num.Cos(angle) * reach)
+            points.Ys.Push(center.Y + num.Sin(angle) * reach)
+            corner += 1
+        }
+        cr.NewPath()
+        polyline(cr, points)
+        if spec.FilledRadar {
+            rgb(cr, color, 0.3)
+            cr.FillPreserve()
+        }
+        rgb(cr, color, 1.0)
+        stroke(cr, 2.0)
+    }
+
+    fn drawTreemap(self, cr cairo.Context, spec ChartSpec, box chartBox) void {
+        var items = treeItems(spec)
+        squarify(&items, box)
+        var index = 0
+        while index < items.Len() {
+            const item = col.At(items, index)
+            rgb(cr, PaletteColor(item.Color, self.Dark), 1.0)
+            const w = num.Max(item.W - 2.0, 0.0)
+            const h = num.Max(item.H - 2.0, 0.0)
+            cr.Rectangle(item.X + 1.0, item.Y + 1.0, w, h)
+            cr.Fill()
+            if item.W > 30.0 && item.H > 16.0 {
+                self.treeLabel(cr, spec, item)
+            }
+            index += 1
+        }
+    }
+
+    fn treeLabel(self, cr cairo.Context, spec ChartSpec, item treeItem) void {
+        cr.Save()
+        cr.Rectangle(item.X, item.Y, item.W, item.H)
+        cr.Clip()
+        const amount = self.FormatValue(item.Value, spec.YAxis.NumberFormat)
+        const label = item.Label + "\n" + amount
+        const at = spot(item.X + 5.0, item.Y + 4.0, "#ffffff")
+        self.write(cr, label, 10.0, bold(at))
+        cr.Restore()
+    }
+
+    fn drawSunburst(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        box chartBox
+    ) void {
+        const values = valuesOf(spec, 0)
+        const total = positiveSum(values)
+        if total <= 0.0 return
+        const categories = spec.CategoryLabels()
+        const radius = num.Min(box.W, box.H) / 2.0 - 4.0
+        const two = anyLevels(categories)
+        const rings = chartBox {
+            X = box.X + box.W / 2.0
+            Y = box.Y + box.H / 2.0
+            W = radius
+            H = pickReal(two, radius * 0.58, radius)
+        }
+        var parents = texts.NewList()
+        const sums = parentSums(values, categories, &parents)
+        var angle = -num.Pi() / 2.0
+        var parent = 0
+        while parent < parents.Len() {
+            const sweep = sums.At(parent) / total * 2.0 * num.Pi()
+            const slice = extent { Lo = angle Hi = angle + sweep }
+            const name = parents.At(parent)
+            self.sunburstParent(cr, theme, rings, name, parent, slice)
+            if two {
+                const leaves = extent { Lo = slice.Lo Hi = total }
+                self.sunburstLeaves(
+                    cr,
+                    spec,
+                    theme,
+                    rings,
+                    name,
+                    parent,
+                    leaves
+                )
+            }
+            angle += sweep
+            parent += 1
+        }
+    }
+
+    fn sunburstParent(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        rings chartBox,
+        label String,
+        parent i32,
+        slice extent
+    ) void {
+        const inner = rings.W * 0.2
+        ringSegment(cr, rings, rings.H, inner, slice.Lo, slice.Hi)
+        rgb(cr, PaletteColor(parent, self.Dark), 1.0)
+        cr.FillPreserve()
+        rgb(cr, theme.Surface, 1.0)
+        stroke(cr, 2.0)
+        if slice.Hi - slice.Lo <= 0.3 return
+        const at = ringSpot(rings, slice, (rings.H + inner) / 2.0)
+        self.write(cr, label, 10.0, bold(aligned(at, 0.5, 0.5)))
+    }
+
+    fn sunburstLeaves(
+        self,
+        cr cairo.Context,
+        spec ChartSpec,
+        theme chartTheme,
+        rings chartBox,
+        owner String,
+        parent i32,
+        leaves extent
+    ) void {
+        const values = valuesOf(spec, 0)
+        const categories = spec.CategoryLabels()
+        const total = leaves.Hi
+        var start = leaves.Lo
+        var point = 0
+        while point < values.Len() {
+            const value = values.At(point)
+            const label = categoryText(categories, point)
+            const counted = !num.IsNaN(value) && value > 0.0
+            if counted && topLevel(label) == owner {
+                const part = value / total * 2.0 * num.Pi()
+                const leaf = extent { Lo = start Hi = start + part }
+                self.sunburstLeaf(
+                    cr,
+                    theme,
+                    rings,
+                    leafLevel(label),
+                    parent,
+                    leaf
+                )
+                start += part
+            }
+            point += 1
+        }
+    }
+
+    fn sunburstLeaf(
+        self,
+        cr cairo.Context,
+        theme chartTheme,
+        rings chartBox,
+        label String,
+        parent i32,
+        leaf extent
+    ) void {
+        ringSegment(cr, rings, rings.W, rings.H, leaf.Lo, leaf.Hi)
+        rgb(cr, PaletteColor(parent, self.Dark), 0.7)
+        cr.FillPreserve()
+        rgb(cr, theme.Surface, 1.0)
+        cr.Stroke()
+        if leaf.Hi - leaf.Lo <= 0.25 return
+        const at = ringSpot(rings, leaf, (rings.W + rings.H) / 2.0)
+        self.write(cr, label, 9.0, aligned(at, 0.5, 0.5))
+    }
+}
+
+// Returns a painter for a light surface that writes every number in the
+// general format.
+fn NewChartPainter() ChartPainter<GeneralNumbers> {
+    ChartPainter<GeneralNumbers> {
+        Dark = false
+        Selected = false
+        Frame = true
+        FontScale = 1.0
+        FontFamily = "Sans"
+        Formatter = GeneralNumbers {}
+    }
+}
+
+fn valueTickSpot(
+    fraction f64,
+    plot plotArea,
+    horizontal bool,
+    theme chartTheme
+) textSpot {
+    if horizontal {
+        const gx = num.Round(plot.Left + fraction * plot.Width) + 0.5
+        return aligned(spot(gx, plot.Bottom + 6.0, theme.Ink2), 0.5, 0.0)
+    }
+    const gy = num.Round(plot.Bottom - fraction * plot.Height) + 0.5
+    aligned(spot(plot.Left - 8.0, gy, theme.Ink2), 1.0, 0.5)
+}
+
+fn spokeAlign(cosine f64) f64 {
+    if cosine < -0.3 return 1.0
+    if cosine > 0.3 return 0.0
+    0.5
+}
+
+fn ringSpot(rings chartBox, slice extent, reach f64) textSpot {
+    const half = slice.Lo + (slice.Hi - slice.Lo) / 2.0
+    spot(
+        rings.X + num.Cos(half) * reach,
+        rings.Y + num.Sin(half) * reach,
+        "#ffffff"
+    )
+}
+
+fn meanCross(cr cairo.Context, cx f64, my f64) void {
+    cr.MoveTo(cx - 4.0, my - 4.0)
+    cr.LineTo(cx + 4.0, my + 4.0)
+    cr.MoveTo(cx + 4.0, my - 4.0)
+    cr.LineTo(cx - 4.0, my + 4.0)
+    cr.Stroke()
+}
+
+fn barSeries(spec ChartSpec) col.Vec<i32> {
+    var bars = col.NewVec<i32>()
+    var index = 0
+    while index < spec.Series.Len() {
+        if isBarKind(typeAt(spec, index)) {
+            bars.Push(index)
+        }
+        index += 1
+    }
+    bars
+}
+
+fn barGeometry(spec ChartSpec, index i32, band f64) barLayout {
+    const bars = barSeries(spec)
+    const gap = real(num.ClampInt(spec.GapWidth, 0, 500)) / 100.0
+    const inner = band / (1.0 + gap)
+    const overlap = real(num.ClampInt(spec.Overlap, -100, 100)) / 100.0
+    var lanes = bars.Len()
+    var lane = num.MaxInt(laneOf(bars, index), 0)
+    if !isClustered(spec.Grouping) {
+        lanes = 1
+        lane = 0
+    }
+    var width = inner
+    if lanes > 1 {
+        width = inner / (real(lanes) - real(lanes - 1) * overlap)
+    }
+    barLayout {
+        Start = (band - inner) / 2.0 + real(lane) * width * (1.0 - overlap)
+        Width = width
+    }
+}
+
+fn barSpan(spec ChartSpec, index i32, point i32, value f64) extent {
+    var start = 0.0
+    if !isClustered(spec.Grouping) {
+        start = stackedBase(spec, index, point, value >= 0.0)
+    }
+    const finish = start + value
+    if !isPercent(spec.Grouping) return extent { Lo = start Hi = finish }
+    const total = stackTotal(spec, index, point)
+    if total == 0.0 return extent { Lo = 0.0 Hi = 0.0 }
+    extent { Lo = start / total Hi = finish / total }
+}
+
+fn barCorner(spec ChartSpec, index i32, point i32, value f64) f64 {
+    if isClustered(spec.Grouping) return 3.0
+    if isTopSegment(spec, index, point, value >= 0.0) return 3.0
+    0.0
+}
+
+fn barRect(
+    spec ChartSpec,
+    index i32,
+    point i32,
+    span extent,
+    geometry barLayout,
+    shape barShape,
+    plot plotArea
+) chartBox {
+    const range = shape.Range
+    var from = num.Max(span.Lo, range.Lo)
+    if range.Log {
+        from = pickReal(span.Lo <= 0.0, range.Lo, span.Lo)
+    }
+    const f0 = num.Clamp(range.Frac(from), 0.0, 1.0)
+    const f1 = num.Clamp(range.Frac(span.Hi), 0.0, 1.0)
+    var slot = point
+    if spec.XAxis.Reverse {
+        slot = plot.Count - 1 - point
+    }
+    const offset = plot.Band * real(slot) + geometry.Start
+    const high = num.Max(f0, f1)
+    const low = num.Min(f0, f1)
+    if shape.Horizontal {
+        return chartBox {
+            X = plot.Left + low * plot.Width
+            Y = plot.Top + offset
+            W = num.Max((high - low) * plot.Width, 1.0)
+            H = geometry.Width
+        }
+    }
+    chartBox {
+        X = plot.Left + offset
+        Y = plot.Bottom - high * plot.Height
+        W = geometry.Width
+        H = num.Max((high - low) * plot.Height, 1.0)
+    }
+}
+
+fn errorX(
+    spec ChartSpec,
+    series Series,
+    index i32,
+    point i32,
+    plot plotArea
+) f64 {
+    if plot.XY || laneOf(barSeries(spec), index) < 0 {
+        return pointX(spec, series, point, plot)
+    }
+    const geometry = barGeometry(spec, index, plot.Band)
+    const lane = plot.Left + plot.Band * real(point) + geometry.Start
+    lane + geometry.Width / 2.0
+}
+
+fn secondaryRange(spec ChartSpec, bars bool) chartRange {
+    const bounds = stackExtent(spec, true, spec.Grouping)
+    makeRange(
+        pickReal(num.IsFinite(bounds.Lo), bounds.Lo, 0.0),
+        pickReal(num.IsFinite(bounds.Hi), bounds.Hi, 1.0),
+        spec.Y2Axis,
+        5,
+        bars
+    )
+}
+
+fn xRangeOf(spec ChartSpec) chartRange {
+    var bounds = xExtent(spec)
+    const spread = bounds.Hi - bounds.Lo
+    if num.IsFinite(bounds.Lo) && bounds.Lo > 0.0 && spread > bounds.Hi * 0.5 {
+        bounds.Lo = 0.0
+    }
+    const high = pickReal(num.IsFinite(bounds.Hi), bounds.Hi, 1.0)
+    makeRange(bounds.Lo, high, spec.XAxis, 5, false)
+}
+
+fn rangeFor(spec ChartSpec, scale cartesianScale, index i32) chartRange {
+    if scale.Secondary && onSecondary(spec, index) return scale.Other
+    scale.Primary
+}
+
+fn stackedValue(spec ChartSpec, index i32, point i32, value f64) f64 {
+    const positive = value >= 0.0
+    const stacked = value + stackedBase(spec, index, point, positive)
+    if !isPercent(spec.Grouping) return stacked
+    const total = stackTotal(spec, index, point)
+    pickReal(total != 0.0, stacked / total, 0.0)
+}
+
+fn seriesPoints(
+    spec ChartSpec,
+    index i32,
+    range chartRange,
+    plot plotArea
+) linePoints {
+    const series = col.At(spec.Series, index)
+    const stacked = !isClustered(spec.Grouping) && !plot.XY
+    var points = noPoints()
+    var count = series.Values.Len()
+    if !plot.XY {
+        count = num.MinInt(plot.Count, count)
+    }
+    var point = 0
+    while point < count {
+        var value = series.Values.At(point)
+        const x = pointX(spec, series, point, plot)
+        if stacked && !num.IsNaN(value) {
+            value = stackedValue(spec, index, point, value)
+        }
+        const fraction = num.Clamp(range.Frac(value), -0.05, 1.05)
+        const missing = num.IsNaN(value) || num.IsNaN(x)
+        const y = plot.Bottom - fraction * plot.Height
+        points.Xs.Push(pickReal(missing, notANumber(), x))
+        points.Ys.Push(pickReal(missing, notANumber(), y))
+        point += 1
+    }
+    points
+}
+
+fn strokeSeries(cr cairo.Context, smooth bool, points linePoints) void {
+    cr.NewPath()
+    var previous = -1
+    var point = 0
+    while point < points.Xs.Len() {
+        const x = points.Xs.At(point)
+        if num.IsNaN(x) {
+            previous = -1
+        } else {
+            segment(cr, smooth, points, previous, point)
+            previous = point
+        }
+        point += 1
+    }
+}
+
+fn segment(
+    cr cairo.Context,
+    smooth bool,
+    points linePoints,
+    previous i32,
+    point i32
+) void {
+    const x = points.Xs.At(point)
+    const y = points.Ys.At(point)
+    if previous < 0 {
+        cr.MoveTo(x, y)
+        return
+    }
+    if !smooth {
+        cr.LineTo(x, y)
+        return
+    }
+    const before = points.Xs.At(previous)
+    const middle = before + (x - before) / 2.0
+    cr.CurveTo(middle, points.Ys.At(previous), middle, y, x, y)
+}
+
+fn bubbleSize(series Series, point i32) f64 {
+    if point >= series.Sizes.Len() return 1.0
+    const size = series.Sizes.At(point)
+    if num.IsNaN(size) return 1.0
+    num.Abs(size)
+}
+
+fn drawBubbles(
+    cr cairo.Context,
+    spec ChartSpec,
+    series Series,
+    points linePoints,
+    color String,
+    plot plotArea
+) void {
+    const largest = bubbleScale(spec)
+    const room = num.Min(plot.Width, plot.Height)
+    var point = 0
+    while point < points.Xs.Len() {
+        const x = points.Xs.At(point)
+        if !num.IsNaN(x) {
+            const grow = num.Sqrt(bubbleSize(series, point) / largest) * room
+            const radius = pickReal(largest > 0.0, 4.0 + grow * 0.08, 6.0)
+            cr.NewPath()
+            cr.Arc(x, points.Ys.At(point), radius, 0.0, 2.0 * num.Pi())
+            rgb(cr, color, 0.55)
+            cr.FillPreserve()
+            rgb(cr, color, 1.0)
+            stroke(cr, 1.5)
+        }
+        point += 1
+    }
+}
+
+fn areaLevel(
+    spec ChartSpec,
+    index i32,
+    point i32,
+    range chartRange,
+    upper bool
+) f64 {
+    var base = 0.0
+    if !isClustered(spec.Grouping) {
+        base = stackedBase(spec, index, point, true) +
+            stackedBase(spec, index, point, false)
+    }
+    var level = base
+    if upper {
+        level += zeroNaN(pointAt(spec, index, point))
+    }
+    if isPercent(spec.Grouping) {
+        const total = stackTotal(spec, index, point)
+        level = pickReal(total != 0.0, level / total, 0.0)
+    }
+    if upper return level
+    pickReal(range.Log, range.Lo, num.Max(level, range.Lo))
+}
+
+fn areaEdge(
+    spec ChartSpec,
+    index i32,
+    range chartRange,
+    plot plotArea,
+    upper bool
+) linePoints {
+    const series = col.At(spec.Series, index)
+    var points = noPoints()
+    var point = 0
+    while point < plot.Count && point < series.Values.Len() {
+        const level = areaLevel(spec, index, point, range, upper)
+        const fraction = num.Clamp(range.Frac(level), 0.0, 1.0)
+        points.Xs.Push(pointX(spec, series, point, plot))
+        points.Ys.Push(plot.Bottom - fraction * plot.Height)
+        point += 1
+    }
+    points
+}
+
+fn trendXs(series Series, xy bool) num.Numbers {
+    var xs = num.NewNumbers()
+    var point = 0
+    while point < series.Values.Len() {
+        xs.Push(pickReal(xy, xValueAt(series, point), real(point + 1)))
+        point += 1
+    }
+    xs
+}
+
+fn movingPoints(
+    spec ChartSpec,
+    series Series,
+    line Trendline,
+    range chartRange,
+    plot plotArea
+) linePoints {
+    const average = MovingAverage(series.Values, num.MaxInt(2, line.Period))
+    var points = noPoints()
+    var point = 0
+    while point < average.Len() {
+        const value = average.At(point)
+        if !num.IsNaN(value) {
+            points.Xs.Push(pointX(spec, series, point, plot))
+            points.Ys.Push(plotY(plot, range, value))
+        }
+        point += 1
+    }
+    points
+}
+
+fn fitPoints(
+    series Series,
+    line Trendline,
+    fit TrendFit,
+    range chartRange,
+    plot plotArea
+) linePoints {
+    const xs = trendXs(series, plot.XY)
+    var bounds = emptyExtent()
+    var point = 0
+    while point < xs.Len() {
+        bounds = widened(bounds, xs.At(point), xs.At(point))
+        point += 1
+    }
+    const low = bounds.Lo - line.Backward
+    const high = bounds.Hi + line.Forward
+    var points = noPoints()
+    var step = 0
+    while step <= 80 {
+        const x = low + (high - low) * real(step) / 80.0
+        const y = fit.Predict(x)
+        if !num.IsNaN(y) {
+            points.Xs.Push(trendX(plot, x))
+            points.Ys.Push(plotY(plot, range, y))
+        }
+        step += 1
+    }
+    points
+}
+
+fn trendX(plot plotArea, x f64) f64 {
+    if plot.XY return plot.Left + plot.X.Frac(x) * plot.Width
+    plot.Left + plot.Band * (x - 1.0) + plot.Band / 2.0
+}
+
+fn trendLabel(line Trendline, fit TrendFit) String {
+    var label = ""
+    if line.ShowEquation {
+        label = fit.Equation()
+    }
+    if line.ShowR2 && label != "" {
+        label += "\n"
+    }
+    if line.ShowR2 {
+        label += "R² = " + num.Fixed(fit.R2, 4)
+    }
+    label
+}
+
+fn allValues(spec ChartSpec) num.Numbers {
+    var all = num.NewNumbers()
+    var index = 0
+    while index < spec.Series.Len() {
+        all.Append(col.At(spec.Series, index).Values)
+        index += 1
+    }
+    all
+}
+
+fn seriesNames(spec ChartSpec) texts.List {
+    var names = texts.NewList()
+    var index = 0
+    while index < spec.Series.Len() {
+        names.Append(legendName(col.At(spec.Series, index), index))
+        index += 1
+    }
+    names
+}
+
+fn orderedValues(values num.Numbers, order col.Vec<i32>) num.Numbers {
+    var result = num.NewNumbers()
+    var index = 0
+    while index < order.Len() {
+        result.Push(values.At(col.IntAt(order, index)))
+        index += 1
+    }
+    result
+}
+
+fn orderedLabels(labels texts.List, order col.Vec<i32>) texts.List {
+    var result = texts.NewList()
+    var index = 0
+    while index < order.Len() {
+        result.Append(labels.At(col.IntAt(order, index)) + "")
+        index += 1
+    }
+    result
+}
+
+fn cumulativePoints(
+    values num.Numbers,
+    total f64,
+    plot plotArea,
+    band f64
+) linePoints {
+    var points = noPoints()
+    var running = 0.0
+    var index = 0
+    while index < values.Len() {
+        running += values.At(index)
+        points.Xs.Push(plot.Left + band * real(index) + band / 2.0)
+        points.Ys.Push(plot.Bottom - running / total * plot.Height)
+        index += 1
+    }
+    points
+}
+
+fn runningExtent(values num.Numbers) extent {
+    var running = 0.0
+    var bounds = extent { Lo = 0.0 Hi = 0.0 }
+    var index = 0
+    while index < values.Len() {
+        if !num.IsNaN(values.At(index)) {
+            running += values.At(index)
+            bounds = widened(bounds, running, running)
+        }
+        index += 1
+    }
+    bounds
+}
+
+fn whiskerExtent(sorted num.Numbers, q1 f64, q3 f64) extent {
+    const spread = q3 - q1
+    var whiskers = extent { Lo = q1 Hi = q3 }
+    var point = 0
+    while point < sorted.Len() {
+        const value = sorted.At(point)
+        if value >= q1 - 1.5 * spread && value < whiskers.Lo {
+            whiskers.Lo = value
+        }
+        if value <= q3 + 1.5 * spread && value > whiskers.Hi {
+            whiskers.Hi = value
+        }
+        point += 1
+    }
+    whiskers
+}
+
+fn radarPolygon(center chartBox, count i32, reach f64) linePoints {
+    var points = noPoints()
+    var corner = 0
+    while corner <= count {
+        const angle = radarAngle(wrapIndex(corner, count), count)
+        points.Xs.Push(center.X + num.Cos(angle) * reach)
+        points.Ys.Push(center.Y + num.Sin(angle) * reach)
+        corner += 1
+    }
+    points
+}
+
+fn newTreeItem(label String, value f64, color i32) treeItem {
+    treeItem {
+        Label = label + ""
+        Value = value
+        Color = color
+        X = 0.0
+        Y = 0.0
+        W = 0.0
+        H = 0.0
+    }
+}
+
+fn treeItems(spec ChartSpec) col.Vec<treeItem> {
+    const values = valuesOf(spec, 0)
+    const categories = spec.CategoryLabels()
+    var items = col.NewVec<treeItem>()
+    var parents = texts.NewList()
+    var index = 0
+    while index < values.Len() {
+        const value = values.At(index)
+        const label = categoryText(categories, index)
+        const parent = topLevel(label)
+        const counted = !num.IsNaN(value) && value > 0.0
+        if counted && !parents.Contains(parent) {
+            parents.Append(parent + "")
+        }
+        if counted {
+            const color = parents.Find(parent)
+            items.Push(newTreeItem(leafLevel(label), value, color))
+        }
+        index += 1
+    }
+    items.Sort(
+        fn(a treeItem, b treeItem) i32 {
+            if a.Value > b.Value return -1
+            if a.Value < b.Value return 1
+            0
+        }
+    )
+    items
+}
+
+fn anyLevels(categories texts.List) bool {
+    var index = 0
+    while index < categories.Len() {
+        if hasLevels(categories.At(index)) return true
+        index += 1
+    }
+    false
+}
+
+fn parentSums(
+    values num.Numbers,
+    categories texts.List,
+    &parents texts.List
+) num.Numbers {
+    var sums = num.NewNumbers()
+    var index = 0
+    while index < values.Len() {
+        const value = values.At(index)
+        const parent = topLevel(categoryText(categories, index))
+        const counted = !num.IsNaN(value) && value > 0.0
+        if counted && !parents.Contains(parent) {
+            parents.Append(parent + "")
+            sums.Push(0.0)
+        }
+        if counted {
+            const slot = parents.Find(parent)
+            sums.Set(slot, sums.At(slot) + value)
+        }
+        index += 1
+    }
+    sums
+}

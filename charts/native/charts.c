@@ -64,3 +64,11 @@ sinty_charts_double(const char *text)
 {
     return g_ascii_strtod(text, NULL);
 }
+
+const char *
+sinty_charts_scientific(double value)
+{
+    static _Thread_local char formatted[48];
+    g_ascii_formatd(formatted, sizeof formatted, "%.2e", value);
+    return formatted;
+}
