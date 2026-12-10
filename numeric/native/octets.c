@@ -2,11 +2,13 @@
 #include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 typedef struct {
     uint8_t *data;
     uint64_t length;
+    uint64_t capacity;
 } octets;
 
 static octets *from_handle(uint64_t handle) {
@@ -24,7 +26,53 @@ uint64_t sinty_octets_new(uint64_t length) {
         return 0;
     }
     list->length = length;
+    list->capacity = length == 0 ? 1 : length;
     return (uint64_t)(uintptr_t)list;
+}
+
+static int reserve(octets *list, uint64_t wanted) {
+    if (wanted <= list->capacity) {
+        return 1;
+    }
+    uint64_t grown = list->capacity * 2;
+    if (grown < wanted) {
+        grown = wanted;
+    }
+    uint8_t *data = realloc(list->data, grown);
+    if (data == NULL) {
+        return 0;
+    }
+    list->data = data;
+    list->capacity = grown;
+    return 1;
+}
+
+int32_t sinty_octets_resize(uint64_t handle, uint64_t length) {
+    octets *list = from_handle(handle);
+    if (list == NULL || !reserve(list, length)) {
+        return 0;
+    }
+    if (length > list->length) {
+        memset(list->data + list->length, 0, length - list->length);
+    }
+    list->length = length;
+    return 1;
+}
+
+int32_t sinty_octets_append(
+    uint64_t handle,
+    const uint8_t *data,
+    uint64_t length
+) {
+    octets *list = from_handle(handle);
+    if (list == NULL || !reserve(list, list->length + length)) {
+        return 0;
+    }
+    if (length > 0) {
+        memmove(list->data + list->length, data, length);
+    }
+    list->length += length;
+    return 1;
 }
 
 void sinty_octets_free(uint64_t handle) {
@@ -72,4 +120,12 @@ int32_t sinty_cpu_count(void) {
     }
     long online = sysconf(_SC_NPROCESSORS_ONLN);
     return online > 0 ? (int32_t)online : 1;
+}
+
+uint8_t *sinty_octets_data_at(uint64_t handle, uint64_t offset) {
+    octets *list = from_handle(handle);
+    if (list == NULL || offset > list->length) {
+        return NULL;
+    }
+    return list->data + offset;
 }
