@@ -1,0 +1,516 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import std.text
+
+// Holds one bookmark. A list of bookmarks is kept in reading order, each
+// with its depth: an item is the child of the closest earlier item one
+// level up.
+struct OutlineItem implements col.Cloner<OutlineItem> {
+    // Holds the title.
+    Title String
+    // Holds the page index, or -1 when the bookmark goes elsewhere.
+    Page i32
+    // Holds the height to scroll to on the page, or -1.
+    Top f64
+    // Holds the link or file a bookmark opens instead of a page.
+    Uri String
+    // Holds the level, 0 for the top.
+    Depth i32
+    // Tells whether its children show when the file opens.
+    Open bool
+    // Tells whether the title is bold.
+    Bold bool
+    // Tells whether the title is italic.
+    Italic bool
+    // Tells whether the title has a colour.
+    HasColor bool
+    // Holds the red part of the colour.
+    Red f64
+    // Holds the green part of the colour.
+    Green f64
+    // Holds the blue part of the colour.
+    Blue f64
+
+    // Returns an independent copy.
+    fn Clone(self) OutlineItem {
+        OutlineItem {
+            Title = self.Title + ""
+            Page = self.Page
+            Top = self.Top
+            Uri = self.Uri + ""
+            Depth = self.Depth
+            Open = self.Open
+            Bold = self.Bold
+            Italic = self.Italic
+            HasColor = self.HasColor
+            Red = self.Red
+            Green = self.Green
+            Blue = self.Blue
+        }
+    }
+}
+
+// Makes a bookmark to a page.
+fn NewOutlineItem(title String, page i32, depth i32) OutlineItem {
+    OutlineItem {
+        Title = title + ""
+        Page = page
+        Top = -1.0
+        Uri = ""
+        Depth = depth
+        Open = false
+        Bold = false
+        Italic = false
+        HasColor = false
+        Red = 0.0
+        Green = 0.0
+        Blue = 0.0
+    }
+}
+
+// Holds where a destination or action leads.
+struct Target {
+    // Holds the page index, or -1.
+    Page i32
+    // Holds the height on the page, or -1.
+    Top f64
+    // Holds a link or file, or nothing.
+    Uri String
+}
+
+fn noTarget() Target {
+    Target { Page = -1 Top = -1.0 Uri = "" }
+}
+
+// Finds a name in a name tree.
+fn FindName(&document Document, node i32, name String, depth i32) i32 {
+    if depth > 32 || !document.Objects.IsDictionary(node) return -1
+    const names = document.Lookup(node, "Names")
+    if document.Objects.Is(names, .Array) {
+        const items = document.Objects.Items(names)
+        var index = 0
+        while index + 1 < items.Len() {
+            const key = document.Resolve(num.Int(items.At(index)))
+            if document.Objects.TextOf(key) == name {
+                return document.Resolve(num.Int(items.At(index + 1)))
+            }
+            index += 2
+        }
+    }
+    const kids = document.Lookup(node, "Kids")
+    const items = document.Objects.Items(kids)
+    var index = 0
+    while index < items.Len() {
+        const kid = document.Resolve(num.Int(items.At(index)))
+        index += 1
+        const limits = document.Lookup(kid, "Limits")
+        if document.Objects.Is(limits, .Array) &&
+            document.Objects.Len(limits) >= 2 {
+            const low = document.Objects.TextOf(
+                document.Resolve(document.Objects.At(limits, 0))
+            )
+            const high = document.Objects.TextOf(
+                document.Resolve(document.Objects.At(limits, 1))
+            )
+            if text.Compare(name, low) < 0 || text.Compare(name, high) > 0 {
+                continue
+            }
+        }
+        const found = FindName(&document, kid, name, depth + 1)
+        if found >= 0 return found
+    }
+    - 1
+}
+
+// Resolves a named or direct destination to its array.
+fn ResolveDestination(&document Document, destination i32) i32 {
+    var resolved = document.Resolve(destination)
+    if document.Objects.Is(resolved, .Text) ||
+        document.Objects.IsName(resolved, "") {
+        const name = document.Objects.TextOf(resolved)
+        const catalog = document.Catalog()
+        const named = document.Lookup(catalog, "Dests")
+        if document.Objects.IsDictionary(named) &&
+            document.Objects.Has(named, name) {
+            resolved = document.Resolve(document.Objects.Get(named, name))
+        } else {
+            const tree = document.Lookup(
+                document.Lookup(catalog, "Names"),
+                "Dests"
+            )
+            resolved = FindName(&document, tree, name, 0)
+            if resolved < 0 {
+                resolved = document.Objects.Null()
+            }
+        }
+    }
+    if document.Objects.IsDictionary(resolved) {
+        resolved = document.Resolve(document.Objects.Get(resolved, "D"))
+    }
+    resolved
+}
+
+// Returns the page and height a destination leads to.
+fn DestinationTarget(&document Document, destination i32) Target {
+    var target = noTarget()
+    const resolved = ResolveDestination(&document, destination)
+    if !document.Objects.Is(resolved, .Array) ||
+        document.Objects.Len(resolved) == 0 {
+        return target
+    }
+    const page = document.Objects.At(resolved, 0)
+    if document.Objects.Is(page, .Reference) {
+        target.Page = document.PageNumberOf(
+            document.Objects.ReferenceNumber(page)
+        )
+    }
+    if document.Objects.IsNumber(page) {
+        target.Page = document.Objects.IntegerOf(page, -1)
+    }
+    const length = document.Objects.Len(resolved)
+    if length < 2 return target
+    const kind = document.Objects.At(resolved, 1)
+    if !document.Objects.IsName(kind, "") return target
+    const named = document.Objects.WordOf(kind)
+    var top = -1
+    if named == "XYZ" && length >= 4 {
+        top = document.Objects.At(resolved, 3)
+    }
+    if named == "FitH" || named == "FitBH" {
+        top = document.Objects.At(resolved, 2)
+    }
+    if named == "FitR" && length >= 6 {
+        top = document.Objects.At(resolved, 5)
+    }
+    if top >= 0 && document.Objects.IsNumber(top) {
+        target.Top = document.Objects.NumberOf(top, -1.0)
+    }
+    target
+}
+
+// Returns where a bookmark or link leads, through Dest or its action.
+fn TargetOf(&document Document, item i32) Target {
+    const destination = document.Objects.Get(item, "Dest")
+    if destination >= 0 return DestinationTarget(&document, destination)
+    const step = document.Resolve(document.Objects.Get(item, "A"))
+    if !document.Objects.IsDictionary(step) return noTarget()
+    const kind = document.Lookup(step, "S")
+    if document.Objects.IsName(kind, "GoTo") {
+        const destination = document.Objects.Get(step, "D")
+        return DestinationTarget(&document, destination)
+    }
+    var target = noTarget()
+    if document.Objects.IsName(kind, "URI") {
+        target.Uri = document.Objects.TextOf(document.Lookup(step, "URI"))
+    }
+    if document.Objects.IsName(kind, "Launch") ||
+        document.Objects.IsName(kind, "GoToR") {
+        const file = document.Lookup(step, "F")
+        if document.Objects.IsDictionary(file) {
+            target.Uri = document.Objects.TextOf(document.Lookup(file, "F"))
+        } else {
+            target.Uri = document.Objects.TextOf(file)
+        }
+    }
+    target
+}
+
+fn readLevel(
+    &document Document,
+    first i32,
+    depth i32,
+    &into col.Vec<OutlineItem>,
+    &seen num.Numbers
+) void {
+    var current = first
+    var guard = 0
+    while current >= 0 && document.Objects.Is(current, .Reference) &&
+        guard < 100000 {
+        guard += 1
+        const number = document.Objects.ReferenceNumber(current)
+        if hasNumber(seen, number) {
+            break
+        }
+        seen.Push(f64.From(number))
+        const node = document.Resolve(current)
+        if !document.Objects.IsDictionary(node) {
+            break
+        }
+        const title = document.Objects.TextOf(document.Lookup(node, "Title"))
+        var item = NewOutlineItem(title, -1, depth)
+        item.Open = document.Objects.IntegerOf(
+            document.Lookup(node, "Count"),
+            0
+        ) > 0
+        const flags = document.Objects.IntegerOf(document.Lookup(node, "F"), 0)
+        item.Italic = (flags & 1) != 0
+        item.Bold = (flags & 2) != 0
+        const color = document.Lookup(node, "C")
+        if document.Objects.Is(color, .Array) &&
+            document.Objects.Len(color) == 3 {
+            item.HasColor = true
+            item.Red = document.Objects.NumberOf(
+                document.Objects.At(color, 0),
+                0.0
+            )
+            item.Green = document.Objects.NumberOf(
+                document.Objects.At(color, 1),
+                0.0
+            )
+            item.Blue = document.Objects.NumberOf(
+                document.Objects.At(color, 2),
+                0.0
+            )
+        }
+        const target = TargetOf(&document, node)
+        item.Page = target.Page
+        item.Top = target.Top
+        item.Uri = target.Uri + ""
+        into.Push($item)
+        const first = document.Objects.Get(node, "First")
+        readLevel(&document, first, depth + 1, &into, &seen)
+        current = document.Objects.Get(node, "Next")
+    }
+}
+
+// Reads every bookmark in reading order with its depth.
+fn ReadOutline(&document Document) col.Vec<OutlineItem> {
+    var items = col.NewVec<OutlineItem>()
+    const outlines = document.Lookup(document.Catalog(), "Outlines")
+    if !document.Objects.IsDictionary(outlines) return items
+    var seen = num.NewNumbers()
+    const first = document.Objects.Get(outlines, "First")
+    readLevel(&document, first, 0, &items, &seen)
+    items
+}
+
+// Makes a destination array for a page and height.
+fn MakeDestination(&document Document, page i32, top f64) i32 {
+    const destination = document.Objects.Array()
+    const references = document.PageReferences()
+    if page >= 0 && page < references.Len() {
+        document.Objects.Add(destination, num.Int(references.At(page)))
+    } else {
+        document.Objects.Add(destination, document.Objects.Integer(0))
+    }
+    document.Objects.Add(destination, document.Objects.Name("XYZ"))
+    document.Objects.Add(destination, document.Objects.Null())
+    if top >= 0.0 {
+        document.Objects.Add(destination, document.Objects.Number(top))
+    } else {
+        document.Objects.Add(destination, document.Objects.Null())
+    }
+    document.Objects.Add(destination, document.Objects.Null())
+    destination
+}
+
+// Holds the first and last node of a written level and how many nodes
+// show when it is open.
+struct writtenLevel {
+    First i32
+    Last i32
+    Visible i32
+    Next i32
+}
+
+fn writeLevel(
+    &document Document,
+    items col.Vec<OutlineItem>,
+    from i32,
+    depth i32,
+    parent i32
+) writtenLevel {
+    var members = num.NewNumbers()
+    var index = from
+    while index < items.Len() {
+        const item = col.At(items, index)
+        if item.Depth < depth {
+            break
+        }
+        if item.Depth == depth {
+            members.Push(f64.From(index))
+        }
+        index += 1
+    }
+    const end = index
+    var references = num.NewNumbers()
+    var nodes = num.NewNumbers()
+    var at = 0
+    while at < members.Len() {
+        const node = document.Objects.Dictionary()
+        nodes.Push(f64.From(node))
+        references.Push(f64.From(document.AddReference(node)))
+        at += 1
+    }
+    var total = 0
+    at = 0
+    while at < members.Len() {
+        const position = num.Int(members.At(at))
+        const item = col.At(items, position)
+        const node = num.Int(nodes.At(at))
+        document.Objects.Set(node, "Title", document.Objects.Text(item.Title))
+        document.Objects.Set(node, "Parent", parent)
+        if at > 0 {
+            document.Objects.Set(node, "Prev", num.Int(references.At(at - 1)))
+        }
+        if at + 1 < members.Len() {
+            document.Objects.Set(node, "Next", num.Int(references.At(at + 1)))
+        }
+        if item.Uri != "" {
+            const step = document.Objects.Dictionary()
+            document.Objects.Set(step, "S", document.Objects.Name("URI"))
+            document.Objects.Set(step, "URI", document.Objects.Text(item.Uri))
+            document.Objects.Set(node, "A", step)
+        } else {
+            if item.Page >= 0 {
+                document.Objects.Set(
+                    node,
+                    "Dest",
+                    MakeDestination(&document, item.Page, item.Top)
+                )
+            }
+        }
+        var flags = 0
+        if item.Italic {
+            flags = flags | 1
+        }
+        if item.Bold {
+            flags = flags | 2
+        }
+        if flags != 0 {
+            document.Objects.Set(
+                node,
+                "F",
+                document.Objects.Integer(i64.From(flags))
+            )
+        }
+        if item.HasColor {
+            const color = num.NumbersOf([item.Red, item.Green, item.Blue])
+            document.Objects.Set(node, "C", document.Objects.Numbers(color))
+        }
+        var count = 0
+        var childEnd = end
+        if at + 1 < members.Len() {
+            childEnd = num.Int(members.At(at + 1))
+        }
+        if position + 1 < childEnd {
+            const reference = num.Int(references.At(at))
+            const children = writeLevel(
+                &document,
+                items,
+                position + 1,
+                depth + 1,
+                reference
+            )
+            count = children.Visible
+            document.Objects.Set(node, "First", children.First)
+            document.Objects.Set(node, "Last", children.Last)
+            var shown = 0 - count
+            if item.Open {
+                shown = count
+            }
+            document.Objects.Set(
+                node,
+                "Count",
+                document.Objects.Integer(i64.From(shown))
+            )
+        }
+        total += 1
+        if item.Open {
+            total += count
+        }
+        at += 1
+    }
+    var first = -1
+    var last = -1
+    if references.Len() > 0 {
+        first = num.Int(references.At(0))
+        last = num.Int(references.Last())
+    }
+    writtenLevel { First = first Last = last Visible = total Next = end }
+}
+
+// Replaces the bookmarks of a document; an empty list removes them.
+fn WriteOutline(&document Document, items col.Vec<OutlineItem>) void {
+    const catalog = document.Catalog()
+    if items.Len() == 0 {
+        document.Objects.Remove(catalog, "Outlines")
+        return
+    }
+    const root = document.Objects.Dictionary()
+    document.Objects.Set(root, "Type", document.Objects.Name("Outlines"))
+    const reference = document.AddReference(root)
+    const level = writeLevel(&document, items, 0, 0, reference)
+    document.Objects.Set(root, "First", level.First)
+    document.Objects.Set(root, "Last", level.Last)
+    document.Objects.Set(
+        root,
+        "Count",
+        document.Objects.Integer(i64.From(level.Visible))
+    )
+    document.Objects.Set(catalog, "Outlines", reference)
+    if !document.Objects.Has(catalog, "PageMode") {
+        document.Objects.Set(
+            catalog,
+            "PageMode",
+            document.Objects.Name("UseOutlines")
+        )
+    }
+}
+
+// Removes the destinations of bookmarks that lead to removed pages.
+fn DropDestinations(&document Document, removed num.Numbers) void {
+    if removed.Len() == 0 return
+    const outlines = document.Lookup(document.Catalog(), "Outlines")
+    if !document.Objects.IsDictionary(outlines) return
+    var stack = num.NewNumbers()
+    const first = document.Objects.Get(outlines, "First")
+    if first >= 0 {
+        stack.Push(f64.From(first))
+    }
+    var seen = num.NewNumbers()
+    while stack.Len() > 0 {
+        const current = num.Int(stack.Last())
+        stack.Truncate(stack.Len() - 1)
+        if !document.Objects.Is(current, .Reference) {
+            continue
+        }
+        const number = document.Objects.ReferenceNumber(current)
+        if hasNumber(seen, number) {
+            continue
+        }
+        seen.Push(f64.From(number))
+        const node = document.Resolve(current)
+        if !document.Objects.IsDictionary(node) {
+            continue
+        }
+        var destination = document.Objects.Get(node, "Dest")
+        if destination < 0 {
+            const step = document.Resolve(document.Objects.Get(node, "A"))
+            if document.Objects.IsDictionary(step) {
+                destination = document.Objects.Get(step, "D")
+            }
+        }
+        const resolved = ResolveDestination(&document, destination)
+        if document.Objects.Is(resolved, .Array) &&
+            document.Objects.Len(resolved) > 0 {
+            const page = document.Objects.At(resolved, 0)
+            const gone = document.Objects.Is(page, .Reference) &&
+                hasNumber(removed, document.Objects.ReferenceNumber(page))
+            if gone {
+                document.Objects.Remove(node, "Dest")
+                document.Objects.Remove(node, "A")
+            }
+        }
+        const next = document.Objects.Get(node, "Next")
+        if next >= 0 {
+            stack.Push(f64.From(next))
+        }
+        const child = document.Objects.Get(node, "First")
+        if child >= 0 {
+            stack.Push(f64.From(child))
+        }
+    }
+}

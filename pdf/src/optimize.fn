@@ -1,0 +1,331 @@
+package sinty.pdf
+
+import reals
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.numeric as num
+
+// Holds the choices for making a document smaller.
+struct OptimizeOptions {
+    // Holds the resolution colour images are brought down to.
+    ColorDpi i32
+    // Holds the JPEG quality of images brought down, from 1 to 100.
+    JpegQuality i32
+    // Tells whether images above the resolution are brought down.
+    Downsample bool
+    // Tells whether identical streams are stored once.
+    Deduplicate bool
+    // Tells whether streams are compressed.
+    Compress bool
+    // Tells whether small objects are packed into object streams.
+    ObjectStreams bool
+    // Tells whether document information and XMP metadata are removed.
+    RemoveMetadata bool
+    // Tells whether page thumbnails are removed.
+    RemoveThumbnails bool
+    // Tells whether LZW streams are compressed again with Flate.
+    RecompressLzw bool
+}
+
+// Makes the usual choices: 150 dpi images at quality 75, everything
+// compressed and packed, thumbnails removed, metadata kept.
+fn NewOptimizeOptions() OptimizeOptions {
+    OptimizeOptions {
+        ColorDpi = 150
+        JpegQuality = 75
+        Downsample = true
+        Deduplicate = true
+        Compress = true
+        ObjectStreams = true
+        RemoveMetadata = false
+        RemoveThumbnails = true
+        RecompressLzw = true
+    }
+}
+
+// Tells what an optimization did.
+struct OptimizeReport {
+    // Holds the size in bytes before.
+    Before i32
+    // Holds the size in bytes after.
+    After i32
+    // Counts the images brought down to a lower resolution.
+    ImagesResampled i32
+    // Counts the duplicate streams merged.
+    DuplicatesMerged i32
+    // Counts the streams compressed again.
+    StreamsCompressed i32
+}
+
+// Holds a smaller copy of a document and what was done to get it.
+struct Optimized {
+    // Holds the saved document.
+    Data num.Octets
+    // Tells what was done.
+    Report OptimizeReport
+}
+
+// Makes a document smaller and returns it saved.
+fn Optimize(
+    &document Document,
+    options OptimizeOptions
+) Result<Optimized, PdfError> {
+    var report = OptimizeReport {
+        Before = document.Data().Len()
+        After = 0
+        ImagesResampled = 0
+        DuplicatesMerged = 0
+        StreamsCompressed = 0
+    }
+    if options.Downsample {
+        report.ImagesResampled = Downsample(&document, options)
+    }
+    if options.RemoveThumbnails {
+        var page = 0
+        while page < document.PageCount() {
+            document.Objects.Remove(document.Page(page), "Thumb")
+            page += 1
+        }
+    }
+    if options.RemoveMetadata {
+        var what = NoHiddenInfo()
+        what.Metadata = true
+        what.PrivateData = true
+        discard Sanitize(&document, what)
+    }
+    document.LoadAll()
+    if options.RecompressLzw || options.Compress {
+        report.StreamsCompressed = recompress(&document, options)
+    }
+    if options.Deduplicate {
+        report.DuplicatesMerged = Deduplicate(&document)
+    }
+    var save = NewSaveOptions()
+    save.Mode = .Full
+    if options.ObjectStreams {
+        save.Mode = .Compact
+    }
+    save.GarbageCollect = true
+    save.CompressStreams = options.Compress
+    save.DeflateLevel = 9
+    const saved = Save(&document, save) else error {
+        return .Err(error)
+    }
+    report.After = saved.Len()
+    .Ok(Optimized { Data = saved Report = report })
+}
+
+fn filterNamed(&document Document, filter i32, wanted String) bool {
+    if document.Objects.IsName(filter, wanted) return true
+    if !document.Objects.Is(filter, .Array) return false
+    if document.Objects.Len(filter) != 1 return false
+    const only = document.Resolve(document.Objects.At(filter, 0))
+    document.Objects.IsName(only, wanted)
+}
+
+fn plainOrText(&document Document, filter i32) bool {
+    if filter < 0 || document.Objects.Is(filter, .Null) return true
+    filterNamed(&document, filter, "ASCIIHexDecode") ||
+        filterNamed(&document, filter, "ASCII85Decode") ||
+        filterNamed(&document, filter, "RunLengthDecode")
+}
+
+fn recompress(&document Document, options OptimizeOptions) i32 {
+    var count = 0
+    const numbers = document.Numbers()
+    var index = 0
+    while index < numbers.Len() {
+        const number = num.Int(numbers.At(index))
+        index += 1
+        if document.Deleted(number) {
+            continue
+        }
+        const stream = document.Fetch(number)
+        if stream < 0 || !document.Objects.Is(stream, .Stream) {
+            continue
+        }
+        const filter = document.Lookup(stream, "Filter")
+        const lzw = filterNamed(&document, filter, "LZWDecode")
+        const plain = plainOrText(&document, filter)
+        const wanted = (lzw && options.RecompressLzw) ||
+            (plain && options.Compress)
+        if !wanted {
+            continue
+        }
+        const unfiltered = filter < 0 || document.Objects.Is(filter, .Null)
+        if unfiltered && document.Objects.DataLength(stream) < 64 {
+            continue
+        }
+        const parameters = document.Lookup(stream, "DecodeParms")
+        const raw = document.Objects.Data(stream)
+        match Decode(&document.Objects, raw, filter, parameters, false) {
+            Ok(data): {
+                document.SetStreamData(stream, data, true)
+                count += 1
+            }
+            Err(error): { discard error }
+        }
+    }
+    count
+}
+
+fn skippedType(&document Document, stream i32) bool {
+    const kind = document.Lookup(stream, "Type")
+    document.Objects.IsName(kind, "XRef") ||
+        document.Objects.IsName(kind, "ObjStm") ||
+        document.Objects.IsName(kind, "Metadata")
+}
+
+// Stores identical streams once and points every reference at the copy
+// kept. Returns how many streams were merged.
+fn Deduplicate(&document Document) i32 {
+    var seen = col.NewMap<i32>()
+    var table = num.NewNumbers()
+    var merged = num.NewNumbers()
+    const numbers = document.Numbers()
+    var index = 0
+    while index < numbers.Len() {
+        const number = num.Int(numbers.At(index))
+        index += 1
+        if document.Deleted(number) {
+            continue
+        }
+        const stream = document.Fetch(number)
+        if stream < 0 || !document.Objects.Is(stream, .Stream) {
+            continue
+        }
+        if skippedType(&document, stream) {
+            continue
+        }
+        const key = document.Objects.ToText(stream) + "#" +
+            DigestText(document.Objects.Data(stream))
+        var kept = -1
+        discard seen.Visit(
+            key,
+            fn(value i32) void capture(&kept) {
+                kept = value
+            }
+        )
+        if kept < 0 {
+            seen.Set(key, number)
+            continue
+        }
+        while table.Len() <= number {
+            table.Push(0.0)
+        }
+        table.Set(number, f64.From(kept))
+        merged.Push(f64.From(number))
+    }
+    if merged.Len() == 0 return 0
+    discard document.Objects.Retarget(table)
+    var removed = 0
+    while removed < merged.Len() {
+        document.Delete(num.Int(merged.At(removed)))
+        removed += 1
+    }
+    document.InvalidatePages()
+    merged.Len()
+}
+
+fn smallestDpi(&document Document) num.Numbers {
+    var lowest = num.NewNumbers()
+    var page = 0
+    while page < document.PageCount() {
+        const images = ListImages(&document, page)
+        var index = 0
+        while index < images.Len() {
+            const info = col.At(images, index)
+            index += 1
+            const number = document.Objects.ReferenceNumber(info.XObject)
+            const dpi = num.Min(info.DpiX, info.DpiY)
+            if number < 0 || dpi <= 0.0 {
+                continue
+            }
+            while lowest.Len() <= number {
+                lowest.Push(-1.0)
+            }
+            const current = lowest.At(number)
+            if current < 0.0 || dpi < current {
+                lowest.Set(number, dpi)
+            }
+        }
+        page += 1
+    }
+    lowest
+}
+
+// Brings images drawn above the chosen resolution down to it. Returns how
+// many images were replaced.
+fn Downsample(&document Document, options OptimizeOptions) i32 {
+    const lowest = smallestDpi(&document)
+    const target = reals.Of(i64.From(options.ColorDpi))
+    var count = 0
+    var number = 0
+    while number < lowest.Len() {
+        const dpi = lowest.At(number)
+        const current = number
+        number += 1
+        if dpi < target * 1.4 {
+            continue
+        }
+        if resample(&document, current, target / dpi, options.JpegQuality) {
+            count += 1
+        }
+    }
+    count
+}
+
+fn scaledSide(side i32, scale f64) i32 {
+    num.MaxInt(1, num.Int(num.Trunc(reals.Of(i64.From(side)) * scale)))
+}
+
+fn resample(&document Document, number i32, scale f64, quality i32) bool {
+    const image = document.Fetch(number)
+    if image < 0 || !document.Objects.Is(image, .Stream) return false
+    const mask = document.Lookup(image, "ImageMask")
+    if document.Objects.BooleanOf(mask, false) return false
+    const bits = document.Lookup(image, "BitsPerComponent")
+    if document.Objects.IntegerOf(bits, 8) < 8 return false
+    const picture = match DecodeImage(&document, image) {
+        Some(found): found
+        None: { return false }
+    }
+    const width = scaledSide(picture.Width, scale)
+    const height = scaledSide(picture.Height, scale)
+    const scaled = match picture.Scaled(width, height) {
+        Some(found): found
+        None: { return false }
+    }
+    const reference = RasterImage(&document, scaled, quality) else error {
+        discard error
+        return false
+    }
+    const fresh = document.Resolve(reference)
+    const softMask = document.Lookup(image, "SMask")
+    if document.Objects.Is(softMask, .Stream) {
+        match DecodeImage(&document, softMask) {
+            Some(alpha): {
+                match alpha.Channel(0).Scaled(width, height) {
+                    Some(small): {
+                        const made = SoftMask(&document, small)
+                        document.Objects.Set(fresh, "SMask", made)
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    }
+    const interpolate = document.Lookup(image, "Interpolate")
+    if interpolate >= 0 && !document.Objects.Is(interpolate, .Null) {
+        document.Objects.Set(fresh, "Interpolate", interpolate)
+    }
+    const freshNumber = document.Objects.ReferenceNumber(reference)
+    const smaller = document.Objects.DataLength(fresh) <
+        document.Objects.DataLength(image)
+    if smaller {
+        document.Replace(number, fresh)
+    }
+    document.Delete(freshNumber)
+    smaller
+}

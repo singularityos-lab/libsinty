@@ -1,0 +1,567 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.numeric as num
+import texts
+
+// Holds a word read from a scanned page and where it is on the page.
+struct OcrWord implements col.Cloner<OcrWord> {
+    // Holds the text.
+    Text String
+    // Holds the box on the page.
+    Box Rect
+
+    // Returns an independent copy.
+    fn Clone(self) OcrWord {
+        OcrWord { Text = self.Text + "" Box = self.Box }
+    }
+}
+
+// Chooses how CleanScannedPage improves a scanned page.
+struct ScanOptions {
+    // Tells whether the page is turned straight.
+    Deskew bool
+    // Tells whether the paper is made white.
+    Whiten bool
+    // Tells whether dark borders left by the scanner are removed.
+    RemoveBorders bool
+    // Holds the JPEG quality the cleaned image is stored with.
+    JpegQuality i32
+}
+
+// Makes the usual scan options: every step on, quality 85.
+fn NewScanOptions() ScanOptions {
+    ScanOptions {
+        Deskew = true
+        Whiten = true
+        RemoveBorders = true
+        JpegQuality = 85
+    }
+}
+
+// Returns the image that covers most of a page when it covers at least
+// six tenths of it, as a scan does.
+fn MainImage(&document Document, page i32) Option<ImageInfo> {
+    const box = document.PageBox(page, "CropBox")
+    const area = (box.At(2) - box.At(0)) * (box.At(3) - box.At(1))
+    const images = ListImages(&document, page)
+    var best = -1
+    var bestArea = 0.0
+    var index = 0
+    while index < images.Len() {
+        const info = col.At(images, index)
+        const covered = info.Item.Box.Width() * info.Item.Box.Height()
+        if covered > bestArea {
+            bestArea = covered
+            best = index
+        }
+        index += 1
+    }
+    if best < 0 || bestArea < area * 0.6 return .None
+    .Some(col.At(images, best))
+}
+
+fn hasMainImage(&document Document, page i32) bool {
+    match MainImage(&document, page) {
+        Some(found): {
+            discard found
+            true
+        }
+        None: false
+    }
+}
+
+// Tells whether a page is a scan: one large picture and almost no
+// visible text.
+fn IsScanned(&document Document, page i32) bool {
+    if !hasMainImage(&document, page) return false
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var visible = 0
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if isText(item.Kind) && item.RenderMode != 3 {
+            visible += runeCount(texts.Trim(item.Text()))
+        }
+    }
+    visible < 20
+}
+
+// Tells whether a page has any text, visible or not.
+fn HasTextLayer(&document Document, page i32) bool {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if isText(item.Kind) && texts.Trim(item.Text()) != "" return true
+    }
+    false
+}
+
+fn ocrWordOperation(
+    &document Document,
+    &font EmbeddedFont,
+    name String,
+    word OcrWord
+) String {
+    const shown = texts.Trim(word.Text) + " "
+    const size = word.Box.Height() * 0.9
+    const natural = font.Measure(shown, size)
+    var scale = 100.0
+    if natural > 0.0 {
+        scale = word.Box.Width() / natural * 100.0
+    }
+    scale = num.Min(1000.0, num.Max(10.0, scale))
+    "/" + name + " " + shortNumber(size) + " Tf " + shortNumber(scale) +
+        " Tz 1 0 0 1 " + shortNumber(word.Box.Left) + " " +
+        shortNumber(word.Box.Bottom + word.Box.Height() * 0.2) + " Tm " +
+        font.Hex(&document, shown) + " Tj\n"
+}
+
+// Lays invisible text over a scanned page so it can be searched and
+// copied, each word stretched over its box. Returns how many words were
+// added.
+fn AddTextLayer(&document Document, page i32, words col.Vec<OcrWord>) i32 {
+    if words.Len() == 0 return 0
+    var font = FontForPattern(&document, "sans-serif")
+    if !font.Ready return 0
+    const resources = document.PageResources(page, true)
+    const fonts = document.SubDictionary(resources, "Font")
+    const name = UniqueResource(document.Objects, fonts, "OCR")
+    document.Objects.Set(fonts, name, font.Reference)
+    var out = "q\nBT\n3 Tr\n"
+    var count = 0
+    var index = 0
+    while index < words.Len() {
+        const word = col.At(words, index)
+        index += 1
+        const usable = texts.Trim(word.Text) != "" && word.Box.Width() > 0.0 &&
+            word.Box.Height() > 0.0
+        if !usable {
+            continue
+        }
+        out = out + ocrWordOperation(&document, &font, name, word)
+        count += 1
+    }
+    out = out + "ET\nQ\n"
+    var data = num.NewOctets(0)
+    data.AppendText(out)
+    document.AppendPageContent(page, data, false)
+    count
+}
+
+// Returns a three channel copy of a raster: grey is spread over the
+// three channels and alpha is dropped.
+fn RgbRaster(source imaging.Raster) imaging.Raster {
+    if source.Channels == 3 return source.Copy()
+    if source.Channels == 4 return source.Opaque()
+    var out = imaging.NewRaster(source.Width, source.Height, 3, 0)
+    const count = source.Width * source.Height
+    var index = 0
+    while index < count {
+        const value = source.Pixels.At(index * source.Channels)
+        out.Pixels.Set(index * 3, value)
+        out.Pixels.Set(index * 3 + 1, value)
+        out.Pixels.Set(index * 3 + 2, value)
+        index += 1
+    }
+    out
+}
+
+// Returns the brightness of each pixel of a three channel raster.
+fn Greyscale(source imaging.Raster) num.Octets {
+    const count = source.Width * source.Height
+    var out = num.NewOctets(count)
+    var index = 0
+    while index < count {
+        const at = index * 3
+        const grey = (source.Pixels.At(at) * 30 + source.Pixels.At(at + 1) * 59 +
+            source.Pixels.At(at + 2) * 11) / 100
+        out.Set(index, grey)
+        index += 1
+    }
+    out
+}
+
+struct darkPoints {
+    Xs num.Numbers
+    Ys num.Numbers
+    Width i32
+    Height i32
+}
+
+fn darkPointsOf(source imaging.Raster) darkPoints {
+    var work = source.Copy()
+    const factor = num.Min(1.0, 900.0 / f64.From(num.MaxInt(1, source.Width)))
+    if factor < 1.0 {
+        const width = num.MaxInt(1, num.Int(f64.From(source.Width) * factor))
+        const height = num.MaxInt(1, num.Int(f64.From(source.Height) * factor))
+        match source.Scaled(width, height) {
+            Some(scaled): {
+                work = scaled
+            }
+            None: {}
+        }
+    }
+    const grey = Greyscale(work)
+    var points = darkPoints {
+        Xs = num.NewNumbers()
+        Ys = num.NewNumbers()
+        Width = work.Width
+        Height = work.Height
+    }
+    var y = 0
+    while y < work.Height {
+        var x = 0
+        while x < work.Width {
+            if grey.At(y * work.Width + x) < 110 {
+                points.Xs.Push(f64.From(x))
+                points.Ys.Push(f64.From(y))
+            }
+            x += 1
+        }
+        y += 1
+    }
+    points
+}
+
+fn projectionScore(points darkPoints, degrees f64) f64 {
+    const radians = degrees * num.Pi() / 180.0
+    const sine = num.Sin(radians)
+    const cosine = num.Cos(radians)
+    const bins = points.Height * 2 + points.Width
+    var histogram = num.NewNumbers()
+    var bin = 0
+    while bin < bins {
+        histogram.Push(0.0)
+        bin += 1
+    }
+    var index = 0
+    while index < points.Xs.Len() {
+        const row = num.Int(
+            num.Trunc(points.Ys.At(index) * cosine - points.Xs.At(index) * sine)
+        ) + points.Width
+        if row >= 0 && row < bins {
+            histogram.Set(row, histogram.At(row) + 1.0)
+        }
+        index += 1
+    }
+    var score = 0.0
+    bin = 0
+    while bin < bins {
+        score += histogram.At(bin) * histogram.At(bin)
+        bin += 1
+    }
+    score
+}
+
+fn bestAngle(points darkPoints, low f64, high f64, step f64, start f64) f64 {
+    var best = start
+    var bestScore = -1.0
+    var angle = low
+    while angle <= high + 0.000000001 {
+        const score = projectionScore(points, angle)
+        if score > bestScore {
+            bestScore = score
+            best = angle
+        }
+        angle += step
+    }
+    best
+}
+
+// Finds how many degrees a scanned page is tilted by, between -6 and 6,
+// from the angle at which dark pixels line up in the fewest rows.
+fn SkewAngle(source imaging.Raster) f64 {
+    const points = darkPointsOf(source)
+    if points.Xs.Len() < 50 return 0.0
+    const rough = bestAngle(points, -6.0, 6.0, 0.25, 0.0)
+    const fine = bestAngle(points, rough - 0.3, rough + 0.3, 0.05, rough)
+    if num.Abs(fine) < 0.1 return 0.0
+    fine
+}
+
+fn rgbSample(
+    source imaging.Raster,
+    x i32,
+    y i32,
+    channel i32
+) f64 {
+    f64.From(source.Pixels.At((y * source.Width + x) * 3 + channel))
+}
+
+fn blendPixel(
+    source imaging.Raster,
+    &out imaging.Raster,
+    target i32,
+    sx f64,
+    sy f64
+) void {
+    const ix = num.Int(num.Floor(sx))
+    const iy = num.Int(num.Floor(sy))
+    const outside = ix < 0 || iy < 0 || ix + 1 >= source.Width ||
+        iy + 1 >= source.Height
+    if outside return
+    const fx = sx - f64.From(ix)
+    const fy = sy - f64.From(iy)
+    var channel = 0
+    while channel < 3 {
+        const value = rgbSample(source, ix, iy, channel) * (1.0 - fx) * (1.0 - fy) +
+            rgbSample(source, ix + 1, iy, channel) * fx * (1.0 - fy) +
+            rgbSample(source, ix, iy + 1, channel) * (1.0 - fx) * fy +
+            rgbSample(source, ix + 1, iy + 1, channel) * fx * fy
+        const clamped = num.Min(255.0, num.Max(0.0, value))
+        out.Pixels.Set(target * 3 + channel, num.Int(num.Trunc(clamped)))
+        channel += 1
+    }
+}
+
+// Turns a three channel raster by an angle in degrees around its centre,
+// filling uncovered corners with white.
+fn RotateRaster(source imaging.Raster, degrees f64) imaging.Raster {
+    var out = imaging.NewRaster(source.Width, source.Height, 3, 255)
+    const radians = degrees * num.Pi() / 180.0
+    const sine = num.Sin(radians)
+    const cosine = num.Cos(radians)
+    const cx = f64.From(source.Width) / 2.0
+    const cy = f64.From(source.Height) / 2.0
+    var y = 0
+    while y < source.Height {
+        var x = 0
+        while x < source.Width {
+            const dx = f64.From(x) - cx
+            const dy = f64.From(y) - cy
+            const sx = dx * cosine - dy * sine + cx
+            const sy = dx * sine + dy * cosine + cy
+            blendPixel(source, &out, y * source.Width + x, sx, sy)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+fn paperLevel(grey num.Octets) i32 {
+    var histogram = num.NewNumbers()
+    var level = 0
+    while level < 256 {
+        histogram.Push(0.0)
+        level += 1
+    }
+    var index = 0
+    while index < grey.Len() {
+        const value = grey.At(index)
+        histogram.Set(value, histogram.At(value) + 1.0)
+        index += 1
+    }
+    const half = f64.From(grey.Len()) * 0.5
+    var seen = 0.0
+    level = 255
+    while level >= 0 {
+        seen += histogram.At(level)
+        if seen > half return level
+        level -= 1
+    }
+    255
+}
+
+// Makes the paper of a three channel raster white by stretching its
+// brightness so the most common light level becomes full white.
+fn WhitenRaster(&raster imaging.Raster) void {
+    const grey = Greyscale(raster)
+    const white = num.Max(120.0, f64.From(paperLevel(grey) - 10))
+    const size = raster.Pixels.Len()
+    var index = 0
+    while index < size {
+        const value = f64.From(raster.Pixels.At(index)) * 255.0 / white
+        raster.Pixels.Set(index, num.Int(num.Trunc(num.Min(255.0, value))))
+        index += 1
+    }
+}
+
+fn darkRow(grey num.Octets, width i32, y i32) f64 {
+    var dark = 0
+    var x = 0
+    while x < width {
+        if grey.At(y * width + x) < 90 {
+            dark += 1
+        }
+        x += 1
+    }
+    f64.From(dark) / f64.From(num.MaxInt(1, width))
+}
+
+fn darkColumn(grey num.Octets, width i32, height i32, x i32) f64 {
+    var dark = 0
+    var y = 0
+    while y < height {
+        if grey.At(y * width + x) < 90 {
+            dark += 1
+        }
+        y += 1
+    }
+    f64.From(dark) / f64.From(num.MaxInt(1, height))
+}
+
+fn paintOutside(&raster imaging.Raster, inside Rect) void {
+    var y = 0
+    while y < raster.Height {
+        var x = 0
+        while x < raster.Width {
+            const kept = f64.From(y) >= inside.Bottom &&
+                f64.From(y) <= inside.Top && f64.From(x) >= inside.Left &&
+                f64.From(x) <= inside.Right
+            if !kept {
+                const at = (y * raster.Width + x) * 3
+                raster.Pixels.Set(at, 255)
+                raster.Pixels.Set(at + 1, 255)
+                raster.Pixels.Set(at + 2, 255)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Paints white the dark bands a scanner leaves along the edges of a
+// three channel raster, looking at most a quarter of the way in.
+fn RemoveScanBorders(&raster imaging.Raster) void {
+    const grey = Greyscale(raster)
+    const width = raster.Width
+    const height = raster.Height
+    var top = 0
+    while top < height / 4 && darkRow(grey, width, top) > 0.5 {
+        top += 1
+    }
+    var bottom = height - 1
+    while bottom > height * 3 / 4 && darkRow(grey, width, bottom) > 0.5 {
+        bottom -= 1
+    }
+    var left = 0
+    while left < width / 4 && darkColumn(grey, width, height, left) > 0.5 {
+        left += 1
+    }
+    var right = width - 1
+    while right > width * 3 / 4 &&
+        darkColumn(grey, width, height, right) > 0.5 {
+        right -= 1
+    }
+    const inside = Rect {
+        Left = f64.From(left)
+        Bottom = f64.From(top)
+        Right = f64.From(right)
+        Top = f64.From(bottom)
+    }
+    paintOutside(&raster, inside)
+}
+
+// Straightens, cleans and whitens the scan on a page and stores it again
+// as JPEG. Returns the angle the page was turned by.
+fn CleanScannedPage(
+    &document Document,
+    page i32,
+    options ScanOptions
+) Result<f64, PdfError> {
+    const info = match MainImage(&document, page) {
+        Some(found): found
+        None: { return .Ok(0.0) }
+    }
+    if info.XObject < 0 return .Ok(0.0)
+    const decoded = match DecodeImage(&document, info.XObject) {
+        Some(raster): raster
+        None: {
+            return .Err(
+                PdfError {
+                Kind = .Unsupported
+                Message = "the scanned image cannot be decoded"
+            }
+            )
+        }
+    }
+    var work = RgbRaster(decoded)
+    var angle = 0.0
+    if options.Deskew {
+        angle = SkewAngle(work)
+        if angle != 0.0 {
+            work = RotateRaster(work, angle)
+        }
+    }
+    if options.RemoveBorders {
+        RemoveScanBorders(&work)
+    }
+    if options.Whiten {
+        WhitenRaster(&work)
+    }
+    const fresh = match RasterImage(&document, work, options.JpegQuality) {
+        Ok(reference): reference
+        Err(error): { return .Err(error) }
+    }
+    discard ReplaceImage(&document, page, info, fresh)
+    .Ok(angle)
+}
+
+fn fittedPage(added AddedImage, width f64, height f64) Rect {
+    var pageWidth = width
+    var pageHeight = height
+    if pageWidth <= 0.0 || pageHeight <= 0.0 {
+        pageWidth = f64.From(added.Width) * 72.0 / 150.0
+        pageHeight = f64.From(added.Height) * 72.0 / 150.0
+        if pageWidth > 842.0 || pageHeight > 842.0 {
+            const shrink = num.Min(842.0 / pageWidth, 842.0 / pageHeight)
+            pageWidth = pageWidth * shrink
+            pageHeight = pageHeight * shrink
+        }
+    }
+    const turned = width > 0.0 &&
+        (added.Width > added.Height) != (width > height)
+    if turned {
+        const swap = pageWidth
+        pageWidth = pageHeight
+        pageHeight = swap
+    }
+    RectOf(0.0, 0.0, pageWidth, pageHeight)
+}
+
+// Makes a document with one page per picture. With no page size each
+// page takes the picture size at 150 dpi, at most A4; with one, pictures
+// are centred and the page is turned to match each picture.
+fn DocumentFromImages(
+    paths col.Vec<String>,
+    width f64,
+    height f64
+) Result<Document, PdfError> {
+    var document = NewDocument()
+    var index = 0
+    while index < paths.Len() {
+        const path = col.TextAt(paths, index)
+        index += 1
+        const added = match ImageFromFile(&document, path) {
+            Ok(found): found
+            Err(error): { return .Err(error) }
+        }
+        const page = fittedPage(added, width, height)
+        const pageWidth = page.Width()
+        const pageHeight = page.Height()
+        const at = document.PageCount()
+        const made = InsertBlankPage(&document, at, pageWidth, pageHeight)
+        const scale = num.Min(
+            pageWidth / num.Max(1.0, f64.From(added.Width)),
+            pageHeight / num.Max(1.0, f64.From(added.Height))
+        )
+        const drawnWidth = f64.From(added.Width) * scale
+        const drawnHeight = f64.From(added.Height) * scale
+        const box = RectOf(
+            (pageWidth - drawnWidth) / 2.0,
+            (pageHeight - drawnHeight) / 2.0,
+            (pageWidth + drawnWidth) / 2.0,
+            (pageHeight + drawnHeight) / 2.0
+        )
+        discard AddImage(&document, made, added.Reference, box)
+    }
+    .Ok(document)
+}

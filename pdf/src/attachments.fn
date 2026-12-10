@@ -1,0 +1,387 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import sit.gio as gio
+import sit.glib as glib
+import std.format
+import std.text
+import texts
+
+// Holds one file a document carries, in its attachment list or behind a
+// page annotation.
+struct AttachmentInfo implements col.Cloner<AttachmentInfo> {
+    // Holds the file name.
+    Name String
+    // Holds the description.
+    Description String
+    // Holds the size in bytes, or -1 when unknown.
+    Size i32
+    // Holds the page of the annotation, or -1 for the attachment list.
+    Page i32
+    // Holds the file specification dictionary.
+    Spec i32
+    // Holds the annotation reference, or -1.
+    Annotation i32
+
+    // Returns an independent copy.
+    fn Clone(self) AttachmentInfo {
+        AttachmentInfo {
+            Name = self.Name + ""
+            Description = self.Description + ""
+            Size = self.Size
+            Page = self.Page
+            Spec = self.Spec
+            Annotation = self.Annotation
+        }
+    }
+}
+
+// Makes a file specification that embeds a file and returns a reference
+// to it.
+fn FileSpec(
+    &document Document,
+    filename String,
+    data num.Octets,
+    description String
+) i32 {
+    const embedded = document.MakeStream(data, true)
+    document.Objects.Set(
+        embedded,
+        "Type",
+        document.Objects.Name("EmbeddedFile")
+    )
+    const mime = gio.GuessMimeType(filename)
+    if mime != "" {
+        document.Objects.Set(embedded, "Subtype", document.Objects.Name(mime))
+    }
+    const parameters = document.Objects.Dictionary()
+    document.Objects.Set(
+        parameters,
+        "Size",
+        document.Objects.Integer(i64.From(data.Len()))
+    )
+    document.Objects.Set(
+        parameters,
+        "ModDate",
+        document.Objects.Text(DateNow())
+    )
+    const digest = Digest(.Md5, data)
+    const checksum = document.Objects.String(digest, 0, digest.Len(), true)
+    document.Objects.Set(parameters, "CheckSum", checksum)
+    document.Objects.Set(embedded, "Params", parameters)
+    const files = document.Objects.Dictionary()
+    const reference = document.AddReference(embedded)
+    document.Objects.Set(files, "F", reference)
+    document.Objects.Set(files, "UF", reference)
+    const spec = document.Objects.Dictionary()
+    document.Objects.Set(spec, "Type", document.Objects.Name("Filespec"))
+    const encoded = EncodePdfDoc(filename)
+    document.Objects.Set(
+        spec,
+        "F",
+        document.Objects.String(encoded.Data, 0, encoded.Data.Len(), false)
+    )
+    document.Objects.Set(spec, "UF", document.Objects.Text(filename))
+    document.Objects.Set(spec, "EF", files)
+    document.Objects.Set(
+        spec,
+        "AFRelationship",
+        document.Objects.Name("Unspecified")
+    )
+    if description != "" {
+        document.Objects.Set(spec, "Desc", document.Objects.Text(description))
+    }
+    document.AddReference(spec)
+}
+
+// Writes a text in PDFDocEncoding; Complete tells whether nothing had to
+// be replaced by a question mark.
+fn EncodePdfDoc(value String) EncodedText {
+    var out = num.NewOctets(0)
+    var complete = true
+    const size = text.ByteLen(value)
+    var position u64 = 0
+    while position < size {
+        const rune = texts.RuneAt(value, position)
+        position += rune.Width
+        const character = i32.From(rune.Code) else {
+            complete = false
+            out.Push(63)
+            continue
+        }
+        var code = -1
+        const plain = character >= 32 && character < 128
+        const control = character == 10 || character == 13 || character == 9
+        if plain || control {
+            code = character
+        } else {
+            if character >= 161 && character <= 255 && character != 173 {
+                code = character
+            } else {
+                var index = 128
+                while index < 160 {
+                    if character != 0 && pdfDocCode(index) == character {
+                        code = index
+                    }
+                    index += 1
+                }
+            }
+        }
+        if code < 0 {
+            complete = false
+            code = 63
+        }
+        out.Push(code)
+    }
+    EncodedText { Data = out Complete = complete }
+}
+
+fn collectNames(
+    &document Document,
+    node i32,
+    &into num.Numbers,
+    depth i32
+) void {
+    if depth > 32 || !document.Objects.IsDictionary(node) return
+    const names = document.Lookup(node, "Names")
+    into.Append(document.Objects.Items(names))
+    const kidList = document.Lookup(node, "Kids")
+    const kids = document.Objects.Items(kidList)
+    var index = 0
+    while index < kids.Len() {
+        const kid = document.Resolve(num.Int(kids.At(index)))
+        collectNames(&document, kid, &into, depth + 1)
+        index += 1
+    }
+}
+
+fn describeAttachment(&document Document, spec i32) AttachmentInfo {
+    var info = AttachmentInfo {
+        Name = ""
+        Description = document.Objects.TextOf(document.Lookup(spec, "Desc"))
+        Size = -1
+        Page = -1
+        Spec = spec
+        Annotation = -1
+    }
+    const unicode = document.Lookup(spec, "UF")
+    if document.Objects.Is(unicode, .Text) {
+        info.Name = document.Objects.TextOf(unicode)
+    } else {
+        info.Name = document.Objects.TextOf(document.Lookup(spec, "F"))
+    }
+    const stream = document.Lookup(document.Lookup(spec, "EF"), "F")
+    if document.Objects.Is(stream, .Stream) {
+        const size = document.Lookup(document.Lookup(stream, "Params"), "Size")
+        if document.Objects.IsNumber(size) {
+            info.Size = document.Objects.IntegerOf(size, -1)
+        } else {
+            info.Size = document.StreamData(stream).Len()
+        }
+    }
+    info
+}
+
+// Lists the files a document carries, the attachment list first.
+fn ListAttachments(&document Document) col.Vec<AttachmentInfo> {
+    var result = col.NewVec<AttachmentInfo>()
+    const tree = document.Lookup(
+        document.Lookup(document.Catalog(), "Names"),
+        "EmbeddedFiles"
+    )
+    var entries = num.NewNumbers()
+    collectNames(&document, tree, &entries, 0)
+    var index = 0
+    while index + 1 < entries.Len() {
+        const spec = document.Resolve(num.Int(entries.At(index + 1)))
+        const key = document.Resolve(num.Int(entries.At(index)))
+        index += 2
+        if !document.Objects.IsDictionary(spec) {
+            continue
+        }
+        var info = describeAttachment(&document, spec)
+        if info.Name == "" {
+            info.Name = document.Objects.TextOf(key)
+        }
+        result.Push($info)
+    }
+    const annotations = ListAnnotations(&document, -1)
+    index = 0
+    while index < annotations.Len() {
+        const annotation = col.At(annotations, index)
+        index += 1
+        if annotation.Subtype != "FileAttachment" {
+            continue
+        }
+        const spec = document.Lookup(annotation.Dictionary, "FS")
+        if !document.Objects.IsDictionary(spec) {
+            continue
+        }
+        var info = describeAttachment(&document, spec)
+        info.Page = annotation.Page
+        info.Annotation = annotation.Reference
+        result.Push($info)
+    }
+    result
+}
+
+// Returns the bytes of an attached file.
+fn AttachmentData(&document Document, info AttachmentInfo) num.Octets {
+    const files = document.Lookup(info.Spec, "EF")
+    var stream = document.Lookup(files, "UF")
+    if !document.Objects.Is(stream, .Stream) {
+        stream = document.Lookup(files, "F")
+    }
+    document.StreamData(stream)
+}
+
+// Holds the name tree of attachments as names sorted with their file
+// specifications.
+struct namedFiles {
+    Names col.Vec<String>
+    Specs num.Numbers
+
+    fn Has(self, name String) bool {
+        col.HasText(self.Names, name)
+    }
+
+    fn Put(&self, name String, spec i32) void {
+        var index = 0
+        while index < self.Names.Len() {
+            const order = text.Compare(col.TextAt(self.Names, index), name)
+            if order == 0 {
+                self.Specs.Set(index, f64.From(spec))
+                return
+            }
+            if order > 0 {
+                break
+            }
+            index += 1
+        }
+        self.Names.Insert(index, name + "")
+        self.Specs.Insert(index, f64.From(spec))
+    }
+}
+
+fn readNamedFiles(&document Document, tree i32, skip i32) namedFiles {
+    var named = namedFiles {
+        Names = col.NewVec<String>()
+        Specs = num.NewNumbers()
+    }
+    var entries = num.NewNumbers()
+    collectNames(&document, tree, &entries, 0)
+    var index = 0
+    while index + 1 < entries.Len() {
+        const key = document.Objects.TextOf(
+            document.Resolve(num.Int(entries.At(index)))
+        )
+        const spec = num.Int(entries.At(index + 1))
+        index += 2
+        if skip >= 0 && document.Resolve(spec) == skip {
+            continue
+        }
+        named.Put(key, spec)
+    }
+    named
+}
+
+fn writeNamedFiles(&document Document, tree i32, named namedFiles) void {
+    document.Objects.Remove(tree, "Kids")
+    document.Objects.Remove(tree, "Limits")
+    const list = document.Objects.Array()
+    var index = 0
+    while index < named.Names.Len() {
+        document.Objects.Add(
+            list,
+            document.Objects.Text(col.TextAt(named.Names, index))
+        )
+        document.Objects.Add(list, num.Int(named.Specs.At(index)))
+        index += 1
+    }
+    document.Objects.Set(tree, "Names", list)
+}
+
+// Adds a file to the attachment list, numbering the name when it is
+// taken.
+fn AddAttachment(
+    &document Document,
+    filename String,
+    data num.Octets,
+    description String
+) void {
+    const catalog = document.Catalog()
+    const names = document.SubDictionary(catalog, "Names")
+    const tree = document.SubDictionary(names, "EmbeddedFiles")
+    var named = readNamedFiles(&document, tree, -1)
+    var key = filename + ""
+    var number = 2
+    while named.Has(key) {
+        key = filename + " (" + format.I32(number) + ")"
+        number += 1
+    }
+    const spec = FileSpec(&document, filename, data, description)
+    named.Put(key, spec)
+    writeNamedFiles(&document, tree, named)
+    document.Objects.Add(document.SubArray(catalog, "AF"), spec)
+}
+
+// Removes one attached file.
+fn RemoveAttachment(&document Document, info AttachmentInfo) void {
+    if info.Annotation >= 0 && info.Page >= 0 {
+        RemoveAnnotation(&document, info.Page, info.Annotation)
+        return
+    }
+    const catalog = document.Catalog()
+    const tree = document.Lookup(
+        document.Lookup(catalog, "Names"),
+        "EmbeddedFiles"
+    )
+    if !document.Objects.IsDictionary(tree) return
+    const remaining = readNamedFiles(&document, tree, info.Spec)
+    writeNamedFiles(&document, tree, remaining)
+    const associated = document.Lookup(catalog, "AF")
+    if !document.Objects.Is(associated, .Array) return
+    const kept = document.Objects.Array()
+    const items = document.Objects.Items(associated)
+    var index = 0
+    while index < items.Len() {
+        const item = num.Int(items.At(index))
+        index += 1
+        if document.Resolve(item) != info.Spec {
+            document.Objects.Add(kept, item)
+        }
+    }
+    document.Objects.Set(catalog, "AF", kept)
+}
+
+// Removes every attached file, the portfolio view and file annotations.
+fn RemoveAllAttachments(&document Document) void {
+    const catalog = document.Catalog()
+    const names = document.Lookup(catalog, "Names")
+    if document.Objects.IsDictionary(names) {
+        document.Objects.Remove(names, "EmbeddedFiles")
+    }
+    document.Objects.Remove(catalog, "AF")
+    document.Objects.Remove(catalog, "Collection")
+    var page = 0
+    while page < document.PageCount() {
+        const annotations = ListAnnotations(&document, page)
+        var index = 0
+        while index < annotations.Len() {
+            const annotation = col.At(annotations, index)
+            index += 1
+            if annotation.Subtype == "FileAttachment" {
+                RemoveAnnotation(&document, page, annotation.Reference)
+            }
+        }
+        page += 1
+    }
+}
+
+// Tells whether a document is a portfolio of files.
+fn IsPortfolio(&document Document) bool {
+    document.Objects.IsDictionary(
+        document.Lookup(document.Catalog(), "Collection")
+    )
+}

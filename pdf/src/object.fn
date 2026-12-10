@@ -1,0 +1,810 @@
+package sinty.pdf
+
+import reals
+import sinty.collections as col
+import sinty.numeric as num
+import std.format
+import std.text
+import texts
+
+// Says what a PDF value is.
+enum Kind {
+    // Is the null object.
+    Null
+    // Is true or false.
+    Boolean
+    // Is a whole number.
+    Integer
+    // Is a number with decimals.
+    Real
+    // Is a string.
+    Text
+    // Is a name, such as /Type.
+    Name
+    // Is an array.
+    Array
+    // Is a dictionary.
+    Dictionary
+    // Is a dictionary with data.
+    Stream
+    // Is a reference to a numbered object.
+    Reference
+    // Is a bare keyword, such as a content operator.
+    Keyword
+}
+
+fn kindCode(kind Kind) f64 {
+    match kind {
+        Null: 0.0
+        Boolean: 1.0
+        Integer: 2.0
+        Real: 3.0
+        Text: 4.0
+        Name: 5.0
+        Array: 6.0
+        Dictionary: 7.0
+        Stream: 8.0
+        Reference: 9.0
+        Keyword: 10.0
+    }
+}
+
+fn kindFrom(code i32) Kind {
+    const kinds = [
+        Kind.Null,
+        Kind.Boolean,
+        Kind.Integer,
+        Kind.Real,
+        Kind.Text,
+        Kind.Name,
+        Kind.Array,
+        Kind.Dictionary,
+        Kind.Stream,
+        Kind.Reference,
+        Kind.Keyword
+    ]
+    if code < 0 || code > 10 return .Null
+    const at = usize.From(code) else {
+        return .Null
+    }
+    kinds[at]
+}
+
+// Holds PDF values in flat lists; a value is its position. Strings and
+// stream data live in one byte heap, names and keywords as texts, and
+// arrays and dictionaries as linked lists of their items.
+struct Objects {
+    kinds num.Numbers
+    numbers num.Numbers
+    extras num.Numbers
+    starts num.Numbers
+    lengths num.Numbers
+    firsts num.Numbers
+    lasts num.Numbers
+    nexts num.Numbers
+    words col.Vec<String>
+    heap num.Octets
+
+    // Counts the values ever made.
+    fn Count(self) i32 {
+        self.kinds.Len()
+    }
+
+    fn make(&self, kind Kind, value f64, word String) i32 {
+        self.kinds.Push(kindCode(kind))
+        self.numbers.Push(value)
+        self.extras.Push(0.0)
+        self.starts.Push(0.0)
+        self.lengths.Push(0.0)
+        self.firsts.Push(-1.0)
+        self.lasts.Push(-1.0)
+        self.nexts.Push(-1.0)
+        self.words.Push(text.Copy(word))
+        self.kinds.Len() - 1
+    }
+
+    // Makes a null value.
+    fn Null(&self) i32 {
+        self.make(.Null, 0.0, "")
+    }
+
+    // Makes a boolean.
+    fn Boolean(&self, value bool) i32 {
+        if value return self.make(.Boolean, 1.0, "")
+        self.make(.Boolean, 0.0, "")
+    }
+
+    // Makes a whole number.
+    fn Integer(&self, value i64) i32 {
+        self.make(.Integer, reals.Of(value), "")
+    }
+
+    // Makes a real number.
+    fn Real(&self, value f64) i32 {
+        self.make(.Real, value, "")
+    }
+
+    // Makes a whole number when the value has no fraction, else a real.
+    fn Number(&self, value f64) i32 {
+        if value == num.Floor(value) && reals.Abs(value) < 1.0e15 {
+            return self.make(.Integer, value, "")
+        }
+        self.make(.Real, value, "")
+    }
+
+    // Makes a name, written without its slash.
+    fn Name(&self, value String) i32 {
+        self.make(.Name, 0.0, value)
+    }
+
+    // Makes an operator or other bare keyword.
+    fn Keyword(&self, value String) i32 {
+        self.make(.Keyword, 0.0, value)
+    }
+
+    // Makes a reference to an indirect object.
+    fn Reference(&self, number i32, generation i32) i32 {
+        const value = self.make(.Reference, f64.From(number), "")
+        self.extras.Set(value, f64.From(generation))
+        value
+    }
+
+    // Makes a string out of part of a byte run; hex says how to write it.
+    fn String(&self, source num.Octets, from i32, amount i32, hex bool) i32 {
+        const value = self.make(.Text, 0.0, "")
+        self.store(value, source, from, amount)
+        if hex {
+            self.extras.Set(value, 1.0)
+        }
+        value
+    }
+
+    // Makes a string holding a text: plain bytes when it is ASCII, else
+    // UTF-16BE with a byte order mark.
+    fn Text(&self, value String) i32 {
+        var encoded = EncodeText(value)
+        const made = self.String(encoded, 0, encoded.Len(), false)
+        made
+    }
+
+    // Makes an empty array.
+    fn Array(&self) i32 {
+        self.make(.Array, 0.0, "")
+    }
+
+    // Makes an array of numbers.
+    fn Numbers(&self, values num.Numbers) i32 {
+        const list = self.Array()
+        var index = 0
+        while index < values.Len() {
+            self.Add(list, self.Number(values.At(index)))
+            index += 1
+        }
+        list
+    }
+
+    // Makes an array of names.
+    fn Names(&self, values col.Vec<String>) i32 {
+        const list = self.Array()
+        var index = 0
+        while index < values.Len() {
+            self.Add(list, self.Name(col.TextAt(values, index)))
+            index += 1
+        }
+        list
+    }
+
+    // Makes an empty dictionary.
+    fn Dictionary(&self) i32 {
+        self.make(.Dictionary, 0.0, "")
+    }
+
+    // Makes a stream with a dictionary, which it takes, and data.
+    fn Stream(
+        &self,
+        dictionary i32,
+        source num.Octets,
+        from i32,
+        amount i32
+    ) i32 {
+        const value = self.make(.Stream, 0.0, "")
+        self.firsts.Set(value, self.firsts.At(dictionary))
+        self.lasts.Set(value, self.lasts.At(dictionary))
+        self.store(value, source, from, amount)
+        value
+    }
+
+    fn store(&self, value i32, source num.Octets, from i32, amount i32) void {
+        self.starts.Set(value, f64.From(self.heap.Len()))
+        self.lengths.Set(value, f64.From(amount))
+        self.heap.AppendRange(source, from, amount)
+    }
+
+    // Replaces the data of a stream or string.
+    fn SetData(&self, value i32, source num.Octets) void {
+        self.store(value, source, 0, source.Len())
+    }
+
+    // Returns what a value is.
+    fn KindOf(self, value i32) Kind {
+        if value < 0 || value >= self.Count() return .Null
+        kindFrom(num.Int(self.kinds.At(value)))
+    }
+
+    // Tells whether a value is of a kind.
+    fn Is(self, value i32, kind Kind) bool {
+        kindCode(self.KindOf(value)) == kindCode(kind)
+    }
+
+    // Tells whether a value holds dictionary entries.
+    fn IsDictionary(self, value i32) bool {
+        self.Is(value, .Dictionary) || self.Is(value, .Stream)
+    }
+
+    // Tells whether a value is a number.
+    fn IsNumber(self, value i32) bool {
+        self.Is(value, .Integer) || self.Is(value, .Real)
+    }
+
+    // Tells whether a value is a name, and that name when wanted is set.
+    fn IsName(self, value i32, wanted String) bool {
+        if !self.Is(value, .Name) return false
+        wanted == "" || col.TextAt(self.words, value) == wanted
+    }
+
+    // Tells whether a value is a keyword, and that keyword when wanted is
+    // set.
+    fn IsKeyword(self, value i32, wanted String) bool {
+        if !self.Is(value, .Keyword) return false
+        wanted == "" || col.TextAt(self.words, value) == wanted
+    }
+
+    // Returns a number, or the fallback when the value is not one.
+    fn NumberOf(self, value i32, fallback f64) f64 {
+        if !self.IsNumber(value) return fallback
+        self.numbers.At(value)
+    }
+
+    // Returns a whole number, or the fallback when the value is not one.
+    fn IntegerOf(self, value i32, fallback i32) i32 {
+        if !self.IsNumber(value) return fallback
+        num.Int(num.Trunc(self.numbers.At(value)))
+    }
+
+    // Returns a boolean, or the fallback when the value is not one.
+    fn BooleanOf(self, value i32, fallback bool) bool {
+        if !self.Is(value, .Boolean) return fallback
+        self.numbers.At(value) != 0.0
+    }
+
+    // Returns the name or keyword of a value, or an empty text.
+    fn WordOf(self, value i32) String {
+        if value < 0 || value >= self.Count() return ""
+        col.TextAt(self.words, value)
+    }
+
+    // Returns the object number of a reference.
+    fn ReferenceNumber(self, value i32) i32 {
+        if !self.Is(value, .Reference) return -1
+        num.Int(self.numbers.At(value))
+    }
+
+    // Points every reference to an object listed in table at the object
+    // number the table gives for it; a table entry of 0 keeps the
+    // reference. Returns how many references changed.
+    fn Retarget(&self, table num.Numbers) i32 {
+        var changed = 0
+        var value = 0
+        while value < self.Count() {
+            const number = self.ReferenceNumber(value)
+            const listed = number >= 0 && number < table.Len()
+            if listed && table.At(number) > 0.0 {
+                self.numbers.Set(value, table.At(number))
+                self.extras.Set(value, 0.0)
+                changed += 1
+            }
+            value += 1
+        }
+        changed
+    }
+
+    // Returns the generation of a reference.
+    fn ReferenceGeneration(self, value i32) i32 {
+        if !self.Is(value, .Reference) return 0
+        num.Int(self.extras.At(value))
+    }
+
+    // Tells whether a string is written in hex.
+    fn IsHex(self, value i32) bool {
+        self.Is(value, .Text) && self.extras.At(value) != 0.0
+    }
+
+    // Counts the bytes of a string or stream.
+    fn DataLength(self, value i32) i32 {
+        if value < 0 || value >= self.Count() return 0
+        num.Int(self.lengths.At(value))
+    }
+
+    // Copies out the bytes of a string or stream.
+    fn Data(self, value i32) num.Octets {
+        const from = num.Int(self.starts.At(value))
+        self.heap.Slice(from, self.DataLength(value))
+    }
+
+    // Returns the byte at a position of a string or stream.
+    fn DataAt(self, value i32, position i32) i32 {
+        self.heap.At(num.Int(self.starts.At(value)) + position)
+    }
+
+    // Returns the text of a name or string, decoding PDF text strings.
+    fn TextOf(self, value i32) String {
+        if self.Is(value, .Name) return self.WordOf(value)
+        if !self.Is(value, .Text) return ""
+        var data = self.Data(value)
+        const decoded = DecodeText(data)
+        decoded
+    }
+
+    // Counts the items of an array or the entries of a dictionary.
+    fn Len(self, value i32) i32 {
+        var amount = 0
+        var item = self.first(value)
+        while item >= 0 {
+            amount += 1
+            item = self.next(item)
+        }
+        amount
+    }
+
+    fn first(self, value i32) i32 {
+        if value < 0 || value >= self.Count() return -1
+        num.Int(self.firsts.At(value))
+    }
+
+    fn next(self, item i32) i32 {
+        num.Int(self.nexts.At(item))
+    }
+
+    // Returns the item of an array at a position, or a null value.
+    fn At(&self, value i32, position i32) i32 {
+        if !self.Is(value, .Array) || position < 0 return self.Null()
+        var item = self.first(value)
+        var index = 0
+        while item >= 0 {
+            if index == position return self.itemValue(item)
+            item = self.next(item)
+            index += 1
+        }
+        self.Null()
+    }
+
+    // Returns the items of an array in order.
+    fn Items(self, value i32) num.Numbers {
+        var list = num.NewNumbers()
+        if !self.Is(value, .Array) return list
+        var item = self.first(value)
+        while item >= 0 {
+            list.Push(f64.From(self.itemValue(item)))
+            item = self.next(item)
+        }
+        list
+    }
+
+    fn itemValue(self, item i32) i32 {
+        num.Int(self.numbers.At(item))
+    }
+
+    fn link(&self, container i32, label String, value i32) void {
+        const item = self.make(.Null, f64.From(value), label)
+        const last = num.Int(self.lasts.At(container))
+        if last < 0 {
+            self.firsts.Set(container, f64.From(item))
+        } else {
+            self.nexts.Set(last, f64.From(item))
+        }
+        self.lasts.Set(container, f64.From(item))
+    }
+
+    // Adds an item at the end of an array.
+    fn Add(&self, list i32, value i32) void {
+        if !self.Is(list, .Array) return
+        self.link(list, "", value)
+    }
+
+    fn entry(self, dictionary i32, key String) i32 {
+        if !self.IsDictionary(dictionary) return -1
+        var item = self.first(dictionary)
+        while item >= 0 {
+            if col.TextAt(self.words, item) == key return item
+            item = self.next(item)
+        }
+        - 1
+    }
+
+    // Returns the value of a dictionary entry, or -1 when it has none.
+    fn Get(self, dictionary i32, key String) i32 {
+        const item = self.entry(dictionary, key)
+        if item < 0 return -1
+        self.itemValue(item)
+    }
+
+    // Tells whether a dictionary has an entry.
+    fn Has(self, dictionary i32, key String) bool {
+        self.entry(dictionary, key) >= 0
+    }
+
+    // Sets a dictionary entry, keeping its place when it exists.
+    fn Set(&self, dictionary i32, key String, value i32) void {
+        if !self.IsDictionary(dictionary) return
+        const item = self.entry(dictionary, key)
+        if item >= 0 {
+            self.numbers.Set(item, f64.From(value))
+            return
+        }
+        self.link(dictionary, key, value)
+    }
+
+    // Removes a dictionary entry.
+    fn Remove(&self, dictionary i32, key String) void {
+        var before = -1
+        var item = self.first(dictionary)
+        while item >= 0 {
+            if col.TextAt(self.words, item) == key {
+                const after = self.next(item)
+                if before < 0 {
+                    self.firsts.Set(dictionary, f64.From(after))
+                } else {
+                    self.nexts.Set(before, f64.From(after))
+                }
+                if num.Int(self.lasts.At(dictionary)) == item {
+                    self.lasts.Set(dictionary, f64.From(before))
+                }
+                return
+            }
+            before = item
+            item = self.next(item)
+        }
+    }
+
+    // Returns the keys of a dictionary in written order.
+    fn Keys(self, dictionary i32) col.Vec<String> {
+        var keys = col.NewVec<String>()
+        var item = self.first(dictionary)
+        while item >= 0 {
+            keys.Push(col.TextAt(self.words, item))
+            item = self.next(item)
+        }
+        keys
+    }
+
+    // Copies a value and everything inside it.
+    fn Clone(&self, value i32) i32 {
+        match self.KindOf(value) {
+            Array: {
+                const copy = self.Array()
+                const items = self.Items(value)
+                var index = 0
+                while index < items.Len() {
+                    self.Add(copy, self.Clone(num.Int(items.At(index))))
+                    index += 1
+                }
+                copy
+            }
+            Dictionary: self.cloneEntries(value, self.Dictionary())
+            Stream: {
+                const dictionary = self.cloneEntries(value, self.Dictionary())
+                var data = self.Data(value)
+                self.Stream(dictionary, data, 0, data.Len())
+            }
+            _: {
+                const copy = self.make(
+                    self.KindOf(value),
+                    self.numbers.At(value),
+                    self.WordOf(value)
+                )
+                self.extras.Set(copy, self.extras.At(value))
+                self.starts.Set(copy, self.starts.At(value))
+                self.lengths.Set(copy, self.lengths.At(value))
+                copy
+            }
+        }
+    }
+
+    fn cloneEntries(&self, source i32, target i32) i32 {
+        const keys = self.Keys(source)
+        var index = 0
+        while index < keys.Len() {
+            const key = col.TextAt(keys, index)
+            self.Set(target, key, self.Clone(self.Get(source, key)))
+            index += 1
+        }
+        target
+    }
+
+    // Writes a value in PDF syntax; a stream writes its dictionary only.
+    fn Write(self, value i32, &out num.Octets) void {
+        match self.KindOf(value) {
+            Null: out.AppendText("null")
+            Boolean: {
+                if self.BooleanOf(value, false) {
+                    out.AppendText("true")
+                } else {
+                    out.AppendText("false")
+                }
+            }
+            Integer: out.AppendText(FormatNumber(self.numbers.At(value)))
+            Real: out.AppendText(FormatNumber(self.numbers.At(value)))
+            Name: out.AppendText(EncodeName(self.WordOf(value)))
+            Keyword: out.AppendText(self.WordOf(value))
+            Text: self.writeString(value, &out)
+            Reference: {
+                const number = format.I32(self.ReferenceNumber(value))
+                const generation = format.I32(self.ReferenceGeneration(value))
+                out.AppendText(number + " " + generation + " R")
+            }
+            Array: {
+                out.AppendText("[")
+                var item = self.first(value)
+                var started = false
+                while item >= 0 {
+                    if started {
+                        out.AppendText(" ")
+                    }
+                    started = true
+                    self.Write(self.itemValue(item), &out)
+                    item = self.next(item)
+                }
+                out.AppendText("]")
+            }
+            _: {
+                out.AppendText("<<")
+                var item = self.first(value)
+                while item >= 0 {
+                    out.AppendText(EncodeName(col.TextAt(self.words, item)))
+                    const inner = self.itemValue(item)
+                    if !self.selfDelimited(inner) {
+                        out.AppendText(" ")
+                    }
+                    self.Write(inner, &out)
+                    item = self.next(item)
+                }
+                out.AppendText(">>")
+            }
+        }
+    }
+
+    fn selfDelimited(self, value i32) bool {
+        match self.KindOf(value) {
+            Array: true
+            Dictionary: true
+            Text: true
+            Name: true
+            _: false
+        }
+    }
+
+    fn writeString(self, value i32, &out num.Octets) void {
+        const size = self.DataLength(value)
+        if self.IsHex(value) {
+            out.AppendText("<")
+            var index = 0
+            while index < size {
+                out.AppendText(hexByte(self.DataAt(value, index)))
+                index += 1
+            }
+            out.AppendText(">")
+            return
+        }
+        out.Push(40)
+        var index = 0
+        while index < size {
+            const code = self.DataAt(value, index)
+            index += 1
+            if code == 40 || code == 41 || code == 92 {
+                out.Push(92)
+                out.Push(code)
+                continue
+            }
+            if code == 10 {
+                out.AppendText("\\n")
+                continue
+            }
+            if code == 13 {
+                out.AppendText("\\r")
+                continue
+            }
+            out.Push(code)
+        }
+        out.Push(41)
+    }
+
+    // Returns a value written in PDF syntax.
+    fn ToText(self, value i32) String {
+        var out = num.NewOctets(0)
+        self.Write(value, &out)
+        var shown = ""
+        var index = 0
+        while index < out.Len() {
+            shown = shown + characterText(out.At(index))
+            index += 1
+        }
+        shown
+    }
+}
+
+// Makes an empty set of values.
+fn NewObjects() Objects {
+    Objects {
+        kinds = num.NewNumbers()
+        numbers = num.NewNumbers()
+        extras = num.NewNumbers()
+        starts = num.NewNumbers()
+        lengths = num.NewNumbers()
+        firsts = num.NewNumbers()
+        lasts = num.NewNumbers()
+        nexts = num.NewNumbers()
+        words = col.NewVec<String>()
+        heap = num.NewOctets(0)
+    }
+}
+
+fn hexDigit(value i32) String {
+    const digits = "0123456789ABCDEF"
+    const at = u64.From(value & 15) else {
+        return "0"
+    }
+    texts.Slice(digits, at, at + 1)
+}
+
+fn hexByte(value i32) String {
+    hexDigit(value >> 4) + hexDigit(value)
+}
+
+// Tells whether a byte ends a PDF token.
+fn IsDelimiter(code i32) bool {
+    code == 40 || code == 41 || code == 60 || code == 62 || code == 91 ||
+        code == 93 || code == 123 || code == 125 || code == 47 || code == 37
+}
+
+// Tells whether a byte is PDF white space.
+fn IsSpace(code i32) bool {
+    code == 0 || code == 9 || code == 10 || code == 12 || code == 13 ||
+        code == 32
+}
+
+// Writes a number the way PDF expects: whole numbers bare, others with
+// at most six decimals and no trailing zeros.
+fn FormatNumber(value f64) String {
+    if value == num.Floor(value) && reals.Abs(value) < 1.0e15 {
+        return format.I64(reals.Whole(value))
+    }
+    if reals.Abs(value) < 0.000001 return "0"
+    var shown = reals.Fixed(value, 6)
+    while text.EndsWith(shown, "0") {
+        shown = texts.Slice(shown, 0, text.ByteLen(shown) - 1)
+    }
+    if text.EndsWith(shown, ".") {
+        shown = texts.Slice(shown, 0, text.ByteLen(shown) - 1)
+    }
+    if shown == "-0" return "0"
+    shown
+}
+
+// Writes a name with its slash, escaping bytes PDF does not allow bare.
+fn EncodeName(name String) String {
+    var out = "/"
+    const size = text.ByteLen(name)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(name, index)
+        index += 1
+        const value = i32.From(code) else {
+            continue
+        }
+        if code < 33 || code > 126 || code == 35 || IsDelimiter(value) {
+            out = out + "#" + hexByte(value)
+            continue
+        }
+        out = out + texts.Slice(name, index - 1, index)
+    }
+    out
+}
+
+// Turns a text into PDF string bytes: plain when it is ASCII, else
+// UTF-16BE with a byte order mark.
+fn EncodeText(value String) num.Octets {
+    var out = num.NewOctets(0)
+    const size = text.ByteLen(value)
+    var ascii = true
+    var index u64 = 0
+    while index < size {
+        if texts.ByteAt(value, index) >= 128 {
+            ascii = false
+        }
+        index += 1
+    }
+    if ascii {
+        out.AppendText(value)
+        return out
+    }
+    out.Push(254)
+    out.Push(255)
+    var offset u64 = 0
+    while offset < size {
+        const rune = texts.RuneAt(value, offset)
+        offset += rune.Width
+        const code = i32.From(rune.Code) else {
+            continue
+        }
+        if code > 65535 {
+            const rest = code - 65536
+            const high = 55296 + (rest >> 10)
+            const low = 56320 + (rest & 1023)
+            out.Push(high >> 8)
+            out.Push(high)
+            out.Push(low >> 8)
+            out.Push(low)
+            continue
+        }
+        out.Push(code >> 8)
+        out.Push(code)
+    }
+    out
+}
+
+fn pdfDocCode(code i32) i32 {
+    const low = [728, 711, 710, 729, 733, 731, 730, 732]
+    const high = [
+        8226, 8224, 8225, 8230, 8212, 8211, 402, 8260,
+        8249, 8250, 8722, 8240, 8222, 8220, 8221, 8216,
+        8217, 8218, 8482, 64257, 64258, 321, 338, 352,
+        376, 381, 305, 322, 339, 353, 382, 0
+    ]
+    if code >= 24 && code <= 31 return low[indexOf32(code - 24)]
+    if code >= 128 && code <= 159 return high[indexOf32(code - 128)]
+    if code == 173 return 0
+    code
+}
+
+fn appendCode(shown String, code i32) String {
+    if code <= 0 return shown + ""
+    const value = u64.From(code) else {
+        return shown + ""
+    }
+    shown + texts.FromCode(value)
+}
+
+// Decodes PDF string bytes into a text: UTF-16BE or UTF-8 with a byte
+// order mark, otherwise PDFDocEncoding.
+fn DecodeText(data num.Octets) String {
+    const size = data.Len()
+    var shown = ""
+    if size >= 2 && data.At(0) == 254 && data.At(1) == 255 {
+        var index = 2
+        while index + 1 < size {
+            var code = (data.At(index) << 8) | data.At(index + 1)
+            index += 2
+            if code >= 55296 && code < 56320 && index + 1 < size {
+                const low = (data.At(index) << 8) | data.At(index + 1)
+                code = 65536 + ((code - 55296) << 10) + (low - 56320)
+                index += 2
+            }
+            shown = appendCode(shown, code)
+        }
+        return shown
+    }
+    if size >= 3 && data.At(0) == 239 && data.At(1) == 187 &&
+        data.At(2) == 191 {
+        var rest = data.Slice(3, size - 3)
+        const raw = rest.ToBytes() else {
+            return ""
+        }
+        return texts.MadeValid(raw)
+    }
+    var index = 0
+    while index < size {
+        shown = appendCode(shown, pdfDocCode(data.At(index)))
+        index += 1
+    }
+    shown
+}

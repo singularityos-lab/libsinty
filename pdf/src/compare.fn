@@ -1,0 +1,532 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import texts
+
+// Tells what changed between two documents.
+enum ChangeKind {
+    // Means words were added.
+    Inserted
+    // Means words were removed.
+    Deleted
+    // Means words were replaced by others.
+    Replaced
+    // Means a page was added.
+    PageAdded
+    // Means a page was removed.
+    PageRemoved
+}
+
+// Holds a word of a page and where it is.
+struct Word implements col.Cloner<Word> {
+    // Holds the text.
+    Text String
+    // Holds the box it covers on the page.
+    Box Rect
+
+    // Returns an independent copy.
+    fn Clone(self) Word {
+        Word { Text = self.Text + "" Box = self.Box }
+    }
+}
+
+// Holds the words of one page in reading order.
+struct PageWords implements col.Cloner<PageWords> {
+    // Holds the words.
+    Words col.Vec<Word>
+
+    // Returns an independent copy.
+    fn Clone(self) PageWords {
+        PageWords { Words = col.CloneVec(self.Words) }
+    }
+}
+
+// Holds one difference between two documents.
+struct Change implements col.Cloner<Change> {
+    // Holds what changed.
+    Kind ChangeKind
+    // Holds the page in the first document, or -1.
+    PageA i32
+    // Holds the page in the second document, or -1.
+    PageB i32
+    // Holds the text as it was.
+    OldText String
+    // Holds the text as it is now.
+    NewText String
+    // Holds the boxes of the old words in the first document.
+    BoxesA col.Vec<Rect>
+    // Holds the boxes of the new words in the second document.
+    BoxesB col.Vec<Rect>
+
+    // Returns an independent copy.
+    fn Clone(self) Change {
+        Change {
+            Kind = self.Kind
+            PageA = self.PageA
+            PageB = self.PageB
+            OldText = self.OldText + ""
+            NewText = self.NewText + ""
+            BoxesA = col.CloneVec(self.BoxesA)
+            BoxesB = col.CloneVec(self.BoxesB)
+        }
+    }
+}
+
+// Holds every difference found and how many of each kind.
+struct CompareResult {
+    // Holds the differences in reading order.
+    Changes col.Vec<Change>
+    // Counts the words added.
+    InsertedWords i32
+    // Counts the words removed.
+    DeletedWords i32
+    // Counts the replacements.
+    Replaced i32
+    // Counts the pages added.
+    PagesAdded i32
+    // Counts the pages removed.
+    PagesRemoved i32
+    // Counts the pages of the first document.
+    PagesA i32
+    // Counts the pages of the second document.
+    PagesB i32
+
+    // Tells whether no difference was found.
+    fn Identical(self) bool {
+        self.Changes.Len() == 0
+    }
+}
+
+fn newChange(kind ChangeKind) Change {
+    Change {
+        Kind = kind
+        PageA = -1
+        PageB = -1
+        OldText = ""
+        NewText = ""
+        BoxesA = col.NewVec<Rect>()
+        BoxesB = col.NewVec<Rect>()
+    }
+}
+
+struct wordReader {
+    Result col.Vec<Word>
+    Current String
+    Box Rect
+    LastX f64
+    LastY f64
+    Started bool
+}
+
+fn flushWord(&reader wordReader) void {
+    if reader.Current == "" return
+    const shown = replace reader.Current with ""
+    var word = Word { Text = shown Box = reader.Box }
+    reader.Result.Push($word)
+    reader.Box = EmptyRect()
+}
+
+fn readGlyph(&reader wordReader, glyph Glyph) void {
+    const y = (glyph.Box.Bottom + glyph.Box.Top) / 2.0
+    const height = glyph.Box.Height()
+    const gap = reader.Started &&
+        (glyph.Box.Left - reader.LastX > height * 0.2 ||
+        num.Abs(y - reader.LastY) > height * 0.6)
+    const blank = glyph.Space || texts.Trim(glyph.Text) == ""
+    if blank || gap {
+        flushWord(&reader)
+    }
+    reader.LastX = glyph.Box.Right
+    reader.LastY = y
+    reader.Started = true
+    if blank return
+    reader.Current = reader.Current + glyph.Text
+    reader.Box.Union(glyph.Box)
+}
+
+// Splits the text of a page into words with their boxes.
+fn PageWordList(&document Document, page i32) col.Vec<Word> {
+    var reader = wordReader {
+        Result = col.NewVec<Word>()
+        Current = ""
+        Box = EmptyRect()
+        LastX = 0.0
+        LastY = 0.0
+        Started = false
+    }
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if !isText(item.Kind) {
+            continue
+        }
+        var at = 0
+        while at < item.Glyphs.Len() {
+            readGlyph(&reader, col.At(item.Glyphs, at))
+            at += 1
+        }
+    }
+    flushWord(&reader)
+    const words = replace reader.Result with col.NewVec<Word>()
+    words
+}
+
+fn joinWords(list col.Vec<Word>, from i32, to i32) String {
+    var out = ""
+    var index = from
+    while index < to {
+        if out != "" {
+            out = out + " "
+        }
+        out = out + col.At(list, index).Text
+        index += 1
+    }
+    out
+}
+
+fn sameWord(a col.Vec<Word>, b col.Vec<Word>, i i32, j i32) bool {
+    col.At(a, i).Text == col.At(b, j).Text
+}
+
+struct wordSpan {
+    A1 i32
+    A2 i32
+    B1 i32
+    B2 i32
+    PageA i32
+    PageB i32
+}
+
+fn emitChange(
+    a col.Vec<Word>,
+    b col.Vec<Word>,
+    span wordSpan,
+    &result CompareResult
+) void {
+    var change = newChange(.Inserted)
+    change.PageA = span.PageA
+    change.PageB = span.PageB
+    change.OldText = joinWords(a, span.A1, span.A2)
+    change.NewText = joinWords(b, span.B1, span.B2)
+    var index = span.A1
+    while index < span.A2 {
+        change.BoxesA.Push(col.At(a, index).Box)
+        index += 1
+    }
+    index = span.B1
+    while index < span.B2 {
+        change.BoxesB.Push(col.At(b, index).Box)
+        index += 1
+    }
+    const removed = span.A2 - span.A1
+    const added = span.B2 - span.B1
+    result.DeletedWords += removed
+    result.InsertedWords += added
+    if removed > 0 && added > 0 {
+        change.Kind = .Replaced
+        result.Replaced += 1
+    } else {
+        if removed > 0 {
+            change.Kind = .Deleted
+        }
+    }
+    result.Changes.Push($change)
+}
+
+fn commonTable(
+    a col.Vec<Word>,
+    b col.Vec<Word>,
+    prefix i32,
+    an i32,
+    bm i32
+) num.Numbers {
+    const width = bm + 1
+    var table = num.NewNumbers()
+    var cell = 0
+    while cell < (an + 1) * width {
+        table.Push(0.0)
+        cell += 1
+    }
+    var i = an - 1
+    while i >= 0 {
+        var j = bm - 1
+        while j >= 0 {
+            var value = num.Max(table.At((i + 1) * width + j), table.At(i * width + j + 1))
+            if sameWord(a, b, prefix + i, prefix + j) {
+                value = table.At((i + 1) * width + j + 1) + 1.0
+            }
+            table.Set(i * width + j, value)
+            j -= 1
+        }
+        i -= 1
+    }
+    table
+}
+
+struct diffWalk {
+    X i32
+    Y i32
+    StartA i32
+    StartB i32
+}
+
+fn flushDiff(
+    a col.Vec<Word>,
+    b col.Vec<Word>,
+    prefix i32,
+    &walk diffWalk,
+    pages wordSpan,
+    &result CompareResult
+) void {
+    if walk.StartA < 0 && walk.StartB < 0 return
+    var a1 = prefix + walk.X
+    if walk.StartA >= 0 {
+        a1 = prefix + walk.StartA
+    }
+    var b1 = prefix + walk.Y
+    if walk.StartB >= 0 {
+        b1 = prefix + walk.StartB
+    }
+    const span = wordSpan {
+        A1 = a1
+        A2 = prefix + walk.X
+        B1 = b1
+        B2 = prefix + walk.Y
+        PageA = pages.PageA
+        PageB = pages.PageB
+    }
+    emitChange(a, b, span, &result)
+    walk.StartA = -1
+    walk.StartB = -1
+}
+
+fn matchingEnds(a col.Vec<Word>, b col.Vec<Word>) num.Numbers {
+    const n = a.Len()
+    const m = b.Len()
+    var prefix = 0
+    while prefix < n && prefix < m && sameWord(a, b, prefix, prefix) {
+        prefix += 1
+    }
+    var suffix = 0
+    while suffix < n - prefix && suffix < m - prefix &&
+        sameWord(a, b, n - 1 - suffix, m - 1 - suffix) {
+        suffix += 1
+    }
+    var ends = num.NewNumbers()
+    ends.Push2(f64.From(prefix), f64.From(suffix))
+    ends
+}
+
+// Finds the words that differ between two pages with a longest common
+// subsequence and adds them to result.
+fn DiffWords(
+    a col.Vec<Word>,
+    b col.Vec<Word>,
+    pageA i32,
+    pageB i32,
+    &result CompareResult
+) void {
+    const ends = matchingEnds(a, b)
+    const prefix = num.Int(ends.At(0))
+    const suffix = num.Int(ends.At(1))
+    const an = a.Len() - prefix - suffix
+    const bm = b.Len() - prefix - suffix
+    if an == 0 && bm == 0 return
+    var pages = wordSpan {
+        A1 = prefix
+        A2 = prefix + an
+        B1 = prefix
+        B2 = prefix + bm
+        PageA = pageA
+        PageB = pageB
+    }
+    if i64.From(an) * i64.From(bm) > 4000000 {
+        emitChange(a, b, pages, &result)
+        return
+    }
+    const table = commonTable(a, b, prefix, an, bm)
+    const width = bm + 1
+    var walk = diffWalk { X = 0 Y = 0 StartA = -1 StartB = -1 }
+    while walk.X < an || walk.Y < bm {
+        const both = walk.X < an && walk.Y < bm
+        if both && sameWord(a, b, prefix + walk.X, prefix + walk.Y) {
+            flushDiff(a, b, prefix, &walk, pages, &result)
+            walk.X += 1
+            walk.Y += 1
+            continue
+        }
+        const takeB = walk.Y < bm &&
+            (walk.X >= an ||
+            table.At(walk.X * width + walk.Y + 1) >=
+            table.At((walk.X + 1) * width + walk.Y))
+        if takeB {
+            if walk.StartB < 0 {
+                walk.StartB = walk.Y
+            }
+            walk.Y += 1
+            continue
+        }
+        if walk.StartA < 0 {
+            walk.StartA = walk.X
+        }
+        walk.X += 1
+    }
+    flushDiff(a, b, prefix, &walk, pages, &result)
+}
+
+fn countWord(&counts col.Map<i32>, word String) void {
+    const at = counts.IndexOf(word)
+    if at < 0 {
+        counts.Set(word, 1)
+        return
+    }
+    const count = counts.TakeAt(at)
+    counts.PutAt(at, count + 1)
+}
+
+fn takeWord(&counts col.Map<i32>, word String) bool {
+    const at = counts.IndexOf(word)
+    if at < 0 return false
+    const count = counts.TakeAt(at)
+    if count <= 0 {
+        counts.PutAt(at, count)
+        return false
+    }
+    counts.PutAt(at, count - 1)
+    true
+}
+
+fn similarity(a col.Vec<Word>, b col.Vec<Word>) f64 {
+    if a.Len() == 0 && b.Len() == 0 return 1.0
+    var counts = col.NewMap<i32>()
+    var index = 0
+    while index < a.Len() {
+        countWord(&counts, col.At(a, index).Text)
+        index += 1
+    }
+    var common = 0
+    index = 0
+    while index < b.Len() {
+        if takeWord(&counts, col.At(b, index).Text) {
+            common += 1
+        }
+        index += 1
+    }
+    2.0 * f64.From(common) / f64.From(a.Len() + b.Len())
+}
+
+fn wordsOf(&document Document) col.Vec<PageWords> {
+    var pages = col.NewVec<PageWords>()
+    var page = 0
+    while page < document.PageCount() {
+        var words = PageWords { Words = PageWordList(&document, page) }
+        pages.Push($words)
+        page += 1
+    }
+    pages
+}
+
+fn similarPages(a col.Vec<PageWords>, b col.Vec<PageWords>, i i32, j i32) bool {
+    const PageWords { Words as left } = col.At(a, i)
+    const PageWords { Words as right } = col.At(b, j)
+    similarity(left, right) >= 0.5
+}
+
+fn pageTable(a col.Vec<PageWords>, b col.Vec<PageWords>) num.Numbers {
+    const n = a.Len()
+    const m = b.Len()
+    const width = m + 1
+    var table = num.NewNumbers()
+    var cell = 0
+    while cell < (n + 1) * width {
+        table.Push(0.0)
+        cell += 1
+    }
+    var i = n - 1
+    while i >= 0 {
+        var j = m - 1
+        while j >= 0 {
+            var matched = -1.0
+            if similarPages(a, b, i, j) {
+                matched = table.At((i + 1) * width + j + 1) + 1.0
+            }
+            const skip = num.Max(table.At((i + 1) * width + j), table.At(i * width + j + 1))
+            table.Set(i * width + j, num.Max(matched, skip))
+            j -= 1
+        }
+        i -= 1
+    }
+    table
+}
+
+fn pageChange(
+    added bool,
+    words col.Vec<Word>,
+    page i32,
+    &result CompareResult
+) void {
+    var change = newChange(.PageRemoved)
+    const shown = joinWords(words, 0, num.MinInt(words.Len(), 40))
+    if added {
+        change.Kind = .PageAdded
+        change.PageB = page
+        change.NewText = shown
+        result.PagesAdded += 1
+    } else {
+        change.PageA = page
+        change.OldText = shown
+        result.PagesRemoved += 1
+    }
+    result.Changes.Push($change)
+}
+
+// Compares the text of two documents page by page: pages are paired by
+// how many words they share, then the words of each pair are compared.
+fn CompareDocuments(&a Document, &b Document) CompareResult {
+    var result = CompareResult {
+        Changes = col.NewVec<Change>()
+        InsertedWords = 0
+        DeletedWords = 0
+        Replaced = 0
+        PagesAdded = 0
+        PagesRemoved = 0
+        PagesA = a.PageCount()
+        PagesB = b.PageCount()
+    }
+    const first = wordsOf(&a)
+    const second = wordsOf(&b)
+    const n = first.Len()
+    const m = second.Len()
+    const width = m + 1
+    const table = pageTable(first, second)
+    var x = 0
+    var y = 0
+    while x < n || y < m {
+        const paired = x < n && y < m && similarPages(first, second, x, y) &&
+            table.At(x * width + y) == table.At((x + 1) * width + y + 1) + 1.0
+        if paired {
+            const PageWords { Words as left } = col.At(first, x)
+            const PageWords { Words as right } = col.At(second, y)
+            DiffWords(left, right, x, y, &result)
+            x += 1
+            y += 1
+            continue
+        }
+        const added = y < m &&
+            (x >= n || table.At(x * width + y + 1) >= table.At((x + 1) * width + y))
+        if added {
+            const PageWords { Words as fresh } = col.At(second, y)
+            pageChange(true, fresh, y, &result)
+            y += 1
+            continue
+        }
+        const PageWords { Words as gone } = col.At(first, x)
+        pageChange(false, gone, x, &result)
+        x += 1
+    }
+    result
+}

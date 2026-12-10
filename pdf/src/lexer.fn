@@ -1,0 +1,537 @@
+package sinty.pdf
+
+import reals
+import sinty.numeric as num
+import std.text
+import texts
+
+// Says why reading a PDF failed.
+enum Failure {
+    // Means the file breaks the PDF syntax.
+    Malformed
+    // Means the file uses something not handled.
+    Unsupported
+    // Means the file needs a password.
+    Password
+    // Means an operation could not be done.
+    Failed
+}
+
+// Holds why reading or writing a PDF failed.
+struct PdfError {
+    // Holds what went wrong.
+    Kind Failure
+    // Holds a description for logs.
+    Message String
+}
+
+fn malformed(message String) PdfError {
+    PdfError { Kind = .Malformed Message = message + "" }
+}
+
+fn maxNesting() i32 {
+    256
+}
+
+// Reads PDF tokens and values out of part of a byte run.
+struct Lexer {
+    // Holds the next byte to read.
+    Position i32
+    // Holds the byte after the last one to read.
+    End i32
+    nesting i32
+
+    // Tells whether the whole part was read.
+    fn AtEnd(self) bool {
+        self.Position >= self.End
+    }
+
+    // Skips white space and comments.
+    fn SkipSpace(&self, data num.Octets) void {
+        while self.Position < self.End {
+            const code = data.At(self.Position)
+            if IsSpace(code) {
+                self.Position += 1
+                continue
+            }
+            if code != 37 return
+            while self.Position < self.End {
+                const inside = data.At(self.Position)
+                if inside == 10 || inside == 13 {
+                    break
+                }
+                self.Position += 1
+            }
+        }
+    }
+
+    // Reads the next bare word.
+    fn Word(&self, data num.Octets) String {
+        self.SkipSpace(data)
+        const start = self.Position
+        while self.Position < self.End && isRegular(data.At(self.Position)) {
+            self.Position += 1
+        }
+        Slice(data, start, self.Position)
+    }
+
+    // Reads the next bare word and goes back.
+    fn PeekWord(&self, data num.Octets) String {
+        const saved = self.Position
+        const word = self.Word(data)
+        self.Position = saved
+        word
+    }
+
+    // Reads one value into a set of values.
+    fn Parse(&self, data num.Octets, &objects Objects) Result<i32, PdfError> {
+        if self.nesting >= maxNesting() {
+            return .Err(malformed("objects are nested too deeply"))
+        }
+        self.nesting += 1
+        const value = self.parseValue(data, &objects)
+        self.nesting -= 1
+        value
+    }
+
+    fn parseValue(
+        &self,
+        data num.Octets,
+        &objects Objects
+    ) Result<i32, PdfError> {
+        self.SkipSpace(data)
+        if self.Position >= self.End {
+            return .Err(malformed("unexpected end of data"))
+        }
+        const code = data.At(self.Position)
+        if code == 47 {
+            self.Position += 1
+            return .Ok(objects.Name(self.ReadName(data)))
+        }
+        if code == 40 {
+            var literal = self.ReadLiteral(data)
+            return .Ok(objects.String(literal, 0, literal.Len(), false))
+        }
+        if code == 60 {
+            if self.Position + 1 < self.End &&
+                data.At(self.Position + 1) == 60 {
+                self.Position += 2
+                return self.readDictionary(data, &objects)
+            }
+            var hex = self.ReadHex(data)
+            return .Ok(objects.String(hex, 0, hex.Len(), true))
+        }
+        if code == 91 {
+            self.Position += 1
+            return self.readArray(data, &objects)
+        }
+        if code == 93 || code == 41 || code == 62 || code == 123 ||
+            code == 125 {
+            self.Position += 1
+            return .Ok(objects.Null())
+        }
+        const start = self.Position
+        const word = self.Word(data)
+        if word == "" {
+            self.Position = start + 1
+            return .Ok(objects.Null())
+        }
+        if word == "true" return .Ok(objects.Boolean(true))
+        if word == "false" return .Ok(objects.Boolean(false))
+        if word == "null" return .Ok(objects.Null())
+        match ParseInteger(word) {
+            Some(
+                number
+            ): { return .Ok(self.integerOrReference(data, &objects, number)) }
+            None: {}
+        }
+        match ParseReal(word) {
+            Some(real): .Ok(objects.Real(real))
+            None: .Ok(objects.Keyword(word))
+        }
+    }
+
+    fn integerOrReference(
+        &self,
+        data num.Octets,
+        &objects Objects,
+        number i64
+    ) i32 {
+        const saved = self.Position
+        const second = self.Word(data)
+        match ParseInteger(second) {
+            Some(generation): {
+                if generation >= 0 && number >= 0 && self.Word(data) == "R" {
+                    const object = i32.From(number) else {
+                        return objects.Null()
+                    }
+                    const revision = i32.From(generation) else {
+                        return objects.Null()
+                    }
+                    return objects.Reference(object, revision)
+                }
+            }
+            None: {}
+        }
+        self.Position = saved
+        objects.Integer(number)
+    }
+
+    fn readArray(
+        &self,
+        data num.Octets,
+        &objects Objects
+    ) Result<i32, PdfError> {
+        const list = objects.Array()
+        while true {
+            self.SkipSpace(data)
+            if self.Position >= self.End {
+                break
+            }
+            if data.At(self.Position) == 93 {
+                self.Position += 1
+                break
+            }
+            const before = self.Position
+            const item = self.Parse(data, &objects) else error {
+                return .Err(error)
+            }
+            objects.Add(list, item)
+            if self.Position == before {
+                self.Position += 1
+            }
+        }
+        .Ok(list)
+    }
+
+    fn readDictionary(
+        &self,
+        data num.Octets,
+        &objects Objects
+    ) Result<i32, PdfError> {
+        const dictionary = objects.Dictionary()
+        while true {
+            self.SkipSpace(data)
+            if self.Position >= self.End {
+                break
+            }
+            if data.At(self.Position) == 62 {
+                self.Position += 1
+                if self.Position < self.End && data.At(self.Position) == 62 {
+                    self.Position += 1
+                }
+                break
+            }
+            if data.At(self.Position) != 47 {
+                const before = self.Position
+                const skipped = self.Parse(data, &objects) else error {
+                    return .Err(error)
+                }
+                discard skipped
+                if self.Position == before {
+                    self.Position += 1
+                }
+                continue
+            }
+            self.Position += 1
+            const key = self.ReadName(data)
+            self.SkipSpace(data)
+            if self.Position < self.End && data.At(self.Position) == 62 {
+                objects.Set(dictionary, key, objects.Null())
+                continue
+            }
+            const valueRead = self.Parse(data, &objects) else error {
+                return .Err(error)
+            }
+            var value = valueRead
+            if objects.IsKeyword(value, "") {
+                const word = objects.WordOf(value)
+                if word == "endobj" || word == "stream" {
+                    self.Position -= wordLength(word)
+                    break
+                }
+                value = objects.Null()
+            }
+            objects.Set(dictionary, key, value)
+        }
+        .Ok(dictionary)
+    }
+
+    // Reads a name after its slash, decoding #xx escapes.
+    fn ReadName(&self, data num.Octets) String {
+        var name = num.NewOctets(0)
+        while self.Position < self.End && isRegular(data.At(self.Position)) {
+            const code = data.At(self.Position)
+            if code == 35 && self.Position + 2 < self.End {
+                const high = HexValue(data.At(self.Position + 1))
+                const low = HexValue(data.At(self.Position + 2))
+                if high >= 0 && low >= 0 {
+                    name.Push(high * 16 + low)
+                    self.Position += 3
+                    continue
+                }
+            }
+            name.Push(code)
+            self.Position += 1
+        }
+        Slice(name, 0, name.Len())
+    }
+
+    // Reads a hex string at its opening angle bracket.
+    fn ReadHex(&self, data num.Octets) num.Octets {
+        self.Position += 1
+        var out = num.NewOctets(0)
+        var high = -1
+        while self.Position < self.End && data.At(self.Position) != 62 {
+            const value = HexValue(data.At(self.Position))
+            self.Position += 1
+            if value < 0 {
+                continue
+            }
+            if high < 0 {
+                high = value
+                continue
+            }
+            out.Push(high * 16 + value)
+            high = -1
+        }
+        if high >= 0 {
+            out.Push(high * 16)
+        }
+        if self.Position < self.End {
+            self.Position += 1
+        }
+        out
+    }
+
+    // Reads a literal string at its opening parenthesis.
+    fn ReadLiteral(&self, data num.Octets) num.Octets {
+        self.Position += 1
+        var out = num.NewOctets(0)
+        var depth = 1
+        while self.Position < self.End {
+            const code = data.At(self.Position)
+            self.Position += 1
+            if code == 92 {
+                if self.Position >= self.End {
+                    break
+                }
+                self.readEscape(data, &out)
+                continue
+            }
+            if code == 40 {
+                depth += 1
+            }
+            if code == 41 {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            out.Push(code)
+        }
+        out
+    }
+
+    fn readEscape(&self, data num.Octets, &out num.Octets) void {
+        const escaped = data.At(self.Position)
+        self.Position += 1
+        if escaped == 110 {
+            out.Push(10)
+            return
+        }
+        if escaped == 114 {
+            out.Push(13)
+            return
+        }
+        if escaped == 116 {
+            out.Push(9)
+            return
+        }
+        if escaped == 98 {
+            out.Push(8)
+            return
+        }
+        if escaped == 102 {
+            out.Push(12)
+            return
+        }
+        if escaped == 13 {
+            if self.Position < self.End && data.At(self.Position) == 10 {
+                self.Position += 1
+            }
+            return
+        }
+        if escaped == 10 return
+        if escaped < 48 || escaped > 55 {
+            out.Push(escaped)
+            return
+        }
+        var value = escaped - 48
+        var digits = 0
+        while digits < 2 && self.Position < self.End {
+            const next = data.At(self.Position)
+            if next < 48 || next > 55 {
+                break
+            }
+            value = value * 8 + next - 48
+            self.Position += 1
+            digits += 1
+        }
+        out.Push(value & 255)
+    }
+}
+
+// Makes a lexer over a part of a byte run; end -1 means to the end.
+fn NewLexer(data num.Octets, from i32, end i32) Lexer {
+    var stop = data.Len()
+    if end >= 0 && end < stop {
+        stop = end
+    }
+    Lexer { Position = from End = stop nesting = 0 }
+}
+
+fn isRegular(code i32) bool {
+    !IsSpace(code) && !IsDelimiter(code)
+}
+
+fn wordLength(word String) i32 {
+    num.Int(reals.OfUnsigned(text.ByteLen(word)))
+}
+
+// Returns the value of a hex digit, or -1.
+fn HexValue(code i32) i32 {
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 97 && code <= 102 return code - 87
+    if code >= 65 && code <= 70 return code - 55
+    - 1
+}
+
+// Returns part of a byte run as a text; bytes that are not UTF-8 are
+// replaced.
+fn Slice(data num.Octets, start i32, stop i32) String {
+    if stop <= start return ""
+    var part = data.Slice(start, stop - start)
+    const raw = part.ToBytes() else {
+        return ""
+    }
+    texts.MadeValid(raw)
+}
+
+// Reads a whole number written with an optional sign.
+fn ParseInteger(word String) Option<i64> {
+    const size = text.ByteLen(word)
+    if size == 0 return .None
+    var index u64 = 0
+    var negative = false
+    const first = texts.ByteAt(word, 0)
+    if first == 43 || first == 45 {
+        if size == 1 return .None
+        negative = first == 45
+        index = 1
+    }
+    var value i64 = 0
+    while index < size {
+        const code = texts.ByteAt(word, index)
+        if code < 48 || code > 57 return .None
+        const digit = i64.From(code - 48) else {
+            return .None
+        }
+        value = value * 10 + digit
+        index += 1
+    }
+    if negative return .Some(0 - value)
+    .Some(value)
+}
+
+// Reads a whole number that is not negative and fits 32 bits, or -1.
+fn WordInteger(word String) i32 {
+    match ParseInteger(word) {
+        Some(value): {
+            if value < 0 || value > 2147483647 return -1
+            narrowOf(value)
+        }
+        None: -1
+    }
+}
+
+// Reads a real number the lenient way PDF readers do: a lone dot is zero
+// and anything after a second minus sign is ignored.
+fn ParseReal(word String) Option<f64> {
+    const size = text.ByteLen(word)
+    if size == 0 return .None
+    var digit = false
+    var dots = 0
+    var cut = size
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(word, index)
+        if code >= 48 && code <= 57 {
+            digit = true
+        } else {
+            if code == 46 {
+                dots += 1
+            } else {
+                const sign = code == 43 || code == 45
+                if !sign return .None
+                if index > 0 && code == 43 return .None
+                if index > 0 && cut == size {
+                    cut = index
+                }
+            }
+        }
+        index += 1
+    }
+    if !digit && dots >= 1 return .Some(0.0)
+    if !digit || dots > 1 return .None
+    const scanned = reals.Scan(texts.Slice(word, 0, cut))
+    if scanned.Used == 0 return .None
+    .Some(scanned.Value)
+}
+
+// Finds a run of text in bytes from a position, before a limit when it is
+// not -1; returns -1 when it is not there.
+fn Find(data num.Octets, needle String, from i32, limit i32) i32 {
+    var pattern = num.NewOctets(0)
+    pattern.AppendText(needle)
+    const size = pattern.Len()
+    if size == 0 return -1
+    var stop = data.Len()
+    if limit >= 0 && limit < stop {
+        stop = limit
+    }
+    stop -= size
+    var index = num.MaxInt(0, from)
+    const first = pattern.At(0)
+    while index <= stop {
+        if data.At(index) == first && matchesAt(data, pattern, index) {
+            return index
+        }
+        index += 1
+    }
+    - 1
+}
+
+// Finds the last run of text in bytes at or before a position.
+fn FindLast(data num.Octets, needle String, from i32) i32 {
+    var pattern = num.NewOctets(0)
+    pattern.AppendText(needle)
+    var index = from
+    if data.Len() - pattern.Len() < index {
+        index = data.Len() - pattern.Len()
+    }
+    while index >= 0 {
+        if matchesAt(data, pattern, index) return index
+        index -= 1
+    }
+    - 1
+}
+
+fn matchesAt(data num.Octets, pattern num.Octets, at i32) bool {
+    var offset = 0
+    while offset < pattern.Len() {
+        if data.At(at + offset) != pattern.At(offset) return false
+        offset += 1
+    }
+    true
+}

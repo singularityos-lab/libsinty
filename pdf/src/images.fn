@@ -1,0 +1,716 @@
+package sinty.pdf
+
+import reals
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.numeric as num
+import std.fs
+
+// Describes one image a page draws.
+struct ImageInfo implements col.Cloner<ImageInfo> {
+    // Holds the page index.
+    Page i32
+    // Holds the content item that draws the image.
+    Item Item
+    // Holds the resource name of an image object, or empty for an inline
+    // image.
+    Name String
+    // Holds the image object as found in the resources, or -1.
+    XObject i32
+    // Holds the width in pixels.
+    PixelWidth i32
+    // Holds the height in pixels.
+    PixelHeight i32
+    // Holds the last filter of the image data, such as DCTDecode.
+    Filter String
+    // Holds the horizontal resolution on the page in dots per inch.
+    DpiX f64
+    // Holds the vertical resolution on the page in dots per inch.
+    DpiY f64
+
+    // Returns an independent copy.
+    fn Clone(self) ImageInfo {
+        ImageInfo {
+            Page = self.Page
+            Item = self.Item.Clone()
+            Name = self.Name + ""
+            XObject = self.XObject
+            PixelWidth = self.PixelWidth
+            PixelHeight = self.PixelHeight
+            Filter = self.Filter + ""
+            DpiX = self.DpiX
+            DpiY = self.DpiY
+        }
+    }
+}
+
+// Holds what the header of a JPEG file tells.
+struct JpegHeader {
+    // Holds the width in pixels.
+    Width i32
+    // Holds the height in pixels.
+    Height i32
+    // Holds 1 for grey, 3 for colour, 4 for CMYK.
+    Components i32
+    // Tells whether an Adobe marker inverts CMYK values.
+    Adobe bool
+}
+
+// Reads the size and colour components of a JPEG file.
+fn ReadJpegHeader(data num.Octets) Option<JpegHeader> {
+    const size = data.Len()
+    if size < 4 || data.At(0) != 255 || data.At(1) != 216 return .None
+    var adobe = false
+    var position = 2
+    while position + 4 < size {
+        if data.At(position) != 255 {
+            position += 1
+            continue
+        }
+        const marker = data.At(position + 1)
+        const standalone = marker == 216 || marker == 1 ||
+            (marker >= 208 && marker <= 215)
+        if standalone {
+            position += 2
+            continue
+        }
+        const length = (data.At(position + 2) << 8) | data.At(position + 3)
+        if marker == 238 && position + 9 < size && isAdobe(data, position + 4) {
+            adobe = true
+        }
+        if isFrameMarker(marker) {
+            if position + 9 >= size return .None
+            const height = (data.At(position + 5) << 8) | data.At(position + 6)
+            const width = (data.At(position + 7) << 8) | data.At(position + 8)
+            if width <= 0 || height <= 0 return .None
+            return .Some(JpegHeader {
+                Width = width
+                Height = height
+                Components = data.At(position + 9)
+                Adobe = adobe
+            })
+        }
+        position += 2 + length
+    }
+    .None
+}
+
+fn isAdobe(data num.Octets, at i32) bool {
+    data.At(at) == 65 && data.At(at + 1) == 100 && data.At(at + 2) == 111
+}
+
+fn isFrameMarker(marker i32) bool {
+    if marker >= 192 && marker <= 195 return true
+    if marker >= 197 && marker <= 199 return true
+    if marker >= 201 && marker <= 203 return true
+    marker >= 205 && marker <= 207
+}
+
+fn imageDictionary(&document Document, width i32, height i32) i32 {
+    const dictionary = document.Objects.Dictionary()
+    document.Objects.Set(dictionary, "Type", document.Objects.Name("XObject"))
+    document.Objects.Set(dictionary, "Subtype", document.Objects.Name("Image"))
+    document.Objects.Set(
+        dictionary,
+        "Width",
+        document.Objects.Integer(i64.From(width))
+    )
+    document.Objects.Set(
+        dictionary,
+        "Height",
+        document.Objects.Integer(i64.From(height))
+    )
+    document.Objects.Set(
+        dictionary,
+        "BitsPerComponent",
+        document.Objects.Integer(8)
+    )
+    dictionary
+}
+
+fn imageStream(&document Document, dictionary i32, data num.Octets) i32 {
+    const stream = document.Objects.Stream(dictionary, data, 0, data.Len())
+    document.Objects.Set(
+        stream,
+        "Length",
+        document.Objects.Integer(i64.From(data.Len()))
+    )
+    stream
+}
+
+// Adds a JPEG file as an image object and returns a reference to it.
+fn JpegImage(&document Document, data num.Octets) Result<i32, PdfError> {
+    const header = match ReadJpegHeader(data) {
+        Some(found): found
+        None: { return .Err(malformed("the JPEG image could not be read")) }
+    }
+    const dictionary = imageDictionary(&document, header.Width, header.Height)
+    var space = "DeviceRGB"
+    if header.Components == 1 {
+        space = "DeviceGray"
+    }
+    if header.Components == 4 {
+        space = "DeviceCMYK"
+    }
+    document.Objects.Set(dictionary, "ColorSpace", document.Objects.Name(space))
+    if header.Components == 4 && header.Adobe {
+        const inverted = num.NumbersOf([1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+        document.Objects.Set(
+            dictionary,
+            "Decode",
+            document.Objects.Numbers(inverted)
+        )
+    }
+    document.Objects.Set(dictionary, "Filter", document.Objects.Name("DCTDecode"))
+    .Ok(document.AddReference(imageStream(&document, dictionary, data)))
+}
+
+// Adds pixels as an image object and returns a reference to it. With a
+// positive quality the colours are stored as JPEG, otherwise compressed
+// losslessly, in grey when every pixel is grey. Transparency becomes a
+// soft mask.
+fn RasterImage(
+    &document Document,
+    raster imaging.Raster,
+    quality i32
+) Result<i32, PdfError> {
+    const width = raster.Width
+    const height = raster.Height
+    const dictionary = imageDictionary(&document, width, height)
+    const opaque = raster.Opaque()
+    var stream = -1
+    if quality > 0 {
+        const jpeg = match imaging.EncodeJpeg(opaque, quality) {
+            Some(found): found
+            None: { return .Err(malformed("the image could not be encoded")) }
+        }
+        document.Objects.Set(
+            dictionary,
+            "ColorSpace",
+            document.Objects.Name("DeviceRGB")
+        )
+        document.Objects.Set(
+            dictionary,
+            "Filter",
+            document.Objects.Name("DCTDecode")
+        )
+        stream = imageStream(&document, dictionary, jpeg)
+    } else {
+        stream = losslessImage(&document, dictionary, opaque)
+    }
+    if raster.Channels == 4 && hasTransparency(raster) {
+        const mask = SoftMask(&document, raster.Channel(3))
+        document.Objects.Set(stream, "SMask", mask)
+    }
+    .Ok(document.AddReference(stream))
+}
+
+fn losslessImage(
+    &document Document,
+    dictionary i32,
+    opaque imaging.Raster
+) i32 {
+    const stream = document.Objects.Stream(dictionary, num.NewOctets(0), 0, 0)
+    if isGrey(opaque) {
+        document.Objects.Set(
+            stream,
+            "ColorSpace",
+            document.Objects.Name("DeviceGray")
+        )
+        document.SetStreamData(stream, opaque.Channel(0).Pixels, true)
+        return stream
+    }
+    document.Objects.Set(
+        stream,
+        "ColorSpace",
+        document.Objects.Name("DeviceRGB")
+    )
+    document.SetStreamData(stream, opaque.Pixels, true)
+    stream
+}
+
+// Adds a grey raster as a soft mask and returns a reference to it.
+fn SoftMask(&document Document, mask imaging.Raster) i32 {
+    const dictionary = imageDictionary(&document, mask.Width, mask.Height)
+    const stream = document.Objects.Stream(dictionary, num.NewOctets(0), 0, 0)
+    document.Objects.Set(
+        stream,
+        "ColorSpace",
+        document.Objects.Name("DeviceGray")
+    )
+    document.SetStreamData(stream, mask.Pixels, true)
+    document.AddReference(stream)
+}
+
+fn isGrey(raster imaging.Raster) bool {
+    if raster.Channels == 1 return true
+    var index = 0
+    while index < raster.Width * raster.Height {
+        const at = index * raster.Channels
+        const red = raster.Pixels.At(at)
+        if red != raster.Pixels.At(at + 1) || red != raster.Pixels.At(at + 2) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+fn hasTransparency(raster imaging.Raster) bool {
+    var index = 0
+    while index < raster.Width * raster.Height {
+        if raster.Pixels.At(index * 4 + 3) != 255 return true
+        index += 1
+    }
+    false
+}
+
+// Holds an image object added from a file with its size in pixels.
+struct AddedImage {
+    // Holds the reference to the image object.
+    Reference i32
+    // Holds the width in pixels.
+    Width i32
+    // Holds the height in pixels.
+    Height i32
+}
+
+// Adds a JPEG or PNG file as an image object. JPEG files are stored as
+// they are; other files are decoded and turned upright first.
+fn ImageFromFile(&document Document, path String) Result<AddedImage, PdfError> {
+    const raw = fs.ReadBytesSync(path, documentLimit()) else {
+        return .Err(PdfError { Kind = .Failed Message = "could not read " + path })
+    }
+    const data = num.OctetsOf(raw) else {
+        return .Err(PdfError { Kind = .Failed Message = "could not read " + path })
+    }
+    match ReadJpegHeader(data) {
+        Some(header): {
+            if imaging.JpegOrientation(data) == 1 {
+                const reference = JpegImage(&document, data) else error {
+                    return .Err(error)
+                }
+                return .Ok(AddedImage {
+                    Reference = reference
+                    Width = header.Width
+                    Height = header.Height
+                })
+            }
+        }
+        None: {}
+    }
+    const raster = match imaging.DecodeRaster(data) {
+        Some(found): found
+        None: { return .Err(unsupported("this image format cannot be read")) }
+    }
+    const reference = RasterImage(&document, raster, -1) else error {
+        return .Err(error)
+    }
+    .Ok(AddedImage {
+        Reference = reference
+        Width = raster.Width
+        Height = raster.Height
+    })
+}
+
+fn unsupported(message String) PdfError {
+    PdfError { Kind = .Unsupported Message = message + "" }
+}
+
+fn lastFilter(&document Document, image i32) String {
+    const filter = document.Lookup(image, "Filter")
+    if document.Objects.IsName(filter, "") return document.Objects.WordOf(filter)
+    const count = document.Objects.Len(filter)
+    if document.Objects.Is(filter, .Array) && count > 0 {
+        const last = document.Resolve(document.Objects.At(filter, count - 1))
+        return document.Objects.WordOf(last)
+    }
+    ""
+}
+
+// Describes how the samples of an image map to colours.
+struct sampleLayout {
+    Components i32
+    Bits i32
+    Base String
+    Palette num.Octets
+    PaletteComponents i32
+    Invert bool
+}
+
+fn layoutOf(&document Document, image i32) Option<sampleLayout> {
+    var layout = sampleLayout {
+        Components = 1
+        Bits = document.Objects.IntegerOf(
+            document.Lookup(image, "BitsPerComponent"),
+            8
+        )
+        Base = "DeviceGray"
+        Palette = num.NewOctets(0)
+        PaletteComponents = 3
+        Invert = false
+    }
+    const decode = document.Lookup(image, "Decode")
+    if document.Objects.Is(decode, .Array) && document.Objects.Len(decode) >= 2 {
+        const low = document.Objects.NumberOf(document.Objects.At(decode, 0), 0.0)
+        const high = document.Objects.NumberOf(document.Objects.At(decode, 1), 1.0)
+        layout.Invert = low > high
+    }
+    const mask = document.Objects.BooleanOf(
+        document.Lookup(image, "ImageMask"),
+        false
+    )
+    if mask {
+        layout.Bits = 1
+        layout.Invert = !layout.Invert
+        return .Some(layout)
+    }
+    const space = document.Lookup(image, "ColorSpace")
+    if document.Objects.IsName(space, "") {
+        layout.Base = document.Objects.WordOf(space)
+        layout.Components = componentsOf(layout.Base)
+        return .Some(layout)
+    }
+    if !document.Objects.Is(space, .Array) || document.Objects.Len(space) == 0 {
+        return .Some(layout)
+    }
+    const kind = document.Objects.WordOf(
+        document.Resolve(document.Objects.At(space, 0))
+    )
+    if kind == "ICCBased" {
+        const profile = document.Resolve(document.Objects.At(space, 1))
+        layout.Components = document.Objects.IntegerOf(
+            document.Lookup(profile, "N"),
+            3
+        )
+        layout.Base = deviceSpaceFor(layout.Components)
+        return .Some(layout)
+    }
+    if kind == "Indexed" && document.Objects.Len(space) >= 4 {
+        return .Some(indexedLayout(&document, space, $layout))
+    }
+    if kind == "CalRGB" || kind == "Lab" {
+        layout.Components = 3
+        layout.Base = "DeviceRGB"
+        return .Some(layout)
+    }
+    if kind == "CalGray" return .Some(layout)
+    .None
+}
+
+fn indexedLayout(
+    &document Document,
+    space i32,
+    $start sampleLayout
+) sampleLayout {
+    var layout = start
+    layout.Components = 1
+    layout.Base = "Indexed"
+    const base = document.Resolve(document.Objects.At(space, 1))
+    if document.Objects.IsName(base, "") {
+        layout.PaletteComponents = componentsOf(document.Objects.WordOf(base))
+    }
+    if document.Objects.Is(base, .Array) {
+        const profile = document.Resolve(document.Objects.At(base, 1))
+        layout.PaletteComponents = document.Objects.IntegerOf(
+            document.Lookup(profile, "N"),
+            3
+        )
+    }
+    const lookup = document.Resolve(document.Objects.At(space, 3))
+    if document.Objects.Is(lookup, .Stream) {
+        layout.Palette = document.StreamData(lookup)
+    } else {
+        layout.Palette = document.Objects.Data(lookup)
+    }
+    layout
+}
+
+fn componentsOf(space String) i32 {
+    if space == "DeviceRGB" || space == "CalRGB" return 3
+    if space == "DeviceCMYK" return 4
+    1
+}
+
+fn deviceSpaceFor(components i32) String {
+    if components == 4 return "DeviceCMYK"
+    if components == 3 return "DeviceRGB"
+    "DeviceGray"
+}
+
+// Decodes an image object to RGB pixels, or nothing when its format is
+// not handled.
+fn DecodeImage(&document Document, value i32) Option<imaging.Raster> {
+    const image = document.Resolve(value)
+    if !document.Objects.Is(image, .Stream) return .None
+    const width = document.Objects.IntegerOf(document.Lookup(image, "Width"), 0)
+    const height = document.Objects.IntegerOf(
+        document.Lookup(image, "Height"),
+        0
+    )
+    if width <= 0 || height <= 0 return .None
+    if i64.From(width) * i64.From(height) > 80000000 return .None
+    const filter = lastFilter(&document, image)
+    if filter == "DCTDecode" || filter == "DCT" {
+        return imaging.DecodeRaster(document.StreamData(image))
+    }
+    if IsImageCodec(filter) return .None
+    const layout = match layoutOf(&document, image) {
+        Some(found): found
+        None: { return .None }
+    }
+    const data = document.StreamData(image)
+    const stride = (width * layout.Components * layout.Bits + 7) / 8
+    if data.Len() < stride * height return .None
+    var raster = imaging.NewRaster(width, height, 3, 0)
+    var y = 0
+    while y < height {
+        var x = 0
+        while x < width {
+            const color = samplePixel(data, layout, y * stride, x)
+            const at = (y * width + x) * 3
+            raster.Pixels.Set(at, color.Red)
+            raster.Pixels.Set(at + 1, color.Green)
+            raster.Pixels.Set(at + 2, color.Blue)
+            x += 1
+        }
+        y += 1
+    }
+    .Some(raster)
+}
+
+struct pixelColor {
+    Red i32
+    Green i32
+    Blue i32
+}
+
+fn sampleAt(data num.Octets, layout sampleLayout, row i32, index i32) i32 {
+    const bits = layout.Bits
+    if bits == 8 return data.At(row + index)
+    if bits == 16 return data.At(row + index * 2)
+    const bit = index * bits
+    const largest = (1 << bits) - 1
+    (data.At(row + bit / 8) >> (8 - bits - bit % 8)) & largest
+}
+
+fn samplePixel(
+    data num.Octets,
+    layout sampleLayout,
+    row i32,
+    x i32
+) pixelColor {
+    const first = x * layout.Components
+    if layout.Base == "Indexed" {
+        return paletteColor(layout, sampleAt(data, layout, row, first))
+    }
+    var scale = (1 << layout.Bits) - 1
+    if layout.Bits == 16 {
+        scale = 255
+    }
+    var values = num.NewNumbers()
+    var component = 0
+    while component < layout.Components {
+        var value = reals.Of(i64.From(sampleAt(data, layout, row, first + component))) /
+            reals.Of(i64.From(scale))
+        if layout.Invert {
+            value = 1.0 - value
+        }
+        values.Push(value)
+        component += 1
+    }
+    if layout.Components == 3 {
+        return pixelColor {
+            Red = level(values.At(0))
+            Green = level(values.At(1))
+            Blue = level(values.At(2))
+        }
+    }
+    if layout.Components == 4 {
+        const black = 1.0 - values.At(3)
+        return pixelColor {
+            Red = level((1.0 - values.At(0)) * black)
+            Green = level((1.0 - values.At(1)) * black)
+            Blue = level((1.0 - values.At(2)) * black)
+        }
+    }
+    const grey = level(values.At(0))
+    pixelColor { Red = grey Green = grey Blue = grey }
+}
+
+fn level(value f64) i32 {
+    num.RoundInt(reals.Clamped(value, 0.0, 1.0) * 255.0)
+}
+
+fn paletteColor(layout sampleLayout, index i32) pixelColor {
+    const count = layout.PaletteComponents
+    const at = index * count
+    if at + count - 1 >= layout.Palette.Len() {
+        return pixelColor { Red = 0 Green = 0 Blue = 0 }
+    }
+    if count == 1 {
+        const grey = layout.Palette.At(at)
+        return pixelColor { Red = grey Green = grey Blue = grey }
+    }
+    if count == 4 {
+        const black = layout.Palette.At(at + 3)
+        return pixelColor {
+            Red = 255 - num.MinInt(255, layout.Palette.At(at) + black)
+            Green = 255 - num.MinInt(255, layout.Palette.At(at + 1) + black)
+            Blue = 255 - num.MinInt(255, layout.Palette.At(at + 2) + black)
+        }
+    }
+    pixelColor {
+        Red = layout.Palette.At(at)
+        Green = layout.Palette.At(at + 1)
+        Blue = layout.Palette.At(at + 2)
+    }
+}
+
+// Lists the images a page draws with their resolution on the page.
+fn ListImages(&document Document, page i32) col.Vec<ImageInfo> {
+    var result = col.NewVec<ImageInfo>()
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if !isImage(item.Kind) {
+            continue
+        }
+        var info = ImageInfo {
+            Page = page
+            Item = item.Clone()
+            Name = item.XObject + ""
+            XObject = -1
+            PixelWidth = 0
+            PixelHeight = 0
+            Filter = ""
+            DpiX = 0.0
+            DpiY = 0.0
+        }
+        var content = interpreter.TakeContent(item.Content)
+        if item.XObject != "" {
+            const objects = document.Lookup(content.Resources, "XObject")
+            if document.Objects.IsDictionary(objects) {
+                info.XObject = document.Objects.Get(objects, item.XObject)
+            }
+            const image = document.Resolve(info.XObject)
+            info.PixelWidth = document.Objects.IntegerOf(
+                document.Lookup(image, "Width"),
+                0
+            )
+            info.PixelHeight = document.Objects.IntegerOf(
+                document.Lookup(image, "Height"),
+                0
+            )
+            info.Filter = lastFilter(&document, image)
+        } else {
+            if item.Operation < content.Operations.Len() && content.Operations.Count(item.Operation) > 0 {
+                const inline = content.Operations.Operand(item.Operation, 0)
+                info.PixelWidth = inlineSize(content.Operations.Objects, inline, "W", "Width")
+                info.PixelHeight = inlineSize(content.Operations.Objects, inline, "H", "Height")
+            }
+        }
+        interpreter.PutContent(item.Content, $content)
+        const across = item.Ctm.ScaleX()
+        const down = item.Ctm.ScaleY()
+        if across > 0.0 {
+            info.DpiX = reals.Of(i64.From(info.PixelWidth)) / (across / 72.0)
+        }
+        if down > 0.0 {
+            info.DpiY = reals.Of(i64.From(info.PixelHeight)) / (down / 72.0)
+        }
+        result.Push($info)
+    }
+    interpreter.Close()
+    result
+}
+
+fn isImage(kind ItemKind) bool {
+    match kind {
+        Image: true
+        _: false
+    }
+}
+
+fn inlineSize(objects Objects, dictionary i32, short String, long String) i32 {
+    const value = objects.Get(dictionary, short)
+    if value >= 0 return objects.IntegerOf(value, 0)
+    objects.IntegerOf(objects.Get(dictionary, long), 0)
+}
+
+// Holds the data of an image as a file and its extension.
+struct ExtractedImage {
+    // Holds the file data.
+    Data num.Octets
+    // Holds the extension without a dot: jpg, jp2 or png.
+    Extension String
+}
+
+// Returns an image as a file: JPEG and JPEG 2000 data as stored, other
+// images as PNG with their soft mask as alpha.
+fn ExtractImage(
+    &document Document,
+    info ImageInfo
+) Result<ExtractedImage, PdfError> {
+    const image = document.Resolve(info.XObject)
+    if !document.Objects.Is(image, .Stream) {
+        return .Err(unsupported("inline images cannot be extracted"))
+    }
+    const filter = lastFilter(&document, image)
+    if filter == "DCTDecode" || filter == "DCT" {
+        return .Ok(ExtractedImage {
+            Data = document.StreamData(image)
+            Extension = "jpg"
+        })
+    }
+    if filter == "JPXDecode" {
+        return .Ok(ExtractedImage {
+            Data = document.StreamData(image)
+            Extension = "jp2"
+        })
+    }
+    const picture = match DecodeImage(&document, image) {
+        Some(found): found
+        None: { return .Err(unsupported("this image format cannot be decoded")) }
+    }
+    const withMask = maskedRaster(&document, image, picture)
+    const png = match imaging.EncodePng(withMask) {
+        Some(found): found
+        None: { return .Err(unsupported("the image could not be encoded")) }
+    }
+    .Ok(ExtractedImage { Data = png Extension = "png" })
+}
+
+fn maskedRaster(
+    &document Document,
+    image i32,
+    picture imaging.Raster
+) imaging.Raster {
+    const mask = document.Lookup(image, "SMask")
+    if !document.Objects.Is(mask, .Stream) return picture.Copy()
+    const alpha = match DecodeImage(&document, mask) {
+        Some(found): found
+        None: { return picture.Copy() }
+    }
+    const same = alpha.Width == picture.Width && alpha.Height == picture.Height
+    if !same return picture.Copy()
+    const count = picture.Width * picture.Height
+    var pixels = num.NewOctets(count * 4)
+    var index = 0
+    while index < count {
+        pixels.Set(index * 4, picture.Pixels.At(index * 3))
+        pixels.Set(index * 4 + 1, picture.Pixels.At(index * 3 + 1))
+        pixels.Set(index * 4 + 2, picture.Pixels.At(index * 3 + 2))
+        pixels.Set(index * 4 + 3, alpha.Pixels.At(index * 3))
+        index += 1
+    }
+    imaging.Raster {
+        Width = picture.Width
+        Height = picture.Height
+        Channels = 4
+        Pixels = pixels
+    }
+}

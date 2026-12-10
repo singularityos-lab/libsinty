@@ -1,0 +1,1024 @@
+package sinty.pdf
+
+import crypto
+import sinty.numeric as num
+import sit.glib
+import std.bytes
+import texts
+
+// Says how a security handler encrypts strings or streams.
+enum CryptMethod {
+    // Leaves data as it is.
+    Plain
+    // Uses RC4.
+    Rc4
+    // Uses AES with a 128 bit key.
+    AesV2
+    // Uses AES with a 256 bit key.
+    AesV3
+}
+
+fn methodIs(method CryptMethod, wanted CryptMethod) bool {
+    methodCode(method) == methodCode(wanted)
+}
+
+fn methodCode(method CryptMethod) i32 {
+    match method {
+        Plain: 0
+        Rc4: 1
+        AesV2: 2
+        AesV3: 3
+    }
+}
+
+fn methodName(method CryptMethod) String {
+    match method {
+        AesV3: "AESV3"
+        AesV2: "AESV2"
+        _: "V2"
+    }
+}
+
+// The permission bits of the P entry.
+fn PermitPrint() i32 {
+    4
+}
+
+// Returns the permission bit for changing the document.
+fn PermitModify() i32 {
+    8
+}
+
+// Returns the permission bit for copying text and pictures.
+fn PermitCopy() i32 {
+    16
+}
+
+// Returns the permission bit for adding comments and filling forms.
+fn PermitAnnotate() i32 {
+    32
+}
+
+// Returns the permission bit for filling forms.
+fn PermitFillForms() i32 {
+    256
+}
+
+// Returns the permission bit for reading text out for accessibility.
+fn PermitAccessibility() i32 {
+    512
+}
+
+// Returns the permission bit for inserting, rotating and removing pages.
+fn PermitAssemble() i32 {
+    1024
+}
+
+// Returns the permission bit for printing at full quality.
+fn PermitPrintHigh() i32 {
+    2048
+}
+
+// Returns every permission bit together.
+fn PermitAll() i32 {
+    PermitPrint() | PermitModify() | PermitCopy() | PermitAnnotate() |
+        PermitFillForms() | PermitAccessibility() | PermitAssemble() |
+        PermitPrintHigh()
+}
+
+// Returns the P value for a set of permission bits.
+fn PermissionsValue(flags i32) i32 {
+    (0 - 3904) | flags
+}
+
+// Holds the recipient envelopes of a certificate-encrypted document, one
+// after the other in one run.
+struct Recipients {
+    // Holds every envelope, one after the other.
+    Data num.Octets
+    // Holds the length of each envelope.
+    Lengths num.Numbers
+
+    // Counts the envelopes.
+    fn Len(self) i32 {
+        self.Lengths.Len()
+    }
+
+    // Copies out one envelope.
+    fn At(self, index i32) num.Octets {
+        var start = 0
+        var at = 0
+        while at < index {
+            start += num.Int(self.Lengths.At(at))
+            at += 1
+        }
+        self.Data.Slice(start, num.Int(self.Lengths.At(index)))
+    }
+
+    // Adds an envelope.
+    fn Add(&self, envelope num.Octets) void {
+        self.Data.AppendRange(envelope, 0, envelope.Len())
+        self.Lengths.Push(f64.From(envelope.Len()))
+    }
+}
+
+// Makes an empty list of envelopes.
+fn NewRecipients() Recipients {
+    Recipients { Data = num.NewOctets(0) Lengths = num.NewNumbers() }
+}
+
+// Holds the keys and rules of an encrypted document.
+struct Security {
+    // Holds the revision of the standard handler.
+    Revision i32
+    // Holds the version of the encryption algorithm.
+    Version i32
+    // Holds the key length in bytes.
+    KeyLength i32
+    // Holds the permission bits.
+    Permissions i32
+    // Tells whether the metadata stream is encrypted too.
+    EncryptMetadata bool
+    // Tells whether the owner password opened the document.
+    OwnerAccess bool
+    // Tells whether the document is encrypted for certificates.
+    PublicKey bool
+    // Holds the method streams use.
+    StreamMethod CryptMethod
+    // Holds the method strings use.
+    StringMethod CryptMethod
+    // Holds the certificate envelopes.
+    Recipients Recipients
+    fileKey num.Octets
+    owner num.Octets
+    user num.Octets
+    ownerKey num.Octets
+    userKey num.Octets
+    perms num.Octets
+    firstId num.Octets
+
+    // Returns an independent copy of the handler.
+    fn Copy(self) Security {
+        Security {
+            Revision = self.Revision
+            Version = self.Version
+            KeyLength = self.KeyLength
+            Permissions = self.Permissions
+            EncryptMetadata = self.EncryptMetadata
+            OwnerAccess = self.OwnerAccess
+            PublicKey = self.PublicKey
+            StreamMethod = self.StreamMethod
+            StringMethod = self.StringMethod
+            Recipients = Recipients {
+                Data = copyOf(self.Recipients.Data)
+                Lengths = self.Recipients.Lengths.Copy()
+            }
+            fileKey = copyOf(self.fileKey)
+            owner = copyOf(self.owner)
+            user = copyOf(self.user)
+            ownerKey = copyOf(self.ownerKey)
+            userKey = copyOf(self.userKey)
+            perms = copyOf(self.perms)
+            firstId = copyOf(self.firstId)
+        }
+    }
+
+    fn methodFor(self, text bool) CryptMethod {
+        if text return self.StringMethod
+        self.StreamMethod
+    }
+
+    fn objectKey(
+        self,
+        number i32,
+        generation i32,
+        method CryptMethod
+    ) num.Octets {
+        if methodIs(method, .AesV3) return copyOf(self.fileKey)
+        var input = copyOf(self.fileKey)
+        input.Push(number)
+        input.Push(number >> 8)
+        input.Push(number >> 16)
+        input.Push(generation)
+        input.Push(generation >> 8)
+        if methodIs(method, .AesV2) {
+            input.Push(115)
+            input.Push(65)
+            input.Push(108)
+            input.Push(84)
+        }
+        const hash = Digest(.Md5, input)
+        hash.Slice(0, num.MinInt(16, self.fileKey.Len() + 5))
+    }
+
+    // Decrypts a string or stream of an object.
+    fn Decrypt(
+        self,
+        data num.Octets,
+        number i32,
+        generation i32,
+        text bool
+    ) num.Octets {
+        const method = self.methodFor(text)
+        if methodIs(method, .Plain) return copyOf(data)
+        const key = self.objectKey(number, generation, method)
+        if methodIs(method, .Rc4) return Rc4(key, data)
+        if data.Len() < 16 return num.NewOctets(0)
+        const iv = data.Slice(0, 16)
+        const body = data.Slice(16, data.Len() - 16)
+        AesDecrypt(key, iv, body, true)
+    }
+
+    // Encrypts a string or stream of an object.
+    fn Encrypt(
+        self,
+        data num.Octets,
+        number i32,
+        generation i32,
+        text bool
+    ) num.Octets {
+        const method = self.methodFor(text)
+        if methodIs(method, .Plain) return copyOf(data)
+        const key = self.objectKey(number, generation, method)
+        if methodIs(method, .Rc4) return Rc4(key, data)
+        var out = RandomBytes(16)
+        const iv = copyOf(out)
+        const sealed = AesEncrypt(key, iv, data, true)
+        out.AppendRange(sealed, 0, sealed.Len())
+        out
+    }
+
+    fn padPassword(self, password num.Octets) num.Octets {
+        var out = password.Slice(0, num.MinInt(32, password.Len()))
+        const pad = passwordPad()
+        var index = 0
+        while out.Len() < 32 {
+            out.Push(pad.At(index))
+            index += 1
+        }
+        out
+    }
+
+    fn computeKey(self, password num.Octets) num.Octets {
+        var input = self.padPassword(password)
+        input.AppendRange(self.owner, 0, num.MinInt(32, self.owner.Len()))
+        input.Push(self.Permissions)
+        input.Push(self.Permissions >> 8)
+        input.Push(self.Permissions >> 16)
+        input.Push(self.Permissions >> 24)
+        input.AppendRange(self.firstId, 0, self.firstId.Len())
+        if self.Revision >= 4 && !self.EncryptMetadata {
+            input.Push(255)
+            input.Push(255)
+            input.Push(255)
+            input.Push(255)
+        }
+        var hash = Digest(.Md5, input)
+        if self.Revision >= 3 {
+            var round = 0
+            while round < 50 {
+                hash = Digest(.Md5, hash.Slice(0, self.KeyLength))
+                round += 1
+            }
+        }
+        hash.Slice(0, self.KeyLength)
+    }
+
+    fn computeUser(self, key num.Octets) num.Octets {
+        if self.Revision == 2 return Rc4(key, passwordPad())
+        var input = passwordPad()
+        input.AppendRange(self.firstId, 0, self.firstId.Len())
+        var mixed = Rc4(key, Digest(.Md5, input))
+        var round = 1
+        while round <= 19 {
+            mixed = Rc4(xorKey(key, round), mixed)
+            round += 1
+        }
+        var result = mixed.Slice(0, 16)
+        result.Resize(32)
+        result
+    }
+
+    fn checkUserLegacy(&self, password num.Octets) bool {
+        const key = self.computeKey(password)
+        const expected = self.computeUser(key)
+        var length = 16
+        if self.Revision == 2 {
+            length = 32
+        }
+        if !samePrefix(expected, self.user, length) return false
+        self.fileKey = key
+        true
+    }
+
+    fn checkOwnerLegacy(&self, password num.Octets) bool {
+        var hash = Digest(.Md5, self.padPassword(password))
+        if self.Revision >= 3 {
+            var round = 0
+            while round < 50 {
+                hash = Digest(.Md5, hash)
+                round += 1
+            }
+        }
+        const key = hash.Slice(0, self.KeyLength)
+        var user = self.owner.Slice(0, num.MinInt(32, self.owner.Len()))
+        if self.Revision == 2 {
+            user = Rc4(key, user)
+        } else {
+            var round = 19
+            while round >= 0 {
+                user = Rc4(xorKey(key, round), user)
+                round -= 1
+            }
+        }
+        self.checkUserLegacy(user)
+    }
+
+    fn authenticateModern(&self, given num.Octets) bool {
+        const password = given.Slice(0, num.MinInt(127, given.Len()))
+        if self.owner.Len() >= 48 && self.user.Len() >= 48 {
+            const userPart = self.user.Slice(0, 48)
+            const hash = HashModern(
+                password,
+                self.owner.Slice(32, 8),
+                userPart,
+                self.Revision
+            )
+            if samePrefix(hash, self.owner, 32) {
+                const inner = HashModern(
+                    password,
+                    self.owner.Slice(40, 8),
+                    userPart,
+                    self.Revision
+                )
+                self.fileKey = AesDecrypt(
+                    inner,
+                    zeros(16),
+                    self.ownerKey.Slice(0, 32),
+                    false
+                )
+                self.OwnerAccess = true
+                return true
+            }
+        }
+        if self.user.Len() < 48 return false
+        const empty = num.NewOctets(0)
+        const hash = HashModern(
+            password,
+            self.user.Slice(32, 8),
+            empty,
+            self.Revision
+        )
+        if !samePrefix(hash, self.user, 32) return false
+        const inner = HashModern(
+            password,
+            self.user.Slice(40, 8),
+            empty,
+            self.Revision
+        )
+        self.fileKey = AesDecrypt(
+            inner,
+            zeros(16),
+            self.userKey.Slice(0, 32),
+            false
+        )
+        true
+    }
+
+    // Checks a password, as owner first, and keeps the file key.
+    fn Authenticate(&self, password String) bool {
+        var given = num.NewOctets(0)
+        given.AppendText(password)
+        if self.Revision >= 5 return self.authenticateModern(given)
+        if self.checkOwnerLegacy(given) {
+            self.OwnerAccess = true
+            return true
+        }
+        self.checkUserLegacy(given)
+    }
+
+    fn derivePublicKey(&self, seed num.Octets) void {
+        var input = copyOf(seed)
+        input.AppendRange(self.Recipients.Data, 0, self.Recipients.Data.Len())
+        if !self.EncryptMetadata {
+            input.Push(255)
+            input.Push(255)
+            input.Push(255)
+            input.Push(255)
+        }
+        var kind = glib.ChecksumType.Sha1
+        if methodIs(self.StreamMethod, .AesV3) {
+            kind = .Sha256
+        }
+        const hash = Digest(kind, input)
+        self.fileKey = hash.Slice(0, num.MinInt(self.KeyLength, hash.Len()))
+    }
+
+    // Writes the encryption dictionary.
+    fn ToDictionary(self, &objects Objects) i32 {
+        const dictionary = objects.Dictionary()
+        if self.PublicKey {
+            objects.Set(dictionary, "Filter", objects.Name("Adobe.PubSec"))
+            objects.Set(dictionary, "SubFilter", objects.Name("adbe.pkcs7.s5"))
+        } else {
+            objects.Set(dictionary, "Filter", objects.Name("Standard"))
+        }
+        objects.Set(dictionary, "V", objects.Integer(i64.From(self.Version)))
+        objects.Set(dictionary, "R", objects.Integer(i64.From(self.Revision)))
+        objects.Set(
+            dictionary,
+            "Length",
+            objects.Integer(i64.From(self.KeyLength * 8))
+        )
+        if self.Version >= 4 || self.PublicKey {
+            const filters = objects.Dictionary()
+            const filter = objects.Dictionary()
+            objects.Set(filter, "Type", objects.Name("CryptFilter"))
+            objects.Set(
+                filter,
+                "CFM",
+                objects.Name(methodName(self.StreamMethod))
+            )
+            objects.Set(filter, "AuthEvent", objects.Name("DocOpen"))
+            var name = "StdCF"
+            if self.PublicKey {
+                name = "DefaultCryptFilter"
+                objects.Set(
+                    filter,
+                    "Length",
+                    objects.Integer(i64.From(self.KeyLength * 8))
+                )
+                const list = objects.Array()
+                var index = 0
+                while index < self.Recipients.Len() {
+                    const envelope = self.Recipients.At(index)
+                    objects.Add(
+                        list,
+                        objects.String(envelope, 0, envelope.Len(), true)
+                    )
+                    index += 1
+                }
+                objects.Set(filter, "Recipients", list)
+                if !self.EncryptMetadata {
+                    objects.Set(
+                        filter,
+                        "EncryptMetadata",
+                        objects.Boolean(false)
+                    )
+                }
+            } else {
+                objects.Set(
+                    filter,
+                    "Length",
+                    objects.Integer(i64.From(self.KeyLength))
+                )
+                if !self.EncryptMetadata {
+                    objects.Set(
+                        dictionary,
+                        "EncryptMetadata",
+                        objects.Boolean(false)
+                    )
+                }
+            }
+            objects.Set(filters, name, filter)
+            objects.Set(dictionary, "CF", filters)
+            objects.Set(dictionary, "StmF", objects.Name(name))
+            objects.Set(dictionary, "StrF", objects.Name(name))
+        }
+        objects.Set(
+            dictionary,
+            "P",
+            objects.Integer(i64.From(self.Permissions))
+        )
+        if self.PublicKey return dictionary
+        objects.Set(
+            dictionary,
+            "O",
+            objects.String(self.owner, 0, self.owner.Len(), true)
+        )
+        objects.Set(
+            dictionary,
+            "U",
+            objects.String(self.user, 0, self.user.Len(), true)
+        )
+        if self.Revision >= 5 {
+            const ownerKey = objects.String(
+                self.ownerKey,
+                0,
+                self.ownerKey.Len(),
+                true
+            )
+            const userKey = objects.String(
+                self.userKey,
+                0,
+                self.userKey.Len(),
+                true
+            )
+            objects.Set(dictionary, "OE", ownerKey)
+            objects.Set(dictionary, "UE", userKey)
+            objects.Set(
+                dictionary,
+                "Perms",
+                objects.String(self.perms, 0, self.perms.Len(), true)
+            )
+        }
+        dictionary
+    }
+
+    // Replaces the first file identifier the keys are bound to.
+    fn SetFirstId(&self, id num.Octets) void {
+        self.firstId = copyOf(id)
+    }
+}
+
+// Returns a handler that encrypts nothing, for documents without one.
+fn NoSecurity() Security {
+    blankSecurity()
+}
+
+fn blankSecurity() Security {
+    Security {
+        Revision = 2
+        Version = 0
+        KeyLength = 5
+        Permissions = -1
+        EncryptMetadata = true
+        OwnerAccess = false
+        PublicKey = false
+        StreamMethod = .Rc4
+        StringMethod = .Rc4
+        Recipients = NewRecipients()
+        fileKey = num.NewOctets(0)
+        owner = num.NewOctets(0)
+        user = num.NewOctets(0)
+        ownerKey = num.NewOctets(0)
+        userKey = num.NewOctets(0)
+        perms = num.NewOctets(0)
+        firstId = num.NewOctets(0)
+    }
+}
+
+fn stringEntry(&objects Objects, dictionary i32, key String) num.Octets {
+    const value = objects.Get(dictionary, key)
+    if !objects.Is(value, .Text) return num.NewOctets(0)
+    objects.Data(value)
+}
+
+fn methodFor(&objects Objects, encrypt i32, key String) CryptMethod {
+    const name = objects.Get(encrypt, key)
+    if !objects.IsName(name, "") || objects.WordOf(name) == "Identity" {
+        return .Plain
+    }
+    const filters = objects.Get(encrypt, "CF")
+    if !objects.IsDictionary(filters) return .Rc4
+    const filter = objects.Get(filters, objects.WordOf(name))
+    if !objects.IsDictionary(filter) return .Rc4
+    const method = objects.Get(filter, "CFM")
+    if objects.IsName(method, "V2") return .Rc4
+    if objects.IsName(method, "AESV2") return .AesV2
+    if objects.IsName(method, "AESV3") return .AesV3
+    .Plain
+}
+
+// Reads a Standard security handler and checks the password against it.
+fn OpenStandardSecurity(
+    &objects Objects,
+    encrypt i32,
+    firstId num.Octets,
+    password String
+) Result<Security, PdfError> {
+    var made = blankSecurity()
+    made.firstId = copyOf(firstId)
+    made.Version = objects.IntegerOf(objects.Get(encrypt, "V"), 0)
+    made.Revision = objects.IntegerOf(objects.Get(encrypt, "R"), 2)
+    made.KeyLength = objects.IntegerOf(objects.Get(encrypt, "Length"), 40) / 8
+    if made.Version == 1 {
+        made.KeyLength = 5
+    }
+    made.owner = stringEntry(&objects, encrypt, "O")
+    made.user = stringEntry(&objects, encrypt, "U")
+    made.ownerKey = stringEntry(&objects, encrypt, "OE")
+    made.userKey = stringEntry(&objects, encrypt, "UE")
+    made.perms = stringEntry(&objects, encrypt, "Perms")
+    made.Permissions = objects.IntegerOf(objects.Get(encrypt, "P"), -1)
+    made.EncryptMetadata = objects.BooleanOf(
+        objects.Get(encrypt, "EncryptMetadata"),
+        true
+    )
+    if made.Version >= 4 {
+        made.StreamMethod = methodFor(&objects, encrypt, "StmF")
+        made.StringMethod = methodFor(&objects, encrypt, "StrF")
+        if made.Version == 5 {
+            made.KeyLength = 32
+        }
+    }
+    if !made.Authenticate(password) {
+        return .Err(
+            PdfError {
+            Kind = .Password
+            Message = "the password is not correct"
+        }
+        )
+    }
+    .Ok(made)
+}
+
+// Reads a certificate security handler; unlock gets the recipient
+// envelopes and returns the decrypted seed, with the permissions after
+// its first 20 bytes.
+fn OpenPublicSecurity(
+    &objects Objects,
+    encrypt i32,
+    unlock fn(Recipients) Result<num.Octets, String>
+) Result<Security, PdfError> {
+    var made = blankSecurity()
+    made.PublicKey = true
+    made.Version = objects.IntegerOf(objects.Get(encrypt, "V"), 0)
+    made.Revision = 4
+    if made.Version >= 5 {
+        made.Revision = 6
+    }
+    made.KeyLength = objects.IntegerOf(objects.Get(encrypt, "Length"), 128) / 8
+    made.EncryptMetadata = objects.BooleanOf(
+        objects.Get(encrypt, "EncryptMetadata"),
+        true
+    )
+    var list = -1
+    if made.Version >= 4 {
+        made.StreamMethod = methodFor(&objects, encrypt, "StmF")
+        made.StringMethod = methodFor(&objects, encrypt, "StrF")
+        const filters = objects.Get(encrypt, "CF")
+        const chosen = objects.Get(encrypt, "StmF")
+        if objects.IsDictionary(filters) && objects.IsName(chosen, "") {
+            const filter = objects.Get(filters, objects.WordOf(chosen))
+            if objects.IsDictionary(filter) {
+                list = objects.Get(filter, "Recipients")
+                const length = objects.IntegerOf(
+                    objects.Get(filter, "Length"),
+                    16
+                )
+                made.KeyLength = length
+                if length > 32 {
+                    made.KeyLength = length / 8
+                }
+                const metadata = objects.Get(filter, "EncryptMetadata")
+                made.EncryptMetadata = objects.BooleanOf(
+                    metadata,
+                    made.EncryptMetadata
+                )
+            }
+        }
+        if methodIs(made.StreamMethod, .AesV3) {
+            made.KeyLength = 32
+        }
+    } else {
+        list = objects.Get(encrypt, "Recipients")
+    }
+    if objects.Is(list, .Text) {
+        made.Recipients.Add(objects.Data(list))
+    }
+    const items = objects.Items(list)
+    var index = 0
+    while index < items.Len() {
+        const item = num.Int(items.At(index))
+        if objects.Is(item, .Text) {
+            made.Recipients.Add(objects.Data(item))
+        }
+        index += 1
+    }
+    if made.Recipients.Len() == 0 {
+        return .Err(
+            malformed("the certificate security handler lists no recipients")
+        )
+    }
+    const content = unlock(made.Recipients) else message {
+        return .Err(PdfError { Kind = .Password Message = message })
+    }
+    if content.Len() < 20 {
+        return .Err(PdfError {
+            Kind = .Password
+            Message = "none of your certificates can open this document"
+        })
+    }
+    made.derivePublicKey(content.Slice(0, 20))
+    if content.Len() >= 24 {
+        made.Permissions = (content.At(20) << 24) | (content.At(21) << 16) |
+            (content.At(22) << 8) | content.At(23)
+    }
+    made.OwnerAccess = true
+    .Ok(made)
+}
+
+// Makes an AES-256 Standard security handler for new passwords.
+fn NewPasswordSecurity(
+    userPassword String,
+    ownerPassword String,
+    permissions i32
+) Security {
+    var made = blankSecurity()
+    made.Version = 5
+    made.Revision = 6
+    made.KeyLength = 32
+    made.StreamMethod = .AesV3
+    made.StringMethod = .AesV3
+    made.Permissions = PermissionsValue(permissions)
+    made.fileKey = RandomBytes(32)
+    var userGiven = num.NewOctets(0)
+    userGiven.AppendText(userPassword)
+    const user = userGiven.Slice(0, num.MinInt(127, userGiven.Len()))
+    var ownerText = ownerPassword + ""
+    if ownerText == "" {
+        ownerText = userPassword + ""
+    }
+    var ownerGiven = num.NewOctets(0)
+    ownerGiven.AppendText(ownerText)
+    const owner = ownerGiven.Slice(0, num.MinInt(127, ownerGiven.Len()))
+    const empty = num.NewOctets(0)
+    const userSalt = RandomBytes(8)
+    const userKeySalt = RandomBytes(8)
+    var userEntry = HashModern(user, userSalt, empty, 6)
+    userEntry.AppendRange(userSalt, 0, 8)
+    userEntry.AppendRange(userKeySalt, 0, 8)
+    made.user = userEntry
+    made.userKey = AesEncrypt(
+        HashModern(user, userKeySalt, empty, 6),
+        zeros(16),
+        made.fileKey,
+        false
+    )
+    const ownerSalt = RandomBytes(8)
+    const ownerKeySalt = RandomBytes(8)
+    const userPart = made.user.Slice(0, 48)
+    var ownerEntry = HashModern(owner, ownerSalt, userPart, 6)
+    ownerEntry.AppendRange(ownerSalt, 0, 8)
+    ownerEntry.AppendRange(ownerKeySalt, 0, 8)
+    made.owner = ownerEntry
+    const ownerHash = HashModern(owner, ownerKeySalt, userPart, 6)
+    made.ownerKey = AesEncrypt(ownerHash, zeros(16), made.fileKey, false)
+    var block = num.NewOctets(0)
+    block.Push(made.Permissions)
+    block.Push(made.Permissions >> 8)
+    block.Push(made.Permissions >> 16)
+    block.Push(made.Permissions >> 24)
+    block.Push(255)
+    block.Push(255)
+    block.Push(255)
+    block.Push(255)
+    block.AppendText("Tadb")
+    const random = RandomBytes(4)
+    block.AppendRange(random, 0, 4)
+    made.perms = AesEncrypt(made.fileKey, zeros(16), block, false)
+    made.OwnerAccess = true
+    made
+}
+
+// Makes an AES-256 certificate security handler from a seed and the
+// envelopes that carry it to each recipient.
+fn NewCertificateSecurity(
+    seed num.Octets,
+    envelopes Recipients,
+    permissions i32
+) Security {
+    var made = blankSecurity()
+    made.PublicKey = true
+    made.Version = 5
+    made.Revision = 6
+    made.KeyLength = 32
+    made.StreamMethod = .AesV3
+    made.StringMethod = .AesV3
+    made.Permissions = PermissionsValue(permissions)
+    made.Recipients.Add(envelopes.Data)
+    made.Recipients.Lengths = envelopes.Lengths.Copy()
+    made.derivePublicKey(seed)
+    made.OwnerAccess = true
+    made
+}
+
+fn passwordPad() num.Octets {
+    const pad = [
+        40, 191, 78, 94, 78, 117, 138, 65,
+        100, 0, 78, 86, 255, 250, 1, 8,
+        46, 46, 0, 182, 208, 104, 62, 128,
+        47, 12, 169, 254, 100, 83, 105, 122
+    ]
+    var out = num.NewOctets(32)
+    var index = 0
+    var position usize = 0
+    while index < 32 {
+        out.Set(index, pad[position])
+        index += 1
+        position += 1
+    }
+    out
+}
+
+fn copyOf(data num.Octets) num.Octets {
+    data.Slice(0, data.Len())
+}
+
+fn zeros(length i32) num.Octets {
+    num.NewOctets(length)
+}
+
+fn xorKey(key num.Octets, value i32) num.Octets {
+    var out = copyOf(key)
+    var index = 0
+    while index < out.Len() {
+        out.Set(index, out.At(index) ^ value)
+        index += 1
+    }
+    out
+}
+
+fn samePrefix(left num.Octets, right num.Octets, length i32) bool {
+    if left.Len() < length || right.Len() < length return false
+    var index = 0
+    while index < length {
+        if left.At(index) != right.At(index) return false
+        index += 1
+    }
+    true
+}
+
+// Hashes a password the way revisions 5 and 6 do.
+fn HashModern(
+    password num.Octets,
+    salt num.Octets,
+    userKey num.Octets,
+    revision i32
+) num.Octets {
+    var start = copyOf(password)
+    start.AppendRange(salt, 0, salt.Len())
+    start.AppendRange(userKey, 0, userKey.Len())
+    var key = Digest(.Sha256, start)
+    if revision < 6 return key
+    var round = 0
+    while true {
+        var block = num.NewOctets(0)
+        var repeat = 0
+        while repeat < 64 {
+            block.AppendRange(password, 0, password.Len())
+            block.AppendRange(key, 0, key.Len())
+            block.AppendRange(userKey, 0, userKey.Len())
+            repeat += 1
+        }
+        const sealed = AesEncrypt(
+            key.Slice(0, 16),
+            key.Slice(16, 16),
+            block,
+            false
+        )
+        var sum = 0
+        var index = 0
+        while index < 16 {
+            sum += sealed.At(index)
+            index += 1
+        }
+        const choice = sum % 3
+        if choice == 0 {
+            key = Digest(.Sha256, sealed)
+        } else {
+            if choice == 1 {
+                key = Digest(.Sha384, sealed)
+            } else {
+                key = Digest(.Sha512, sealed)
+            }
+        }
+        round += 1
+        if round >= 64 && sealed.At(sealed.Len() - 1) <= round - 32 {
+            break
+        }
+    }
+    key.Slice(0, 32)
+}
+
+// Encrypts or decrypts with RC4.
+fn Rc4(key num.Octets, data num.Octets) num.Octets {
+    var state = num.NewOctets(256)
+    var index = 0
+    while index < 256 {
+        state.Set(index, index)
+        index += 1
+    }
+    if key.Len() == 0 return copyOf(data)
+    var swap = 0
+    index = 0
+    while index < 256 {
+        swap = (swap + state.At(index) + key.At(index % key.Len())) & 255
+        const held = state.At(index)
+        state.Set(index, state.At(swap))
+        state.Set(swap, held)
+        index += 1
+    }
+    var out = num.NewOctets(data.Len())
+    var first = 0
+    var second = 0
+    var at = 0
+    while at < data.Len() {
+        first = (first + 1) & 255
+        second = (second + state.At(first)) & 255
+        const held = state.At(first)
+        state.Set(first, state.At(second))
+        state.Set(second, held)
+        const stream = state.At((state.At(first) + state.At(second)) & 255)
+        out.Set(at, data.At(at) ^ stream)
+        at += 1
+    }
+    out
+}
+
+fn rawOf(data num.Octets) own bytes.Bytes {
+    const raw = data.ToBytes() else {
+        return bytes.FromText("")
+    }
+    raw
+}
+
+fn octetsOf(data bytes.Bytes) num.Octets {
+    const made = num.OctetsOf(data) else {
+        return num.NewOctets(0)
+    }
+    made
+}
+
+// Encrypts with AES in CBC mode; pad adds PKCS#7 padding.
+fn AesEncrypt(
+    key num.Octets,
+    iv num.Octets,
+    data num.Octets,
+    pad bool
+) num.Octets {
+    var input = copyOf(data)
+    if pad {
+        const padding = 16 - data.Len() % 16
+        var index = 0
+        while index < padding {
+            input.Push(padding)
+            index += 1
+        }
+    }
+    const sealed = crypto.EncryptCBC(rawOf(key), rawOf(iv), rawOf(input)) else {
+        return num.NewOctets(0)
+    }
+    octetsOf(sealed)
+}
+
+// Decrypts with AES in CBC mode; unpad removes valid PKCS#7 padding.
+fn AesDecrypt(
+    key num.Octets,
+    iv num.Octets,
+    data num.Octets,
+    unpad bool
+) num.Octets {
+    const whole = data.Len() - data.Len() % 16
+    if whole == 0 return num.NewOctets(0)
+    const opened = crypto.DecryptCBC(
+        rawOf(key),
+        rawOf(iv),
+        rawOf(data.Slice(0, whole))
+    ) else {
+        return num.NewOctets(0)
+    }
+    var out = octetsOf(opened)
+    if !unpad return out
+    const length = out.Len()
+    const padding = out.At(length - 1)
+    if padding < 1 || padding > 16 || padding > length return out
+    var index = length - padding
+    while index < length {
+        if out.At(index) != padding return out
+        index += 1
+    }
+    out.Resize(length - padding)
+    out
+}
+
+// Returns the digest of some bytes.
+fn Digest(kind glib.ChecksumType, data num.Octets) num.Octets {
+    const hex = glib.ComputeChecksum(kind, rawOf(data)) else {
+        return num.NewOctets(0)
+    }
+    const raw = texts.FromHex(hex) else {
+        return num.NewOctets(0)
+    }
+    octetsOf(raw)
+}
+
+// Returns the MD5 digest of some bytes as hex, to tell contents apart.
+fn DigestText(data num.Octets) String {
+    const hex = glib.ComputeChecksum(.Md5, rawOf(data)) else {
+        return ""
+    }
+    hex
+}
+
+// Returns random bytes from the system.
+fn RandomBytes(length i32) num.Octets {
+    const size = u64.From(length) else {
+        return num.NewOctets(0)
+    }
+    const raw = crypto.Random(size) else {
+        return num.NewOctets(length)
+    }
+    octetsOf(raw)
+}

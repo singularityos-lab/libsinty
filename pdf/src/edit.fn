@@ -1,0 +1,963 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import std.format
+import std.text
+import texts
+
+// Holds the text items that sit on one baseline next to each other.
+struct TextLine implements col.Cloner<TextLine> {
+    // Holds the items in drawing order.
+    Items col.Vec<Item>
+    // Holds the area the items cover.
+    Box Rect
+    // Holds the height of the baseline.
+    Baseline f64
+    // Holds the largest text height on the line.
+    Size f64
+
+    // Returns the text, with a space where glyphs leave a wide gap.
+    fn Text(self) String {
+        var out = ""
+        var spaced = true
+        var started = false
+        var lastRight = 0.0
+        var index = 0
+        while index < self.Items.Len() {
+            const item = col.At(self.Items, index)
+            index += 1
+            var at = 0
+            while at < item.Glyphs.Len() {
+                const glyph = col.At(item.Glyphs, at)
+                at += 1
+                const gap = glyph.Box.Left - lastRight > self.Size * 0.2
+                if started && gap && !glyph.Space && !spaced {
+                    out = out + " "
+                }
+                out = out + glyph.Text
+                spaced = glyph.Text == " "
+                started = true
+                lastRight = glyph.Box.Right
+            }
+        }
+        out
+    }
+
+    // Returns an independent copy.
+    fn Clone(self) TextLine {
+        TextLine {
+            Items = col.CloneVec(self.Items)
+            Box = self.Box
+            Baseline = self.Baseline
+            Size = self.Size
+        }
+    }
+}
+
+// Holds lines of text that read as one paragraph.
+struct TextBlock implements col.Cloner<TextBlock> {
+    // Holds the page index.
+    Page i32
+    // Holds the area the lines cover.
+    Box Rect
+    // Holds the lines from top to bottom.
+    Lines col.Vec<TextLine>
+    // Holds the font size on the page.
+    Size f64
+    // Holds the distance between baselines.
+    LineHeight f64
+    // Holds the font of the first item in the interpreter, or -1.
+    Font i32
+    // Holds the red part of the fill colour, from 0 to 1.
+    Red f64
+    // Holds the green part of the fill colour, from 0 to 1.
+    Green f64
+    // Holds the blue part of the fill colour, from 0 to 1.
+    Blue f64
+    // Tells whether some of the text is drawn by a form.
+    InForm bool
+
+    // Returns the lines joined by line breaks.
+    fn Text(self) String {
+        var out = ""
+        var index = 0
+        while index < self.Lines.Len() {
+            if index > 0 {
+                out = out + "\n"
+            }
+            out = out + texts.Trim(col.At(self.Lines, index).Text())
+            index += 1
+        }
+        out
+    }
+
+    // Returns copies of every item of every line.
+    fn Items(self) col.Vec<Item> {
+        var all = col.NewVec<Item>()
+        var index = 0
+        while index < self.Lines.Len() {
+            const line = col.At(self.Lines, index)
+            var at = 0
+            while at < line.Items.Len() {
+                all.Push(col.At(line.Items, at))
+                at += 1
+            }
+            index += 1
+        }
+        all
+    }
+
+    // Returns an independent copy.
+    fn Clone(self) TextBlock {
+        TextBlock {
+            Page = self.Page
+            Box = self.Box
+            Lines = col.CloneVec(self.Lines)
+            Size = self.Size
+            LineHeight = self.LineHeight
+            Font = self.Font
+            Red = self.Red
+            Green = self.Green
+            Blue = self.Blue
+            InForm = self.InForm
+        }
+    }
+}
+
+// Tells how a text edit went.
+struct EditResult {
+    // Tells whether another font had to stand in for the original.
+    Substituted bool
+    // Holds the family of the font the new text is drawn with.
+    FontFamily String
+    // Holds why the edit failed, or empty.
+    Message String
+}
+
+fn editFailed(message String) EditResult {
+    EditResult { Substituted = false FontFamily = "" Message = message + "" }
+}
+
+fn visibleText(item Item) bool {
+    isText(item.Kind) && item.Glyphs.Len() > 0 &&
+        texts.Trim(item.Text()) != ""
+}
+
+fn joinsLine(line TextLine, item Item, size f64, baseline f64) bool {
+    const tolerance = num.Max(1.5, line.Size * 0.3)
+    const sameLine = num.Abs(line.Baseline - baseline) < tolerance
+    const reach = num.Max(line.Size, size) * 1.5
+    const near = item.Box.Left - line.Box.Right < reach &&
+        item.Box.Right > line.Box.Left - 2.0
+    sameLine && near
+}
+
+fn groupLines(interpreter Interpreter) col.Vec<TextLine> {
+    var lines = col.NewVec<TextLine>()
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if !visibleText(item) {
+            continue
+        }
+        const size = item.Box.Height() * 0.8
+        const baseline = col.At(item.Glyphs, 0).OriginY
+        const count = lines.Len()
+        if count > 0 && joinsLine(col.At(lines, count - 1), item, size, baseline) {
+            var last = lines.Take(count - 1)
+            last.Box.Union(item.Box)
+            last.Size = num.Max(last.Size, size)
+            last.Items.Push($item)
+            lines.Put(count - 1, $last)
+            continue
+        }
+        var box = EmptyRect()
+        box.Union(item.Box)
+        var fresh = TextLine {
+            Items = col.NewVec<Item>()
+            Box = box
+            Baseline = baseline
+            Size = size
+        }
+        fresh.Items.Push($item)
+        lines.Push($fresh)
+    }
+    lines
+}
+
+fn continuesBlock(block TextBlock, line TextLine) bool {
+    const last = col.At(block.Lines, block.Lines.Len() - 1)
+    const gap = last.Box.Bottom - line.Box.Top
+    const tolerance = num.Max(1.2, last.Size * 0.2)
+    const sizes = num.Abs(last.Size - line.Size) < tolerance
+    const aligned = line.Box.Left < block.Box.Right &&
+        line.Box.Right > block.Box.Left
+    gap > -line.Size * 0.3 && gap < line.Size * 0.9 && sizes && aligned
+}
+
+fn newBlock(page i32, line TextLine) TextBlock {
+    const first = col.At(line.Items, 0)
+    TextBlock {
+        Page = page
+        Box = EmptyRect()
+        Lines = col.NewVec<TextLine>()
+        Size = line.Size
+        LineHeight = 0.0
+        Font = first.Font
+        Red = first.Red
+        Green = first.Green
+        Blue = first.Blue
+        InForm = first.Content > 0
+    }
+}
+
+fn finishBlock(&block TextBlock) void {
+    const firstLine = col.At(block.Lines, 0)
+    const first = col.At(firstLine.Items, 0)
+    const size = first.FontSize * first.TextMatrix.ScaleY() *
+        first.Ctm.ScaleY()
+    if size > 0.0 {
+        block.Size = size
+    }
+    const count = block.Lines.Len()
+    block.LineHeight = block.Size * 1.2
+    if count > 1 {
+        const lastLine = col.At(block.Lines, count - 1)
+        const spread = firstLine.Baseline - lastLine.Baseline
+        block.LineHeight = spread / f64.From(count - 1)
+    }
+    if block.LineHeight <= 0.0 {
+        block.LineHeight = block.Size * 1.2
+    }
+}
+
+// Groups the text a page draws into paragraphs.
+fn BlocksFrom(interpreter Interpreter, page i32) col.Vec<TextBlock> {
+    const lines = groupLines(interpreter)
+    var blocks = col.NewVec<TextBlock>()
+    var index = 0
+    while index < lines.Len() {
+        const line = col.At(lines, index)
+        index += 1
+        var target = -1
+        var at = 0
+        while at < blocks.Len() {
+            if continuesBlock(col.At(blocks, at), line) {
+                target = at
+                break
+            }
+            at += 1
+        }
+        if target < 0 {
+            blocks.Push(newBlock(page, line))
+            target = blocks.Len() - 1
+        }
+        var block = blocks.Take(target)
+        block.Box.Union(line.Box)
+        if col.At(line.Items, 0).Content > 0 {
+            block.InForm = true
+        }
+        block.Lines.Push($line)
+        blocks.Put(target, $block)
+    }
+    var finished = 0
+    while finished < blocks.Len() {
+        var block = blocks.Take(finished)
+        finishBlock(&block)
+        blocks.Put(finished, $block)
+        finished += 1
+    }
+    blocks
+}
+
+// Reads a page and groups its text into paragraphs.
+fn TextBlocks(&document Document, page i32) col.Vec<TextBlock> {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const blocks = BlocksFrom(interpreter, page)
+    interpreter.Close()
+    blocks
+}
+
+fn arrayShift(list Operations, operation i32) f64 {
+    if list.Name(operation) != "TJ" return 0.0
+    const array = list.Operand(operation, 0)
+    if !list.Objects.Is(array, .Array) return 0.0
+    var shift = 0.0
+    const items = list.Objects.Items(array)
+    var index = 0
+    while index < items.Len() {
+        const element = num.Int(items.At(index))
+        if list.Objects.IsNumber(element) {
+            shift += list.Objects.NumberOf(element, 0.0)
+        }
+        index += 1
+    }
+    shift
+}
+
+fn neutralAdvance(list Operations, item Item) f64 {
+    var total = 0.0
+    var index = 0
+    while index < item.Glyphs.Len() {
+        total += col.At(item.Glyphs, index).Advance
+        index += 1
+    }
+    var size = item.FontSize
+    if size == 0.0 {
+        size = 1.0
+    }
+    var scale = item.HorizontalScale
+    if scale == 0.0 {
+        scale = 1.0
+    }
+    total -= arrayShift(list, item.Operation) / 1000.0 * size * scale
+    num.Round(-total * 1000.0 / (size * scale) * 1000.0) / 1000.0
+}
+
+struct pendingPrefix implements col.Cloner<pendingPrefix> {
+    Content i32
+    At i32
+    Quote bool
+    WordSpacing i32
+    CharSpacing i32
+
+    fn Clone(self) pendingPrefix {
+        pendingPrefix {
+            Content = self.Content
+            At = self.At
+            Quote = self.Quote
+            WordSpacing = self.WordSpacing
+            CharSpacing = self.CharSpacing
+        }
+    }
+}
+
+fn neutralize(&list Operations, item Item, &prefixes col.Vec<pendingPrefix>) void {
+    const at = item.Operation
+    const name = list.Name(at)
+    if name == "'" || name == "\"" {
+        prefixes.Push(pendingPrefix {
+            Content = item.Content
+            At = at
+            Quote = name == "\""
+            WordSpacing = list.Operand(at, 0)
+            CharSpacing = list.Operand(at, 1)
+        })
+    }
+    const advance = neutralAdvance(list, item)
+    const array = list.Objects.Array()
+    list.Objects.Add(array, list.Objects.Number(advance))
+    var operands = num.NewNumbers()
+    operands.Push(f64.From(array))
+    list.Replace(at, "TJ", operands)
+}
+
+fn insertPrefix(&list Operations, prefix pendingPrefix) void {
+    list.Insert(prefix.At, "T*", num.NewNumbers())
+    if !prefix.Quote return
+    var character = num.NewNumbers()
+    character.Push(f64.From(prefix.CharSpacing))
+    list.Insert(prefix.At, "Tc", character)
+    var word = num.NewNumbers()
+    word.Push(f64.From(prefix.WordSpacing))
+    list.Insert(prefix.At, "Tw", word)
+}
+
+fn sortedPrefixes(prefixes col.Vec<pendingPrefix>) col.Vec<pendingPrefix> {
+    var sorted = col.CloneVec(prefixes)
+    sorted.Sort(
+        fn(left pendingPrefix, right pendingPrefix) i32 {
+            right.At - left.At
+        }
+    )
+    sorted
+}
+
+// Removes text items so the rest of the text keeps its place: each one is
+// turned into a move by its own width.
+fn RemoveItems(&interpreter Interpreter, items col.Vec<Item>) void {
+    var prefixes = col.NewVec<pendingPrefix>()
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        var content = interpreter.TakeContent(item.Content)
+        neutralize(&content.Operations, item, &prefixes)
+        if item.Content > 0 {
+            content.Modified = true
+        }
+        interpreter.PutContent(item.Content, $content)
+    }
+    const sorted = sortedPrefixes(prefixes)
+    var at = 0
+    while at < sorted.Len() {
+        const prefix = col.At(sorted, at)
+        at += 1
+        var content = interpreter.TakeContent(prefix.Content)
+        insertPrefix(&content.Operations, prefix)
+        interpreter.PutContent(prefix.Content, $content)
+    }
+}
+
+// Writes the page content and every changed form back to the document.
+fn CommitEdits(&document Document, &interpreter Interpreter) void {
+    var page = interpreter.TakeContent(0)
+    const data = page.Operations.Serialize(num.NewNumbers())
+    interpreter.PutContent(0, $page)
+    document.SetPageContent(interpreter.Page, data)
+    interpreter.CommitForms(&document)
+}
+
+fn shortNumber(value f64) String {
+    FormatNumber(num.Round(value * 1000.0) / 1000.0)
+}
+
+// Returns a resource name made of a prefix and the smallest number the
+// dictionary does not use yet.
+fn UniqueResource(objects Objects, dictionary i32, prefix String) String {
+    var number = 1
+    while objects.Has(dictionary, prefix + format.I32(number)) {
+        number += 1
+    }
+    prefix + format.I32(number)
+}
+
+fn fontResource(&document Document, page i32, font i32) String {
+    const resources = document.PageResources(page, true)
+    const fonts = document.SubDictionary(resources, "Font")
+    const wanted = document.Objects.ReferenceNumber(font)
+    const keys = document.Objects.Keys(fonts)
+    var index = 0
+    while index < keys.Len() {
+        const key = col.TextAt(keys, index)
+        index += 1
+        const value = document.Objects.Get(fonts, key)
+        const number = document.Objects.ReferenceNumber(value)
+        if wanted >= 0 && number == wanted return key
+    }
+    const name = UniqueResource(document.Objects, fonts, "SF")
+    document.Objects.Set(fonts, name, font)
+    name
+}
+
+fn blockAt(blocks col.Vec<TextBlock>, wanted TextBlock) i32 {
+    var index = 0
+    while index < blocks.Len() {
+        const block = col.At(blocks, index)
+        const left = num.Abs(block.Box.Left - wanted.Box.Left) < 1.0
+        const top = num.Abs(block.Box.Top - wanted.Box.Top) < 1.0
+        if left && top return index
+        index += 1
+    }
+    - 1
+}
+
+fn lineWords(value String) col.Vec<String> {
+    splitText(value, " ")
+}
+
+fn wrapOriginal(
+    value String,
+    font FontInfo,
+    size f64,
+    width f64
+) col.Vec<String> {
+    var lines = col.NewVec<String>()
+    const paragraphs = splitText(value, "\n")
+    var index = 0
+    while index < paragraphs.Len() {
+        const words = lineWords(col.TextAt(paragraphs, index))
+        index += 1
+        var current = ""
+        var at = 0
+        while at < words.Len() {
+            const word = col.TextAt(words, at)
+            var trial = word + ""
+            if current != "" {
+                trial = current + " " + word
+            }
+            const wide = MeasureOriginal(font, trial, size) > width
+            if current != "" && wide {
+                lines.Push($current)
+                current = word + ""
+            } else {
+                current = trial
+            }
+            at += 1
+        }
+        lines.Push($current)
+    }
+    lines
+}
+
+// Returns the width of a text drawn with a font the document already
+// uses.
+fn MeasureOriginal(font FontInfo, value String, size f64) f64 {
+    const encoded = font.Encode(value)
+    const codes = font.Decode(encoded.Data)
+    var total = 0.0
+    var index = 0
+    while index < codes.Len() {
+        total += font.Width(codes.Code(index))
+        index += 1
+    }
+    total * size / 1000.0
+}
+
+struct textPlacement {
+    Ux f64
+    Uy f64
+    Vx f64
+    Vy f64
+    Rotated bool
+}
+
+fn placementOf(item Item) textPlacement {
+    const m = item.TextMatrix.Multiply(item.Ctm)
+    const sx = m.ScaleX()
+    const sy = m.ScaleY()
+    var placement = textPlacement {
+        Ux = 1.0
+        Uy = 0.0
+        Vx = 0.0
+        Vy = 1.0
+        Rotated = false
+    }
+    if sx > 0.0 {
+        placement.Ux = m.A / sx
+        placement.Uy = m.B / sx
+    }
+    if sy > 0.0 {
+        placement.Vx = m.C / sy
+        placement.Vy = m.D / sy
+    }
+    placement.Rotated = num.Abs(placement.Uy) > 0.01 ||
+        num.Abs(placement.Vx) > 0.01
+    placement
+}
+
+fn textOpening(
+    red f64,
+    green f64,
+    blue f64,
+    font String,
+    size f64
+) String {
+    "q\nBT\n" + shortNumber(red) + " " + shortNumber(green) + " " +
+        shortNumber(blue) + " rg\n/" + font + " " + shortNumber(size) +
+        " Tf\n"
+}
+
+fn encodedString(font FontInfo, value String) String {
+    var scratch = NewObjects()
+    const data = octetsCopy(font.Encode(value).Data)
+    const string = scratch.String(data, 0, data.Len(), font.IsCid)
+    var out = num.NewOctets(0)
+    scratch.Write(string, &out)
+    DecodeText(out)
+}
+
+struct chosenFont {
+    Original bool
+    Embedded EmbeddedFont
+    Name String
+}
+
+fn pageResources(&interpreter Interpreter) i32 {
+    var content = interpreter.TakeContent(0)
+    const resources = content.Resources
+    interpreter.PutContent(0, $content)
+    resources
+}
+
+fn chooseFont(
+    &document Document,
+    page i32,
+    resources i32,
+    font FontInfo,
+    first Item,
+    family String,
+    value String,
+    &result EditResult
+) Option<chosenFont> {
+    var original = first.Font >= 0 && family == "" && first.Content == 0
+    var hint = "sans-serif"
+    if first.Font >= 0 {
+        hint = font.FamilyHint()
+        if original && font.Dictionary >= 0 {
+            const flat = texts.Replace(value, "\n", " ")
+            original = font.Encode(flat).Complete
+        } else {
+            original = false
+        }
+        if original {
+            result.FontFamily = hint
+            var name = font.ResourceName + ""
+            const fonts = document.Lookup(resources, "Font")
+            if !document.Objects.Has(fonts, name) {
+                const reference = document.AddReference(font.Dictionary)
+                name = fontResource(&document, page, reference)
+            }
+            return .Some(chosenFont {
+                Original = true
+                Embedded = notEmbedded()
+                Name = name
+            })
+        }
+    }
+    var pattern = hint
+    if family != "" {
+        pattern = family + ""
+    }
+    var embedded = FontForPattern(&document, pattern)
+    if !embedded.Ready {
+        embedded = FontForPattern(&document, "sans-serif")
+    }
+    if !embedded.Ready return .None
+    if !embedded.Covers(value) {
+        const fallback = FontForPattern(&document, "sans-serif")
+        if fallback.Ready && fallback.Covers(value) {
+            embedded = fallback
+        }
+    }
+    result.Substituted = true
+    result.FontFamily = embedded.Family()
+    const name = fontResource(&document, page, embedded.Reference)
+    .Some(chosenFont { Original = false Embedded = embedded Name = name })
+}
+
+// Replaces the text of a paragraph, keeping its place, size and colour.
+// The original font is kept when it can draw the new text and family is
+// empty; otherwise a matching installed font is embedded. A positive size
+// overrides the paragraph's own.
+fn ReplaceBlock(
+    &document Document,
+    page i32,
+    block TextBlock,
+    value String,
+    family String,
+    size f64
+) EditResult {
+    var result = EditResult { Substituted = false FontFamily = "" Message = "" }
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const fresh = BlocksFrom(interpreter, page)
+    const found = blockAt(fresh, block)
+    if found < 0 {
+        interpreter.Close()
+        return editFailed("block not found")
+    }
+    const target = col.At(fresh, found)
+    const first = col.At(col.At(target.Lines, 0).Items, 0)
+    const firstGlyph = col.At(first.Glyphs, 0)
+    var height = target.Size
+    if size > 0.0 {
+        height = size
+    }
+    const left = target.Box.Left
+    var width = num.Max(target.Box.Width(), 20.0)
+    const single = target.Lines.Len() == 1 && !text.Contains(value, "\n")
+    if single {
+        const media = document.PageBox(page, "MediaBox")
+        width = num.Max(width, media.At(2) - left - 36.0)
+    }
+    RemoveItems(&interpreter, target.Items())
+    CommitEdits(&document, &interpreter)
+    var original = BlankFont("")
+    if first.Font >= 0 {
+        original = interpreter.FontAt(first.Font)
+    }
+    const resources = pageResources(&interpreter)
+    const chosen = match chooseFont(
+        &document,
+        page,
+        resources,
+        original,
+        first,
+        family,
+        value,
+        &result
+    ) {
+        Some(found): found
+        None: {
+            interpreter.Close()
+            return editFailed("no font available")
+        }
+    }
+    const chosenFont {
+        Original as keepOriginal
+        Embedded as embedded
+        Name as fontName
+    } = chosen
+    var wrapping = embedded
+    var lines = col.NewVec<String>()
+    if keepOriginal {
+        lines = wrapOriginal(value, original, height, width)
+    } else {
+        lines = WrapLines(&wrapping, value, height, width)
+    }
+    var content = textOpening(
+        target.Red,
+        target.Green,
+        target.Blue,
+        fontName,
+        height
+    )
+    const placement = placementOf(first)
+    const lineHeight = target.LineHeight
+    var index = 0
+    while index < lines.Len() {
+        const step = lineHeight * f64.From(index)
+        var x = left
+        var y = firstGlyph.OriginY - step
+        if placement.Rotated {
+            x = firstGlyph.OriginX - placement.Vx * step
+            y = firstGlyph.OriginY - placement.Vy * step
+            content = content + shortNumber(placement.Ux) + " " +
+                shortNumber(placement.Uy) + " " +
+                shortNumber(placement.Vx) + " " +
+                shortNumber(placement.Vy) + " "
+        } else {
+            content = content + "1 0 0 1 "
+        }
+        content = content + shortNumber(x) + " " + shortNumber(y) + " Tm\n"
+        const line = col.TextAt(lines, index)
+        if keepOriginal {
+            content = content + encodedString(original, line)
+        } else {
+            content = content + wrapping.Hex(&document, line)
+        }
+        content = content + " Tj\n"
+        index += 1
+    }
+    content = content + "ET\nQ\n"
+    var data = num.NewOctets(0)
+    data.AppendText(content)
+    document.AppendPageContent(page, data, false)
+    interpreter.Close()
+    result
+}
+
+// Removes the text of a paragraph.
+fn DeleteBlock(&document Document, page i32, block TextBlock) void {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const fresh = BlocksFrom(interpreter, page)
+    const found = blockAt(fresh, block)
+    if found >= 0 {
+        RemoveItems(&interpreter, col.At(fresh, found).Items())
+        CommitEdits(&document, &interpreter)
+    }
+    interpreter.Close()
+}
+
+// Holds where and how new text is drawn.
+struct NewText {
+    // Holds the left edge of the first baseline.
+    X f64
+    // Holds the height of the first baseline.
+    Y f64
+    // Holds the text; line breaks start new lines.
+    Value String
+    // Holds a font pattern such as "serif:bold".
+    Family String
+    // Holds the font size.
+    Size f64
+    // Holds the red part of the colour, from 0 to 1.
+    Red f64
+    // Holds the green part of the colour, from 0 to 1.
+    Green f64
+    // Holds the blue part of the colour, from 0 to 1.
+    Blue f64
+    // Holds the width to wrap at, or 0 to keep lines as given.
+    Width f64
+}
+
+// Draws new text on a page with an embedded installed font.
+fn AddText(&document Document, page i32, added NewText) EditResult {
+    var font = FontForPattern(&document, added.Family)
+    if !font.Ready return editFailed("no font available")
+    const name = fontResource(&document, page, font.Reference)
+    var content = textOpening(
+        added.Red,
+        added.Green,
+        added.Blue,
+        name,
+        added.Size
+    )
+    var lines = splitText(added.Value, "\n")
+    if added.Width > 0.0 {
+        lines = WrapLines(&font, added.Value, added.Size, added.Width)
+    }
+    var y = added.Y
+    var index = 0
+    while index < lines.Len() {
+        content = content + "1 0 0 1 " + shortNumber(added.X) + " " +
+            shortNumber(y) + " Tm " +
+            font.Hex(&document, col.TextAt(lines, index)) + " Tj\n"
+        y -= added.Size * 1.2
+        index += 1
+    }
+    content = content + "ET\nQ\n"
+    var data = num.NewOctets(0)
+    data.AppendText(content)
+    document.AppendPageContent(page, data, false)
+    EditResult {
+        Substituted = false
+        FontFamily = font.Family()
+        Message = ""
+    }
+}
+
+// Draws an image object in a box on a page and returns its resource name.
+fn AddImage(&document Document, page i32, image i32, box Rect) String {
+    const resources = document.PageResources(page, true)
+    const objects = document.SubDictionary(resources, "XObject")
+    const name = UniqueResource(document.Objects, objects, "Im")
+    document.Objects.Set(objects, name, image)
+    const content = "q " + shortNumber(box.Width()) + " 0 0 " +
+        shortNumber(box.Height()) + " " + shortNumber(box.Left) + " " +
+        shortNumber(box.Bottom) + " cm /" + name + " Do Q\n"
+    var data = num.NewOctets(0)
+    data.AppendText(content)
+    document.AppendPageContent(page, data, false)
+    name
+}
+
+fn imageItem(interpreter Interpreter, info ImageInfo) i32 {
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        const image = match item.Kind {
+            Image: true
+            _: false
+        }
+        const sameOperation = item.Operation == info.Item.Operation
+        const sameForm = (item.Content > 0) == (info.Item.Content > 0)
+        const near = num.Abs(item.Box.Left - info.Item.Box.Left) < 0.5 &&
+            num.Abs(item.Box.Bottom - info.Item.Box.Bottom) < 0.5
+        if image && sameOperation && sameForm && near return index
+        index += 1
+    }
+    - 1
+}
+
+fn matrixOperands(&list Operations, m Matrix) num.Numbers {
+    var operands = num.NewNumbers()
+    operands.Push(f64.From(list.Objects.Number(m.A)))
+    operands.Push(f64.From(list.Objects.Number(m.B)))
+    operands.Push(f64.From(list.Objects.Number(m.C)))
+    operands.Push(f64.From(list.Objects.Number(m.D)))
+    operands.Push(f64.From(list.Objects.Number(m.E)))
+    operands.Push(f64.From(list.Objects.Number(m.F)))
+    operands
+}
+
+// Moves and resizes an image so it fills a new box.
+fn MoveImage(
+    &document Document,
+    page i32,
+    info ImageInfo,
+    target Rect
+) bool {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const found = imageItem(interpreter, info)
+    if found < 0 {
+        interpreter.Close()
+        return false
+    }
+    const item = col.At(interpreter.Items, found)
+    const old = item.Box
+    if old.Width() <= 0.0 || old.Height() <= 0.0 {
+        interpreter.Close()
+        return false
+    }
+    const across = target.Width() / old.Width()
+    const down = target.Height() / old.Height()
+    const shift = MatrixOf(
+        across,
+        0.0,
+        0.0,
+        down,
+        target.Left - old.Left * across,
+        target.Bottom - old.Bottom * down
+    )
+    const change = item.Ctm.Multiply(shift).Multiply(item.Ctm.Inverse())
+    var content = interpreter.TakeContent(item.Content)
+    const at = item.Operation
+    content.Operations.Insert(at + 1, "Q", num.NewNumbers())
+    const operands = matrixOperands(&content.Operations, change)
+    content.Operations.Insert(at, "cm", operands)
+    content.Operations.Insert(at, "q", num.NewNumbers())
+    if item.Content > 0 {
+        content.Modified = true
+    }
+    interpreter.PutContent(item.Content, $content)
+    CommitEdits(&document, &interpreter)
+    interpreter.Close()
+    true
+}
+
+// Removes an image from a page.
+fn DeleteImage(&document Document, page i32, info ImageInfo) bool {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const found = imageItem(interpreter, info)
+    if found < 0 {
+        interpreter.Close()
+        return false
+    }
+    const item = col.At(interpreter.Items, found)
+    var content = interpreter.TakeContent(item.Content)
+    content.Operations.RemoveAt(item.Operation)
+    if item.Content > 0 {
+        content.Modified = true
+    }
+    interpreter.PutContent(item.Content, $content)
+    CommitEdits(&document, &interpreter)
+    interpreter.Close()
+    true
+}
+
+// Draws another image object in place of an image.
+fn ReplaceImage(
+    &document Document,
+    page i32,
+    info ImageInfo,
+    image i32
+) bool {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const found = imageItem(interpreter, info)
+    if found < 0 {
+        interpreter.Close()
+        return false
+    }
+    const item = col.At(interpreter.Items, found)
+    if item.XObject == "" {
+        interpreter.Close()
+        return false
+    }
+    var content = interpreter.TakeContent(item.Content)
+    var resources = content.Resources
+    if item.Content == 0 {
+        resources = document.PageResources(page, true)
+    }
+    const objects = document.SubDictionary(resources, "XObject")
+    const name = UniqueResource(document.Objects, objects, "Im")
+    document.Objects.Set(objects, name, image)
+    var operands = num.NewNumbers()
+    operands.Push(f64.From(content.Operations.Objects.Name(name)))
+    content.Operations.Replace(item.Operation, "Do", operands)
+    if item.Content > 0 {
+        content.Modified = true
+    }
+    interpreter.PutContent(item.Content, $content)
+    CommitEdits(&document, &interpreter)
+    interpreter.Close()
+    true
+}

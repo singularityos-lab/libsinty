@@ -1,0 +1,1555 @@
+package sinty.pdf
+
+import reals
+import sinty.collections as col
+import sinty.numeric as num
+import std.format
+import std.text
+import texts
+
+fn denseLimit() i32 {
+    65536
+}
+
+// Maps character codes to numbers, densely for codes under 65536.
+struct CodeTable {
+    dense num.Numbers
+    extraKeys num.Numbers
+    extraValues num.Numbers
+    count i32
+
+    // Sets the number for a code.
+    fn Put(&self, code i32, value f64) void {
+        if code < 0 return
+        if code < denseLimit() {
+            while self.dense.Len() <= code {
+                self.dense.Push(-1.0)
+            }
+            if self.dense.At(code) < 0.0 {
+                self.count += 1
+            }
+            self.dense.Set(code, value)
+            return
+        }
+        var index = 0
+        while index < self.extraKeys.Len() {
+            if num.Int(self.extraKeys.At(index)) == code {
+                self.extraValues.Set(index, value)
+                return
+            }
+            index += 1
+        }
+        self.extraKeys.Push(f64.From(code))
+        self.extraValues.Push(value)
+        self.count += 1
+    }
+
+    // Returns the value for a code, or -1 when there is none; values are
+    // never negative.
+    fn Get(self, code i32) f64 {
+        if code < 0 return -1.0
+        if code < denseLimit() {
+            if code >= self.dense.Len() return -1.0
+            return self.dense.At(code)
+        }
+        var index = 0
+        while index < self.extraKeys.Len() {
+            if num.Int(self.extraKeys.At(index)) == code {
+                return self.extraValues.At(index)
+            }
+            index += 1
+        }
+        - 1.0
+    }
+
+    // Tells whether a code has a number.
+    fn Has(self, code i32) bool {
+        self.Get(code) >= 0.0
+    }
+
+    // Counts the codes that have a number.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Calls visit for every code in ascending order, dense codes first.
+    fn Codes(self) num.Numbers {
+        var list = num.NewNumbers()
+        var index = 0
+        while index < self.dense.Len() {
+            if self.dense.At(index) >= 0.0 {
+                list.Push(f64.From(index))
+            }
+            index += 1
+        }
+        var extra = self.extraKeys.Copy()
+        extra.Sort()
+        list.Append(extra)
+        list
+    }
+}
+
+// Makes an empty table.
+fn NewCodeTable() CodeTable {
+    CodeTable {
+        dense = num.NewNumbers()
+        extraKeys = num.NewNumbers()
+        extraValues = num.NewNumbers()
+        count = 0
+    }
+}
+
+// Holds what a CMap stream says: code space ranges, the text each code
+// stands for, and the CID each code selects.
+struct CMap {
+    rangeLengths num.Numbers
+    rangeLows num.Numbers
+    rangeHighs num.Numbers
+    unicodeSlots CodeTable
+    unicodeTexts col.Vec<String>
+    // Holds the CID each code selects.
+    Cids CodeTable
+    // Tells whether the CMap maps codes to CIDs.
+    HasCidRanges bool
+
+    // Returns the text a code stands for, or empty.
+    fn Unicode(self, code i32) String {
+        const slot = self.unicodeSlots.Get(code)
+        if slot < 0.0 return ""
+        col.TextAt(self.unicodeTexts, num.Int(slot))
+    }
+
+    // Tells whether a code has a text.
+    fn HasUnicode(self, code i32) bool {
+        self.unicodeSlots.Has(code)
+    }
+
+    // Returns the code whose text is a given text, or -1; with byteOnly,
+    // only codes under 256 count.
+    fn CodeFor(self, wanted String, byteOnly bool) i32 {
+        const codes = self.unicodeSlots.Codes()
+        var index = 0
+        while index < codes.Len() {
+            const code = num.Int(codes.At(index))
+            index += 1
+            if byteOnly && code >= 256 {
+                break
+            }
+            if self.Unicode(code) == wanted return code
+        }
+        - 1
+    }
+
+    fn setUnicode(&self, code i32, value String) void {
+        const slot = self.unicodeSlots.Get(code)
+        if slot >= 0.0 {
+            self.unicodeTexts.Put(num.Int(slot), value + "")
+            return
+        }
+        self.unicodeTexts.Push(value + "")
+        self.unicodeSlots.Put(code, f64.From(self.unicodeTexts.Len() - 1))
+    }
+
+    // Returns how many bytes the code starting at a position takes.
+    fn CodeLength(self, data num.Octets, position i32) i32 {
+        if self.rangeLengths.Len() == 0 return 2
+        var length = 1
+        while length <= 4 {
+            if position + length > data.Len() {
+                break
+            }
+            var value = 0.0
+            var at = 0
+            while at < length {
+                value = value * 256.0 + f64.From(data.At(position + at))
+                at += 1
+            }
+            var span = 0
+            while span < self.rangeLengths.Len() {
+                const fits = num.Int(self.rangeLengths.At(span)) == length &&
+                    value >= self.rangeLows.At(span) &&
+                    value <= self.rangeHighs.At(span)
+                if fits return length
+                span += 1
+            }
+            length += 1
+        }
+        var shortest = 4
+        var index = 0
+        while index < self.rangeLengths.Len() {
+            shortest = num.MinInt(
+                shortest,
+                num.Int(self.rangeLengths.At(index))
+            )
+            index += 1
+        }
+        shortest
+    }
+}
+
+// Makes an empty CMap.
+fn NewCMap() CMap {
+    CMap {
+        rangeLengths = num.NewNumbers()
+        rangeLows = num.NewNumbers()
+        rangeHighs = num.NewNumbers()
+        unicodeSlots = NewCodeTable()
+        unicodeTexts = col.NewVec<String>()
+        Cids = NewCodeTable()
+        HasCidRanges = false
+    }
+}
+
+fn stringValue(&objects Objects, value i32) f64 {
+    var result = 0.0
+    const length = objects.DataLength(value)
+    var index = 0
+    while index < length {
+        result = result * 256.0 + f64.From(objects.DataAt(value, index))
+        index += 1
+    }
+    result
+}
+
+fn utf16Text(data num.Octets) String {
+    if data.Len() == 1 return characterText(data.At(0))
+    var marked = num.NewOctets(0)
+    marked.Push(254)
+    marked.Push(255)
+    marked.AppendRange(data, 0, data.Len())
+    DecodeText(marked)
+}
+
+fn incremented(data num.Octets, delta i32) num.Octets {
+    var result = data.Slice(0, data.Len())
+    var carry = delta
+    var index = result.Len() - 1
+    while index >= 0 && carry > 0 {
+        const value = result.At(index) + carry
+        result.Set(index, value & 255)
+        carry = value >> 8
+        index -= 1
+    }
+    result
+}
+
+// Reads a CMap stream, skipping what it cannot read.
+fn ParseCMap(data num.Octets) CMap {
+    var map = NewCMap()
+    var objects = NewObjects()
+    var lexer = NewLexer(data, 0, -1)
+    var stack = num.NewNumbers()
+    while !lexer.AtEnd() {
+        const value = lexer.Parse(data, &objects) else {
+            break
+        }
+        if !objects.IsKeyword(value, "") {
+            stack.Push(f64.From(value))
+            if stack.Len() > 4096 {
+                stack.Remove(0, 1)
+            }
+            continue
+        }
+        const word = objects.WordOf(value)
+        readCMapSection(&map, &objects, word, stack)
+        const resets = text.StartsWith(word, "begin") ||
+            text.StartsWith(word, "end") || word == "def"
+        if resets {
+            stack.Clear()
+        }
+    }
+    map
+}
+
+fn readCMapSection(
+    &map CMap,
+    &objects Objects,
+    word String,
+    stack num.Numbers
+) void {
+    if word == "endcodespacerange" {
+        var index = 0
+        while index + 1 < stack.Len() {
+            const low = num.Int(stack.At(index))
+            const high = num.Int(stack.At(index + 1))
+            index += 2
+            if !objects.Is(low, .Text) || !objects.Is(high, .Text) {
+                continue
+            }
+            map.rangeLengths.Push(f64.From(objects.DataLength(low)))
+            map.rangeLows.Push(stringValue(&objects, low))
+            map.rangeHighs.Push(stringValue(&objects, high))
+        }
+        return
+    }
+    if word == "endbfchar" {
+        var index = 0
+        while index + 1 < stack.Len() {
+            const source = num.Int(stack.At(index))
+            const target = num.Int(stack.At(index + 1))
+            index += 2
+            if !objects.Is(source, .Text) {
+                continue
+            }
+            const code = num.Int(stringValue(&objects, source))
+            if objects.Is(target, .Text) {
+                map.setUnicode(code, utf16Text(objects.Data(target)))
+                continue
+            }
+            if objects.IsName(target, "") {
+                const character = GlyphToUnicode(objects.WordOf(target))
+                map.setUnicode(code, characterText(character))
+            }
+        }
+        return
+    }
+    if word == "endbfrange" {
+        var index = 0
+        while index + 2 < stack.Len() {
+            const lowValue = num.Int(stack.At(index))
+            const highValue = num.Int(stack.At(index + 1))
+            const target = num.Int(stack.At(index + 2))
+            index += 3
+            if !objects.Is(lowValue, .Text) ||
+                !objects.Is(highValue, .Text) {
+                continue
+            }
+            const low = num.Int(stringValue(&objects, lowValue))
+            const high = num.Int(stringValue(&objects, highValue))
+            if high < low || high - low > 65535 {
+                continue
+            }
+            var code = low
+            while code <= high {
+                const offset = code - low
+                if objects.Is(target, .Text) {
+                    map.setUnicode(
+                        code,
+                        utf16Text(incremented(objects.Data(target), offset))
+                    )
+                } else {
+                    const fits = objects.Is(target, .Array) &&
+                        offset < objects.Len(target)
+                    if fits {
+                        const item = objects.At(target, offset)
+                        if objects.Is(item, .Text) {
+                            map.setUnicode(code, utf16Text(objects.Data(item)))
+                        }
+                    }
+                }
+                code += 1
+            }
+        }
+        return
+    }
+    if word == "endcidchar" {
+        var index = 0
+        while index + 1 < stack.Len() {
+            const source = num.Int(stack.At(index))
+            const cid = num.Int(stack.At(index + 1))
+            index += 2
+            if objects.Is(source, .Text) {
+                const code = num.Int(stringValue(&objects, source))
+                map.Cids.Put(
+                    code,
+                    f64.From(num.MaxInt(0, objects.IntegerOf(cid, 0)))
+                )
+            }
+        }
+        map.HasCidRanges = true
+        return
+    }
+    if word == "endcidrange" {
+        var index = 0
+        while index + 2 < stack.Len() {
+            const lowValue = num.Int(stack.At(index))
+            const highValue = num.Int(stack.At(index + 1))
+            const first = objects.IntegerOf(num.Int(stack.At(index + 2)), 0)
+            index += 3
+            if !objects.Is(lowValue, .Text) ||
+                !objects.Is(highValue, .Text) {
+                continue
+            }
+            const low = num.Int(stringValue(&objects, lowValue))
+            const high = num.Int(stringValue(&objects, highValue))
+            if high < low || high - low > 65535 {
+                continue
+            }
+            var code = low
+            while code <= high {
+                map.Cids.Put(code, f64.From(num.MaxInt(0, first + code - low)))
+                code += 1
+            }
+        }
+        map.HasCidRanges = true
+    }
+}
+
+// Holds one character code read from a string and how many bytes it
+// took, as pairs in a list.
+struct Codes {
+    // Holds the codes in order.
+    Values num.Numbers
+    // Holds the bytes each code took.
+    Lengths num.Numbers
+
+    // Counts the codes.
+    fn Len(self) i32 {
+        self.Values.Len()
+    }
+
+    // Returns a code.
+    fn Code(self, index i32) i32 {
+        num.Int(self.Values.At(index))
+    }
+
+    // Returns the bytes a code took.
+    fn Length(self, index i32) i32 {
+        num.Int(self.Lengths.At(index))
+    }
+}
+
+// Holds what is known about a font a page uses, for reading its text and
+// widths and for writing new text with it.
+struct FontInfo implements col.Cloner<FontInfo> {
+    // Holds the name the page resources give the font.
+    ResourceName String
+    // Holds the font subtype, such as Type1 or Type0.
+    Subtype String
+    // Holds the PostScript name of the font.
+    BaseFont String
+    // Tells whether the font uses multi-byte CID codes.
+    IsCid bool
+    // Tells whether glyphs are drawn by content streams.
+    IsType3 bool
+    // Tells whether the font file is in the document.
+    Embedded bool
+    // Tells whether the embedded font holds only some glyphs.
+    Subset bool
+    // Tells whether the font uses its own character set.
+    Symbolic bool
+    // Tells whether Encoding holds a CMap.
+    HasEncoding bool
+    // Holds the CMap a CID font reads codes with.
+    Encoding CMap
+    // Tells whether codes are two byte CIDs as they are.
+    Identity bool
+    // Tells whether ToUnicode holds a CMap.
+    HasToUnicode bool
+    // Holds the text each code stands for.
+    ToUnicode CMap
+    codeNames col.Vec<String>
+    codeUnicode num.Numbers
+    // Holds the width of each code in glyph units.
+    Widths CodeTable
+    // Holds the width of CIDs with no own width.
+    DefaultWidth f64
+    // Holds the width of codes with no own width.
+    MissingWidth f64
+    // Holds how far glyphs reach above the baseline.
+    Ascent f64
+    // Holds how far glyphs reach below the baseline.
+    Descent f64
+    // Holds the matrix from glyph space to text space.
+    FontMatrix num.Numbers
+    // Holds the font dictionary.
+    Dictionary i32
+    metrics FontFile
+    program FontFile
+
+    // Returns an independent copy.
+    fn Clone(self) FontInfo {
+        FontInfo {
+            ResourceName = self.ResourceName + ""
+            Subtype = self.Subtype + ""
+            BaseFont = self.BaseFont + ""
+            IsCid = self.IsCid
+            IsType3 = self.IsType3
+            Embedded = self.Embedded
+            Subset = self.Subset
+            Symbolic = self.Symbolic
+            HasEncoding = self.HasEncoding
+            Encoding = cloneCMap(self.Encoding)
+            Identity = self.Identity
+            HasToUnicode = self.HasToUnicode
+            ToUnicode = cloneCMap(self.ToUnicode)
+            codeNames = col.CloneTexts(self.codeNames)
+            codeUnicode = self.codeUnicode.Copy()
+            Widths = cloneTable(self.Widths)
+            DefaultWidth = self.DefaultWidth
+            MissingWidth = self.MissingWidth
+            Ascent = self.Ascent
+            Descent = self.Descent
+            FontMatrix = self.FontMatrix.Copy()
+            Dictionary = self.Dictionary
+            metrics = self.metrics
+            program = self.program
+        }
+    }
+
+    // Frees the font programs this font opened.
+    fn Close(&self) void {
+        self.metrics.Close()
+        self.program.Close()
+    }
+
+    // Splits a string operand into character codes.
+    fn Decode(self, data num.Octets) Codes {
+        var codes = Codes {
+            Values = num.NewNumbers()
+            Lengths = num.NewNumbers()
+        }
+        var index = 0
+        while index < data.Len() {
+            var length = 1
+            if self.IsCid {
+                length = 2
+                if self.HasEncoding {
+                    length = self.Encoding.CodeLength(data, index)
+                }
+            }
+            if index + length > data.Len() {
+                length = data.Len() - index
+            }
+            var code = 0
+            var at = 0
+            while at < length {
+                code = code * 256 + data.At(index + at)
+                at += 1
+            }
+            codes.Values.Push(f64.From(code))
+            codes.Lengths.Push(f64.From(length))
+            index += length
+        }
+        codes
+    }
+
+    // Returns the CID a code selects.
+    fn CidFor(self, code i32) i32 {
+        if !self.IsCid || self.Identity || !self.HasEncoding return code
+        const cid = self.Encoding.Cids.Get(code)
+        if cid < 0.0 return 0
+        num.Int(cid)
+    }
+
+    // Returns the advance of a code in thousandths of an em.
+    fn Width(self, code i32) f64 {
+        var key = code
+        if self.IsCid {
+            key = self.CidFor(code)
+        }
+        const known = self.Widths.Get(key)
+        if known >= 0.0 {
+            if self.IsType3 return known * self.FontMatrix.At(0) * 1000.0
+            return known
+        }
+        if self.IsCid return self.DefaultWidth
+        const courier = text.Contains(texts.Lower(self.BaseFont), "courier")
+        if self.metrics.Ready() {
+            const character = num.Int(self.codeUnicode.At(code & 255))
+            const glyph = self.metrics.Glyph(runeOf(character))
+            if glyph != 0 {
+                return f64.From(
+                    self.metrics.Advance(glyph)
+                ) * 1000.0 / f64.From(self.metrics.Upem())
+            }
+        }
+        if courier return 600.0
+        if self.MissingWidth > 0.0 return self.MissingWidth
+        if self.Widths.Len() == 0 && !self.metrics.Ready() return 500.0
+        self.MissingWidth
+    }
+
+    // Returns the text a code stands for, or empty.
+    fn Unicode(self, code i32) String {
+        if self.HasToUnicode && self.ToUnicode.HasUnicode(code) {
+            return self.ToUnicode.Unicode(code)
+        }
+        if self.IsCid return ""
+        const character = num.Int(self.codeUnicode.At(code & 255))
+        if character == 0 return ""
+        characterText(character)
+    }
+
+    // Returns the code that writes a character, or -1.
+    fn EncodeCharacter(self, character i32) i32 {
+        const wanted = characterText(character)
+        if self.IsCid {
+            if self.HasToUnicode {
+                const code = self.ToUnicode.CodeFor(wanted, false)
+                if code >= 0 return code
+            }
+            if self.program.Ready() && self.Identity {
+                const glyph = self.program.Glyph(runeOf(character))
+                if glyph != 0 return signedOfGlyph(glyph, -1)
+            }
+            return -1
+        }
+        if self.HasToUnicode {
+            const code = self.ToUnicode.CodeFor(wanted, true)
+            if code >= 0 return code
+        }
+        if character == 0 return -1
+        var code = 0
+        while code < 256 {
+            if num.Int(self.codeUnicode.At(code)) == character return code
+            code += 1
+        }
+        - 1
+    }
+
+    // Tells whether the font can draw a character, which subset fonts
+    // often cannot.
+    fn HasGlyph(self, character i32) bool {
+        const code = self.EncodeCharacter(character)
+        if code < 0 return false
+        if character == 32 return true
+        if self.IsCid {
+            const cid = self.CidFor(code)
+            if self.Widths.Len() > 0 && !self.Widths.Has(cid) && self.Subset {
+                return false
+            }
+            return true
+        }
+        if self.Widths.Len() > 0 {
+            const width = self.Widths.Get(code)
+            if width < 0.0 return false
+            if width <= 0.0 && self.Subset return false
+        }
+        if self.Subset && self.program.Ready() {
+            const glyph = self.program.Glyph(runeOf(character))
+            const mapped = self.HasToUnicode && self.ToUnicode.HasUnicode(code)
+            if glyph == 0 && self.HasToUnicode && !mapped return false
+        }
+        true
+    }
+
+    // Writes text in this font's codes; Complete tells whether every
+    // character could be written.
+    fn Encode(self, value String) EncodedText {
+        var out = num.NewOctets(0)
+        var complete = true
+        const size = text.ByteLen(value)
+        var position u64 = 0
+        while position < size {
+            const rune = texts.RuneAt(value, position)
+            position += rune.Width
+            const character = i32.From(rune.Code) else {
+                complete = false
+                continue
+            }
+            var code = -1
+            if self.HasGlyph(character) {
+                code = self.EncodeCharacter(character)
+            }
+            if code < 0 {
+                complete = false
+                continue
+            }
+            if self.IsCid {
+                out.Push((code >> 8) & 255)
+            }
+            out.Push(code & 255)
+        }
+        EncodedText { Data = out Complete = complete }
+    }
+
+    // Returns a fontconfig pattern for an installed font that looks like
+    // this one.
+    fn FamilyHint(self) String {
+        var base = self.BaseFont + ""
+        if self.Subset {
+            base = sliceOr(
+                self.BaseFont,
+                7,
+                text.ByteLen(self.BaseFont),
+                self.BaseFont
+            )
+        }
+        const lower = texts.Lower(base)
+        var style = ""
+        const bold = text.Contains(lower, "bold") ||
+            text.Contains(lower, "black") || text.Contains(lower, "heavy")
+        if bold {
+            style = style + ":bold"
+        }
+        if text.Contains(lower, "italic") || text.Contains(lower, "oblique") {
+            style = style + ":italic"
+        }
+        const standard = StandardFamily(base)
+        if standard != "" return firstFamily(standard) + style
+        var family = base + ""
+        const dash = indexOf(base, "-")
+        const comma = indexOf(base, ",")
+        var cut = text.ByteLen(base)
+        if dash > 0 {
+            cut = unsignedOfWide(dash)
+        } else {
+            if comma > 0 {
+                cut = unsignedOfWide(comma)
+            }
+        }
+        family = sliceOr(base, 0, cut, base)
+        const suffixes = words("MT PS Std Pro LT")
+        var index = 0
+        while index < suffixes.Len() {
+            const suffix = col.TextAt(suffixes, index)
+            index += 1
+            const long = text.ByteLen(family) > text.ByteLen(suffix) + 2
+            if text.EndsWith(family, suffix) && long {
+                family = sliceOr(
+                    family,
+                    0,
+                    text.ByteLen(family) - text.ByteLen(suffix),
+                    family
+                )
+            }
+        }
+        const found = FindFontFamily(family)
+        if found != "" return found + style
+        var spaced = ""
+        const size = text.ByteLen(family)
+        var at u64 = 0
+        var previous u64 = 0
+        while at < size {
+            const code = texts.ByteAt(family, at)
+            const upper = code >= 65 && code <= 90
+            const lowerBefore = previous >= 97 && previous <= 122
+            if at > 0 && upper && lowerBefore {
+                spaced = spaced + " "
+            }
+            spaced = spaced + texts.FromCode(code)
+            previous = code
+            at += 1
+        }
+        var serif = ""
+        if !self.Symbolic && text.Contains(lower, "serif") &&
+            !text.Contains(lower, "sans") {
+            serif = ",serif"
+        }
+        spaced + serif + style
+    }
+}
+
+// Holds text written in a font's codes.
+struct EncodedText {
+    // Holds the encoded bytes.
+    Data num.Octets
+    // Tells whether every character had a code.
+    Complete bool
+}
+
+fn indexOf(value String, needle String) i64 {
+    const found = text.Find(value, needle)
+    match found {
+        Some(position): {
+            return offsetOf(position)
+        }
+        None: {
+            return -1
+        }
+    }
+}
+
+fn firstFamily(list String) String {
+    const comma = indexOf(list, ",")
+    const colon = indexOf(list, ":")
+    var family = list + ""
+    if comma >= 0 {
+        family = sliceOr(list, 0, unsignedOfWide(comma), list)
+    }
+    if colon >= 0 {
+        const style = sliceText(list, unsignedOfWide(colon), text.ByteLen(list))
+        if !text.Contains(family, ":") {
+            family = family + style
+        }
+    }
+    family + ""
+}
+
+fn cloneCMap(map CMap) CMap {
+    CMap {
+        rangeLengths = map.rangeLengths.Copy()
+        rangeLows = map.rangeLows.Copy()
+        rangeHighs = map.rangeHighs.Copy()
+        unicodeSlots = cloneTable(map.unicodeSlots)
+        unicodeTexts = col.CloneTexts(map.unicodeTexts)
+        Cids = cloneTable(map.Cids)
+        HasCidRanges = map.HasCidRanges
+    }
+}
+
+fn cloneTable(table CodeTable) CodeTable {
+    CodeTable {
+        dense = table.dense.Copy()
+        extraKeys = table.extraKeys.Copy()
+        extraValues = table.extraValues.Copy()
+        count = table.count
+    }
+}
+
+// Returns the fontconfig families that stand in for one of the fourteen
+// standard PDF fonts, or empty.
+fn StandardFamily(baseName String) String {
+    var base = baseName + ""
+    const size = text.ByteLen(baseName)
+    if size > 7 && texts.ByteAt(baseName, 6) == 43 {
+        base = sliceOr(baseName, 7, size, baseName)
+    }
+    const lower = texts.Lower(base)
+    const bold = text.Contains(lower, "bold")
+    const italic = text.Contains(lower, "italic") ||
+        text.Contains(lower, "oblique")
+    var style = ""
+    if bold && italic {
+        style = ":bold:italic"
+    } else {
+        if bold {
+            style = ":bold"
+        }
+        if italic {
+            style = ":italic"
+        }
+    }
+    if text.StartsWith(lower, "helvetica") || text.StartsWith(lower, "arial") {
+        return "Liberation Sans,Arimo,Arial,Nimbus Sans,Helvetica" + style
+    }
+    if text.StartsWith(lower, "times") {
+        return "Liberation Serif,Tinos,Times New Roman,Nimbus Roman,Times" +
+            style
+    }
+    if text.StartsWith(lower, "courier") {
+        return "Liberation Mono,Cousine,Courier New,Nimbus Mono PS,Courier" +
+            style
+    }
+    if text.StartsWith(lower, "symbol") return "Standard Symbols PS,Symbol"
+    if text.StartsWith(lower, "zapfdingbats") return "D050000L,Dingbats"
+    ""
+}
+
+fn closedFont() FontFile {
+    FontFile { handle = 0 }
+}
+
+// Makes a font that knows no codes, widths or program yet.
+fn BlankFont(name String) FontInfo {
+    var font = FontInfo {
+        ResourceName = name + ""
+        Subtype = ""
+        BaseFont = ""
+        IsCid = false
+        IsType3 = false
+        Embedded = false
+        Subset = false
+        Symbolic = false
+        HasEncoding = false
+        Encoding = NewCMap()
+        Identity = true
+        HasToUnicode = false
+        ToUnicode = NewCMap()
+        codeNames = col.NewVec<String>()
+        codeUnicode = num.NewNumbers()
+        Widths = NewCodeTable()
+        DefaultWidth = 0.0
+        MissingWidth = 0.0
+        Ascent = 0.8
+        Descent = -0.2
+        FontMatrix = num.NumbersOf([0.001, 0.0, 0.0, 0.001, 0.0, 0.0])
+        Dictionary = -1
+        metrics = closedFont()
+        program = closedFont()
+    }
+    var code = 0
+    while code < 256 {
+        font.codeNames.Push("")
+        font.codeUnicode.Push(0.0)
+        code += 1
+    }
+    font
+}
+
+// Reads a font a page refers to; a damaged font still gives defaults.
+fn LoadFont(&document Document, reference i32, name String) FontInfo {
+    var font = BlankFont(name)
+    const dictionary = document.Resolve(reference)
+    font.Dictionary = dictionary
+    if !document.Objects.IsDictionary(dictionary) return font
+    const subtype = document.Lookup(dictionary, "Subtype")
+    if document.Objects.IsName(subtype, "") {
+        font.Subtype = document.Objects.WordOf(subtype)
+    }
+    const base = document.Lookup(dictionary, "BaseFont")
+    if document.Objects.IsName(base, "") {
+        font.BaseFont = document.Objects.WordOf(base)
+    }
+    font.Subset = text.ByteLen(font.BaseFont) > 7 &&
+        texts.ByteAt(font.BaseFont, 6) == 43
+    const unicode = document.Lookup(dictionary, "ToUnicode")
+    if document.Objects.Is(unicode, .Stream) {
+        font.ToUnicode = ParseCMap(document.StreamData(unicode))
+        font.HasToUnicode = true
+    }
+    if font.Subtype == "Type0" {
+        loadCidFont(&document, &font, dictionary)
+        return font
+    }
+    font.IsType3 = font.Subtype == "Type3"
+    if font.IsType3 {
+        const matrix = document.Lookup(dictionary, "FontMatrix")
+        if document.Objects.Is(matrix, .Array) &&
+            document.Objects.Len(matrix) >= 6 {
+            var index = 0
+            while index < 6 {
+                const value = document.Resolve(
+                    document.Objects.At(matrix, index)
+                )
+                font.FontMatrix.Set(
+                    index,
+                    document.Objects.NumberOf(value, 0.0)
+                )
+                index += 1
+            }
+        }
+    }
+    const first = document.Objects.IntegerOf(
+        document.Lookup(dictionary, "FirstChar"),
+        0
+    )
+    const widths = document.Lookup(dictionary, "Widths")
+    const hasWidths = document.Objects.Is(widths, .Array)
+    if hasWidths {
+        const count = document.Objects.Len(widths)
+        var index = 0
+        while index < count {
+            const value = document.Resolve(document.Objects.At(widths, index))
+            font.Widths.Put(
+                first + index,
+                reals.Larger(0.0, document.Objects.NumberOf(value, 0.0))
+            )
+            index += 1
+        }
+    }
+    const descriptor = document.Lookup(dictionary, "FontDescriptor")
+    readDescriptor(&document, &font, descriptor)
+    buildSimpleEncoding(&document, &font, dictionary)
+    if !hasWidths && !font.IsType3 {
+        loadStandardMetrics(&font)
+    }
+    font
+}
+
+fn loadCidFont(&document Document, &font FontInfo, dictionary i32) void {
+    font.IsCid = true
+    const encoding = document.Lookup(dictionary, "Encoding")
+    if document.Objects.Is(encoding, .Stream) {
+        font.Encoding = ParseCMap(document.StreamData(encoding))
+        font.HasEncoding = true
+        font.Identity = !font.Encoding.HasCidRanges
+    } else {
+        if document.Objects.IsName(encoding, "") {
+            const named = document.Objects.WordOf(encoding)
+            font.Identity = named == "Identity-H" || named == "Identity-V"
+        }
+    }
+    const descendants = document.Lookup(dictionary, "DescendantFonts")
+    if !document.Objects.Is(descendants, .Array) ||
+        document.Objects.Len(descendants) == 0 {
+        return
+    }
+    const cid = document.Resolve(document.Objects.At(descendants, 0))
+    if !document.Objects.IsDictionary(cid) return
+    font.DefaultWidth = document.Objects.NumberOf(
+        document.Lookup(cid, "DW"),
+        1000.0
+    )
+    const widths = document.Lookup(cid, "W")
+    if document.Objects.Is(widths, .Array) {
+        const count = document.Objects.Len(widths)
+        var index = 0
+        while index + 1 < count {
+            const first = document.Objects.IntegerOf(
+                document.Resolve(document.Objects.At(widths, index)),
+                0
+            )
+            const next = document.Resolve(
+                document.Objects.At(widths, index + 1)
+            )
+            if document.Objects.Is(next, .Array) {
+                const length = document.Objects.Len(next)
+                var at = 0
+                while at < length {
+                    const value = document.Resolve(
+                        document.Objects.At(next, at)
+                    )
+                    font.Widths.Put(
+                        first + at,
+                        reals.Larger(0.0, document.Objects.NumberOf(value, 0.0))
+                    )
+                    at += 1
+                }
+                index += 2
+                continue
+            }
+            if index + 2 >= count {
+                break
+            }
+            const last = document.Objects.IntegerOf(next, first)
+            const width = document.Objects.NumberOf(
+                document.Resolve(document.Objects.At(widths, index + 2)),
+                0.0
+            )
+            var value = first
+            while value <= last && value - first < 65536 {
+                font.Widths.Put(value, reals.Larger(0.0, width))
+                value += 1
+            }
+            index += 3
+        }
+    }
+    const descriptor = document.Lookup(cid, "FontDescriptor")
+    readDescriptor(&document, &font, descriptor)
+}
+
+fn readDescriptor(&document Document, &font FontInfo, descriptor i32) void {
+    if !document.Objects.IsDictionary(descriptor) return
+    font.MissingWidth = document.Objects.NumberOf(
+        document.Lookup(descriptor, "MissingWidth"),
+        0.0
+    )
+    const ascent = document.Objects.NumberOf(
+        document.Lookup(descriptor, "Ascent"),
+        0.0
+    )
+    const descent = document.Objects.NumberOf(
+        document.Lookup(descriptor, "Descent"),
+        0.0
+    )
+    if ascent > 0.0 {
+        font.Ascent = ascent / 1000.0
+    }
+    if descent < 0.0 {
+        font.Descent = descent / 1000.0
+    }
+    const flags = document.Objects.IntegerOf(
+        document.Lookup(descriptor, "Flags"),
+        0
+    )
+    font.Symbolic = (flags & 4) != 0 && (flags & 32) == 0
+    const keys = words("FontFile FontFile2 FontFile3")
+    var index = 0
+    while index < keys.Len() {
+        const key = col.TextAt(keys, index)
+        index += 1
+        const file = document.Lookup(descriptor, key)
+        if !document.Objects.Is(file, .Stream) {
+            continue
+        }
+        font.Embedded = true
+        const openType = key == "FontFile3" &&
+            document.Objects.IsName(
+            document.Lookup(file, "Subtype"),
+            "OpenType"
+        )
+        if (key == "FontFile2" || openType) && !font.program.Ready() {
+            font.program = FontFileFromData(document.StreamData(file), 0)
+        }
+    }
+}
+
+fn baseUnicode(font FontInfo, base String, code i32) i32 {
+    if base == "WinAnsiEncoding" return WinToUnicode(code)
+    if base == "MacRomanEncoding" return MacToUnicode(code)
+    if base == "StandardEncoding" return StandardToUnicode(code)
+    if base == "" && !font.Symbolic && !font.Embedded return WinToUnicode(code)
+    if font.Symbolic || font.IsType3 return code
+    const symbolNamed = text.Contains(font.BaseFont, "Symbol") ||
+        text.Contains(font.BaseFont, "Dingbats")
+    if symbolNamed return code
+    StandardToUnicode(code)
+}
+
+fn buildSimpleEncoding(
+    &document Document,
+    &font FontInfo,
+    dictionary i32
+) void {
+    const encoding = document.Lookup(dictionary, "Encoding")
+    var base = ""
+    var differences = -1
+    if document.Objects.IsName(encoding, "") {
+        base = document.Objects.WordOf(encoding)
+    }
+    if document.Objects.IsDictionary(encoding) {
+        const named = document.Lookup(encoding, "BaseEncoding")
+        if document.Objects.IsName(named, "") {
+            base = document.Objects.WordOf(named)
+        }
+        const list = document.Lookup(encoding, "Differences")
+        if document.Objects.Is(list, .Array) {
+            differences = list
+        }
+    }
+    var code = 0
+    while code < 256 {
+        font.codeUnicode.Set(code, f64.From(baseUnicode(font, base, code)))
+        code += 1
+    }
+    if differences < 0 return
+    const count = document.Objects.Len(differences)
+    var position = 0
+    var index = 0
+    while index < count {
+        const item = document.Resolve(document.Objects.At(differences, index))
+        index += 1
+        if document.Objects.IsNumber(item) {
+            position = document.Objects.IntegerOf(item, 0)
+            continue
+        }
+        if !document.Objects.IsName(item, "") || position < 0 ||
+            position >= 256 {
+            continue
+        }
+        const glyph = document.Objects.WordOf(item)
+        font.codeNames.Put(position, glyph + "")
+        const character = GlyphToUnicode(glyph)
+        if character != 0 {
+            font.codeUnicode.Set(position, f64.From(character))
+        }
+        position += 1
+    }
+}
+
+fn loadStandardMetrics(&font FontInfo) void {
+    var family = StandardFamily(font.BaseFont)
+    if family == "" {
+        family = "sans-serif"
+    }
+    const found = MatchFont(firstFamily(family))
+    if found.Path == "" return
+    font.metrics = OpenFontFile(found.Path, found.Index)
+}
+
+// Keeps the fonts a document embeds while it is edited: their files and
+// the glyphs written with them, until FinishFonts writes them out.
+struct FontRegistry {
+    files num.Numbers
+    references num.Numbers
+    paths col.Vec<String>
+    usedFonts num.Numbers
+    usedGlyphs num.Numbers
+    usedCharacters num.Numbers
+
+    // Counts the fonts embedded so far.
+    fn Len(self) i32 {
+        self.files.Len()
+    }
+
+    fn file(self, slot i32) FontFile {
+        FontFile { handle = handleOf(self.files.At(slot)) }
+    }
+
+    // Records that a glyph was written with a font, once.
+    fn Use(&self, slot i32, glyph u32, character i32) void {
+        const value = f64.From(glyph)
+        var index = 0
+        while index < self.usedFonts.Len() {
+            const same = num.Int(self.usedFonts.At(index)) == slot &&
+                self.usedGlyphs.At(index) == value
+            if same return
+            index += 1
+        }
+        self.usedFonts.Push(f64.From(slot))
+        self.usedGlyphs.Push(value)
+        self.usedCharacters.Push(f64.From(character))
+    }
+
+    fn drop(&self) void {
+        var index = 0
+        while index < self.files.Len() {
+            var file = self.file(index)
+            file.Close()
+            index += 1
+        }
+        self.files.Clear()
+    }
+}
+
+// Makes an empty registry.
+fn NewFontRegistry() FontRegistry {
+    FontRegistry {
+        files = num.NewNumbers()
+        references = num.NewNumbers()
+        paths = col.NewVec<String>()
+        usedFonts = num.NewNumbers()
+        usedGlyphs = num.NewNumbers()
+        usedCharacters = num.NewNumbers()
+    }
+}
+
+// Holds a font embedded for new text. The document owns its file.
+struct EmbeddedFont {
+    // Tells whether a font file was found and opened.
+    Ready bool
+    // Holds the place of the font in the document registry.
+    Slot i32
+    // Holds the reference to the font dictionary, filled in when the
+    // document is saved.
+    Reference i32
+    // Holds the PostScript name of the font.
+    PostScriptName String
+    // Tells whether the glyphs are CFF outlines.
+    Cff bool
+    // Holds the ascent in glyph units.
+    Ascent f64
+    // Holds the descent in glyph units.
+    Descent f64
+    // Holds the height of capital letters in glyph units.
+    CapHeight f64
+    // Holds the box every glyph fits in.
+    Box num.Numbers
+    // Holds the path of the font file.
+    Path String
+    file FontFile
+
+    // Returns the advance of a character in thousandths of an em.
+    fn Advance(self, character i32) f64 {
+        const glyph = self.file.Glyph(runeOf(character))
+        if glyph == 0 return 0.0
+        f64.From(self.file.Advance(glyph)) * 1000.0 / f64.From(self.file.Upem())
+    }
+
+    // Returns the family name of the font file, or its PostScript name.
+    fn Family(self) String {
+        const family = self.file.Family()
+        if family != "" return family
+        self.PostScriptName + ""
+    }
+
+    // Tells whether the font draws every visible character of a text.
+    fn Covers(self, value String) bool {
+        const size = text.ByteLen(value)
+        var position u64 = 0
+        while position < size {
+            const rune = texts.RuneAt(value, position)
+            position += rune.Width
+            const blank = rune.Code == 32 || rune.Code == 9 || rune.Code == 10
+            if blank {
+                continue
+            }
+            const code = u32.From(rune.Code) else {
+                return false
+            }
+            if self.file.Glyph(code) == 0 return false
+        }
+        true
+    }
+
+    // Returns the width of a text at a size.
+    fn Measure(self, value String, size f64) f64 {
+        var width = 0.0
+        const length = text.ByteLen(value)
+        var position u64 = 0
+        while position < length {
+            const rune = texts.RuneAt(value, position)
+            position += rune.Width
+            width += self.Advance(signedOf(rune.Code, 0))
+        }
+        width * size / 1000.0
+    }
+
+    // Writes text as two-byte glyph numbers, recording the glyphs used.
+    fn Encode(self, &document Document, value String) num.Octets {
+        var out = num.NewOctets(0)
+        const length = text.ByteLen(value)
+        var position u64 = 0
+        while position < length {
+            const rune = texts.RuneAt(value, position)
+            position += rune.Width
+            const code = runeOf(signedOf(rune.Code, 63))
+            var glyph = self.file.Glyph(code)
+            if glyph == 0 && code != 32 {
+                glyph = self.file.Glyph(63)
+            }
+            document.Fonts.Use(self.Slot, glyph, signedOfGlyph(code, 63))
+            const value = signedOfGlyph(glyph, 0)
+            out.Push((value >> 8) & 255)
+            out.Push(value & 255)
+        }
+        out
+    }
+
+    // Writes text as a hex string operand.
+    fn Hex(self, &document Document, value String) String {
+        const data = self.Encode(&document, value)
+        var out = "<"
+        var index = 0
+        while index < data.Len() {
+            out = out + hexByte(data.At(index))
+            index += 1
+        }
+        out + ">"
+    }
+}
+
+fn notEmbedded() EmbeddedFont {
+    EmbeddedFont {
+        Ready = false
+        Slot = -1
+        Reference = -1
+        PostScriptName = ""
+        Cff = false
+        Ascent = 0.0
+        Descent = 0.0
+        CapHeight = 0.0
+        Box = num.NewNumbers()
+        Path = ""
+        file = closedFont()
+    }
+}
+
+fn embeddedAt(&document Document, slot i32) EmbeddedFont {
+    const file = document.Fonts.file(slot)
+    const scale = 1000.0 / f64.From(file.Upem())
+    EmbeddedFont {
+        Ready = true
+        Slot = slot
+        Reference = num.Int(document.Fonts.references.At(slot))
+        PostScriptName = file.PostScriptName()
+        Cff = file.IsCff()
+        Ascent = f64.From(file.Metric(0)) * scale
+        Descent = f64.From(file.Metric(1)) * scale
+        CapHeight = f64.From(file.Metric(2)) * scale
+        Box = num.NumbersOf([
+                f64.From(file.Metric(3)) * scale,
+                f64.From(file.Metric(4)) * scale,
+                f64.From(file.Metric(5)) * scale,
+                f64.From(file.Metric(6)) * scale
+            ])
+        Path = col.TextAt(document.Fonts.paths, slot)
+        file = file
+    }
+}
+
+// Embeds the installed font fontconfig picks for a pattern, reusing one
+// the document already embeds from the same file.
+fn FontForPattern(&document Document, pattern String) EmbeddedFont {
+    const found = MatchFont(pattern)
+    if found.Path == "" return notEmbedded()
+    var slot = 0
+    while slot < document.Fonts.Len() {
+        if col.TextAt(document.Fonts.paths, slot) == found.Path {
+            return embeddedAt(&document, slot)
+        }
+        slot += 1
+    }
+    var file = OpenFontFile(found.Path, found.Index)
+    if !file.Ready() return notEmbedded()
+    const reference = document.AddReference(document.Objects.Dictionary())
+    document.Fonts.files.Push(reals.OfUnsigned(file.handle))
+    document.Fonts.references.Push(f64.From(reference))
+    document.Fonts.paths.Push(found.Path + "")
+    const added = document.Fonts.Len() - 1
+    embeddedAt(&document, added)
+}
+
+// Writes out every embedded font that text was written with, as a subset
+// Type0 font with a ToUnicode map.
+fn FinishFonts(&document Document) void {
+    var slot = 0
+    while slot < document.Fonts.Len() {
+        finishFont(&document, slot)
+        slot += 1
+    }
+}
+
+fn subsetTag(name String, count i32, length i32) String {
+    var hash u64 = 5381
+    const seed = name + format.I32(count) + format.I32(length)
+    const size = text.ByteLen(seed)
+    var index u64 = 0
+    while index < size {
+        hash = (hash * 33 + texts.ByteAt(seed, index)) & 4294967295
+        index += 1
+    }
+    var tag = ""
+    var letter = 0
+    while letter < 6 {
+        tag = tag + texts.FromCode(65 + hash % 26)
+        hash = hash / 26
+        letter += 1
+    }
+    tag
+}
+
+fn utf16Hex(character i32) String {
+    if character > 65535 {
+        const value = character - 65536
+        return hex4(55296 + (value >> 10)) + hex4(56320 + (value & 1023))
+    }
+    hex4(character)
+}
+
+fn hex4(value i32) String {
+    hexByte((value >> 8) & 255) + hexByte(value & 255)
+}
+
+fn finishFont(&document Document, slot i32) void {
+    var glyphs = num.NewNumbers()
+    var characters = num.NewNumbers()
+    var index = 0
+    while index < document.Fonts.usedFonts.Len() {
+        if num.Int(document.Fonts.usedFonts.At(index)) == slot {
+            glyphs.Push(document.Fonts.usedGlyphs.At(index))
+            characters.Push(document.Fonts.usedCharacters.At(index))
+        }
+        index += 1
+    }
+    if glyphs.Len() == 0 return
+    var order = PageRange(0, glyphs.Len())
+    sortBy(&order, glyphs)
+    const font = embeddedAt(&document, slot)
+    const file = font.file
+    var program = file.Subset(glyphs)
+    if program.Len() == 0 {
+        program = file.Data()
+    }
+    const name = subsetTag(font.PostScriptName, glyphs.Len(), program.Len()) +
+        "+" + font.PostScriptName
+    const descriptor = document.Objects.Dictionary()
+    document.Objects.Set(
+        descriptor,
+        "Type",
+        document.Objects.Name("FontDescriptor")
+    )
+    document.Objects.Set(descriptor, "FontName", document.Objects.Name(name))
+    document.Objects.Set(descriptor, "Flags", document.Objects.Integer(32))
+    document.Objects.Set(
+        descriptor,
+        "FontBBox",
+        document.Objects.Numbers(font.Box)
+    )
+    document.Objects.Set(descriptor, "ItalicAngle", document.Objects.Integer(0))
+    document.Objects.Set(
+        descriptor,
+        "Ascent",
+        document.Objects.Number(reals.Rounded(font.Ascent))
+    )
+    document.Objects.Set(
+        descriptor,
+        "Descent",
+        document.Objects.Number(reals.Rounded(font.Descent))
+    )
+    document.Objects.Set(
+        descriptor,
+        "CapHeight",
+        document.Objects.Number(reals.Rounded(font.CapHeight))
+    )
+    document.Objects.Set(descriptor, "StemV", document.Objects.Integer(80))
+    const stream = document.MakeStream(program, true)
+    if font.Cff {
+        document.Objects.Set(
+            stream,
+            "Subtype",
+            document.Objects.Name("OpenType")
+        )
+        document.Objects.Set(
+            descriptor,
+            "FontFile3",
+            document.AddReference(stream)
+        )
+    } else {
+        document.Objects.Set(
+            stream,
+            "Length1",
+            document.Objects.Integer(i64.From(program.Len()))
+        )
+        document.Objects.Set(
+            descriptor,
+            "FontFile2",
+            document.AddReference(stream)
+        )
+    }
+    const cid = document.Objects.Dictionary()
+    document.Objects.Set(cid, "Type", document.Objects.Name("Font"))
+    var cidKind = "CIDFontType2"
+    if font.Cff {
+        cidKind = "CIDFontType0"
+    }
+    document.Objects.Set(cid, "Subtype", document.Objects.Name(cidKind))
+    document.Objects.Set(cid, "BaseFont", document.Objects.Name(name))
+    const system = document.Objects.Dictionary()
+    document.Objects.Set(system, "Registry", document.Objects.Text("Adobe"))
+    document.Objects.Set(system, "Ordering", document.Objects.Text("Identity"))
+    document.Objects.Set(system, "Supplement", document.Objects.Integer(0))
+    document.Objects.Set(cid, "CIDSystemInfo", system)
+    document.Objects.Set(
+        cid,
+        "FontDescriptor",
+        document.AddReference(descriptor)
+    )
+    document.Objects.Set(cid, "DW", document.Objects.Integer(1000))
+    const widths = document.Objects.Array()
+    var cmap = "/CIDInit /ProcSet findresource begin\n12 dict " +
+        "begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering " +
+        "(UCS) /Supplement 0 >> def\n" +
+        "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 " +
+        "begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    const upem = f64.From(file.Upem())
+    var start = 0
+    while start < order.Len() {
+        const end = num.MinInt(order.Len(), start + 100)
+        cmap = cmap + format.I32(end - start) + " beginbfchar\n"
+        var at = start
+        while at < end {
+            const position = num.Int(order.At(at))
+            const glyph = num.Int(glyphs.At(position))
+            const advance = f64.From(
+                file.Advance(runeOf(glyph))
+            ) * 1000.0 / upem
+            document.Objects.Add(
+                widths,
+                document.Objects.Integer(i64.From(glyph))
+            )
+            document.Objects.Add(
+                widths,
+                document.Objects.Numbers(
+                    num.NumbersOf([reals.Rounded(advance)])
+                )
+            )
+            cmap = cmap + "<" + hex4(glyph) + "> <" +
+                utf16Hex(num.Int(characters.At(position))) + ">\n"
+            at += 1
+        }
+        cmap = cmap + "endbfchar\n"
+        start = end
+    }
+    cmap = cmap +
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    document.Objects.Set(cid, "W", widths)
+    if !font.Cff {
+        document.Objects.Set(
+            cid,
+            "CIDToGIDMap",
+            document.Objects.Name("Identity")
+        )
+    }
+    const dictionary = document.Resolve(font.Reference)
+    document.Objects.Set(dictionary, "Type", document.Objects.Name("Font"))
+    document.Objects.Set(dictionary, "Subtype", document.Objects.Name("Type0"))
+    document.Objects.Set(dictionary, "BaseFont", document.Objects.Name(name))
+    document.Objects.Set(
+        dictionary,
+        "Encoding",
+        document.Objects.Name("Identity-H")
+    )
+    const descendants = document.Objects.Array()
+    document.Objects.Add(descendants, document.AddReference(cid))
+    document.Objects.Set(dictionary, "DescendantFonts", descendants)
+    var data = num.NewOctets(0)
+    data.AppendText(cmap)
+    document.Objects.Set(
+        dictionary,
+        "ToUnicode",
+        document.AddReference(document.MakeStream(data, true))
+    )
+}

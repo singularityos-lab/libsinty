@@ -1,0 +1,1471 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.numeric as num
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn maxObjects() i32 {
+    8388608
+}
+
+// Holds a PDF file: its bytes, the values read from it and the table
+// that says where each numbered object lives. Values are read when first
+// asked for; edits replace them and saving writes the result.
+struct Document {
+    // Holds every value read or made for this document.
+    Objects Objects
+    // Holds the trailer dictionary.
+    Trailer i32
+    // Holds the PDF version, such as 1.7.
+    Version String
+    // Tells that the cross-reference table was rebuilt from a scan.
+    Repaired bool
+    data num.Octets
+    types num.Numbers
+    generations num.Numbers
+    offsets num.Numbers
+    containers num.Numbers
+    places num.Numbers
+    values num.Numbers
+    deleted num.Numbers
+    originals col.Vec<String>
+    pages num.Numbers
+    pagesKnown bool
+    lastXref i32
+    usesXrefStream bool
+    encryptNumber i32
+    security Security
+    secured bool
+    // Holds the fonts embedded for new text until the document is saved.
+    Fonts FontRegistry
+
+    // Returns the bytes the document was read from.
+    fn Data(self) num.Octets {
+        self.data.Slice(0, self.data.Len())
+    }
+
+    fn ensure(&self, number i32) bool {
+        if number < 0 || number >= maxObjects() return false
+        while self.types.Len() <= number {
+            self.types.Push(-1.0)
+            self.generations.Push(0.0)
+            self.offsets.Push(0.0)
+            self.containers.Push(0.0)
+            self.places.Push(0.0)
+            self.values.Push(-1.0)
+            self.deleted.Push(0.0)
+            self.originals.Push("")
+        }
+        true
+    }
+
+    // Tells whether the table has an entry for an object number.
+    fn Known(self, number i32) bool {
+        number >= 0 && number < self.types.Len() && self.types.At(number) >= 0.0
+    }
+
+    fn typeOf(self, number i32) i32 {
+        if number < 0 || number >= self.types.Len() return -1
+        num.Int(self.types.At(number))
+    }
+
+    // Returns the generation of an object.
+    fn Generation(self, number i32) i32 {
+        if !self.Known(number) return 0
+        num.Int(self.generations.At(number))
+    }
+
+    fn setEntry(&self, number i32, kind i32, generation i32) void {
+        if !self.ensure(number) return
+        self.types.Set(number, f64.From(kind))
+        self.generations.Set(number, f64.From(generation))
+        self.offsets.Set(number, 0.0)
+        self.containers.Set(number, 0.0)
+        self.places.Set(number, 0.0)
+        self.values.Set(number, -1.0)
+        self.deleted.Set(number, 0.0)
+        self.originals.Put(number, "")
+    }
+
+    fn clearEntries(&self) void {
+        self.types.Clear()
+        self.generations.Clear()
+        self.offsets.Clear()
+        self.containers.Clear()
+        self.places.Clear()
+        self.values.Clear()
+        self.deleted.Clear()
+        self.originals = col.NewVec<String>()
+    }
+
+    // Returns the object numbers that have an entry.
+    fn Numbers(self) num.Numbers {
+        var list = num.NewNumbers()
+        var number = 0
+        while number < self.types.Len() {
+            if self.types.At(number) >= 0.0 {
+                list.Push(f64.From(number))
+            }
+            number += 1
+        }
+        list
+    }
+
+    fn load(&self, password String) Result<void, PdfError> {
+        var header = Find(self.data, "%PDF-", 0, 4096)
+        if header < 0 {
+            header = Find(self.data, "%FDF-", 0, 4096)
+        }
+        if header < 0 return .Err(malformed("this is not a PDF file"))
+        var lexer = NewLexer(self.data, header + 5, -1)
+        const word = lexer.Word(self.data)
+        if text.ByteLen(word) >= 3 {
+            self.Version = texts.Slice(word, 0, 3)
+        }
+        var read = self.readXrefChain()
+        if read && !self.Objects.IsDictionary(
+            self.Resolve(self.Objects.Get(self.Trailer, "Root"))
+        ) {
+            read = false
+        }
+        if !read {
+            self.clearEntries()
+            self.Trailer = self.Objects.Dictionary()
+            self.reconstruct() else error {
+                return .Err(error)
+            }
+            self.Repaired = true
+        }
+        self.openSecurity(password) else error {
+            return .Err(error)
+        }
+        const root = self.Catalog()
+        const stated = self.Objects.Get(root, "Version")
+        if self.Objects.IsName(stated, "") {
+            const named = self.Objects.WordOf(stated)
+            if text.Compare(named, self.Version) > 0 {
+                self.Version = named
+            }
+        }
+        .Ok
+    }
+
+    fn openSecurity(&self, password String) Result<void, PdfError> {
+        const encrypt = self.Objects.Get(self.Trailer, "Encrypt")
+        if encrypt < 0 || self.Objects.Is(encrypt, .Null) return .Ok
+        if self.Objects.Is(encrypt, .Reference) {
+            self.encryptNumber = self.Objects.ReferenceNumber(encrypt)
+        }
+        const dictionary = self.Resolve(encrypt)
+        const filter = self.Objects.Get(dictionary, "Filter")
+        if self.Objects.IsName(filter, "Adobe.PubSec") {
+            return .Err(PdfError {
+                Kind = .Password
+                Message =
+                    "this document is encrypted for a certificate; open it " +
+                    "with your certificate"
+            })
+        }
+        if !self.Objects.IsName(filter, "Standard") {
+            return .Err(PdfError {
+                Kind = .Unsupported
+                Message = "encryption with " + self.Objects.ToText(filter) +
+                    " is not supported"
+            })
+        }
+        var firstId = num.NewOctets(0)
+        const ids = self.Objects.Get(self.Trailer, "ID")
+        if self.Objects.Is(ids, .Array) && self.Objects.Len(ids) > 0 {
+            firstId = self.Objects.Data(self.Objects.At(ids, 0))
+        }
+        const opened = OpenStandardSecurity(
+            &self.Objects,
+            dictionary,
+            firstId,
+            password
+        ) else error {
+            return .Err(error)
+        }
+        self.security = opened
+        self.secured = true
+        self.forgetDecrypted()
+        .Ok
+    }
+
+    // Opens a document encrypted for certificates; unlock receives the
+    // recipient envelopes and returns the decrypted seed.
+    fn UnlockWithCertificate(
+        &self,
+        unlock fn(Recipients) Result<num.Octets, String>
+    ) Result<void, PdfError> {
+        const encrypt = self.Objects.Get(self.Trailer, "Encrypt")
+        if self.Objects.Is(encrypt, .Reference) {
+            self.encryptNumber = self.Objects.ReferenceNumber(encrypt)
+        }
+        const dictionary = self.Resolve(encrypt)
+        const opened = OpenPublicSecurity(
+            &self.Objects,
+            dictionary,
+            unlock
+        ) else error {
+            return .Err(error)
+        }
+        self.security = opened
+        self.secured = true
+        self.forgetDecrypted()
+        .Ok
+    }
+
+    fn forgetDecrypted(&self) void {
+        var number = 0
+        while number < self.values.Len() {
+            if number != self.encryptNumber {
+                self.values.Set(number, -1.0)
+            }
+            number += 1
+        }
+        self.InvalidatePages()
+    }
+
+    // Tells whether the document is encrypted.
+    fn Encrypted(self) bool {
+        self.secured
+    }
+
+    // Tells whether the owner password or a certificate opened the document.
+    fn OwnerAccess(self) bool {
+        if !self.secured return true
+        self.security.OwnerAccess
+    }
+
+    // Returns the permission bits of an encrypted document, or all of them.
+    fn Permissions(self) i32 {
+        if !self.secured return PermitAll()
+        self.security.Permissions
+    }
+
+    fn decryptStrings(&self, value i32, number i32, generation i32) void {
+        if self.secured {
+            self.decryptWith(value, number, generation)
+        }
+    }
+
+    fn decryptWith(&self, value i32, number i32, generation i32) void {
+        match self.Objects.KindOf(value) {
+            Text: {
+                const plain = self.security.Decrypt(
+                    self.Objects.Data(value),
+                    number,
+                    generation,
+                    true
+                )
+                self.Objects.SetData(value, plain)
+            }
+            Array: {
+                const items = self.Objects.Items(value)
+                var index = 0
+                while index < items.Len() {
+                    self.decryptWith(
+                        num.Int(items.At(index)),
+                        number,
+                        generation
+                    )
+                    index += 1
+                }
+            }
+            Dictionary: self.decryptEntries(value, number, generation)
+            Stream: self.decryptEntries(value, number, generation)
+            _: {}
+        }
+    }
+
+    fn decryptEntries(&self, value i32, number i32, generation i32) void {
+        const keys = self.Objects.Keys(value)
+        var index = 0
+        while index < keys.Len() {
+            const inner = self.Objects.Get(value, col.TextAt(keys, index))
+            self.decryptWith(inner, number, generation)
+            index += 1
+        }
+    }
+
+    fn decryptStream(&self, stream i32, number i32, generation i32) void {
+        if !self.secured return
+        const kind = self.Objects.Get(stream, "Type")
+        if self.Objects.IsName(kind, "XRef") return
+        if self.Objects.IsName(kind, "Metadata") &&
+            !self.security.EncryptMetadata {
+            return
+        }
+        const filter = self.Objects.Get(stream, "Filter")
+        if self.Objects.IsName(filter, "Crypt") return
+        if self.Objects.Is(filter, .Array) && self.Objects.Len(filter) > 0 {
+            if self.Objects.IsName(self.Objects.At(filter, 0), "Crypt") return
+        }
+        const plain = self.security.Decrypt(
+            self.Objects.Data(stream),
+            number,
+            generation,
+            false
+        )
+        self.Objects.SetData(stream, plain)
+    }
+
+    fn findStartXref(self) i32 {
+        const position = FindLast(self.data, "startxref", self.data.Len() - 1)
+        if position < 0 return -1
+        var lexer = NewLexer(self.data, position + 9, -1)
+        WordInteger(lexer.Word(self.data))
+    }
+
+    fn readXrefChain(&self) bool {
+        var offset = self.findStartXref()
+        if offset < 0 || offset >= self.data.Len() return false
+        self.lastXref = offset
+        var seen = num.NewNumbers()
+        var first = true
+        while offset >= 0 && offset < self.data.Len() &&
+            !hasNumber(seen, offset) {
+            seen.Push(f64.From(offset))
+            const section = self.readXrefAt(offset)
+            if section < 0 {
+                if first return false
+                break
+            }
+            const keys = self.Objects.Keys(section)
+            var index = 0
+            while index < keys.Len() {
+                const key = col.TextAt(keys, index)
+                index += 1
+                if first && !sectionOnly(key) {
+                    self.Objects.Set(
+                        self.Trailer,
+                        key,
+                        self.Objects.Get(section, key)
+                    )
+                    continue
+                }
+                if !first && !self.Objects.Has(self.Trailer, key) &&
+                    carried(key) {
+                    self.Objects.Set(
+                        self.Trailer,
+                        key,
+                        self.Objects.Get(section, key)
+                    )
+                }
+            }
+            first = false
+            const stream = self.Objects.Get(section, "XRefStm")
+            if self.Objects.IsNumber(stream) {
+                self.readXrefAt(self.Objects.IntegerOf(stream, -1))
+            }
+            const previous = self.Objects.Get(section, "Prev")
+            offset = -1
+            if self.Objects.IsNumber(previous) {
+                offset = self.Objects.IntegerOf(previous, -1)
+            }
+        }
+        self.Objects.Has(self.Trailer, "Root")
+    }
+
+    fn readXrefAt(&self, offset i32) i32 {
+        if offset < 0 || offset >= self.data.Len() return -1
+        var lexer = NewLexer(self.data, offset, -1)
+        lexer.SkipSpace(self.data)
+        const start = lexer.Position
+        if lexer.Word(self.data) == "xref" {
+            return self.readXrefTable(&lexer)
+        }
+        lexer.Position = start
+        const object = WordInteger(lexer.Word(self.data))
+        if object < 0 return -1
+        discard lexer.Word(self.data)
+        if lexer.Word(self.data) != "obj" return -1
+        const dictionary = self.parseWith(&lexer) else {
+            return -1
+        }
+        const kind = self.Objects.Get(dictionary, "Type")
+        if !self.Objects.IsName(kind, "XRef") return -1
+        const stream = self.readStreamBody(dictionary, &lexer, object, 0, false)
+        self.usesXrefStream = true
+        self.readXrefStream(stream)
+    }
+
+    fn readXrefTable(&self, &lexer Lexer) i32 {
+        while true {
+            lexer.SkipSpace(self.data)
+            const saved = lexer.Position
+            const word = lexer.Word(self.data)
+            if word == "trailer" {
+                break
+            }
+            const first = WordInteger(word)
+            const count = WordInteger(lexer.Word(self.data))
+            if first < 0 || count < 0 {
+                const at = Find(self.data, "trailer", saved, -1)
+                if at < 0 return -1
+                lexer.Position = at + 7
+                break
+            }
+            var index = 0
+            while index < count {
+                const offsetWord = lexer.Word(self.data)
+                const generationWord = lexer.Word(self.data)
+                const kindWord = lexer.Word(self.data)
+                const at = WordInteger(offsetWord)
+                const revision = WordInteger(generationWord)
+                if at < 0 || revision < 0 return -1
+                const number = first + index
+                index += 1
+                if self.Known(number) {
+                    continue
+                }
+                var kind = 0
+                if kindWord == "n" && !(at == 0 && number != 0) {
+                    kind = 1
+                }
+                self.setEntry(number, kind, revision)
+                if self.Known(number) {
+                    self.offsets.Set(number, f64.From(at))
+                }
+            }
+        }
+        const trailer = self.parseWith(&lexer) else {
+            return -1
+        }
+        if !self.Objects.IsDictionary(trailer) return -1
+        trailer
+    }
+
+    fn readXrefStream(&self, stream i32) i32 {
+        const decoded = self.decodeRaw(stream) else {
+            return -1
+        }
+        const widths = self.Objects.Get(stream, "W")
+        if !self.Objects.Is(widths, .Array) || self.Objects.Len(widths) < 3 {
+            return -1
+        }
+        const first = self.Objects.IntegerOf(self.Objects.At(widths, 0), 0)
+        const second = self.Objects.IntegerOf(self.Objects.At(widths, 1), 0)
+        const third = self.Objects.IntegerOf(self.Objects.At(widths, 2), 0)
+        const row = first + second + third
+        if row <= 0 || first < 0 || second < 0 || third < 0 return -1
+        const size = self.Objects.IntegerOf(self.Objects.Get(stream, "Size"), 0)
+        var ranges = num.NewNumbers()
+        const index = self.Objects.Get(stream, "Index")
+        if self.Objects.Is(index, .Array) {
+            const items = self.Objects.Items(index)
+            var at = 0
+            while at + 1 < items.Len() {
+                ranges.Push(self.Objects.NumberOf(num.Int(items.At(at)), 0.0))
+                ranges.Push(
+                    self.Objects.NumberOf(num.Int(items.At(at + 1)), 0.0)
+                )
+                at += 2
+            }
+        } else {
+            ranges.Push2(0.0, f64.From(size))
+        }
+        var position = 0
+        var span = 0
+        while span + 1 < ranges.Len() {
+            const start = num.Int(ranges.At(span))
+            const count = num.Int(ranges.At(span + 1))
+            span += 2
+            var item = 0
+            while item < count && position + row <= decoded.Len() {
+                var kind = 1
+                if first > 0 {
+                    kind = readBigEndian(decoded, position, first)
+                }
+                const middle = readBigEndian(decoded, position + first, second)
+                const last = readBigEndian(
+                    decoded,
+                    position + first + second,
+                    third
+                )
+                position += row
+                const number = start + item
+                item += 1
+                if self.Known(number) {
+                    continue
+                }
+                self.setEntry(number, kind, 0)
+                if !self.Known(number) {
+                    continue
+                }
+                if kind == 1 {
+                    self.offsets.Set(number, f64.From(middle))
+                    self.generations.Set(number, f64.From(last))
+                }
+                if kind == 2 {
+                    self.containers.Set(number, f64.From(middle))
+                    self.places.Set(number, f64.From(last))
+                }
+            }
+        }
+        stream
+    }
+
+    fn reconstruct(&self) Result<void, PdfError> {
+        var position = 0
+        var lastTrailer = -1
+        while position < self.data.Len() {
+            const next = Find(self.data, "obj", position, -1)
+            const trailerAt = Find(self.data, "trailer", position, -1)
+            if trailerAt >= 0 && (next < 0 || trailerAt < next) {
+                var lexer = NewLexer(self.data, trailerAt + 7, -1)
+                match self.parseWith(&lexer) {
+                    Ok(found): {
+                        if self.Objects.IsDictionary(found) {
+                            lastTrailer = found
+                        }
+                    }
+                    Err(error): { discard error }
+                }
+                position = trailerAt + 7
+                continue
+            }
+            if next < 0 {
+                break
+            }
+            position = next + 3
+            if next + 3 < self.data.Len() && isRegular(self.data.At(next + 3)) {
+                continue
+            }
+            self.recordObjectAt(next)
+        }
+        if lastTrailer >= 0 {
+            const keys = self.Objects.Keys(lastTrailer)
+            var index = 0
+            while index < keys.Len() {
+                const key = col.TextAt(keys, index)
+                index += 1
+                if key != "Prev" && key != "XRefStm" {
+                    self.Objects.Set(
+                        self.Trailer,
+                        key,
+                        self.Objects.Get(lastTrailer, key)
+                    )
+                }
+            }
+        }
+        self.indexRecovered()
+        if !self.Objects.IsDictionary(
+            self.Resolve(self.Objects.Get(self.Trailer, "Root"))
+        ) {
+            self.findCatalog()
+        }
+        if !self.Objects.Has(self.Trailer, "Root") {
+            return .Err(malformed("the document catalog is missing"))
+        }
+        .Ok
+    }
+
+    fn recordObjectAt(&self, keyword i32) void {
+        var at = keyword - 1
+        while at >= 0 && IsSpace(self.data.At(at)) {
+            at -= 1
+        }
+        const generationEnd = at + 1
+        while at >= 0 && isDigit(self.data.At(at)) {
+            at -= 1
+        }
+        const generationStart = at + 1
+        if generationStart == generationEnd return
+        while at >= 0 && IsSpace(self.data.At(at)) {
+            at -= 1
+        }
+        const numberEnd = at + 1
+        while at >= 0 && isDigit(self.data.At(at)) {
+            at -= 1
+        }
+        const numberStart = at + 1
+        if numberStart == numberEnd return
+        const object = WordInteger(Slice(self.data, numberStart, numberEnd))
+        const revision = WordInteger(
+            Slice(self.data, generationStart, generationEnd)
+        )
+        if object < 0 || revision < 0 return
+        self.setEntry(object, 1, revision)
+        if self.Known(object) {
+            self.offsets.Set(object, f64.From(numberStart))
+        }
+    }
+
+    fn indexRecovered(&self) void {
+        const numbers = self.Numbers()
+        var index = 0
+        while index < numbers.Len() {
+            const number = num.Int(numbers.At(index))
+            index += 1
+            const value = self.Fetch(number)
+            if !self.Objects.IsDictionary(value) {
+                continue
+            }
+            const kind = self.Objects.Get(value, "Type")
+            if self.Objects.IsName(kind, "ObjStm") {
+                self.indexObjectStream(number)
+            }
+            if !self.Objects.IsName(kind, "XRef") {
+                continue
+            }
+            const keys = self.Objects.Keys(value)
+            var at = 0
+            while at < keys.Len() {
+                const key = col.TextAt(keys, at)
+                at += 1
+                if carried(key) && !self.Objects.Has(self.Trailer, key) {
+                    self.Objects.Set(
+                        self.Trailer,
+                        key,
+                        self.Objects.Get(value, key)
+                    )
+                }
+            }
+        }
+    }
+
+    fn findCatalog(&self) void {
+        const numbers = self.Numbers()
+        var index = 0
+        while index < numbers.Len() {
+            const number = num.Int(numbers.At(index))
+            index += 1
+            const value = self.Fetch(number)
+            if !self.Objects.IsDictionary(value) {
+                continue
+            }
+            if self.Objects.IsName(self.Objects.Get(value, "Type"), "Catalog") {
+                const target = self.Objects.Reference(
+                    number,
+                    self.Generation(number)
+                )
+                self.Objects.Set(self.Trailer, "Root", target)
+                return
+            }
+        }
+    }
+
+    fn indexObjectStream(&self, container i32) void {
+        const stream = self.Fetch(container)
+        const decoded = self.decodeRaw(stream) else {
+            return
+        }
+        const count = self.Objects.IntegerOf(self.Objects.Get(stream, "N"), 0)
+        var lexer = NewLexer(decoded, 0, -1)
+        var index = 0
+        while index < count {
+            const object = WordInteger(lexer.Word(decoded))
+            const offset = WordInteger(lexer.Word(decoded))
+            if object < 0 || offset < 0 {
+                break
+            }
+            index += 1
+            if self.typeOf(object) == 1 {
+                continue
+            }
+            self.setEntry(object, 2, 0)
+            if self.Known(object) {
+                self.containers.Set(object, f64.From(container))
+                self.places.Set(object, f64.From(index - 1))
+            }
+        }
+    }
+
+    fn streamLength(&self, dictionary i32, number i32) i32 {
+        const stated = self.Objects.Get(dictionary, "Length")
+        if self.Objects.Is(stated, .Reference) {
+            if self.Objects.ReferenceNumber(stated) == number return -1
+            return self.Objects.IntegerOf(self.Resolve(stated), -1)
+        }
+        self.Objects.IntegerOf(stated, -1)
+    }
+
+    fn readStreamBody(
+        &self,
+        dictionary i32,
+        &lexer Lexer,
+        number i32,
+        generation i32,
+        decrypt bool
+    ) i32 {
+        lexer.SkipSpace(self.data)
+        const saved = lexer.Position
+        if lexer.Word(self.data) != "stream" {
+            lexer.Position = saved
+            return dictionary
+        }
+        var start = lexer.Position
+        if start < self.data.Len() && self.data.At(start) == 13 {
+            start += 1
+        }
+        if start < self.data.Len() && self.data.At(start) == 10 {
+            start += 1
+        }
+        var length = self.streamLength(dictionary, number)
+        var valid = length >= 0 && start + length <= self.data.Len()
+        if valid {
+            var check = NewLexer(self.data, start + length, -1)
+            check.SkipSpace(self.data)
+            const at = check.Position
+            valid = Find(self.data, "endstream", at, at + 9) == at
+        }
+        if !valid {
+            var ending = Find(self.data, "endstream", start, -1)
+            if ending < 0 {
+                ending = self.data.Len()
+            }
+            if ending > start && self.data.At(ending - 1) == 10 {
+                ending -= 1
+            }
+            if ending > start && self.data.At(ending - 1) == 13 {
+                ending -= 1
+            }
+            length = ending - start
+        }
+        const stream = self.Objects.Stream(dictionary, self.data, start, length)
+        if decrypt && number != self.encryptNumber {
+            self.decryptStream(stream, number, generation)
+        }
+        stream
+    }
+
+    fn decodeRaw(&self, stream i32) Result<num.Octets, PdfError> {
+        if !self.Objects.Is(stream, .Stream) return .Ok(num.NewOctets(0))
+        const filter = self.Resolve(self.Objects.Get(stream, "Filter"))
+        const parameters = self.Resolve(self.Objects.Get(stream, "DecodeParms"))
+        const raw = self.Objects.Data(stream)
+        Decode(&self.Objects, raw, filter, parameters, true)
+    }
+
+    // Returns an object by number, reading it on first use; -1 when the
+    // object is missing, deleted or unreadable.
+    fn Fetch(&self, number i32) i32 {
+        if !self.Known(number) || self.deleted.At(number) != 0.0 return -1
+        const cached = num.Int(self.values.At(number))
+        if cached >= 0 return cached
+        const kind = self.typeOf(number)
+        if kind == 1 {
+            self.fetchDirect(number)
+        }
+        if kind == 2 {
+            self.loadFromObjectStream(number)
+        }
+        const value = num.Int(self.values.At(number))
+        if value >= 0 {
+            self.originals.Put(number, self.fingerprint(value))
+        }
+        value
+    }
+
+    fn fetchDirect(&self, number i32) void {
+        const offset = num.Int(self.offsets.At(number))
+        if offset < 0 || offset >= self.data.Len() return
+        const generation = self.Generation(number)
+        var lexer = NewLexer(self.data, offset, -1)
+        if WordInteger(lexer.Word(self.data)) < 0 {
+            const header = format.I32(number) + " " + format.I32(generation) +
+                " obj"
+            const at = Find(
+                self.data,
+                header,
+                num.MaxInt(0, offset - 64),
+                offset + 64
+            )
+            if at < 0 return
+            lexer.Position = at
+            discard lexer.Word(self.data)
+        }
+        discard lexer.Word(self.data)
+        if lexer.Word(self.data) != "obj" return
+        const valueRead = self.parseWith(&lexer) else {
+            return
+        }
+        var value = valueRead
+        if number != self.encryptNumber {
+            self.decryptStrings(value, number, generation)
+        }
+        if self.Objects.Is(value, .Dictionary) {
+            value = self.readStreamBody(value, &lexer, number, generation, true)
+        }
+        self.values.Set(number, f64.From(value))
+    }
+
+    fn loadFromObjectStream(&self, number i32) void {
+        const container = num.Int(self.containers.At(number))
+        if container == number return
+        const stream = self.Fetch(container)
+        if !self.Objects.Is(stream, .Stream) return
+        const decoded = self.decodeRaw(stream) else {
+            return
+        }
+        const count = self.Objects.IntegerOf(self.Objects.Get(stream, "N"), 0)
+        const first = self.Objects.IntegerOf(
+            self.Objects.Get(stream, "First"),
+            0
+        )
+        var lexer = NewLexer(decoded, 0, -1)
+        var numbers = num.NewNumbers()
+        var offsets = num.NewNumbers()
+        var index = 0
+        while index < count {
+            const object = WordInteger(lexer.Word(decoded))
+            const offset = WordInteger(lexer.Word(decoded))
+            if object < 0 || offset < 0 {
+                break
+            }
+            numbers.Push(f64.From(object))
+            offsets.Push(f64.From(offset))
+            index += 1
+        }
+        index = 0
+        while index < numbers.Len() {
+            const target = num.Int(numbers.At(index))
+            const offset = num.Int(offsets.At(index))
+            index += 1
+            if self.typeOf(target) != 2 ||
+                num.Int(self.containers.At(target)) != container {
+                continue
+            }
+            if self.values.At(target) >= 0.0 {
+                continue
+            }
+            var inner = NewLexer(decoded, first + offset, -1)
+            match inner.Parse(decoded, &self.Objects) {
+                Ok(value): {
+                    self.values.Set(target, f64.From(value))
+                    self.originals.Put(target, self.fingerprint(value))
+                }
+                Err(error): { discard error }
+            }
+        }
+    }
+
+    fn fingerprint(self, value i32) String {
+        var shown = self.Objects.ToText(value)
+        if self.Objects.Is(value, .Stream) {
+            shown = shown + "#" + DigestText(self.Objects.Data(value))
+        }
+        shown
+    }
+
+    // Follows references to the value they name, giving up after 32.
+    fn Resolve(&self, value i32) i32 {
+        var current = value
+        var depth = 0
+        while current >= 0 && self.Objects.Is(current, .Reference) &&
+            depth < 32 {
+            current = self.Fetch(self.Objects.ReferenceNumber(current))
+            depth += 1
+        }
+        if current < 0 return self.Objects.Null()
+        current
+    }
+
+    fn parseWith(&self, &lexer Lexer) Result<i32, PdfError> {
+        const data = replace self.data with num.NewOctets(0)
+        const parsed = lexer.Parse(data, &self.Objects)
+        self.data = data
+        parsed
+    }
+
+    // Returns the resolved value of a dictionary entry, or a null value.
+    fn Lookup(&self, dictionary i32, key String) i32 {
+        const resolved = self.Resolve(dictionary)
+        if !self.Objects.IsDictionary(resolved) return self.Objects.Null()
+        self.Resolve(self.Objects.Get(resolved, key))
+    }
+
+    // Returns the decoded data of a stream, or no bytes.
+    fn StreamData(&self, value i32) num.Octets {
+        const stream = self.Resolve(value)
+        if !self.Objects.Is(stream, .Stream) return num.NewOctets(0)
+        const filter = self.Resolve(self.Objects.Get(stream, "Filter"))
+        const parameters = self.Resolve(self.Objects.Get(stream, "DecodeParms"))
+        const raw = self.Objects.Data(stream)
+        const decoded = Decode(
+            &self.Objects,
+            raw,
+            filter,
+            parameters,
+            true
+        ) else {
+            return num.NewOctets(0)
+        }
+        decoded
+    }
+
+    // Returns the smallest object number not in use.
+    fn NextNumber(self) i32 {
+        var highest = 0
+        var number = self.types.Len() - 1
+        while number > 0 {
+            if self.types.At(number) >= 0.0 {
+                highest = number
+                break
+            }
+            number -= 1
+        }
+        const size = self.Objects.IntegerOf(
+            self.Objects.Get(self.Trailer, "Size"),
+            0
+        )
+        num.MaxInt(highest + 1, size)
+    }
+
+    // Adds a value as a new indirect object and returns its number.
+    fn Add(&self, value i32) i32 {
+        const number = self.NextNumber()
+        self.setEntry(number, 1, 0)
+        self.values.Set(number, f64.From(value))
+        self.Objects.Set(
+            self.Trailer,
+            "Size",
+            self.Objects.Integer(i64.From(number + 1))
+        )
+        number
+    }
+
+    // Adds a value as a new indirect object and returns a reference to it.
+    fn AddReference(&self, value i32) i32 {
+        const number = self.Add(value)
+        self.Objects.Reference(number, 0)
+    }
+
+    // Replaces the value of an object.
+    fn Replace(&self, number i32, value i32) void {
+        if !self.Known(number) {
+            self.setEntry(number, 1, 0)
+        }
+        if !self.Known(number) return
+        if self.typeOf(number) == 0 {
+            self.types.Set(number, 1.0)
+        }
+        self.values.Set(number, f64.From(value))
+        self.deleted.Set(number, 0.0)
+    }
+
+    // Marks an object as deleted.
+    fn Delete(&self, number i32) void {
+        if !self.Known(number) return
+        self.deleted.Set(number, 1.0)
+        self.values.Set(number, -1.0)
+    }
+
+    // Tells whether an object was deleted.
+    fn Deleted(self, number i32) bool {
+        self.Known(number) && self.deleted.At(number) != 0.0
+    }
+
+    // Returns the document catalog.
+    fn Catalog(&self) i32 {
+        self.Resolve(self.Objects.Get(self.Trailer, "Root"))
+    }
+
+    // Returns the document information dictionary, making one if needed.
+    fn Info(&self) i32 {
+        const present = self.Resolve(self.Objects.Get(self.Trailer, "Info"))
+        if self.Objects.IsDictionary(present) return present
+        const made = self.Objects.Dictionary()
+        self.Objects.Set(self.Trailer, "Info", self.AddReference(made))
+        made
+    }
+
+    // Returns the information dictionary, or -1 when there is none.
+    fn InfoIfPresent(&self) i32 {
+        const present = self.Resolve(self.Objects.Get(self.Trailer, "Info"))
+        if self.Objects.IsDictionary(present) return present
+        - 1
+    }
+
+    // Forgets the page list after the page tree changed.
+    fn InvalidatePages(&self) void {
+        self.pagesKnown = false
+        self.pages.Clear()
+    }
+
+    // Returns references to every page in order.
+    fn PageReferences(&self) num.Numbers {
+        if !self.pagesKnown {
+            self.pages.Clear()
+            var visited = num.NewNumbers()
+            const root = self.Objects.Get(self.Catalog(), "Pages")
+            self.collectPages(root, &visited, 0)
+            self.pagesKnown = true
+        }
+        self.pages.Copy()
+    }
+
+    fn collectPages(&self, node i32, &visited num.Numbers, depth i32) void {
+        if node < 0 || depth > 64 return
+        if self.Objects.Is(node, .Reference) {
+            const number = self.Objects.ReferenceNumber(node)
+            if hasNumber(visited, number) return
+            visited.Push(f64.From(number))
+        }
+        const resolved = self.Resolve(node)
+        if !self.Objects.IsDictionary(resolved) return
+        const kind = self.Objects.Get(resolved, "Type")
+        const kids = self.Resolve(self.Objects.Get(resolved, "Kids"))
+        const branch = self.Objects.IsName(kind, "Pages") ||
+            (
+            self.Objects.Is(kids, .Array) &&
+            !self.Objects.IsName(kind, "Page")
+        )
+        if branch {
+            const items = self.Objects.Items(kids)
+            var index = 0
+            while index < items.Len() {
+                self.collectPages(num.Int(items.At(index)), &visited, depth + 1)
+                index += 1
+            }
+            return
+        }
+        if self.Objects.Is(node, .Reference) {
+            self.pages.Push(f64.From(node))
+            return
+        }
+        self.pages.Push(f64.From(self.AddReference(resolved)))
+    }
+
+    // Counts the pages.
+    fn PageCount(&self) i32 {
+        self.PageReferences().Len()
+    }
+
+    // Returns the dictionary of a page.
+    fn Page(&self, index i32) i32 {
+        const references = self.PageReferences()
+        if index < 0 || index >= references.Len() return self.Objects.Null()
+        self.Resolve(num.Int(references.At(index)))
+    }
+
+    // Returns a page entry, looking up the page tree for inherited
+    // ones.
+    fn PageAttribute(&self, page i32, key String) i32 {
+        var current = page
+        var depth = 0
+        while depth < 32 && self.Objects.IsDictionary(current) {
+            const value = self.Objects.Get(current, key)
+            if value >= 0 return self.Resolve(value)
+            current = self.Resolve(self.Objects.Get(current, "Parent"))
+            depth += 1
+        }
+        self.Objects.Null()
+    }
+
+    // Returns a page box as left, bottom, right and top, falling back to
+    // the media box and then to US Letter.
+    fn PageBox(&self, index i32, key String) num.Numbers {
+        const box = self.PageAttribute(self.Page(index), key)
+        if !self.Objects.Is(box, .Array) || self.Objects.Len(box) < 4 {
+            if key != "MediaBox" return self.PageBox(index, "MediaBox")
+            return num.NumbersOf([0.0, 0.0, 612.0, 792.0])
+        }
+        const left = self.Objects.NumberOf(
+            self.Resolve(self.Objects.At(box, 0)),
+            0.0
+        )
+        const bottom = self.Objects.NumberOf(
+            self.Resolve(self.Objects.At(box, 1)),
+            0.0
+        )
+        const right = self.Objects.NumberOf(
+            self.Resolve(self.Objects.At(box, 2)),
+            0.0
+        )
+        const top = self.Objects.NumberOf(
+            self.Resolve(self.Objects.At(box, 3)),
+            0.0
+        )
+        num.NumbersOf([
+                smaller(left, right),
+                smaller(bottom, top),
+                larger(left, right),
+                larger(bottom, top)
+            ])
+    }
+
+    // Returns the page rotation in degrees from 0 to 270.
+    fn PageRotation(&self, index i32) i32 {
+        const turn = self.Objects.IntegerOf(
+            self.PageAttribute(self.Page(index), "Rotate"),
+            0
+        )
+        const rest = turn % 360
+        if rest < 0 return rest + 360
+        rest
+    }
+
+    // Returns the index of the page with an object number, or -1.
+    fn PageNumberOf(&self, number i32) i32 {
+        const references = self.PageReferences()
+        var index = 0
+        while index < references.Len() {
+            const reference = num.Int(references.At(index))
+            if self.Objects.ReferenceNumber(reference) == number return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns the resources of a page; with create the page gets its own
+    // copy of inherited ones or a new empty set.
+    fn PageResources(&self, index i32, create bool) i32 {
+        const page = self.Page(index)
+        const ownResources = self.Objects.Get(page, "Resources")
+        if ownResources >= 0 {
+            const resolved = self.Resolve(ownResources)
+            if self.Objects.IsDictionary(resolved) return resolved
+        }
+        const inherited = self.PageAttribute(page, "Resources")
+        if self.Objects.IsDictionary(inherited) {
+            if !create return inherited
+            const copy = self.Objects.Clone(inherited)
+            self.Objects.Set(page, "Resources", copy)
+            return copy
+        }
+        const fresh = self.Objects.Dictionary()
+        if create {
+            self.Objects.Set(page, "Resources", fresh)
+        }
+        fresh
+    }
+
+    // Returns a dictionary entry that is a dictionary, adding one if needed.
+    fn SubDictionary(&self, parent i32, key String) i32 {
+        const value = self.Objects.Get(parent, key)
+        if value >= 0 {
+            const resolved = self.Resolve(value)
+            if self.Objects.IsDictionary(resolved) return resolved
+        }
+        const made = self.Objects.Dictionary()
+        self.Objects.Set(parent, key, made)
+        made
+    }
+
+    // Returns a dictionary entry that is an array, adding one if needed.
+    fn SubArray(&self, parent i32, key String) i32 {
+        const value = self.Objects.Get(parent, key)
+        if value >= 0 {
+            const resolved = self.Resolve(value)
+            if self.Objects.Is(resolved, .Array) return resolved
+        }
+        const made = self.Objects.Array()
+        self.Objects.Set(parent, key, made)
+        made
+    }
+
+    // Returns the decoded content of a page, its streams joined.
+    fn PageContent(&self, index i32) num.Octets {
+        const contents = self.Resolve(
+            self.Objects.Get(self.Page(index), "Contents")
+        )
+        var out = num.NewOctets(0)
+        if self.Objects.Is(contents, .Stream) {
+            var data = self.StreamData(contents)
+            out.AppendRange(data, 0, data.Len())
+            return out
+        }
+        const items = self.Objects.Items(contents)
+        var at = 0
+        while at < items.Len() {
+            var data = self.StreamData(num.Int(items.At(at)))
+            out.AppendRange(data, 0, data.Len())
+            out.Push(10)
+            at += 1
+        }
+        out
+    }
+
+    // Makes a stream holding content, compressed when that helps.
+    fn MakeStream(&self, content num.Octets, compress bool) i32 {
+        const stream = self.Objects.Stream(
+            self.Objects.Dictionary(),
+            content,
+            0,
+            content.Len()
+        )
+        self.SetStreamData(stream, content, compress)
+        stream
+    }
+
+    // Replaces the data of a stream, compressed when that helps.
+    fn SetStreamData(
+        &self,
+        stream i32,
+        content num.Octets,
+        compress bool
+    ) void {
+        self.Objects.Remove(stream, "DecodeParms")
+        self.Objects.Remove(stream, "Filter")
+        self.Objects.Remove(stream, "DL")
+        var stored = content.Slice(0, content.Len())
+        if compress && content.Len() > 64 {
+            match Deflate(content, 6) {
+                Ok(packed): {
+                    stored = packed
+                    self.Objects.Set(
+                        stream,
+                        "Filter",
+                        self.Objects.Name("FlateDecode")
+                    )
+                }
+                Err(error): { discard error }
+            }
+        }
+        self.Objects.SetData(stream, stored)
+        const length = i64.From(stored.Len())
+        self.Objects.Set(stream, "Length", self.Objects.Integer(length))
+    }
+
+    // Replaces the content of a page.
+    fn SetPageContent(&self, index i32, content num.Octets) void {
+        const page = self.Page(index)
+        self.Objects.Set(
+            page,
+            "Contents",
+            self.AddReference(self.MakeStream(content, true))
+        )
+    }
+
+    // Adds content after the page content, or before it with prepend; the
+    // page content is wrapped in a saved graphics state when appending.
+    fn AppendPageContent(
+        &self,
+        index i32,
+        content num.Octets,
+        prepend bool
+    ) void {
+        const page = self.Page(index)
+        const existing = self.Objects.Get(page, "Contents")
+        const list = self.Objects.Array()
+        var opening = num.NewOctets(0)
+        opening.AppendText("q\n")
+        var closing = num.NewOctets(0)
+        closing.AppendText("\nQ\n")
+        const save = self.AddReference(self.MakeStream(opening, false))
+        const restore = self.AddReference(self.MakeStream(closing, false))
+        const extra = self.AddReference(self.MakeStream(content, true))
+        if prepend {
+            self.Objects.Add(list, extra)
+        }
+        if existing >= 0 {
+            const resolved = self.Resolve(existing)
+            if !prepend {
+                self.Objects.Add(list, save)
+            }
+            if self.Objects.Is(resolved, .Array) {
+                const items = self.Objects.Items(resolved)
+                var at = 0
+                while at < items.Len() {
+                    self.Objects.Add(list, num.Int(items.At(at)))
+                    at += 1
+                }
+            } else {
+                if self.Objects.Is(existing, .Reference) ||
+                    self.Objects.Is(resolved, .Stream) {
+                    self.Objects.Add(list, existing)
+                }
+            }
+            if !prepend {
+                self.Objects.Add(list, restore)
+            }
+        }
+        if !prepend {
+            self.Objects.Add(list, extra)
+        }
+        self.Objects.Set(page, "Contents", list)
+    }
+
+    // Reads every object.
+    fn LoadAll(&self) void {
+        const numbers = self.Numbers()
+        var index = 0
+        while index < numbers.Len() {
+            self.Fetch(num.Int(numbers.At(index)))
+            index += 1
+        }
+    }
+
+    // Returns the numbers of the objects reachable from the trailer.
+    fn Reachable(&self) num.Numbers {
+        var seen = num.NewNumbers()
+        var stack = num.NewNumbers()
+        stack.Push(f64.From(self.Trailer))
+        while stack.Len() > 0 {
+            const current = num.Int(stack.Last())
+            stack.Truncate(stack.Len() - 1)
+            match self.Objects.KindOf(current) {
+                Reference: {
+                    const number = self.Objects.ReferenceNumber(current)
+                    if hasNumber(seen, number) || !self.Known(number) ||
+                        self.Deleted(number) {
+                        continue
+                    }
+                    seen.Push(f64.From(number))
+                    const target = self.Fetch(number)
+                    if target >= 0 {
+                        stack.Push(f64.From(target))
+                    }
+                }
+                Array: stack.Append(self.Objects.Items(current))
+                Dictionary: self.pushEntries(current, &stack)
+                Stream: self.pushEntries(current, &stack)
+                _: {}
+            }
+        }
+        seen
+    }
+
+    fn pushEntries(self, dictionary i32, &stack num.Numbers) void {
+        const keys = self.Objects.Keys(dictionary)
+        var index = 0
+        while index < keys.Len() {
+            stack.Push(
+                f64.From(self.Objects.Get(dictionary, col.TextAt(keys, index)))
+            )
+            index += 1
+        }
+    }
+
+    // Tells whether an object differs from what was read.
+    fn Changed(self, number i32) bool {
+        if !self.Known(number) return false
+        const value = num.Int(self.values.At(number))
+        if value < 0 return self.Deleted(number)
+        const original = col.TextAt(self.originals, number)
+        if original == "" return true
+        self.fingerprint(value) != original
+    }
+
+    // Tells whether anything changed since the document was read or saved.
+    fn HasChanges(self) bool {
+        var number = 0
+        while number < self.types.Len() {
+            if self.Changed(number) return true
+            number += 1
+        }
+        false
+    }
+}
+
+// Makes a document with one empty page tree.
+fn NewDocument() Document {
+    var made = blank()
+    const catalog = made.Objects.Dictionary()
+    made.Objects.Set(catalog, "Type", made.Objects.Name("Catalog"))
+    const pages = made.Objects.Dictionary()
+    made.Objects.Set(pages, "Type", made.Objects.Name("Pages"))
+    made.Objects.Set(pages, "Kids", made.Objects.Array())
+    made.Objects.Set(pages, "Count", made.Objects.Integer(0))
+    const pagesNumber = made.Add(pages)
+    made.Objects.Set(catalog, "Pages", made.Objects.Reference(pagesNumber, 0))
+    const root = made.Add(catalog)
+    made.Objects.Set(made.Trailer, "Root", made.Objects.Reference(root, 0))
+    made
+}
+
+fn blank() Document {
+    var objects = NewObjects()
+    const trailer = objects.Dictionary()
+    Document {
+        Objects = objects
+        Trailer = trailer
+        Version = "1.7"
+        Repaired = false
+        data = num.NewOctets(0)
+        types = num.NewNumbers()
+        generations = num.NewNumbers()
+        offsets = num.NewNumbers()
+        containers = num.NewNumbers()
+        places = num.NewNumbers()
+        values = num.NewNumbers()
+        deleted = num.NewNumbers()
+        originals = col.NewVec<String>()
+        pages = num.NewNumbers()
+        pagesKnown = false
+        lastXref = -1
+        usesXrefStream = false
+        encryptNumber = -1
+        security = NoSecurity()
+        secured = false
+        Fonts = NewFontRegistry()
+    }
+}
+
+// Reads a document from bytes; password opens an encrypted one.
+fn OpenBytes(data num.Octets, password String) Result<Document, PdfError> {
+    var made = blank()
+    made.data = octetsCopy(data)
+    made.load(password) else error {
+        return .Err(error)
+    }
+    .Ok(made)
+}
+
+fn documentLimit() u64 {
+    4294967296
+}
+
+// Reads a document from a file.
+fn OpenFile(path String, password String) Result<Document, PdfError> {
+    const raw = fs.ReadBytesSync(path, documentLimit()) else {
+        return .Err(
+            PdfError { Kind = .Failed Message = "could not read " + path }
+        )
+    }
+    const data = num.OctetsOf(raw) else {
+        return .Err(
+            PdfError { Kind = .Failed Message = "could not read " + path }
+        )
+    }
+    OpenBytes(data, password)
+}
+
+fn hasNumber(list num.Numbers, wanted i32) bool {
+    var index = 0
+    while index < list.Len() {
+        if num.Int(list.At(index)) == wanted return true
+        index += 1
+    }
+    false
+}
+
+fn sectionOnly(key String) bool {
+    key == "Prev" || key == "XRefStm" || key == "Type" || key == "W" ||
+        key == "Index" ||
+        key == "Filter" || key == "DecodeParms" || key == "Length"
+}
+
+fn carried(key String) bool {
+    key == "Root" || key == "Info" || key == "ID" || key == "Encrypt"
+}
+
+fn isDigit(code i32) bool {
+    code >= 48 && code <= 57
+}
+
+fn readBigEndian(data num.Octets, at i32, width i32) i32 {
+    var value = 0
+    var index = 0
+    while index < width {
+        value = (value << 8) | data.At(at + index)
+        index += 1
+    }
+    value
+}
+
+fn smaller(left f64, right f64) f64 {
+    if left < right return left
+    right
+}
+
+fn larger(left f64, right f64) f64 {
+    if left > right return left
+    right
+}

@@ -1,0 +1,1351 @@
+package sinty.pdf
+
+import reals
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as num
+import std.format
+import std.text
+import texts
+
+// Holds a value the form script language works with: a number or a text.
+struct ScriptValue implements col.Cloner<ScriptValue> {
+    // Tells whether the value is a text.
+    IsText bool
+    // Holds the number, or the number the text reads as.
+    Number f64
+    // Holds the text, or the number written out.
+    Text String
+
+    // Returns the value as a number; texts that are no number give 0.
+    fn ToNumber(self) f64 {
+        if !self.IsText return self.Number
+        match ParseScriptNumber(self.Text) {
+            Some(value): value
+            None: 0.0
+        }
+    }
+
+    // Tells whether the value counts as true.
+    fn Truthy(self) bool {
+        if self.IsText return self.Text != ""
+        self.Number != 0.0
+    }
+
+    // Returns the value as a person reads it: whole numbers without a
+    // decimal point.
+    fn Display(self) String {
+        if self.IsText return self.Text + ""
+        const whole = self.Number == num.Floor(self.Number)
+        if whole && num.Abs(self.Number) < 1000000000000000.0 {
+            return format.I64(reals.Whole(self.Number))
+        }
+        texts.Replace(reals.General(self.Number, 10), ",", ".")
+    }
+
+    // Returns an independent copy.
+    fn Clone(self) ScriptValue {
+        ScriptValue {
+            IsText = self.IsText
+            Number = self.Number
+            Text = self.Text + ""
+        }
+    }
+}
+
+// Makes a number value.
+fn ScriptNumber(value f64) ScriptValue {
+    ScriptValue { IsText = false Number = value Text = FormatNumber(value) }
+}
+
+// Makes a text value.
+fn ScriptText(value String) ScriptValue {
+    var number = 0.0
+    match ParseScriptNumber(value) {
+        Some(found): {
+            number = found
+        }
+        None: {}
+    }
+    ScriptValue { IsText = true Number = number Text = value + "" }
+}
+
+fn withoutAll(value String, pieces String) String {
+    var out = value + ""
+    const list = splitText(pieces, " ")
+    var index = 0
+    while index < list.Len() {
+        out = texts.Replace(out, col.TextAt(list, index), "")
+        index += 1
+    }
+    out
+}
+
+fn withoutSymbols(value String) String {
+    var out = texts.Replace(value, texts.FromCode(160), "")
+    out = texts.Replace(out, texts.FromCode(8364), "")
+    out = texts.Replace(out, texts.FromCode(163), "")
+    texts.Replace(out, texts.FromCode(165), "")
+}
+
+fn lastByte(value String, wanted u64) i64 {
+    var index = text.ByteLen(value)
+    while index > 0 {
+        index -= 1
+        if texts.ByteAt(value, index) == wanted return offsetOf(index)
+    }
+    - 1
+}
+
+fn normalSeparators(value String) String {
+    const comma = lastByte(value, 44)
+    const dot = lastByte(value, 46)
+    if comma >= 0 && dot >= 0 {
+        if comma > dot {
+            return texts.Replace(texts.Replace(value, ".", ""), ",", ".")
+        }
+        return texts.Replace(value, ",", "")
+    }
+    if comma < 0 return value + ""
+    const count = splitText(value, ",").Len() - 1
+    const after = offsetOf(text.ByteLen(value)) - comma - 1
+    if count == 1 && after != 3 return texts.Replace(value, ",", ".")
+    texts.Replace(value, ",", "")
+}
+
+// Reads a number the way people type it in a form: currency signs and
+// spaces are ignored, either comma or dot may mark the decimals, and
+// brackets mean a negative amount.
+fn ParseScriptNumber(value String) Option<f64> {
+    var body = withoutAll(texts.Trim(value), "$ %")
+    body = withoutSymbols(body)
+    body = texts.Replace(body, " ", "")
+    if body == "" return .None
+    var negative = false
+    const size = text.ByteLen(body)
+    const bracketed = texts.ByteAt(body, 0) == 40 &&
+        texts.ByteAt(body, size - 1) == 41
+    if bracketed && size >= 2 {
+        negative = true
+        body = sliceText(body, 1, size - 1)
+    }
+    const parsed = match num.ParseReal(normalSeparators(body)) {
+        Some(found): found
+        None: { return .None }
+    }
+    if negative return .Some(0.0 - parsed)
+    .Some(parsed)
+}
+
+fn isQuote(code u64) bool {
+    code == 34 || code == 39
+}
+
+fn opens(code u64) bool {
+    code == 40 || code == 91
+}
+
+fn closes(code u64) bool {
+    code == 41 || code == 93
+}
+
+fn callBody(source String, name String) Option<String> {
+    const found = match text.Find(source, name + "(") {
+        Some(position): position
+        None: { return .None }
+    }
+    const start = found + text.ByteLen(name) + 1
+    const size = text.ByteLen(source)
+    var depth = 1
+    var at = start
+    var quote u64 = 0
+    while at < size && depth > 0 {
+        const code = texts.ByteAt(source, at)
+        at += 1
+        if quote != 0 {
+            if code == 92 {
+                at += 1
+            }
+            if code == quote {
+                quote = 0
+            }
+            continue
+        }
+        if isQuote(code) {
+            quote = code
+        }
+        if opens(code) {
+            depth += 1
+        }
+        if closes(code) {
+            depth -= 1
+        }
+    }
+    if at <= start return .Some("")
+    .Some(sliceText(source, start, at - 1))
+}
+
+// Returns the arguments of the first call to a function in a script, as
+// written.
+fn ScriptCallArguments(source String, name String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const body = match callBody(source, name) {
+        Some(found): found
+        None: { return result }
+    }
+    const size = text.ByteLen(body)
+    var current = ""
+    var depth = 0
+    var quote u64 = 0
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(body, at)
+        const piece = sliceText(body, at, at + 1)
+        at += 1
+        if quote != 0 {
+            current = current + piece
+            if code == quote {
+                quote = 0
+            }
+            continue
+        }
+        if isQuote(code) {
+            quote = code
+        }
+        if opens(code) {
+            depth += 1
+        }
+        if closes(code) {
+            depth -= 1
+        }
+        if code == 44 && depth == 0 {
+            result.Push(texts.Trim(current))
+            current = ""
+            continue
+        }
+        current = current + piece
+    }
+    if texts.Trim(current) != "" {
+        result.Push(texts.Trim(current))
+    }
+    result
+}
+
+fn unquoted(value String) String {
+    const trimmed = texts.Trim(value)
+    const size = text.ByteLen(trimmed)
+    if size < 2 return trimmed
+    const first = texts.ByteAt(trimmed, 0)
+    if !isQuote(first) || texts.ByteAt(trimmed, size - 1) != first {
+        return trimmed
+    }
+    texts.Replace(sliceText(trimmed, 1, size - 1), "\\\"", "\"")
+}
+
+fn argumentAt(list col.Vec<String>, index i32) String {
+    if index >= list.Len() return ""
+    col.TextAt(list, index)
+}
+
+fn integerArgument(list col.Vec<String>, index i32, fallback i32) i32 {
+    if index >= list.Len() return fallback
+    num.ParseInt(texts.Trim(col.TextAt(list, index)))
+}
+
+fn groupDigits(digits String, separator String) String {
+    var out = ""
+    const size = text.ByteLen(digits)
+    var index u64 = 0
+    while index < size {
+        if index > 0 && (size - index) % 3 == 0 {
+            out = out + separator
+        }
+        out = out + sliceText(digits, index, index + 1)
+        index += 1
+    }
+    out
+}
+
+fn groupSeparator(style i32) String {
+    if style == 0 return ","
+    if style == 2 return "."
+    if style == 4 return "'"
+    ""
+}
+
+fn decimalSeparator(style i32) String {
+    if style == 2 || style == 3 return ","
+    "."
+}
+
+// Writes a number with a number of decimals and one of the five Acrobat
+// separator styles: 0 for 1,234.56, 1 for 1234.56, 2 for 1.234,56, 3 for
+// 1234,56 and 4 for 1'234.56.
+fn ScriptNumberFormat(value f64, decimals i32, style i32) String {
+    const places = match u32.From(num.MaxInt(0, decimals)) {
+        Ok(found): found
+        Err(error): {
+            discard error
+            0
+        }
+    }
+    const fixed = texts.Replace(reals.Fixed(num.Abs(value), places), ",", ".")
+    var whole = fixed + ""
+    var fraction = ""
+    match text.Find(fixed, ".") {
+        Some(position): {
+            whole = sliceText(fixed, 0, position)
+            fraction = sliceText(fixed, position + 1, text.ByteLen(fixed))
+        }
+        None: {}
+    }
+    const group = groupSeparator(style)
+    var out = whole + ""
+    if group != "" {
+        out = groupDigits(whole, group)
+    }
+    if decimals > 0 {
+        out = out + decimalSeparator(style) + fraction
+    }
+    out
+}
+
+fn numberFormatted(source String, raw String) Option<String> {
+    const list = ScriptCallArguments(source, "AFNumber_Format")
+    const value = match ParseScriptNumber(raw) {
+        Some(found): found
+        None: { return .None }
+    }
+    const decimals = integerArgument(list, 0, 2)
+    const style = integerArgument(list, 1, 0)
+    const negative = integerArgument(list, 2, 0)
+    const currency = unquoted(argumentAt(list, 4))
+    const prepend = list.Len() <= 5 || texts.Trim(argumentAt(list, 5)) == "true"
+    var body = ScriptNumberFormat(value, decimals, style)
+    if currency != "" {
+        if prepend {
+            body = currency + body
+        } else {
+            body = body + currency
+        }
+    }
+    if value < 0.0 {
+        if negative == 2 || negative == 3 {
+            body = "(" + body + ")"
+        } else {
+            body = "-" + body
+        }
+    }
+    .Some(body)
+}
+
+fn percentFormatted(source String, raw String) Option<String> {
+    const list = ScriptCallArguments(source, "AFPercent_Format")
+    const value = match ParseScriptNumber(raw) {
+        Some(found): found
+        None: { return .None }
+    }
+    var out = ScriptNumberFormat(
+        value * 100.0,
+        integerArgument(list, 0, 0),
+        integerArgument(list, 1, 0)
+    ) + "%"
+    if value < 0.0 {
+        out = "-" + out
+    }
+    .Some(out)
+}
+
+fn dateFormats() col.Vec<String> {
+    splitText(
+        "m/d|m/d/yy|mm/dd/yy|mm/yy|d-mmm|d-mmm-yy|dd-mmm-yy|yy-mm-dd|" +
+        "mmm-yy|mmmm-yy|mmm d, yyyy|mmmm d, yyyy|m/d/yy h:MM tt|" +
+        "m/d/yy HH:MM",
+        "|"
+    )
+}
+
+fn dateFormatted(source String, raw String) Option<String> {
+    var pattern = "mm/dd/yyyy"
+    if text.Contains(source, "AFDate_FormatEx(") {
+        const list = ScriptCallArguments(source, "AFDate_FormatEx")
+        if list.Len() > 0 {
+            pattern = unquoted(col.TextAt(list, 0))
+        }
+    } else {
+        const list = ScriptCallArguments(source, "AFDate_Format")
+        const formats = dateFormats()
+        const index = integerArgument(list, 0, 0)
+        if index >= 0 && index < formats.Len() {
+            pattern = col.TextAt(formats, index)
+        }
+    }
+    const date = match ParseScriptDate(raw) {
+        Some(found): found
+        None: { return .None }
+    }
+    .Some(FormatScriptDate(date, pattern))
+}
+
+fn digitsOf(value String) String {
+    var out = ""
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code >= 48 && code <= 57 {
+            out = out + sliceText(value, index, index + 1)
+        }
+        index += 1
+    }
+    out
+}
+
+fn specialFormatted(source String, raw String) String {
+    const list = ScriptCallArguments(source, "AFSpecial_Format")
+    const kind = integerArgument(list, 0, 0)
+    const digits = digitsOf(raw)
+    const size = text.ByteLen(digits)
+    if kind == 0 && size >= 5 return sliceText(digits, 0, 5)
+    if kind == 1 && size >= 9 {
+        return sliceText(digits, 0, 5) + "-" + sliceText(digits, 5, 9)
+    }
+    if kind == 2 && size >= 10 {
+        return "(" + sliceText(digits, 0, 3) + ") " +
+            sliceText(digits, 3, 6) + "-" + sliceText(digits, 6, 10)
+    }
+    if kind == 3 && size >= 9 {
+        return sliceText(digits, 0, 3) + "-" + sliceText(digits, 3, 5) +
+            "-" + sliceText(digits, 5, 9)
+    }
+    digits
+}
+
+// Runs the format script of a field on a raw value. Returns nothing when
+// the script is not one of the Acrobat format functions or the value does
+// not fit it.
+fn ScriptFormat(source String, raw String) Option<String> {
+    if texts.Trim(raw) == "" return .Some(raw + "")
+    if text.Contains(source, "AFNumber_Format(") {
+        return numberFormatted(source, raw)
+    }
+    if text.Contains(source, "AFPercent_Format(") {
+        return percentFormatted(source, raw)
+    }
+    const dated = text.Contains(source, "AFDate_FormatEx(") ||
+        text.Contains(source, "AFDate_Format(")
+    if dated return dateFormatted(source, raw)
+    if text.Contains(source, "AFSpecial_Format(") {
+        return .Some(specialFormatted(source, raw))
+    }
+    .None
+}
+
+// Holds a calendar date.
+struct ScriptDate {
+    // Holds the year.
+    Year i32
+    // Holds the month, from 1 to 12.
+    Month i32
+    // Holds the day of the month.
+    Day i32
+}
+
+fn numberRuns(value String) num.Numbers {
+    var parts = num.NewNumbers()
+    const size = text.ByteLen(value)
+    var current = ""
+    var index u64 = 0
+    while index <= size {
+        const code = texts.ByteAt(value, index)
+        const digit = index < size && code >= 48 && code <= 57
+        if digit {
+            current = current + sliceText(value, index, index + 1)
+        } else {
+            if current != "" {
+                parts.Push(f64.From(num.ParseInt(current)))
+                current = ""
+            }
+        }
+        index += 1
+    }
+    parts
+}
+
+// Reads a date typed as three numbers: year first when the first number
+// is above 31, day first when it is above 12, month first otherwise. Two
+// digit years below 50 are taken as 20xx.
+fn ParseScriptDate(raw String) Option<ScriptDate> {
+    const parts = numberRuns(texts.Trim(raw))
+    if parts.Len() < 3 return .None
+    const a = num.Int(parts.At(0))
+    const b = num.Int(parts.At(1))
+    const c = num.Int(parts.At(2))
+    var date = ScriptDate { Year = c Month = a Day = b }
+    if a > 31 {
+        date = ScriptDate { Year = a Month = b Day = c }
+    } else {
+        if a > 12 {
+            date = ScriptDate { Year = c Month = b Day = a }
+        }
+    }
+    if date.Year < 50 {
+        date.Year += 2000
+    } else {
+        if date.Year < 100 {
+            date.Year += 1900
+        }
+    }
+    const valid = date.Month >= 1 && date.Month <= 12 && date.Day >= 1 &&
+        date.Day <= 31
+    if !valid return .None
+    .Some(date)
+}
+
+fn monthName(month i32) String {
+    const names = splitText(
+        "January February March April May June July August September " +
+        "October November December",
+        " "
+    )
+    if month < 1 || month > 12 return ""
+    col.TextAt(names, month - 1)
+}
+
+fn padded(value i32, width u64) String {
+    var out = format.I32(value)
+    while text.ByteLen(out) < width {
+        out = "0" + out
+    }
+    out
+}
+
+fn datePart(date ScriptDate, code u64, run u64) String {
+    if code == 121 {
+        if run >= 4 return padded(date.Year, 4)
+        return padded(date.Year % 100, 2)
+    }
+    if code == 109 {
+        const name = monthName(date.Month)
+        if run >= 4 return name
+        if run == 3 return sliceText(name, 0, 3)
+        if run == 2 return padded(date.Month, 2)
+        return format.I32(date.Month)
+    }
+    if run >= 2 return padded(date.Day, 2)
+    format.I32(date.Day)
+}
+
+// Writes a date with an Acrobat pattern such as "dd-mmm-yyyy"; letters
+// other than y, m and d are kept as written.
+fn FormatScriptDate(date ScriptDate, pattern String) String {
+    var out = ""
+    const size = text.ByteLen(pattern)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(pattern, index)
+        var run u64 = 1
+        while index + run < size && texts.ByteAt(pattern, index + run) == code {
+            run += 1
+        }
+        if code == 121 || code == 109 || code == 100 {
+            out = out + datePart(date, code, run)
+        } else {
+            out = out + sliceText(pattern, index, index + run)
+        }
+        index += run
+    }
+    out
+}
+
+fn fieldNames(argument String) col.Vec<String> {
+    var body = texts.Trim(argument)
+    var result = col.NewVec<String>()
+    const size = text.ByteLen(body)
+    const listed = text.StartsWith(body, "new") && text.EndsWith(body, ")")
+    if listed {
+        match text.Find(body, "(") {
+            Some(position): {
+                body = sliceText(body, position + 1, size - 1)
+            }
+            None: {}
+        }
+    } else {
+        if text.StartsWith(body, "[") && size >= 2 {
+            body = sliceText(body, 1, size - 1)
+        } else {
+            body = unquoted(body)
+        }
+    }
+    const parts = splitText(body, ",")
+    var index = 0
+    while index < parts.Len() {
+        result.Push(unquoted(col.TextAt(parts, index)))
+        index += 1
+    }
+    result
+}
+
+fn fieldNumber(values col.Map<String>, name String) f64 {
+    var found = 0.0
+    discard values.Visit(
+        name,
+        fn(value String) void capture(&found) {
+            match ParseScriptNumber(value) {
+                Some(number): {
+                    found = number
+                }
+                None: {}
+            }
+        }
+    )
+    found
+}
+
+struct accumulation {
+    Sum f64
+    Product f64
+    Least f64
+    Most f64
+    Count i32
+}
+
+fn simpleCalculation(source String, values col.Map<String>) Option<String> {
+    const list = ScriptCallArguments(source, "AFSimple_Calculate")
+    if list.Len() < 2 return .None
+    const operation = texts.Lower(unquoted(col.TextAt(list, 0)))
+    const names = fieldNames(col.TextAt(list, 1))
+    var total = accumulation {
+        Sum = 0.0
+        Product = 1.0
+        Least = 0.0
+        Most = 0.0
+        Count = 0
+    }
+    var index = 0
+    while index < names.Len() {
+        const value = fieldNumber(values, col.TextAt(names, index))
+        if total.Count == 0 || value < total.Least {
+            total.Least = value
+        }
+        if total.Count == 0 || value > total.Most {
+            total.Most = value
+        }
+        total.Sum += value
+        total.Product *= value
+        total.Count += 1
+        index += 1
+    }
+    var result = total.Sum
+    if operation == "prd" {
+        result = total.Product
+    }
+    if operation == "avg" && total.Count > 0 {
+        result = total.Sum / f64.From(total.Count)
+    }
+    if operation == "min" {
+        result = total.Least
+    }
+    if operation == "max" {
+        result = total.Most
+    }
+    .Some(ScriptNumber(result).Display())
+}
+
+// Runs the calculate script of a field against the values of the other
+// fields, named in values. Returns the new value, or nothing when the
+// script uses something the interpreter does not handle.
+fn ScriptCalculate(source String, values col.Map<String>) Option<String> {
+    if text.Contains(source, "AFSimple_Calculate(") {
+        return simpleCalculation(source, values)
+    }
+    var script = newScript(source, values, "")
+    if !script.Run() return .None
+    .Some(script.EventValue.Display())
+}
+
+fn rangeMessage(list col.Vec<String>, above bool, below bool) String {
+    const low = texts.Trim(col.TextAt(list, 1))
+    const high = texts.Trim(col.TextAt(list, 3))
+    if above && below {
+        return i18n.Fill(
+            i18n.Tr("The value must be between {0} and {1}"),
+            listOf(low, high)
+        )
+    }
+    if above {
+        return i18n.Fill1(i18n.Tr("The value must be at least {0}"), low)
+    }
+    i18n.Fill1(i18n.Tr("The value must be at most {0}"), high)
+}
+
+fn listOf(first String, second String) texts.List {
+    var list = texts.NewList()
+    list.Append(first + "")
+    list.Append(second + "")
+    list
+}
+
+fn rangeCheck(source String, value String) Option<String> {
+    if texts.Trim(value) == "" return .None
+    const number = match ParseScriptNumber(value) {
+        Some(found): found
+        None: { return .Some(i18n.Tr("Enter a number")) }
+    }
+    const list = ScriptCallArguments(source, "AFRange_Validate")
+    if list.Len() < 4 return .None
+    const above = texts.Trim(col.TextAt(list, 0)) == "true"
+    const below = texts.Trim(col.TextAt(list, 2)) == "true"
+    const low = ParseScriptNumber(col.TextAt(list, 1))
+    const high = ParseScriptNumber(col.TextAt(list, 3))
+    var outside = false
+    match low {
+        Some(limit): {
+            outside = above && number < limit
+        }
+        None: {}
+    }
+    match high {
+        Some(limit): {
+            outside = outside || (below && number > limit)
+        }
+        None: {}
+    }
+    if !outside return .None
+    .Some(rangeMessage(list, above, below))
+}
+
+// Runs the validate script of a field on a value. Returns why the value
+// is refused, or nothing when it is accepted or the script cannot run.
+fn ScriptValidate(source String, value String) Option<String> {
+    if text.Contains(source, "AFRange_Validate(") {
+        return rangeCheck(source, value)
+    }
+    var script = newScript(source, col.NewMap<String>(), value)
+    if !script.Run() return .None
+    if script.EventRc.Truthy() return .None
+    .Some(i18n.Tr("The value is not valid"))
+}
+
+// Runs the small part of JavaScript that form scripts use: if and else,
+// variables, event.value and event.rc, getField, arithmetic, comparison,
+// logic, Math and number conversions.
+struct Script {
+    source String
+    position u64
+    size u64
+    fields col.Map<String>
+    variables col.Map<ScriptValue>
+    // Holds event.value as the script left it.
+    EventValue ScriptValue
+    // Holds event.rc as the script left it.
+    EventRc ScriptValue
+    steps i32
+    failed bool
+
+    // Runs the whole script; returns false when it used something not
+    // handled or ran too long.
+    fn Run(&self) bool {
+        while !self.failed {
+            self.skip()
+            if self.position >= self.size break
+            self.statement()
+            self.steps += 1
+            if self.steps > 10000 return false
+        }
+        !self.failed
+    }
+
+    fn at(self, offset u64) u64 {
+        texts.ByteAt(self.source, self.position + offset)
+    }
+
+    fn fail(&self) ScriptValue {
+        self.failed = true
+        ScriptNumber(0.0)
+    }
+
+    fn skip(&self) void {
+        while self.position < self.size {
+            const code = self.at(0)
+            if isSpace(code) || code == 59 {
+                self.position += 1
+                continue
+            }
+            if code == 47 && self.at(1) == 47 {
+                while self.position < self.size && self.at(0) != 10 {
+                    self.position += 1
+                }
+                continue
+            }
+            if code == 47 && self.at(1) == 42 {
+                self.skipComment()
+                continue
+            }
+            break
+        }
+    }
+
+    fn skipComment(&self) void {
+        self.position += 2
+        while self.position + 1 < self.size {
+            if self.at(0) == 42 && self.at(1) == 47 {
+                self.position += 2
+                return
+            }
+            self.position += 1
+        }
+        self.position = self.size
+    }
+
+    fn skipSpace(&self) void {
+        while self.position < self.size && isSpace(self.at(0)) {
+            self.position += 1
+        }
+    }
+
+    fn accept(&self, token String) bool {
+        self.skipSpace()
+        const length = text.ByteLen(token)
+        const end = self.position + length
+        if end > self.size return false
+        if sliceText(self.source, self.position, end) != token return false
+        const wordLike = isWordByte(texts.ByteAt(token, 0))
+        if wordLike && end < self.size && isWordByte(texts.ByteAt(self.source, end)) {
+            return false
+        }
+        self.position = end
+        true
+    }
+
+    fn expect(&self, token String) void {
+        if !self.accept(token) {
+            discard self.fail()
+        }
+    }
+
+    fn identifier(&self) String {
+        self.skipSpace()
+        const start = self.position
+        while self.position < self.size && isWordByte(self.at(0)) {
+            self.position += 1
+        }
+        if start == self.position {
+            discard self.fail()
+            return ""
+        }
+        sliceText(self.source, start, self.position)
+    }
+
+    fn skipBlock(&self) void {
+        var depth = 1
+        while self.position < self.size && depth > 0 {
+            const code = self.at(0)
+            if code == 123 {
+                depth += 1
+            }
+            if code == 125 {
+                depth -= 1
+            }
+            self.position += 1
+        }
+    }
+
+    fn runBlock(&self) void {
+        while !self.failed {
+            self.skip()
+            if self.accept("}") return
+            if self.position >= self.size {
+                discard self.fail()
+                return
+            }
+            self.statement()
+        }
+    }
+
+    fn blockOrStatement(&self, execute bool) void {
+        self.skip()
+        if self.accept("{") {
+            if execute {
+                self.runBlock()
+            } else {
+                self.skipBlock()
+            }
+            return
+        }
+        if execute {
+            self.statement()
+            return
+        }
+        while self.position < self.size && self.at(0) != 59 && self.at(0) != 10 {
+            self.position += 1
+        }
+    }
+
+    fn statement(&self) void {
+        self.skip()
+        if self.accept("if") {
+            self.conditional()
+            return
+        }
+        const declared = self.accept("var") || self.accept("let") ||
+            self.accept("const")
+        if declared {
+            const name = self.identifier()
+            var value = ScriptText("")
+            if self.accept("=") {
+                value = self.expression()
+            }
+            self.variables.Set(name, $value)
+            return
+        }
+        const saved = self.position
+        if self.accept("event") && self.accept(".") {
+            self.eventAssignment()
+            return
+        }
+        self.position = saved
+        const name = self.identifier()
+        if self.accept("=") {
+            var value = self.expression()
+            self.variables.Set(name, $value)
+            return
+        }
+        discard self.fail()
+    }
+
+    fn conditional(&self) void {
+        self.expect("(")
+        const condition = self.expression()
+        self.expect(")")
+        const taken = condition.Truthy()
+        self.blockOrStatement(taken)
+        self.skip()
+        if self.accept("else") {
+            self.blockOrStatement(!taken)
+        }
+    }
+
+    fn eventAssignment(&self) void {
+        const property = self.identifier()
+        self.expect("=")
+        const value = self.expression()
+        if property == "value" {
+            self.EventValue = value
+            return
+        }
+        if property == "rc" {
+            self.EventRc = value
+        }
+    }
+
+    fn expression(&self) ScriptValue {
+        const condition = self.logicalOr()
+        if !self.accept("?") return condition
+        const first = self.expression()
+        self.expect(":")
+        const second = self.expression()
+        if condition.Truthy() return first
+        second
+    }
+
+    fn logicalOr(&self) ScriptValue {
+        var left = self.logicalAnd()
+        while self.accept("||") {
+            const right = self.logicalAnd()
+            if !left.Truthy() {
+                left = right
+            }
+        }
+        left
+    }
+
+    fn logicalAnd(&self) ScriptValue {
+        var left = self.comparison()
+        while self.accept("&&") {
+            const right = self.comparison()
+            if left.Truthy() {
+                left = right
+            }
+        }
+        left
+    }
+
+    fn comparisonOperator(&self) String {
+        const operators = splitText("=== !== == != <= >= < >", " ")
+        var index = 0
+        while index < operators.Len() {
+            const candidate = col.TextAt(operators, index)
+            if self.accept(candidate) return candidate
+            index += 1
+        }
+        ""
+    }
+
+    fn comparison(&self) ScriptValue {
+        var left = self.additive()
+        while !self.failed {
+            const operator = self.comparisonOperator()
+            if operator == "" break
+            const right = self.additive()
+            left = ScriptNumber(boolNumber(compared(left, right, operator)))
+        }
+        left
+    }
+
+    fn additive(&self) ScriptValue {
+        var left = self.term()
+        while !self.failed {
+            if self.accept("+") {
+                const right = self.term()
+                left = added(left, right)
+                continue
+            }
+            if self.accept("-") {
+                const right = self.term()
+                left = ScriptNumber(left.ToNumber() - right.ToNumber())
+                continue
+            }
+            break
+        }
+        left
+    }
+
+    fn term(&self) ScriptValue {
+        var left = self.unary()
+        while !self.failed {
+            if self.accept("*") {
+                const right = self.unary()
+                left = ScriptNumber(left.ToNumber() * right.ToNumber())
+                continue
+            }
+            if self.accept("/") {
+                const divisor = self.unary().ToNumber()
+                left = ScriptNumber(safeDivide(left.ToNumber(), divisor))
+                continue
+            }
+            if self.accept("%") {
+                const divisor = self.unary().ToNumber()
+                left = ScriptNumber(safeRemainder(left.ToNumber(), divisor))
+                continue
+            }
+            break
+        }
+        left
+    }
+
+    fn unary(&self) ScriptValue {
+        if self.accept("-") return ScriptNumber(0.0 - self.unary().ToNumber())
+        if self.accept("+") return ScriptNumber(self.unary().ToNumber())
+        if self.accept("!") {
+            return ScriptNumber(boolNumber(!self.unary().Truthy()))
+        }
+        const value = self.primary()
+        self.postfix(value)
+    }
+
+    fn postfix(&self, start ScriptValue) ScriptValue {
+        var current = start.Clone()
+        while !self.failed {
+            const saved = self.position
+            if !self.accept(".") break
+            const property = self.identifier()
+            if property == "toFixed" {
+                self.expect("(")
+                const digits = num.Int(self.expression().ToNumber())
+                self.expect(")")
+                current = ScriptText(fixedText(current.ToNumber(), digits))
+                continue
+            }
+            if property == "length" {
+                const shown = current.Display()
+                current = ScriptNumber(f64.From(runeCount(shown)))
+                continue
+            }
+            self.position = saved
+            break
+        }
+        current
+    }
+
+    fn quoted(&self, quote u64) ScriptValue {
+        self.position += 1
+        var out = ""
+        while self.position < self.size && self.at(0) != quote {
+            if self.at(0) == 92 && self.position + 1 < self.size {
+                self.position += 1
+                if self.at(0) == 110 {
+                    out = out + "\n"
+                } else {
+                    out = out + sliceText(self.source, self.position, self.position + 1)
+                }
+            } else {
+                out = out + sliceText(self.source, self.position, self.position + 1)
+            }
+            self.position += 1
+        }
+        self.position += 1
+        ScriptText(out)
+    }
+
+    fn numberLiteral(&self) ScriptValue {
+        const start = self.position
+        while self.position < self.size && isNumberByte(self.at(0)) {
+            self.position += 1
+        }
+        const written = sliceText(self.source, start, self.position)
+        match num.ParseReal(written) {
+            Some(value): ScriptNumber(value)
+            None: self.fail()
+        }
+    }
+
+    fn primary(&self) ScriptValue {
+        self.skipSpace()
+        if self.position >= self.size return self.fail()
+        const code = self.at(0)
+        if self.accept("(") {
+            const inner = self.expression()
+            self.expect(")")
+            return inner
+        }
+        if isQuote(code) return self.quoted(code)
+        if (code >= 48 && code <= 57) || code == 46 return self.numberLiteral()
+        const name = self.identifier()
+        self.named(name)
+    }
+
+    fn named(&self, name String) ScriptValue {
+        if name == "this" {
+            self.expect(".")
+            if self.identifier() != "getField" return self.fail()
+            return self.getField()
+        }
+        if name == "getField" return self.getField()
+        if name == "event" return self.eventProperty()
+        if name == "true" return ScriptNumber(1.0)
+        if name == "false" return ScriptNumber(0.0)
+        if name == "Math" {
+            self.expect(".")
+            const function = self.identifier()
+            return self.mathCall(function)
+        }
+        const numeric = name == "Number" || name == "parseFloat" ||
+            name == "AFMakeNumber"
+        if numeric return ScriptNumber(self.argument().ToNumber())
+        if name == "parseInt" {
+            return ScriptNumber(num.Trunc(self.argument().ToNumber()))
+        }
+        if name == "String" return ScriptText(self.argument().Display())
+        self.variable(name)
+    }
+
+    fn variable(&self, name String) ScriptValue {
+        var found = ScriptText("")
+        var known = false
+        discard self.variables.Visit(
+            name,
+            fn(value ScriptValue) void capture(&found, &known) {
+                found = value.Clone()
+                known = true
+            }
+        )
+        if !known return self.fail()
+        found
+    }
+
+    fn argument(&self) ScriptValue {
+        self.expect("(")
+        const value = self.expression()
+        self.expect(")")
+        value
+    }
+
+    fn eventProperty(&self) ScriptValue {
+        self.expect(".")
+        const property = self.identifier()
+        if property == "value" return self.EventValue.Clone()
+        if property == "rc" return self.EventRc.Clone()
+        ScriptText("")
+    }
+
+    fn getField(&self) ScriptValue {
+        const name = self.argument().Display()
+        const saved = self.position
+        if self.accept(".") {
+            const property = self.identifier()
+            const known = property == "value" || property == "valueAsString"
+            if !known {
+                self.position = saved
+            }
+        }
+        var found = ""
+        discard self.fields.Visit(
+            name,
+            fn(value String) void capture(&found) {
+                found = value + ""
+            }
+        )
+        ScriptText(found)
+    }
+
+    fn mathArguments(&self) num.Numbers {
+        var list = num.NewNumbers()
+        self.expect("(")
+        self.skipSpace()
+        if self.accept(")") return list
+        list.Push(self.expression().ToNumber())
+        while self.accept(",") {
+            list.Push(self.expression().ToNumber())
+        }
+        self.expect(")")
+        list
+    }
+
+    fn mathCall(&self, function String) ScriptValue {
+        if function == "PI" return ScriptNumber(3.141592653589793)
+        const list = self.mathArguments()
+        var first = 0.0
+        var second = 0.0
+        if list.Len() > 0 {
+            first = list.At(0)
+        }
+        if list.Len() > 1 {
+            second = list.At(1)
+        }
+        if function == "round" return ScriptNumber(num.Round(first))
+        if function == "floor" return ScriptNumber(num.Floor(first))
+        if function == "ceil" return ScriptNumber(0.0 - num.Floor(0.0 - first))
+        if function == "abs" return ScriptNumber(num.Abs(first))
+        if function == "sqrt" return ScriptNumber(num.Sqrt(first))
+        if function == "pow" return ScriptNumber(num.Pow(first, second))
+        if function == "min" return ScriptNumber(extreme(list, false))
+        if function == "max" return ScriptNumber(extreme(list, true))
+        self.fail()
+    }
+}
+
+fn newScript(source String, fields col.Map<String>, value String) Script {
+    Script {
+        source = source + ""
+        position = 0
+        size = text.ByteLen(source)
+        fields = copyTexts(fields)
+        variables = col.NewMap<ScriptValue>()
+        EventValue = ScriptText(value)
+        EventRc = ScriptNumber(1.0)
+        steps = 0
+        failed = false
+    }
+}
+
+fn copyTexts(source col.Map<String>) col.Map<String> {
+    var out = col.NewMap<String>()
+    source.Each(
+        fn(key String, value String) void capture(&out) {
+            out.Set(key, value + "")
+        }
+    )
+    out
+}
+
+fn isSpace(code u64) bool {
+    code == 32 || code == 9 || code == 10 || code == 13
+}
+
+fn isWordByte(code u64) bool {
+    const letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    letter || (code >= 48 && code <= 57) || code == 95 || code == 36
+}
+
+fn isNumberByte(code u64) bool {
+    (code >= 48 && code <= 57) || code == 46 || code == 101 || code == 69
+}
+
+fn boolNumber(value bool) f64 {
+    if value return 1.0
+    0.0
+}
+
+fn numericText(value String) bool {
+    if texts.Trim(value) == "" return true
+    match ParseScriptNumber(value) {
+        Some(found): {
+            discard found
+            true
+        }
+        None: false
+    }
+}
+
+fn added(left ScriptValue, right ScriptValue) ScriptValue {
+    const leftText = left.IsText && !numericText(left.Text)
+    const rightText = right.IsText && !numericText(right.Text)
+    if leftText || rightText return ScriptText(left.Display() + right.Display())
+    ScriptNumber(left.ToNumber() + right.ToNumber())
+}
+
+fn compared(left ScriptValue, right ScriptValue, operator String) bool {
+    const asText = left.IsText && right.IsText
+    const a = left.ToNumber()
+    const b = right.ToNumber()
+    if operator == "===" || operator == "==" {
+        if asText return left.Text == right.Text
+        return a == b
+    }
+    if operator == "!==" || operator == "!=" {
+        if asText return left.Text != right.Text
+        return a != b
+    }
+    if operator == "<=" return a <= b
+    if operator == ">=" return a >= b
+    if operator == "<" return a < b
+    a > b
+}
+
+fn safeDivide(value f64, divisor f64) f64 {
+    if divisor == 0.0 return 0.0
+    value / divisor
+}
+
+fn safeRemainder(value f64, divisor f64) f64 {
+    if divisor == 0.0 return 0.0
+    value - divisor * num.Trunc(value / divisor)
+}
+
+fn fixedText(value f64, digits i32) String {
+    const places = match u32.From(num.MaxInt(0, digits)) {
+        Ok(found): found
+        Err(error): {
+            discard error
+            0
+        }
+    }
+    texts.Replace(reals.Fixed(value, places), ",", ".")
+}
+
+fn runeCount(value String) i32 {
+    var count = 0
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const rune = texts.RuneAt(value, index)
+        index += rune.Width
+        count += 1
+    }
+    count
+}
+
+fn extreme(list num.Numbers, largest bool) f64 {
+    if list.Len() == 0 return 0.0
+    var best = list.At(0)
+    var index = 1
+    while index < list.Len() {
+        const value = list.At(index)
+        if (largest && value > best) || (!largest && value < best) {
+            best = value
+        }
+        index += 1
+    }
+    best
+}

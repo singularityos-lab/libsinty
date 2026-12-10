@@ -1,0 +1,505 @@
+package sinty.pdf
+
+import flate
+import sinty.numeric as num
+import std.bytes
+
+fn maxDecoded() i32 {
+    268435456
+}
+
+fn octetsFrom(data bytes.Bytes) num.Octets {
+    const copied = num.OctetsOf(data) else {
+        return num.NewOctets(0)
+    }
+    copied
+}
+
+fn inflateAs(format flate.Format, raw bytes.Bytes) Option<num.Octets> {
+    const limit = u64.From(maxDecoded()) else {
+        return .None
+    }
+    const made = flate.DecompressPrefix(format, raw, limit) else {
+        return .None
+    }
+    const size = made.Len() else {
+        return .None
+    }
+    if size == 0 return .None
+    .Some(octetsFrom(made))
+}
+
+// Inflates zlib data, falling back to a bare deflate stream; a damaged
+// tail keeps what was decoded before it.
+fn Inflate(data num.Octets) Result<num.Octets, PdfError> {
+    const raw = data.ToBytes() else {
+        return .Err(malformed("stream data is unreadable"))
+    }
+    match inflateAs(.Zlib, raw) {
+        Some(made): { return .Ok(made) }
+        None: {}
+    }
+    match inflateAs(.Raw, raw) {
+        Some(made): .Ok(made)
+        None: .Err(malformed("stream data is not deflate"))
+    }
+}
+
+// Compresses data as a zlib stream at a level from 0 to 9.
+fn Deflate(data num.Octets, level i32) Result<num.Octets, PdfError> {
+    const raw = data.ToBytes() else {
+        return .Err(malformed("stream data is unreadable"))
+    }
+    const made = flate.Compress(.Zlib, level, raw) else error {
+        return .Err(PdfError { Kind = .Failed Message = flate.Describe(error) })
+    }
+    .Ok(octetsFrom(made))
+}
+
+fn parameter(objects Objects, parameters i32, key String, fallback i32) i32 {
+    if !objects.IsDictionary(parameters) return fallback
+    objects.IntegerOf(objects.Get(parameters, key), fallback)
+}
+
+fn absolute(value i32) i32 {
+    if value < 0 return 0 - value
+    value
+}
+
+fn paeth(left i32, up i32, corner i32) i32 {
+    const guess = left + up - corner
+    const toLeft = absolute(guess - left)
+    const toUp = absolute(guess - up)
+    const toCorner = absolute(guess - corner)
+    if toLeft <= toUp && toLeft <= toCorner return left
+    if toUp <= toCorner return up
+    corner
+}
+
+// Undoes a TIFF or PNG predictor named in decode parameters.
+fn Unpredict(data num.Octets, objects Objects, parameters i32) num.Octets {
+    const predictor = parameter(objects, parameters, "Predictor", 1)
+    if predictor < 2 return octetsCopy(data)
+    const colors = parameter(objects, parameters, "Colors", 1)
+    const depth = parameter(objects, parameters, "BitsPerComponent", 8)
+    const columns = parameter(objects, parameters, "Columns", 1)
+    if colors < 1 || colors > 32 || depth < 1 || depth > 16 return octetsCopy(data)
+    if columns < 1 || columns > 16777216 return octetsCopy(data)
+    const pixel = num.MaxInt(1, (colors * depth + 7) / 8)
+    const row = (colors * depth * columns + 7) / 8
+    var out = num.NewOctets(0)
+    if predictor == 2 {
+        if depth != 8 return octetsCopy(data)
+        var start = 0
+        while start + row <= data.Len() {
+            const base = out.Len()
+            out.AppendRange(data, start, row)
+            var index = pixel
+            while index < row {
+                out.Set(
+                    base + index,
+                    out.At(base + index) + out.At(base + index - pixel)
+                )
+                index += 1
+            }
+            start += row
+        }
+        return out
+    }
+    var position = 0
+    var previous = -1
+    while position < data.Len() {
+        const kind = data.At(position)
+        position += 1
+        const size = num.MinInt(row, data.Len() - position)
+        const base = out.Len()
+        out.Resize(base + row)
+        var index = 0
+        while index < size {
+            out.Set(base + index, data.At(position + index))
+            index += 1
+        }
+        position += size
+        index = 0
+        while index < row {
+            var left = 0
+            var corner = 0
+            var up = 0
+            if index >= pixel {
+                left = out.At(base + index - pixel)
+            }
+            if previous >= 0 {
+                up = out.At(previous + index)
+                if index >= pixel {
+                    corner = out.At(previous + index - pixel)
+                }
+            }
+            const current = out.At(base + index)
+            if kind == 1 {
+                out.Set(base + index, current + left)
+            }
+            if kind == 2 {
+                out.Set(base + index, current + up)
+            }
+            if kind == 3 {
+                out.Set(base + index, current + (left + up) / 2)
+            }
+            if kind == 4 {
+                out.Set(base + index, current + paeth(left, up, corner))
+            }
+            index += 1
+        }
+        previous = base
+    }
+    out
+}
+
+// Decodes ASCIIHexDecode data.
+fn AsciiHex(data num.Octets) num.Octets {
+    var out = num.NewOctets(0)
+    var high = -1
+    var index = 0
+    while index < data.Len() {
+        const code = data.At(index)
+        index += 1
+        if code == 62 {
+            break
+        }
+        const value = HexValue(code)
+        if value < 0 {
+            continue
+        }
+        if high < 0 {
+            high = value
+            continue
+        }
+        out.Push(high * 16 + value)
+        high = -1
+    }
+    if high >= 0 {
+        out.Push(high * 16)
+    }
+    out
+}
+
+fn pushWord(&out num.Octets, word i64, amount i32) void {
+    var index = 0
+    while index < amount {
+        const shift = 24 - index * 8
+        const part = narrowOf((word >> i64.From(shift)) & 255)
+        out.Push(part)
+        index += 1
+    }
+}
+
+// Decodes ASCII85Decode data.
+fn Ascii85(data num.Octets) num.Octets {
+    var out = num.NewOctets(0)
+    var word i64 = 0
+    var count = 0
+    var index = 0
+    if data.Len() >= 2 && data.At(0) == 60 && data.At(1) == 126 {
+        index = 2
+    }
+    while index < data.Len() {
+        const code = data.At(index)
+        index += 1
+        if code == 126 {
+            break
+        }
+        if IsSpace(code) {
+            continue
+        }
+        if code == 122 && count == 0 {
+            pushWord(&out, 0, 4)
+            continue
+        }
+        if code < 33 || code > 117 {
+            continue
+        }
+        word = word * 85 + i64.From(code - 33)
+        count += 1
+        if count == 5 {
+            pushWord(&out, word & 4294967295, 4)
+            word = 0
+            count = 0
+        }
+    }
+    if count > 1 {
+        var padded = count
+        while padded < 5 {
+            word = word * 85 + 84
+            padded += 1
+        }
+        pushWord(&out, word & 4294967295, count - 1)
+    }
+    out
+}
+
+// Decodes RunLengthDecode data.
+fn RunLength(data num.Octets) num.Octets {
+    var out = num.NewOctets(0)
+    var index = 0
+    while index < data.Len() {
+        const length = data.At(index)
+        index += 1
+        if length == 128 {
+            break
+        }
+        if length < 128 {
+            const amount = num.MinInt(length + 1, data.Len() - index)
+            out.AppendRange(data, index, amount)
+            index += amount
+            continue
+        }
+        if index >= data.Len() {
+            break
+        }
+        const repeated = data.At(index)
+        index += 1
+        var copies = 0
+        while copies < 257 - length {
+            out.Push(repeated)
+            copies += 1
+        }
+    }
+    out
+}
+
+// Holds the LZW dictionary as runs in one byte heap.
+struct lzwTable {
+    starts num.Numbers
+    lengths num.Numbers
+    heap num.Octets
+
+    fn Len(self) i32 {
+        self.starts.Len()
+    }
+
+    fn Add(&self, source i32, extra i32) void {
+        const start = self.heap.Len()
+        var length = 0
+        if source >= 0 {
+            length = num.Int(self.lengths.At(source))
+            const from = num.Int(self.starts.At(source))
+            var copy = self.heap.Slice(from, length)
+            self.heap.AppendRange(copy, 0, length)
+        }
+        self.heap.Push(extra)
+        self.starts.Push(f64.From(start))
+        self.lengths.Push(f64.From(length + 1))
+    }
+
+    fn Truncate(&self, size i32) void {
+        self.starts.Truncate(size)
+        self.lengths.Truncate(size)
+    }
+
+    fn First(self, code i32) i32 {
+        self.heap.At(num.Int(self.starts.At(code)))
+    }
+
+    fn Emit(self, code i32, &out num.Octets) void {
+        const from = num.Int(self.starts.At(code))
+        out.AppendRange(self.heap, from, num.Int(self.lengths.At(code)))
+    }
+}
+
+fn newLzwTable() lzwTable {
+    var table = lzwTable {
+        starts = num.NewNumbers()
+        lengths = num.NewNumbers()
+        heap = num.NewOctets(0)
+    }
+    var code = 0
+    while code < 256 {
+        table.Add(-1, code)
+        code += 1
+    }
+    table.starts.Push(0.0)
+    table.lengths.Push(0.0)
+    table.starts.Push(0.0)
+    table.lengths.Push(0.0)
+    table
+}
+
+// Decodes LZWDecode data; early is the EarlyChange parameter.
+fn Lzw(data num.Octets, early i32) num.Octets {
+    var out = num.NewOctets(0)
+    var table = newLzwTable()
+    var width = 9
+    var buffer i64 = 0
+    var bits = 0
+    var position = 0
+    var previous = -1
+    while true {
+        while bits < width && position < data.Len() {
+            buffer = ((buffer << 8) | i64.From(data.At(position))) & 16777215
+            position += 1
+            bits += 8
+        }
+        if bits < width {
+            break
+        }
+        const shift = i64.From(bits - width)
+        const mask = i64.From((1 << width) - 1)
+        const code = narrowOf((buffer >> shift) & mask)
+        bits -= width
+        if code == 256 {
+            table.Truncate(258)
+            width = 9
+            previous = -1
+            continue
+        }
+        if code == 257 {
+            break
+        }
+        var entry = code
+        if code < table.Len() {
+            if previous >= 0 && table.Len() < 4096 {
+                table.Add(previous, table.First(code))
+            }
+        } else {
+            if previous < 0 {
+                break
+            }
+            table.Add(previous, table.First(previous))
+            entry = table.Len() - 1
+        }
+        table.Emit(entry, &out)
+        if out.Len() > maxDecoded() {
+            break
+        }
+        previous = entry
+        const size = table.Len() + early
+        if size >= 2048 {
+            width = 12
+        } else {
+            if size >= 1024 {
+                width = 11
+            } else {
+                if size >= 512 {
+                    width = 10
+                }
+            }
+        }
+    }
+    out
+}
+
+// Tells whether a filter is an image codec that the image code decodes.
+fn IsImageCodec(filter String) bool {
+    filter == "DCTDecode" || filter == "DCT" || filter == "JPXDecode" ||
+        filter == "CCITTFaxDecode" || filter == "CCF" || filter == "JBIG2Decode"
+}
+
+// Applies the filters of a stream to its data; with stopAtImage an image
+// codec ends decoding and returns the data it would take.
+fn Decode(
+    &objects Objects,
+    data num.Octets,
+    filter i32,
+    parameters i32,
+    stopAtImage bool
+) Result<num.Octets, PdfError> {
+    var names = num.NewNumbers()
+    var settings = num.NewNumbers()
+    if objects.IsName(filter, "") {
+        names.Push(f64.From(filter))
+        settings.Push(f64.From(parameters))
+    }
+    if objects.Is(filter, .Array) {
+        const items = objects.Items(filter)
+        var index = 0
+        while index < items.Len() {
+            names.Push(items.At(index))
+            if objects.Is(parameters, .Array) {
+                settings.Push(f64.From(objects.At(parameters, index)))
+            } else {
+                settings.Push(f64.From(parameters))
+            }
+            index += 1
+        }
+    }
+    var current = octetsCopy(data)
+    var index = 0
+    while index < names.Len() {
+        const name = num.Int(names.At(index))
+        const setting = num.Int(settings.At(index))
+        index += 1
+        if !objects.IsName(name, "") {
+            continue
+        }
+        const word = objects.WordOf(name)
+        const decoded = decodeOne(
+            &objects,
+            current,
+            word,
+            setting,
+            stopAtImage
+        )
+        match decoded {
+            Ok(step): {
+                const decodeStep { Data as fresh Stop as stop } = step
+                if stop return .Ok(current)
+                current = fresh
+            }
+            Err(error): { return .Err(error) }
+        }
+    }
+    .Ok(current)
+}
+
+struct decodeStep {
+    Data num.Octets
+    Stop bool
+}
+
+fn decodeOne(
+    &objects Objects,
+    data num.Octets,
+    filter String,
+    setting i32,
+    stopAtImage bool
+) Result<decodeStep, PdfError> {
+    if filter == "FlateDecode" || filter == "Fl" {
+        const inflated = Inflate(data) else error {
+            return .Err(error)
+        }
+        return .Ok(
+            decodeStep {
+            Data = Unpredict(inflated, objects, setting)
+            Stop = false
+        }
+        )
+    }
+    if filter == "LZWDecode" || filter == "LZW" {
+        const early = parameter(objects, setting, "EarlyChange", 1)
+        const unpacked = Lzw(data, early)
+        return .Ok(
+            decodeStep {
+            Data = Unpredict(unpacked, objects, setting)
+            Stop = false
+        }
+        )
+    }
+    if filter == "ASCIIHexDecode" || filter == "AHx" {
+        return .Ok(decodeStep { Data = AsciiHex(data) Stop = false })
+    }
+    if filter == "ASCII85Decode" || filter == "A85" {
+        return .Ok(decodeStep { Data = Ascii85(data) Stop = false })
+    }
+    if filter == "RunLengthDecode" || filter == "RL" {
+        return .Ok(decodeStep { Data = RunLength(data) Stop = false })
+    }
+    if filter == "Crypt" {
+        return .Ok(decodeStep { Data = octetsCopy(data) Stop = false })
+    }
+    if IsImageCodec(filter) && stopAtImage {
+        return .Ok(decodeStep { Data = octetsCopy(data) Stop = true })
+    }
+    .Err(PdfError {
+        Kind = .Unsupported
+        Message = "filter " + filter + " is not supported"
+    })
+}
