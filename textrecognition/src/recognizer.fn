@@ -1,0 +1,269 @@
+package sinty.textrecognition
+
+import sinty
+import sinty.i18n as i18n
+import sit.cairo as cairo
+import sit.display as display
+import sit.gio as gio
+import sit.glib
+import std.fs
+import texts
+
+// The desktop settings key that holds the chosen recognition languages.
+fn LanguagesKey() String {
+    "text-recognition-languages"
+}
+
+fn desktopSettingsSchema() String {
+    "dev.sinty.desktop"
+}
+
+// Recognizes text in images with the configured engine.
+struct Recognizer {
+    // The configuration the engine came from.
+    Config Config
+    // The engine, or nothing when recognition is turned off.
+    Engine Option<Engine>
+    // The desktop settings holding the chosen languages, when installed.
+    Settings Option<gio.Settings>
+    // The installed languages, once they have been asked for.
+    Installed Option<texts.List>
+
+    // Tells whether an engine is configured and installed.
+    fn Available(self) bool {
+        engineAvailable(self.Engine)
+    }
+
+    // What to tell people when no engine is installed.
+    fn InstallHint(self) String {
+        if self.Config.InstallHint != "" return self.Config.InstallHint + ""
+        i18n.Tr(
+            "Install a text recognition engine such as Tesseract with your " +
+            "software manager, then open the image again."
+        )
+    }
+
+    // Tells whether the chosen languages can be changed.
+    fn CanChooseLanguages(self) bool {
+        hasSettings(self.Settings)
+    }
+
+    // The languages the engine knows, asked once and then remembered.
+    fn InstalledLanguages(&self) texts.List {
+        match knownLanguages(self.Installed) {
+            Some(known): { return known }
+            None: {}
+        }
+        if !self.Available() return texts.NewList()
+        const languages = match engineLanguages(self.Engine) {
+            Ok(found): found
+            Err(problem): {
+                const message = "Text recognition: " + problem.Message
+                glib.Warning("Singularity", message)
+                texts.NewList()
+            }
+        }
+        self.Installed = .Some(languages.Without(""))
+        languages.Without("")
+    }
+
+    // The languages chosen in the desktop settings.
+    fn ChosenLanguages(self) texts.List {
+        chosenLanguages(self.Settings)
+    }
+
+    // Stores the chosen languages in the desktop settings.
+    fn SetChosenLanguages(self, languages texts.List) void {
+        storeChosenLanguages(self.Settings, languages)
+    }
+
+    // Calls a handler whenever the chosen languages change.
+    fn WatchLanguages(self, $changed fn() void) u64 {
+        watchChosenLanguages(self.Settings, $changed)
+    }
+
+    // The languages to recognize: the chosen ones that are installed, or
+    // the ones that fit the user's locale.
+    fn ActiveLanguages(&self) texts.List {
+        const installed = self.InstalledLanguages()
+        const chosen = self.ChosenLanguages()
+        var active = texts.NewList()
+        var index = 0
+        while index < chosen.Len() {
+            const language = chosen.At(index)
+            if installed.Len() == 0 || installed.Contains(language) {
+                active.Append(language + "")
+            }
+            index += 1
+        }
+        if active.Len() > 0 return active
+        AutomaticLanguages(installed)
+    }
+
+    // Recognizes the text of a texture.
+    fn RecognizeTexture(
+        &self,
+        texture display.Texture
+    ) Result<RecognizedText, RecognitionError> {
+        if !self.Available() return .Err(unavailable(self.InstallHint()))
+        const languages = self.ActiveLanguages()
+        const width = texture.GetWidth()
+        const height = texture.GetHeight()
+        const scale = recognitionScale(width, height)
+        const path = fs.CreateTempFile(glib.GetTmpDir(), "singularity-ocr-")
+        else {
+            return .Err(failed(i18n.Tr("Could not prepare the image")))
+        }
+        if !writeScaled(texture, path, scale) {
+            // A leftover file in the temporary directory is harmless.
+            discard fs.RemoveFile(path)
+            return .Err(failed(i18n.Tr("Could not prepare the image")))
+        }
+        const tsv = engineTsv(self.Engine, path, languages)
+        // A leftover file in the temporary directory is harmless.
+        discard fs.RemoveFile(path)
+        match tsv {
+            Ok(found): {
+                var result = RecognizedTextFromTsv(found, scale, 20.0)
+                result.ImageWidth = width
+                result.ImageHeight = height
+                result.Languages = texts.Join(languages, "+")
+                .Ok(result)
+            }
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Recognizes the text of an image file.
+    fn RecognizeFile(
+        &self,
+        path String
+    ) Result<RecognizedText, RecognitionError> {
+        const texture = display.NewTextureFromFilename(path) else error {
+            return .Err(failed(error.Message))
+        }
+        self.RecognizeTexture(texture)
+    }
+}
+
+// Makes a recognizer for a configuration, with the desktop settings when
+// their schema has the languages key.
+fn NewRecognizer($config Config) Recognizer {
+    var settings = Option<gio.Settings>.None
+    if gio.SchemaHasKey(desktopSettingsSchema(), LanguagesKey()) {
+        settings = .Some(gio.NewSettings(desktopSettingsSchema()))
+    }
+    const engine = config.CreateEngine()
+    Recognizer {
+        Config = $config
+        Engine = $engine
+        Settings = settings
+        Installed = .None
+    }
+}
+
+// Makes a recognizer that always uses one engine.
+fn NewRecognizerWithEngine($engine Option<Engine>) Recognizer {
+    Recognizer {
+        Config = NewConfig()
+        Engine = $engine
+        Settings = .None
+        Installed = .None
+    }
+}
+
+// Makes a recognizer from the system and user configuration files.
+fn DefaultRecognizer() Recognizer {
+    NewRecognizer(LoadConfig())
+}
+
+// Small images are enlarged twice before recognition, which Tesseract
+// reads far better.
+fn recognitionScale(width i32, height i32) f64 {
+    const largest = width if width > height else height
+    if largest < 2400 return 2.0
+    1.0
+}
+
+fn writeScaled(texture display.Texture, path String, scale f64) bool {
+    if scale == 1.0 return texture.SaveToPng(path)
+    if !texture.SaveToPng(path) return false
+    const source = cairo.NewImageSurfaceFromPng(path)
+    const width = f64.From(texture.GetWidth()) * scale
+    const height = f64.From(texture.GetHeight()) * scale
+    const target = cairo.NewImageSurface(whole(width), whole(height))
+    const context = cairo.NewContext(target)
+    context.Scale(scale, scale)
+    context.SetSourceSurface(source, 0.0, 0.0)
+    context.GetSource().SetFilter(.Bilinear)
+    context.Paint()
+    target.WritePng(path)
+}
+
+fn engineAvailable(engine Option<Engine>) bool {
+    match engine {
+        Some(found): found.Available()
+        None: false
+    }
+}
+
+fn hasSettings(settings Option<gio.Settings>) bool {
+    match settings {
+        Some(_): true
+        None: false
+    }
+}
+
+fn knownLanguages(installed Option<texts.List>) Option<texts.List> {
+    match installed {
+        Some(known): .Some(known.Sorted().Without(""))
+        None: .None
+    }
+}
+
+fn engineLanguages(
+    engine Option<Engine>
+) Result<texts.List, RecognitionError> {
+    match engine {
+        Some(found): found.ListLanguages()
+        None: .Ok(texts.NewList())
+    }
+}
+
+fn engineTsv(
+    engine Option<Engine>,
+    path String,
+    languages texts.List
+) Result<String, RecognitionError> {
+    match engine {
+        Some(found): found.RecognizeTsv(path, languages)
+        None: .Err(unavailable(""))
+    }
+}
+
+fn chosenLanguages(settings Option<gio.Settings>) texts.List {
+    match settings {
+        Some(found): sinty.SettingsStrings(found, LanguagesKey())
+        None: texts.NewList()
+    }
+}
+
+fn storeChosenLanguages(
+    settings Option<gio.Settings>,
+    languages texts.List
+) void {
+    match settings {
+        Some(found): sinty.SetSettingsStrings(found, LanguagesKey(), languages)
+        None: {}
+    }
+}
+
+fn watchChosenLanguages(
+    settings Option<gio.Settings>,
+    $changed fn() void
+) u64 {
+    match settings {
+        Some(found): sinty.WatchSetting(found, LanguagesKey(), $changed)
+        None: 0
+    }
+}
