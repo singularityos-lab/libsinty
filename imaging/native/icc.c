@@ -261,3 +261,37 @@ uint8_t *sinty_icc_scratch(uint64_t size) {
 void sinty_icc_scratch_free(uint8_t *data) {
     free(data);
 }
+
+int32_t sinty_icc_channels(uint64_t handle) {
+    return (int32_t)cmsChannelsOf(cmsGetColorSpace(profile_of(handle)->profile));
+}
+
+uint64_t sinty_icc_cmyk_transform(
+    uint64_t source,
+    uint64_t target,
+    int32_t intent,
+    int32_t black_point
+) {
+    cmsUInt32Number flags = cmsFLAGS_NOCACHE;
+    if (black_point) {
+        flags |= cmsFLAGS_BLACKPOINTCOMPENSATION;
+    }
+    cmsHTRANSFORM t = cmsCreateTransform(
+        profile_of(source)->profile, TYPE_RGB_8,
+        profile_of(target)->profile, TYPE_CMYK_8,
+        (cmsUInt32Number)intent, flags);
+    return (uint64_t)(uintptr_t)t;
+}
+
+void sinty_icc_cmyk_apply(
+    uint64_t handle,
+    const uint8_t *rgb,
+    uint8_t *cmyk,
+    uint64_t count
+) {
+    if (handle == 0 || rgb == NULL || cmyk == NULL || count > UINT32_MAX) {
+        return;
+    }
+    cmsDoTransform(
+        (cmsHTRANSFORM)(uintptr_t)handle, rgb, cmyk, (cmsUInt32Number)count);
+}

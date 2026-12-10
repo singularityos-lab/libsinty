@@ -1,0 +1,144 @@
+package sinty.imaging
+
+import sinty.numeric as num
+import std.bytes
+
+extern c fn iccChannels(handle u64) i32 as sinty_icc_channels
+extern c fn iccCmykTransform(
+    source u64,
+    target u64,
+    intent i32,
+    blackPoint i32
+) u64 as sinty_icc_cmyk_transform
+extern c fn iccCmykApply(
+    handle u64,
+    rgb *u8,
+    cmyk *u8,
+    count u64
+) void as sinty_icc_cmyk_apply
+
+// Converts packed 8 bit RGB pixels to packed 8 bit CMYK pixels through an
+// output profile.
+struct CmykTransform {
+    handle u64
+
+    // Tells whether lcms could build the transform.
+    fn Valid(self) bool {
+        self.handle != 0
+    }
+
+    // Returns the CMYK bytes of packed RGB bytes; without a valid
+    // transform it uses the plain device formula.
+    fn Convert(self, rgb num.Octets) num.Octets {
+        if self.handle == 0 return DeviceCmyk(rgb)
+        const pixels = rgb.Len() / 3
+        if pixels == 0 return num.NewOctets(0)
+        const converted = cmykThrough(self.handle, rgb, pixels)
+        match converted {
+            Some(cmyk): cmyk
+            None: DeviceCmyk(rgb)
+        }
+    }
+
+    fn drop(&self) void {
+        iccTransformFree(self.handle)
+    }
+}
+
+fn cmykThrough(handle u64, rgb num.Octets, pixels i32) Option<num.Octets> {
+    const source = rgb.ToBytes() else error {
+        discard error
+        return .None
+    }
+    const count = u64.From(pixels) else {
+        return .None
+    }
+    const inSize = count * 3
+    const outSize = count * 4
+    var result Option<num.Octets> = .None
+    // SAFETY: both scratch buffers hold the sizes asked and are freed once.
+    unsafe {
+        const input = iccScratch(inSize)
+        const output = iccScratch(outSize)
+        const copied = source.CopyToRaw(input, inSize)
+        match copied {
+            Ok: {
+                iccCmykApply(handle, input, output, count)
+                result = octetsAt(output, outSize)
+            }
+            Err(error): {
+                discard error
+            }
+        }
+        iccScratchFree(input)
+        iccScratchFree(output)
+    }
+    result
+}
+
+fn octetsAt(data *u8, size u64) Option<num.Octets> {
+    // SAFETY: the caller keeps size bytes alive at data for the call.
+    unsafe {
+        const copied = bytes.CopyFromRaw(data, size) else error {
+            discard error
+            return .None
+        }
+        const octets = num.OctetsOf(copied) else error {
+            discard error
+            return .None
+        }
+        return .Some(octets)
+    }
+}
+
+// Makes a transform from an RGB profile to a CMYK output profile.
+fn NewCmykTransform(
+    source IccProfile,
+    target IccProfile,
+    intent RenderingIntent,
+    blackPoint bool
+) CmykTransform {
+    if target.Channels() != 4 return CmykTransform { handle = 0 }
+    var black = 0
+    if blackPoint {
+        black = 1
+    }
+    CmykTransform {
+        handle = iccCmykTransform(
+            source.handle,
+            target.handle,
+            intentCode(intent),
+            black
+        )
+    }
+}
+
+// Returns a transform that uses the plain device formula.
+fn DeviceCmykTransform() CmykTransform {
+    CmykTransform { handle = 0 }
+}
+
+fn deviceChannel(value f64, black f64) i32 {
+    if black >= 1.0 return 0
+    num.Int(num.Round((1.0 - value - black) / (1.0 - black) * 255.0))
+}
+
+// Converts packed RGB bytes to packed CMYK bytes with the plain device
+// formula, for when no output profile is known.
+fn DeviceCmyk(rgb num.Octets) num.Octets {
+    const pixels = rgb.Len() / 3
+    var out = num.NewOctets(pixels * 4)
+    var index = 0
+    while index < pixels {
+        const red = f64.From(rgb.At(index * 3)) / 255.0
+        const green = f64.From(rgb.At(index * 3 + 1)) / 255.0
+        const blue = f64.From(rgb.At(index * 3 + 2)) / 255.0
+        const black = 1.0 - num.Max(red, num.Max(green, blue))
+        out.Set(index * 4, deviceChannel(red, black))
+        out.Set(index * 4 + 1, deviceChannel(green, black))
+        out.Set(index * 4 + 2, deviceChannel(blue, black))
+        out.Set(index * 4 + 3, num.Int(num.Round(black * 255.0)))
+        index += 1
+    }
+    out
+}
