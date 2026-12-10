@@ -1,0 +1,348 @@
+package sinty.print
+
+import sinty.i18n
+import std.bytes
+import std.env
+import std.format
+import std.net
+import std.text
+import texts
+
+// Tells why a print request failed.
+enum PrintFailure {
+    // The print service reported an error.
+    Failed
+    // The action needs rights the user does not have.
+    NotAuthorized
+    // The queue or job does not exist.
+    NotFound
+    // The print service cannot do it.
+    Unsupported
+    // The print service did not answer.
+    Unreachable
+    // The request or the answer was malformed.
+    Invalid
+}
+
+// Describes a failed print request.
+struct PrintError {
+    // Holds what went wrong.
+    Kind PrintFailure
+    // Holds a translated message to show.
+    Message String
+}
+
+fn printError(kind PrintFailure, message String) PrintError {
+    PrintError { Kind = kind Message = message + "" }
+}
+
+fn unreachable() PrintError {
+    printError(.Unreachable, i18n.Tr("The print service did not answer"))
+}
+
+// Returns the socket of the local print service: CUPS_SERVER when it names
+// a socket, otherwise the standard one.
+fn PrintServerSocket() String {
+    const found = env.Get("CUPS_SERVER") else {
+        return "/run/cups/cups.sock"
+    }
+    match found {
+        Some(named): {
+            if text.StartsWith(named, "/") return named
+        }
+        None: {}
+    }
+    "/run/cups/cups.sock"
+}
+
+fn responseLimit() u64 {
+    67108864
+}
+
+fn httpRequest(resource String, length u64) String {
+    "POST " + resource + " HTTP/1.1\r\n" + "Host: localhost\r\n" +
+        "Content-Type: application/ipp\r\n" + "Content-Length: " +
+        format.U64(length) + "\r\n" + "Connection: close\r\n\r\n"
+}
+
+fn joined(
+    head String,
+    body bytes.Bytes,
+    document Option<own bytes.Bytes>
+) Result<own bytes.Bytes, bytes.Error> {
+    const builder = bytes.NewBuilder(messageLimit()) else error {
+        return .Err(error)
+    }
+    var out = builder
+    out.Write(bytes.FromText(head)) else error {
+        return .Err(error)
+    }
+    out.Write(body) else error {
+        return .Err(error)
+    }
+    match document {
+        Some(data): {
+            out.Write(data) else error {
+                return .Err(error)
+            }
+        }
+        None: {}
+    }
+    out.Finish()
+}
+
+fn documentLength(document Option<own bytes.Bytes>) Result<u64, bytes.Error> {
+    match document {
+        Some(data): data.Len()
+        None: .Ok(0)
+    }
+}
+
+fn headerEnd(data bytes.Bytes, size u64) Option<u64> {
+    var index u64 = 0
+    while index + 3 < size {
+        const a = data.At(index) else {
+            return .None
+        }
+        if a == 13 {
+            const b = data.At(index + 1) else {
+                return .None
+            }
+            const c = data.At(index + 2) else {
+                return .None
+            }
+            const d = data.At(index + 3) else {
+                return .None
+            }
+            if b == 10 && c == 13 && d == 10 return .Some(index + 4)
+        }
+        index += 1
+    }
+    .None
+}
+
+fn hexValue(word String) Option<u64> {
+    var value u64 = 0
+    var index u64 = 0
+    const size = text.ByteLen(word)
+    if size == 0 return .None
+    while index < size {
+        const code = texts.ByteAt(word, index)
+        var digit u64 = 16
+        if code >= 48 && code <= 57 {
+            digit = code - 48
+        }
+        if code >= 97 && code <= 102 {
+            digit = code - 87
+        }
+        if code >= 65 && code <= 70 {
+            digit = code - 55
+        }
+        if digit == 16 return .Some(value)
+        value = value * 16 + digit
+        index += 1
+    }
+    .Some(value)
+}
+
+fn unchunked(
+    data bytes.Bytes,
+    start u64,
+    size u64
+) Result<own bytes.Bytes, bytes.Error> {
+    const outRead = bytes.NewBuilder(responseLimit()) else error {
+        return .Err(error)
+    }
+    var out = outRead
+    var at = start
+    while at < size {
+        var lineEnd = at
+        while lineEnd + 1 < size {
+            const value = data.At(lineEnd) else error {
+                return .Err(error)
+            }
+            if value == 13 {
+                break
+            }
+            lineEnd += 1
+        }
+        const line = data.Slice(at, lineEnd) else error {
+            return .Err(error)
+        }
+        const word = line.Text() else error {
+            return .Err(error)
+        }
+        const length = match hexValue(texts.Trim(word)) {
+            Some(found): found
+            None: { return .Err(.InvalidEncoding) }
+        }
+        if length == 0 {
+            return out.Finish()
+        }
+        const begin = lineEnd + 2
+        if begin + length > size return .Err(.OutOfBounds)
+        const piece = data.Slice(begin, begin + length) else error {
+            return .Err(error)
+        }
+        out.Write(piece) else error {
+            return .Err(error)
+        }
+        at = begin + length + 2
+    }
+    out.Finish()
+}
+
+// Takes the IPP body out of an HTTP response.
+fn HttpBody(data bytes.Bytes) Result<own bytes.Bytes, PrintError> {
+    const size = data.Len() else {
+        return .Err(unreachable())
+    }
+    const end = match headerEnd(data, size) {
+        Some(found): found
+        None: { return .Err(unreachable()) }
+    }
+    const headBytes = data.Slice(0, end) else {
+        return .Err(unreachable())
+    }
+    const head = headBytes.Text() else {
+        return .Err(unreachable())
+    }
+    const status = texts.Split(texts.Split(head, 10).At(0), 32)
+    if status.Len() < 2 return .Err(unreachable())
+    const code = status.At(1)
+    if code == "401" || code == "403" {
+        return .Err(printError(.NotAuthorized, i18n.Tr("Not allowed")))
+    }
+    if code != "200" {
+        const message = i18n.Fill1(
+            i18n.Tr("The print service answered %s"),
+            code
+        )
+        return .Err(printError(.Failed, message))
+    }
+    if text.Contains(texts.Lower(head), "transfer-encoding: chunked") {
+        const body = unchunked(data, end, size) else {
+            return .Err(unreachable())
+        }
+        return .Ok(body)
+    }
+    const body = data.Slice(end, size) else {
+        return .Err(unreachable())
+    }
+    .Ok(body)
+}
+
+// Sends an IPP request, with an optional document after it, to the print
+// service at socket and returns its decoded answer.
+task ExchangeIpp(
+    $socket String,
+    $resource String,
+    $message IppMessage,
+    $document Option<own bytes.Bytes>
+) Result<IppMessage, PrintError> {
+    const body = EncodeIpp(message) else {
+        return .Err(
+            printError(.Invalid, i18n.Tr("The request could not be encoded"))
+        )
+    }
+    const lengthRead = body.Len() else {
+        return .Err(unreachable())
+    }
+    const extra = documentLength(document) else {
+        return .Err(unreachable())
+    }
+    const length = lengthRead + extra
+    const request = joined(httpRequest(resource, length), body, document) else {
+        return .Err(unreachable())
+    }
+    const connection = net.DialLocal(socket) else {
+        return .Err(unreachable())
+    }
+    const pair = connection.Split() else {
+        return .Err(unreachable())
+    }
+    const net.StreamPair { Reader as firstReader Writer } = pair
+    const writing = spawn net.WriteAllBytes($Writer, $request)
+    const written = $writing.wait()
+    const net.WriteOutcome {
+        Writer as usedWriter
+        Value as writeResult
+    } = written
+    discard usedWriter
+    writeResult else {
+        return .Err(unreachable())
+    }
+    var reader = firstReader
+    const collectedRead = bytes.NewBuilder(responseLimit()) else {
+        return .Err(unreachable())
+    }
+    var collected = collectedRead
+    while true {
+        const reading = spawn net.ReadSomeBytes($reader, 65536)
+        const outcome = $reading.wait()
+        const net.ReadSomeBytesOutcome {
+            Reader as restoredReader
+            Value
+        } = outcome
+        reader = restoredReader
+        const chunk = Value else {
+            return .Err(unreachable())
+        }
+        match chunk {
+            Some(piece): {
+                collected.Write(piece) else {
+                    return .Err(unreachable())
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+    const reply = collected.Finish() else {
+        return .Err(unreachable())
+    }
+    const ipp = HttpBody(reply) else error {
+        return .Err(error)
+    }
+    const decoded = DecodeIpp(ipp) else {
+        return .Err(
+            printError(.Invalid, i18n.Tr("The print service answered badly"))
+        )
+    }
+    const DecodedIpp { Message Next } = decoded
+    discard Next
+    .Ok(Message)
+}
+
+// Turns an unsuccessful IPP status into an error.
+fn CheckIpp(message IppMessage) Result<void, PrintError> {
+    if message.Succeeded() return .Ok
+    var word = ""
+    match message.First(OperationGroup()) {
+        Some(group): {
+            word = group.Text("status-message")
+        }
+        None: {}
+    }
+    const code = message.Code
+    if code == 1025 || code == 1026 || code == 1027 {
+        return .Err(
+            printError(.NotAuthorized, fallback(word, i18n.Tr("Not allowed")))
+        )
+    }
+    if code == 1030 {
+        return .Err(printError(.NotFound, fallback(word, i18n.Tr("Not found"))))
+    }
+    if code == 1281 || code == 1288 {
+        const unsupported = i18n.Tr("Not supported by this print service")
+        return .Err(printError(.Unsupported, fallback(word, unsupported)))
+    }
+    const failed = i18n.Tr("The print service reported an error")
+    .Err(printError(.Failed, fallback(word, failed)))
+}
+
+fn fallback(word String, otherwise String) String {
+    if word != "" return word + ""
+    otherwise + ""
+}
