@@ -1,0 +1,771 @@
+package sinty.markup
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as num
+import sit.cairo as cairo
+import sit.glib as glib
+import sit.pango as pango
+import std.format
+import texts
+
+// The tools of the markup editor.
+enum Tool {
+    // Picks, moves and deletes marks.
+    Select
+    // Draws an arrow from where the drag starts to where it ends.
+    Arrow
+    // Draws a rounded rectangle outline.
+    Rectangle
+    // Draws an ellipse outline.
+    Ellipse
+    // Draws a free hand line.
+    Pen
+    // Places a line of text.
+    Text
+    // Paints a wide translucent line over text.
+    Highlighter
+    // Places a numbered circle.
+    Step
+    // Hides an area of the image.
+    Redact
+    // Cuts the image to a rectangle.
+    Crop
+}
+
+// How a redacted area hides what is under it.
+enum RedactStyle {
+    // Replaces the area with large square blocks.
+    Pixelate
+    // Replaces the area with a strong blur.
+    Blur
+}
+
+// The kinds of marks a document holds.
+enum ItemKind {
+    // An arrow with a filled head.
+    Arrow
+    // A rectangle or an ellipse outline.
+    Shape
+    // A pen or highlighter line.
+    Stroke
+    // A line of outlined text.
+    Text
+    // A numbered circle.
+    Step
+    // A pixelated or blurred area.
+    Redact
+}
+
+// A rectangle in image pixels.
+struct Bounds {
+    // The left edge.
+    X f64
+    // The top edge.
+    Y f64
+    // The width.
+    Width f64
+    // The height.
+    Height f64
+
+    // Reports whether a point lies inside, grown on each side by slack.
+    fn Contains(self, px f64, py f64, slack f64) bool {
+        const across = px >= self.X - slack &&
+            px <= self.X + self.Width + slack
+        across && py >= self.Y - slack && py <= self.Y + self.Height + slack
+    }
+
+    // Reports whether the rectangle is less than a pixel wide or tall.
+    fn IsEmpty(self) bool {
+        self.Width < 1.0 || self.Height < 1.0
+    }
+}
+
+// Returns the rectangle between two corners given in any order.
+fn BoundsFromPoints(x1 f64, y1 f64, x2 f64, y2 f64) Bounds {
+    Bounds {
+        X = num.Min(x1, x2)
+        Y = num.Min(y1, y2)
+        Width = num.Abs(x2 - x1)
+        Height = num.Abs(y2 - y1)
+    }
+}
+
+fn grown(box Bounds, pad f64) Bounds {
+    Bounds {
+        X = box.X - pad
+        Y = box.Y - pad
+        Width = box.Width + pad * 2.0
+        Height = box.Height + pad * 2.0
+    }
+}
+
+fn segmentDistance(
+    px f64,
+    py f64,
+    from Bounds,
+    to Bounds
+) f64 {
+    const dx = to.X - from.X
+    const dy = to.Y - from.Y
+    const length = dx * dx + dy * dy
+    var t = 0.0
+    if length > 0.0 {
+        const along = ((px - from.X) * dx + (py - from.Y) * dy) / length
+        t = num.Clamp(along, 0.0, 1.0)
+    }
+    const cx = from.X + t * dx - px
+    const cy = from.Y + t * dy - py
+    num.Sqrt(cx * cx + cy * cy)
+}
+
+fn at(x f64, y f64) Bounds {
+    Bounds { X = x Y = y Width = 0.0 Height = 0.0 }
+}
+
+fn decimal(value f64) String {
+    num.Fixed(value, 2)
+}
+
+fn hexByte(value f64) String {
+    const digits = "0123456789abcdef"
+    const level = num.ClampInt(num.Int(value * 255.0), 0, 255)
+    const high = u64.From(level / 16) else {
+        return "00"
+    }
+    const low = u64.From(level - (level / 16) * 16) else {
+        return "00"
+    }
+    texts.Slice(digits, high, high + 1) + texts.Slice(digits, low, low + 1)
+}
+
+fn luminance(color sinty.Color) f64 {
+    0.2126 * color.Red + 0.7152 * color.Green + 0.0722 * color.Blue
+}
+
+fn boldLayout(cr cairo.Context, value String, size f64) own pango.Layout {
+    var layout = pango.CreateLayout(cr)
+    const font = pango.ParseFontDescription("Sans Bold")
+    font.SetAbsoluteSize(size * num.Real(pango.Scale()))
+    layout.SetFontDescription(font)
+    layout.SetText(value)
+    layout
+}
+
+// One mark drawn over the image. The fields a mark uses depend on its kind:
+// arrows go from X, Y to X2, Y2; shapes, text, steps and redactions sit at
+// X, Y; lines keep their points in Xs and Ys.
+struct MarkupItem implements col.Cloner<MarkupItem> {
+    // What the mark is.
+    Kind ItemKind
+    // The colour of the mark.
+    Color sinty.Color
+    // The line width the user picked, which also sizes text and steps.
+    Stroke f64
+    // The left edge, or where an arrow starts.
+    X f64
+    // The top edge, or where an arrow starts.
+    Y f64
+    // Where an arrow ends.
+    X2 f64
+    // Where an arrow ends.
+    Y2 f64
+    // The width of a shape or a redaction.
+    Width f64
+    // The height of a shape or a redaction.
+    Height f64
+    // Draws a shape as an ellipse instead of a rectangle.
+    Ellipse bool
+    // Draws a line as a translucent highlighter.
+    Highlighter bool
+    // The horizontal positions of the points of a line.
+    Xs num.Numbers
+    // The vertical positions of the points of a line.
+    Ys num.Numbers
+    // The text of a text mark.
+    Text String
+    // The number of a step.
+    Number i32
+    // How a redaction hides the image.
+    Style RedactStyle
+
+    // Returns an independent copy of the mark.
+    fn Clone(self) MarkupItem {
+        var xs = num.NewNumbers()
+        xs.Append(self.Xs)
+        var ys = num.NewNumbers()
+        ys.Append(self.Ys)
+        MarkupItem {
+            Kind = self.Kind
+            Color = self.Color
+            Stroke = self.Stroke
+            X = self.X
+            Y = self.Y
+            X2 = self.X2
+            Y2 = self.Y2
+            Width = self.Width
+            Height = self.Height
+            Ellipse = self.Ellipse
+            Highlighter = self.Highlighter
+            Xs = xs
+            Ys = ys
+            Text = self.Text + ""
+            Number = self.Number
+            Style = self.Style
+        }
+    }
+
+    // Returns the size of an arrow head.
+    fn HeadSize(self) f64 {
+        10.0 + self.Stroke * 3.0
+    }
+
+    // Returns the drawn width of a line.
+    fn LineWidth(self) f64 {
+        if self.Highlighter return self.Stroke * 4.0 + 8.0
+        self.Stroke
+    }
+
+    // Returns the size of the font of a text mark.
+    fn FontSize(self) f64 {
+        12.0 + self.Stroke * 3.0
+    }
+
+    // Returns the radius of a step.
+    fn Radius(self) f64 {
+        10.0 + self.Stroke * 2.0
+    }
+
+    // Returns the size of the blocks of a pixelated redaction.
+    fn BlockSize(self) f64 {
+        num.Floor(num.Max(10.0, num.Min(self.Width, self.Height) / 3.0))
+    }
+
+    // Reports whether the mark hides part of the image.
+    fn IsRedaction(self) bool {
+        match self.Kind {
+            Redact: true
+            _: false
+        }
+    }
+
+    // Adds a point to the end of a line.
+    fn AddPoint(&self, x f64, y f64) void {
+        self.Xs.Push(x)
+        self.Ys.Push(y)
+    }
+
+    // Moves the mark by an offset.
+    fn MoveBy(&self, dx f64, dy f64) void {
+        self.X += dx
+        self.Y += dy
+        self.X2 += dx
+        self.Y2 += dy
+        var index = 0
+        while index < self.Xs.Len() {
+            self.Xs.Set(index, self.Xs.At(index) + dx)
+            self.Ys.Set(index, self.Ys.At(index) + dy)
+            index += 1
+        }
+    }
+
+    // Returns the rectangle the mark covers.
+    fn Bounds(self) Bounds {
+        match self.Kind {
+            Arrow: grown(
+                BoundsFromPoints(self.X, self.Y, self.X2, self.Y2),
+                self.HeadSize() / 2.0
+            )
+            Stroke: self.strokeBounds()
+            Text: self.textBounds()
+            Step: grown(at(self.X, self.Y), self.Radius() + 2.0)
+            _: Bounds {
+                X = self.X
+                Y = self.Y
+                Width = self.Width
+                Height = self.Height
+            }
+        }
+    }
+
+    fn strokeBounds(self) Bounds {
+        if self.Xs.Len() == 0 return at(0.0, 0.0)
+        var low = at(self.Xs.At(0), self.Ys.At(0))
+        var high = at(self.Xs.At(0), self.Ys.At(0))
+        var index = 1
+        while index < self.Xs.Len() {
+            low.X = num.Min(low.X, self.Xs.At(index))
+            low.Y = num.Min(low.Y, self.Ys.At(index))
+            high.X = num.Max(high.X, self.Xs.At(index))
+            high.Y = num.Max(high.Y, self.Ys.At(index))
+            index += 1
+        }
+        const box = BoundsFromPoints(low.X, low.Y, high.X, high.Y)
+        grown(box, self.LineWidth() / 2.0)
+    }
+
+    fn textBounds(self) Bounds {
+        const surface = cairo.NewImageSurface(1, 1)
+        const cr = cairo.NewContext(surface)
+        const layout = boldLayout(cr, self.Text, self.FontSize())
+        const size = layout.PixelSize()
+        Bounds {
+            X = self.X
+            Y = self.Y
+            Width = num.Max(num.Real(size.Width), self.FontSize())
+            Height = num.Max(num.Real(size.Height), self.FontSize())
+        }
+    }
+
+    // Reports whether a point touches the mark.
+    fn Hit(self, x f64, y f64) bool {
+        match self.Kind {
+            Arrow: {
+                const from = at(self.X, self.Y)
+                const to = at(self.X2, self.Y2)
+                return segmentDistance(x, y, from, to) <= self.Stroke + 6.0
+            }
+            Shape: self.shapeHit(x, y)
+            Stroke: self.strokeHit(x, y)
+            Text: self.Bounds().Contains(x, y, 4.0)
+            Step: {
+                const dx = x - self.X
+                const dy = y - self.Y
+                return num.Sqrt(dx * dx + dy * dy) <= self.Radius() + 4.0
+            }
+            Redact: self.Bounds().Contains(x, y, 2.0)
+        }
+    }
+
+    fn shapeHit(self, px f64, py f64) bool {
+        const slack = self.Stroke + 6.0
+        if !self.Bounds().Contains(px, py, slack) return false
+        if self.Ellipse return self.ellipseHit(px, py, slack)
+        const across = px > self.X + slack && px < self.X + self.Width - slack
+        const down = py > self.Y + slack && py < self.Y + self.Height - slack
+        !(across && down)
+    }
+
+    fn ellipseHit(self, px f64, py f64, slack f64) bool {
+        const rx = self.Width / 2.0
+        const ry = self.Height / 2.0
+        if rx < 1.0 || ry < 1.0 return true
+        const nx = (px - self.X - rx) / rx
+        const ny = (py - self.Y - ry) / ry
+        const distance = num.Sqrt(nx * nx + ny * ny)
+        num.Abs(distance - 1.0) * num.Min(rx, ry) <= slack
+    }
+
+    fn strokeHit(self, x f64, y f64) bool {
+        const reach = self.LineWidth() / 2.0 + 5.0
+        var index = 1
+        while index < self.Xs.Len() {
+            const from = at(self.Xs.At(index - 1), self.Ys.At(index - 1))
+            const to = at(self.Xs.At(index), self.Ys.At(index))
+            if segmentDistance(x, y, from, to) <= reach return true
+            index += 1
+        }
+        self.Xs.Len() == 1 && self.Bounds().Contains(x, y, 5.0)
+    }
+
+    fn source(self, cr cairo.Context, alpha f64) void {
+        const color = self.Color
+        const shown = color.Alpha * alpha
+        cr.SetSourceRgba(color.Red, color.Green, color.Blue, shown)
+    }
+
+    // Draws the mark. Redactions draw nothing here; the document applies
+    // them to the image.
+    fn Draw(self, cr cairo.Context) void {
+        cr.Save()
+        match self.Kind {
+            Arrow: self.drawArrow(cr)
+            Shape: self.drawShape(cr)
+            Stroke: self.drawStroke(cr)
+            Text: self.drawText(cr)
+            Step: self.drawStep(cr)
+            Redact: {}
+        }
+        cr.Restore()
+    }
+
+    fn shaft(self) f64 {
+        const dx = self.X2 - self.X
+        const dy = self.Y2 - self.Y
+        num.Max(0.0, num.Sqrt(dx * dx + dy * dy) - self.HeadSize() * 0.8)
+    }
+
+    fn headPoint(self, turn f64) Bounds {
+        const angle = num.Atan2(self.Y2 - self.Y, self.X2 - self.X) + turn
+        const head = self.HeadSize()
+        at(self.X2 - head * num.Cos(angle), self.Y2 - head * num.Sin(angle))
+    }
+
+    fn shaftEnd(self) Bounds {
+        const angle = num.Atan2(self.Y2 - self.Y, self.X2 - self.X)
+        const length = self.shaft()
+        at(self.X + num.Cos(angle) * length, self.Y + num.Sin(angle) * length)
+    }
+
+    fn drawArrow(self, cr cairo.Context) void {
+        self.source(cr, 1.0)
+        cr.SetLineWidth(self.Stroke)
+        cr.SetLineCap(.Round)
+        const end = self.shaftEnd()
+        cr.MoveTo(self.X, self.Y)
+        cr.LineTo(end.X, end.Y)
+        cr.Stroke()
+        const left = self.headPoint(-0.45)
+        const right = self.headPoint(0.45)
+        cr.MoveTo(self.X2, self.Y2)
+        cr.LineTo(left.X, left.Y)
+        cr.LineTo(right.X, right.Y)
+        cr.ClosePath()
+        cr.Fill()
+    }
+
+    fn corner(self) f64 {
+        num.Min(self.Stroke * 1.5, num.Min(self.Width, self.Height) / 2.0)
+    }
+
+    fn shapePath(self, cr cairo.Context) void {
+        if self.Ellipse {
+            cr.Save()
+            cr.Translate(self.X + self.Width / 2.0, self.Y + self.Height / 2.0)
+            cr.Scale(
+                num.Max(self.Width / 2.0, 0.5),
+                num.Max(self.Height / 2.0, 0.5)
+            )
+            cr.Arc(0.0, 0.0, 1.0, 0.0, 2.0 * num.Pi())
+            cr.Restore()
+            return
+        }
+        const r = self.corner()
+        const quarter = num.Pi() / 2.0
+        const right = self.X + self.Width - r
+        const bottom = self.Y + self.Height - r
+        cr.NewSubPath()
+        cr.Arc(right, self.Y + r, r, -quarter, 0.0)
+        cr.Arc(right, bottom, r, 0.0, quarter)
+        cr.Arc(self.X + r, bottom, r, quarter, num.Pi())
+        cr.Arc(self.X + r, self.Y + r, r, num.Pi(), 3.0 * quarter)
+        cr.ClosePath()
+    }
+
+    fn drawShape(self, cr cairo.Context) void {
+        self.source(cr, 1.0)
+        cr.SetLineWidth(self.Stroke)
+        self.shapePath(cr)
+        cr.Stroke()
+    }
+
+    fn drawStroke(self, cr cairo.Context) void {
+        if self.Xs.Len() == 0 return
+        if self.Highlighter {
+            self.source(cr, 0.38)
+            cr.SetLineCap(.Square)
+        } else {
+            self.source(cr, 1.0)
+            cr.SetLineCap(.Round)
+        }
+        cr.SetLineJoin(.Round)
+        cr.SetLineWidth(self.LineWidth())
+        cr.MoveTo(self.Xs.At(0), self.Ys.At(0))
+        if self.Xs.Len() == 1 {
+            cr.LineTo(self.Xs.At(0) + 0.1, self.Ys.At(0))
+        }
+        var index = 1
+        while index < self.Xs.Len() {
+            cr.LineTo(self.Xs.At(index), self.Ys.At(index))
+            index += 1
+        }
+        cr.Stroke()
+    }
+
+    fn drawText(self, cr cairo.Context) void {
+        if self.Text == "" return
+        const layout = boldLayout(cr, self.Text, self.FontSize())
+        cr.MoveTo(self.X, self.Y)
+        pango.LayoutPath(cr, layout)
+        if luminance(self.Color) > 0.6 {
+            cr.SetSourceRgba(0.0, 0.0, 0.0, 0.55)
+        } else {
+            cr.SetSourceRgba(1.0, 1.0, 1.0, 0.85)
+        }
+        cr.SetLineWidth(num.Max(2.0, self.FontSize() / 8.0))
+        cr.SetLineJoin(.Round)
+        cr.StrokePreserve()
+        self.source(cr, 1.0)
+        cr.Fill()
+    }
+
+    fn drawStep(self, cr cairo.Context) void {
+        const radius = self.Radius()
+        cr.Arc(self.X, self.Y, radius + 2.0, 0.0, 2.0 * num.Pi())
+        cr.SetSourceRgba(1.0, 1.0, 1.0, 0.9)
+        cr.Fill()
+        cr.Arc(self.X, self.Y, radius, 0.0, 2.0 * num.Pi())
+        self.source(cr, 1.0)
+        cr.Fill()
+        const label = format.I32(self.Number)
+        const layout = boldLayout(cr, label, radius * 1.1)
+        const size = layout.PixelSize()
+        const ink = pickInk(luminance(self.Color) > 0.6)
+        cr.SetSourceRgb(ink, ink, ink)
+        cr.MoveTo(
+            self.X - num.Real(size.Width) / 2.0,
+            self.Y - num.Real(size.Height) / 2.0
+        )
+        pango.ShowLayout(cr, layout)
+    }
+
+    // Hides the area of the mark on a context that shows the image, using
+    // the pixels of the original image.
+    fn Apply(self, cr cairo.Context, source cairo.Surface) void {
+        const left = num.Floor(self.X)
+        const top = num.Floor(self.Y)
+        const wide = num.Ceil(self.Width)
+        const tall = num.Ceil(self.Height)
+        if wide < 1.0 || tall < 1.0 return
+        const factor = self.redactFactor(wide, tall)
+        const sw = num.MaxInt(1, num.Int(wide / factor))
+        const sh = num.MaxInt(1, num.Int(tall / factor))
+        const small = cairo.NewImageSurface(sw, sh)
+        const shrink = cairo.NewContext(small)
+        shrink.Scale(num.Real(sw) / wide, num.Real(sh) / tall)
+        shrink.SetSourceSurface(source, -left, -top)
+        const sampled = shrink.GetSource()
+        sampled.SetFilter(.Good)
+        shrink.Paint()
+        small.Flush()
+        cr.Save()
+        cr.Rectangle(left, top, wide, tall)
+        cr.Clip()
+        cr.Translate(left, top)
+        cr.Scale(wide / num.Real(sw), tall / num.Real(sh))
+        cr.SetSourceSurface(small, 0.0, 0.0)
+        const pattern = cr.GetSource()
+        pattern.SetFilter(redactFilter(self.Style))
+        pattern.SetExtend(.Pad)
+        cr.Paint()
+        cr.Restore()
+    }
+
+    fn redactFactor(self, wide f64, tall f64) f64 {
+        match self.Style {
+            Pixelate: self.BlockSize()
+            Blur: num.Max(14.0, num.Min(wide, tall) / 2.5)
+        }
+    }
+
+    fn svgColor(self) String {
+        const color = self.Color
+        "#" + hexByte(color.Red) + hexByte(color.Green) + hexByte(color.Blue)
+    }
+
+    // Writes the mark as SVG elements. Redactions write nothing, since the
+    // document bakes them into the embedded image.
+    fn Svg(self) String {
+        match self.Kind {
+            Arrow: self.arrowSvg()
+            Shape: self.shapeSvg()
+            Stroke: self.strokeSvg()
+            Text: self.textSvg()
+            Step: self.stepSvg()
+            Redact: ""
+        }
+    }
+
+    fn arrowSvg(self) String {
+        const end = self.shaftEnd()
+        const left = self.headPoint(-0.45)
+        const right = self.headPoint(0.45)
+        const color = self.svgColor()
+        "<line x1=\"" + decimal(self.X) + "\" y1=\"" + decimal(self.Y) +
+            "\" x2=\"" + decimal(end.X) + "\" y2=\"" + decimal(end.Y) +
+            "\" stroke=\"" + color + "\" stroke-width=\"" +
+            decimal(self.Stroke) + "\" stroke-linecap=\"round\"/>\n" +
+            "<polygon points=\"" + decimal(self.X2) + "," +
+            decimal(self.Y2) + " " + decimal(left.X) + "," +
+            decimal(left.Y) + " " + decimal(right.X) + "," +
+            decimal(right.Y) + "\" fill=\"" + color + "\"/>\n"
+    }
+
+    fn shapeSvg(self) String {
+        const paint = "\" fill=\"none\" stroke=\"" + self.svgColor() +
+            "\" stroke-width=\"" + decimal(self.Stroke) + "\"/>\n"
+        if self.Ellipse {
+            return "<ellipse cx=\"" + decimal(self.X + self.Width / 2.0) +
+                "\" cy=\"" + decimal(self.Y + self.Height / 2.0) +
+                "\" rx=\"" + decimal(self.Width / 2.0) + "\" ry=\"" +
+                decimal(self.Height / 2.0) + paint
+        }
+        "<rect x=\"" + decimal(self.X) + "\" y=\"" + decimal(self.Y) +
+            "\" width=\"" + decimal(self.Width) + "\" height=\"" +
+            decimal(self.Height) + "\" rx=\"" + decimal(self.corner()) + paint
+    }
+
+    fn strokeSvg(self) String {
+        if self.Xs.Len() == 0 return ""
+        var path = ""
+        var index = 0
+        while index < self.Xs.Len() {
+            if index > 0 {
+                path += " L"
+            } else {
+                path += "M"
+            }
+            path += decimal(self.Xs.At(index)) + " " +
+                decimal(self.Ys.At(index))
+            index += 1
+        }
+        var cap = "round\""
+        if self.Highlighter {
+            cap = "square\" stroke-opacity=\"0.38\""
+        }
+        "<path d=\"" + path + "\" fill=\"none\" stroke=\"" +
+            self.svgColor() + "\" stroke-width=\"" +
+            decimal(self.LineWidth()) + "\" stroke-linejoin=\"round\"" +
+            " stroke-linecap=\"" + cap + "/>\n"
+    }
+
+    fn textSvg(self) String {
+        if self.Text == "" return ""
+        const rows = texts.Split(self.Text, 10)
+        const size = self.FontSize()
+        var written = ""
+        var index = 0
+        while index < rows.Len() {
+            const baseline = self.Y + size * num.Real(index + 1)
+            written += "<text x=\"" + decimal(self.X) + "\" y=\"" +
+                decimal(baseline) + "\" font-family=\"Sans\"" +
+                " font-weight=\"bold\" font-size=\"" + decimal(size) +
+                "\" fill=\"" + self.svgColor() + "\">" +
+                glib.MarkupEscapeText(rows.At(index), -1) + "</text>\n"
+            index += 1
+        }
+        written
+    }
+
+    fn stepSvg(self) String {
+        const radius = self.Radius()
+        "<circle cx=\"" + decimal(self.X) + "\" cy=\"" + decimal(self.Y) +
+            "\" r=\"" + decimal(radius) + "\" fill=\"" + self.svgColor() +
+            "\" stroke=\"#ffffff\" stroke-width=\"2\"/>\n<text x=\"" +
+            decimal(self.X) + "\" y=\"" + decimal(self.Y) +
+            "\" text-anchor=\"middle\" dominant-baseline=\"central\"" +
+            " font-family=\"Sans\" font-weight=\"bold\" font-size=\"" +
+            decimal(radius * 1.1) + "\" fill=\"#ffffff\">" +
+            format.I32(self.Number) + "</text>\n"
+    }
+}
+
+fn pickInk(dark bool) f64 {
+    if dark return 0.0
+    1.0
+}
+
+fn redactFilter(style RedactStyle) cairo.Filter {
+    match style {
+        Pixelate: .Nearest
+        Blur: .Bilinear
+    }
+}
+
+fn blankItem(kind ItemKind, color sinty.Color, stroke f64) MarkupItem {
+    MarkupItem {
+        Kind = kind
+        Color = color
+        Stroke = stroke
+        X = 0.0
+        Y = 0.0
+        X2 = 0.0
+        Y2 = 0.0
+        Width = 0.0
+        Height = 0.0
+        Ellipse = false
+        Highlighter = false
+        Xs = num.NewNumbers()
+        Ys = num.NewNumbers()
+        Text = ""
+        Number = 1
+        Style = .Pixelate
+    }
+}
+
+// Returns an arrow from one point to another.
+fn NewArrow(color sinty.Color, stroke f64, from Bounds, to Bounds) MarkupItem {
+    var item = blankItem(.Arrow, color, stroke)
+    item.X = from.X
+    item.Y = from.Y
+    item.X2 = to.X
+    item.Y2 = to.Y
+    item
+}
+
+// Returns a rectangle or ellipse outline filling an area.
+fn NewShape(
+    color sinty.Color,
+    stroke f64,
+    ellipse bool,
+    area Bounds
+) MarkupItem {
+    var item = blankItem(.Shape, color, stroke)
+    item.Ellipse = ellipse
+    item.X = area.X
+    item.Y = area.Y
+    item.Width = area.Width
+    item.Height = area.Height
+    item
+}
+
+// Returns an empty pen or highlighter line.
+fn NewLine(color sinty.Color, stroke f64, highlighter bool) MarkupItem {
+    var item = blankItem(.Stroke, color, stroke)
+    item.Highlighter = highlighter
+    item
+}
+
+// Returns a text mark whose top left corner is at a point.
+fn NewText(
+    color sinty.Color,
+    stroke f64,
+    place Bounds,
+    value String
+) MarkupItem {
+    var item = blankItem(.Text, color, stroke)
+    item.X = place.X
+    item.Y = place.Y
+    item.Text = value + ""
+    item
+}
+
+// Returns a numbered circle centred on a point.
+fn NewStep(
+    color sinty.Color,
+    stroke f64,
+    place Bounds,
+    number i32
+) MarkupItem {
+    var item = blankItem(.Step, color, stroke)
+    item.X = place.X
+    item.Y = place.Y
+    item.Number = number
+    item
+}
+
+// Returns a redaction over an area.
+fn NewRedaction(area Bounds, style RedactStyle) MarkupItem {
+    var item = blankItem(.Redact, sinty.Rgba(0.0, 0.0, 0.0, 1.0), 0.0)
+    item.X = area.X
+    item.Y = area.Y
+    item.Width = area.Width
+    item.Height = area.Height
+    item.Style = style
+    item
+}
+
+// Returns a point as an empty rectangle at its position.
+fn PointAt(x f64, y f64) Bounds {
+    at(x, y)
+}

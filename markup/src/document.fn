@@ -1,0 +1,468 @@
+package sinty.markup
+
+import sinty.collections as col
+import sinty.i18n
+import sinty.numeric as num
+import sit.cairo as cairo
+import sit.display as display
+import sit.glib as glib
+import std.bytes
+import std.format
+
+extern c fn markupPng(
+    data *u8,
+    width i32,
+    height i32,
+    stride i32
+) u64 as sinty_markup_png
+extern c fn markupPngData(handle u64) *const u8 as sinty_markup_png_data
+extern c fn markupPngSize(handle u64) u64 as sinty_markup_png_size
+extern c fn markupPngFree(handle u64) void as sinty_markup_png_free
+
+struct snapshot implements col.Cloner<snapshot> {
+    Items col.Vec<MarkupItem>
+    Crop Bounds
+
+    fn Clone(self) snapshot {
+        snapshot { Items = col.CloneVec(self.Items) Crop = self.Crop }
+    }
+}
+
+fn surfacePng(surface cairo.Surface) Result<own bytes.Bytes, bytes.Error> {
+    surface.Flush()
+    var handle u64 = 0
+    // SAFETY: the surface is a live ARGB32 image of these dimensions.
+    unsafe {
+        handle = markupPng(
+            surface.Data(),
+            surface.Width(),
+            surface.Height(),
+            surface.Stride()
+        )
+    }
+    if handle == 0 return .Err(.InvalidEncoding)
+    // SAFETY: the handle holds size bytes until it is freed below.
+    unsafe {
+        const copied = bytes.CopyFromRaw(
+            markupPngData(handle),
+            markupPngSize(handle)
+        )
+        markupPngFree(handle)
+        return copied
+    }
+}
+
+// An image with marks drawn over it, a crop and an undo history.
+struct Document {
+    // The image being marked up.
+    Source own cairo.Surface
+    // The width of the image in pixels.
+    Width i32
+    // The height of the image in pixels.
+    Height i32
+    // The marks, bottom first.
+    Items col.Vec<MarkupItem>
+    // The part of the image that is kept.
+    Crop Bounds
+    undo col.Vec<snapshot>
+    redo col.Vec<snapshot>
+    redacted own cairo.Surface
+    stale bool
+
+    // Reports whether there is a change to undo.
+    fn CanUndo(self) bool {
+        self.undo.Len() > 0
+    }
+
+    // Reports whether there is an undone change to redo.
+    fn CanRedo(self) bool {
+        self.redo.Len() > 0
+    }
+
+    // Reports whether the image is cut to less than its full size.
+    fn IsCropped(self) bool {
+        const crop = self.Crop
+        crop.X > 0.0 || crop.Y > 0.0 ||
+            crop.Width < num.Real(self.Width) ||
+            crop.Height < num.Real(self.Height)
+    }
+
+    // Reports whether there is any mark or crop.
+    fn IsModified(self) bool {
+        self.Items.Len() > 0 || self.IsCropped()
+    }
+
+    fn full(self) Bounds {
+        Bounds {
+            X = 0.0
+            Y = 0.0
+            Width = num.Real(self.Width)
+            Height = num.Real(self.Height)
+        }
+    }
+
+    fn snapshot(self) snapshot {
+        snapshot { Items = col.CloneVec(self.Items) Crop = self.Crop }
+    }
+
+    fn restore(&self, $state snapshot) void {
+        var taken = $state
+        self.Items = replace taken.Items with col.NewVec<MarkupItem>()
+        self.Crop = taken.Crop
+        self.stale = true
+    }
+
+    // Saves the current state so the next change can be undone.
+    fn Checkpoint(&self) void {
+        self.undo.Push(self.snapshot())
+        self.redo.Clear()
+    }
+
+    // Adds a mark on top of the others.
+    fn Add(&self, $item MarkupItem) void {
+        self.Checkpoint()
+        if item.IsRedaction() {
+            self.stale = true
+        }
+        self.Items.Push($item)
+    }
+
+    // Removes the mark at a position in the list.
+    fn Remove(&self, index i32) void {
+        if index < 0 || index >= self.Items.Len() return
+        self.Checkpoint()
+        discard self.Items.RemoveAt(index)
+        self.stale = true
+    }
+
+    // Moves the mark at a position in the list by an offset.
+    fn MoveItem(&self, index i32, dx f64, dy f64) void {
+        if index < 0 || index >= self.Items.Len() return
+        self.Items.Edit(
+            index,
+            fn(&item MarkupItem) void capture(dx, dy) {
+                item.MoveBy(dx, dy)
+            }
+        )
+        self.stale = true
+    }
+
+    // Replaces the mark at a position in the list, as when its text is
+    // edited.
+    fn Replace(&self, index i32, $item MarkupItem) void {
+        if index < 0 || index >= self.Items.Len() return
+        self.Items.Put(index, $item)
+        self.stale = true
+    }
+
+    // Removes every mark and the crop.
+    fn Clear(&self) void {
+        if !self.IsModified() return
+        self.Checkpoint()
+        self.Items.Clear()
+        self.Crop = self.full()
+        self.stale = true
+    }
+
+    // Cuts the image to a rectangle, kept inside the image. Rectangles
+    // under four pixels on a side are ignored.
+    fn SetCrop(&self, area Bounds) void {
+        const right = num.Real(self.Width)
+        const bottom = num.Real(self.Height)
+        const x1 = num.Clamp(area.X, 0.0, right)
+        const y1 = num.Clamp(area.Y, 0.0, bottom)
+        const x2 = num.Clamp(area.X + area.Width, 0.0, right)
+        const y2 = num.Clamp(area.Y + area.Height, 0.0, bottom)
+        if x2 - x1 < 4.0 || y2 - y1 < 4.0 return
+        self.Checkpoint()
+        self.Crop = Bounds {
+            X = num.Round(x1)
+            Y = num.Round(y1)
+            Width = num.Round(x2 - x1)
+            Height = num.Round(y2 - y1)
+        }
+    }
+
+    // Brings back the full image.
+    fn ResetCrop(&self) void {
+        if !self.IsCropped() return
+        self.SetCrop(self.full())
+    }
+
+    // Undoes the last change and reports whether there was one.
+    fn Undo(&self) bool {
+        const last = match self.undo.Pop() {
+            Some(found): found
+            None: { return false }
+        }
+        self.redo.Push(self.snapshot())
+        self.restore($last)
+        true
+    }
+
+    // Redoes the last undone change and reports whether there was one.
+    fn Redo(&self) bool {
+        const last = match self.redo.Pop() {
+            Some(found): found
+            None: { return false }
+        }
+        self.undo.Push(self.snapshot())
+        self.restore($last)
+        true
+    }
+
+    // Returns the number the next step mark should show.
+    fn NextStepNumber(self) i32 {
+        var highest = 0
+        self.Items.Each(
+            fn(index i32, item MarkupItem) void capture(&highest) {
+                if ItemKindIsStep(item.Kind) {
+                    highest = num.MaxInt(highest, item.Number)
+                }
+            }
+        )
+        highest + 1
+    }
+
+    // Returns the position of the topmost mark under a point, or -1.
+    fn ItemAt(self, x f64, y f64) i32 {
+        var index = self.Items.Len() - 1
+        while index >= 0 {
+            if col.At(self.Items, index).Hit(x, y) return index
+            index -= 1
+        }
+        - 1
+    }
+
+    fn hasRedactions(self) bool {
+        var found = false
+        self.Items.Each(
+            fn(index i32, item MarkupItem) void capture(&found) {
+                if item.IsRedaction() {
+                    found = true
+                }
+            }
+        )
+        found
+    }
+
+    fn refresh(&self) void {
+        if !self.stale return
+        self.stale = false
+        self.redacted = cairo.NewImageSurface(self.Width, self.Height)
+        const cr = cairo.NewContext(self.redacted)
+        cr.SetSourceSurface(self.Source, 0.0, 0.0)
+        cr.Paint()
+        var index = 0
+        while index < self.Items.Len() {
+            const item = col.At(self.Items, index)
+            if item.IsRedaction() {
+                item.Apply(cr, self.Source)
+            }
+            index += 1
+        }
+        self.redacted.Flush()
+    }
+
+    fn paintImage(&self, cr cairo.Context, x f64, y f64) void {
+        if self.hasRedactions() {
+            self.refresh()
+            cr.SetSourceSurface(self.redacted, x, y)
+        } else {
+            cr.SetSourceSurface(self.Source, x, y)
+        }
+        cr.Paint()
+    }
+
+    // Draws the image with its marks, plus a mark still being drawn.
+    fn Draw(&self, cr cairo.Context, pending Option<MarkupItem>) void {
+        cr.Save()
+        self.paintImage(cr, 0.0, 0.0)
+        match pending {
+            Some(item): {
+                if item.IsRedaction() {
+                    item.Apply(cr, self.Source)
+                }
+                self.drawItems(cr)
+                if !item.IsRedaction() {
+                    item.Draw(cr)
+                }
+            }
+            None: self.drawItems(cr)
+        }
+        cr.Restore()
+    }
+
+    fn drawItems(self, cr cairo.Context) void {
+        var index = 0
+        while index < self.Items.Len() {
+            col.At(self.Items, index).Draw(cr)
+            index += 1
+        }
+    }
+
+    // Returns the cropped image with its marks as a new surface.
+    fn Render(&self) own cairo.Surface {
+        const crop = self.Crop
+        const surface = cairo.NewImageSurface(
+            num.Int(crop.Width),
+            num.Int(crop.Height)
+        )
+        const cr = cairo.NewContext(surface)
+        cr.Translate(-crop.X, -crop.Y)
+        self.Draw(cr, .None)
+        surface.Flush()
+        surface
+    }
+
+    // Saves the result as a PNG file.
+    fn SavePng(&self, path String) Result<void, String> {
+        const surface = self.Render()
+        const status = surface.WritePngStatus(path)
+        if status == 0 return .Ok
+        .Err(i18n.Fill1(
+                i18n.Tr("Could not save the image: %s"),
+                cairo.StatusText(status)
+            ))
+    }
+
+    // Returns the result encoded as PNG.
+    fn PngBytes(&self) Result<own bytes.Bytes, bytes.Error> {
+        surfacePng(self.Render())
+    }
+
+    // Returns the image with its redactions, without the other marks and
+    // the crop, as a texture.
+    fn SourceTexture(&self) Result<display.Texture, bytes.Error> {
+        if !self.hasRedactions() return SurfaceTexture(self.Source)
+        self.refresh()
+        SurfaceTexture(self.redacted)
+    }
+
+    // Returns the result as a texture for the display layer.
+    fn Texture(&self) Result<display.Texture, bytes.Error> {
+        SurfaceTexture(self.Render())
+    }
+
+    fn baseImage(&self) own cairo.Surface {
+        const crop = self.Crop
+        const surface = cairo.NewImageSurface(
+            num.Int(crop.Width),
+            num.Int(crop.Height)
+        )
+        const cr = cairo.NewContext(surface)
+        self.paintImage(cr, -crop.X, -crop.Y)
+        surface.Flush()
+        surface
+    }
+
+    // Writes the result as SVG: the cropped image, with redactions baked
+    // in, as an embedded PNG and every mark as a vector element.
+    fn Svg(&self) Result<String, bytes.Error> {
+        const png = surfacePng(self.baseImage()) else error {
+            return .Err(error)
+        }
+        const encoded = bytes.EncodeBase64(png) else error {
+            return .Err(error)
+        }
+        const w = format.I32(num.Int(self.Crop.Width))
+        const h = format.I32(num.Int(self.Crop.Height))
+        var svg = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + w +
+            "\" height=\"" + h + "\" viewBox=\"0 0 " + w + " " + h + "\">\n" +
+            "<image x=\"0\" y=\"0\" width=\"" + w + "\" height=\"" + h +
+            "\" href=\"data:image/png;base64," + encoded + "\"/>\n" +
+            "<g transform=\"translate(" +
+            format.I32(-num.Int(self.Crop.X)) + " " +
+            format.I32(-num.Int(self.Crop.Y)) + ")\">\n"
+        var index = 0
+        while index < self.Items.Len() {
+            svg += col.At(self.Items, index).Svg()
+            index += 1
+        }
+        .Ok(svg + "</g>\n</svg>\n")
+    }
+}
+
+// Returns the pixels of an image surface as a texture.
+fn SurfaceTexture(surface cairo.Surface) Result<display.Texture, bytes.Error> {
+    const pixels = surface.Pixels() else error {
+        return .Err(error)
+    }
+    const block = glib.NewNativeBytes(pixels) else error {
+        return .Err(error)
+    }
+    const stride = u64.From(surface.Stride()) else {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(display.NewMemoryTexture(
+            surface.Width(),
+            surface.Height(),
+            .B8G8R8A8Premultiplied,
+            block,
+            stride
+        ))
+}
+
+// Reports whether a kind is a numbered step.
+fn ItemKindIsStep(kind ItemKind) bool {
+    match kind {
+        Step: true
+        _: false
+    }
+}
+
+// Returns a document for an image surface with no marks.
+fn NewDocument($source own cairo.Surface) Document {
+    const width = source.Width()
+    const height = source.Height()
+    Document {
+        Source = $source
+        Width = width
+        Height = height
+        Items = col.NewVec<MarkupItem>()
+        Crop = Bounds {
+            X = 0.0
+            Y = 0.0
+            Width = num.Real(width)
+            Height = num.Real(height)
+        }
+        undo = col.NewVec<snapshot>()
+        redo = col.NewVec<snapshot>()
+        redacted = cairo.NewImageSurface(1, 1)
+        stale = true
+    }
+}
+
+// Returns a document for the pixels of a texture.
+fn DocumentFromTexture(texture display.Texture) Document {
+    const surface = cairo.NewImageSurface(
+        texture.GetWidth(),
+        texture.GetHeight()
+    )
+    surface.Flush()
+    const stride = u64.From(surface.Stride()) else {
+        return NewDocument($surface)
+    }
+    // SAFETY: the surface holds height rows of stride bytes.
+    unsafe {
+        display.TextureDownloadInto(
+            texture,
+            .B8G8R8A8Premultiplied,
+            surface.Data(),
+            stride
+        )
+    }
+    surface.MarkDirty()
+    NewDocument($surface)
+}
+
+// Returns a document for an image file in any format the display layer
+// reads.
+fn DocumentFromFile(path String) Result<Document, String> {
+    const texture = match display.NewTextureFromFilename(path) {
+        Ok(found): found
+        Err(problem): { return .Err(problem.Message + "") }
+    }
+    .Ok(DocumentFromTexture(texture))
+}

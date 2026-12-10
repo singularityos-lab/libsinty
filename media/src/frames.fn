@@ -1,0 +1,204 @@
+package sinty.media
+
+import sinty
+import sit
+import sit.display
+import sit.glib
+import sit.gobject
+import sit.gst
+import sit.gstapp
+
+fn framesKey() String {
+    "media-frames"
+}
+
+// Shows the video frames of a pipeline in a picture.
+//
+// Frames reach an app sink as RGBA and are taken on the main loop, about
+// once per display refresh while playing, so no frame is handled on a
+// GStreamer thread.
+struct VideoFrames {
+    // The picture showing the frames.
+    Picture sit.Picture
+    // The element to use as video sink; it wraps null when GStreamer lacks
+    // videoconvert or appsink.
+    Sink gst.Element
+    sink gstapp.AppSink
+    ticker u32
+
+    // Tells whether a frame was shown since the last clear.
+    fn HasFrame(self) bool {
+        sinty.ObjectNumber(self.Picture.Pointer(), framesKey(), 0.0) > 0.0
+    }
+
+    // Starts taking frames as they arrive.
+    fn Start(&self) void {
+        if self.ticker != 0 || self.Sink.IsNull() return
+        const picture = self.Picture.Pointer()
+        const sink = self.sink.Pointer()
+        self.ticker = glib.TimeoutAddFull(
+            0,
+            16,
+            fn() bool capture(picture, sink) {
+                takeFrame(picture, sink, false)
+                true
+            }
+        )
+    }
+
+    // Stops taking frames; the last one stays shown.
+    fn Stop(&self) void {
+        if self.ticker == 0 return
+        discard glib.SourceRemove(self.ticker)
+        self.ticker = 0
+    }
+
+    // Shows the frame a paused pipeline prepared, such as after a seek.
+    fn ShowPreroll(self) void {
+        if self.Sink.IsNull() return
+        takeFrame(self.Picture.Pointer(), self.sink.Pointer(), true)
+    }
+
+    // Removes the shown frame.
+    fn Clear(&self) void {
+        self.Stop()
+        sinty.SetObjectNumber(self.Picture.Pointer(), framesKey(), 0.0)
+        clearPicture(self.Picture)
+    }
+}
+
+fn clearPicture(picture sit.Picture) void {
+    // SAFETY: a null paintable is what the picture property accepts to clear.
+    unsafe {
+        gobject.SetObjectProperty(
+            picture.Pointer(),
+            "paintable",
+            null<*void>()
+        )
+    }
+}
+
+fn noElement() gst.Element {
+    // SAFETY: the wrapper of a null pointer answers IsNull and owns nothing.
+    unsafe {
+        return gst.ElementFromNullable(null<*void>())
+    }
+}
+
+fn noAppSink() gstapp.AppSink {
+    // SAFETY: the wrapper of a null pointer answers IsNull and owns nothing.
+    unsafe {
+        return gstapp.AppSinkFromNullable(null<*void>())
+    }
+}
+
+fn noVideoFrames($picture sit.Picture) VideoFrames {
+    VideoFrames {
+        Picture = $picture
+        Sink = noElement()
+        sink = noAppSink()
+        ticker = 0
+    }
+}
+
+fn takeFrame(picture *void, sink *void, preroll bool) void {
+    const appSink = gstapp.AppSinkFrom(sink, false)
+    const taken = pullOne(appSink, preroll)
+    const sample = match taken {
+        Some(found): found
+        None: { return }
+    }
+    const texture = match frameTexture(sample) {
+        Some(found): found
+        None: { return }
+    }
+    sit.PictureFrom(picture, false).SetPaintable(texture)
+    const shown = sinty.ObjectNumber(picture, framesKey(), 0.0)
+    sinty.SetObjectNumber(picture, framesKey(), shown + 1.0)
+}
+
+fn pullOne(sink gstapp.AppSink, preroll bool) Option<gst.Sample> {
+    if preroll return gstapp.TryPullPreroll(sink, 0)
+    var latest = Option<gst.Sample>.None
+    var more = true
+    while more {
+        match gstapp.TryPullSample(sink, 0) {
+            Some(found): { latest = .Some(found) }
+            None: { more = false }
+        }
+    }
+    latest
+}
+
+fn frameTexture(sample gst.Sample) Option<display.Texture> {
+    const caps = match sample.GetCaps() {
+        Some(found): found
+        None: { return .None }
+    }
+    const size = match gst.CapsVideoSize(caps) {
+        Some(found): found
+        None: { return .None }
+    }
+    const buffer = match sample.GetBuffer() {
+        Some(found): found
+        None: { return .None }
+    }
+    const block = match gst.BufferNativeBytes(buffer) {
+        Some(found): found
+        None: { return .None }
+    }
+    const stride = u64.From(size.Width) else {
+        return .None
+    }
+    .Some(display.NewMemoryTexture(
+            size.Width,
+            size.Height,
+            .R8G8B8A8,
+            block,
+            stride * 4
+        ))
+}
+
+fn newVideoFrames($picture sit.Picture) VideoFrames {
+    const convert = match gst.ElementFactoryMake("videoconvert", "") {
+        Some(found): found
+        None: { return noVideoFrames($picture) }
+    }
+    const made = match gst.ElementFactoryMake("appsink", "") {
+        Some(found): found
+        None: { return noVideoFrames($picture) }
+    }
+    const sink = gstapp.AppSinkFrom(made.Pointer(), false)
+    match gst.CapsFromString("video/x-raw,format=RGBA") {
+        Some(caps): sink.SetCaps(caps)
+        None: {}
+    }
+    sink.SetMaxBuffers(2)
+    sink.SetDrop(true)
+    const bin = gst.NewBin("")
+    discard bin.Add(convert)
+    discard bin.Add(made)
+    discard convert.Link(made)
+    match convert.GetStaticPad("sink") {
+        Some(pad): {
+            const ghost = gst.NewGhostPad("sink", pad)
+            discard bin.AddPad(gst.PadFrom(ghost.Pointer(), false))
+        }
+        None: {}
+    }
+    VideoFrames {
+        Picture = $picture
+        Sink = gst.ElementFrom(bin.Pointer(), false)
+        sink = gstapp.AppSinkFrom(made.Pointer(), false)
+        ticker = 0
+    }
+}
+
+// Creates a picture and the video sink that feeds it.
+fn NewVideoFrames() VideoFrames {
+    const picture = sit.NewPicture()
+    picture.SetContentFit(.Contain)
+    picture.SetCanShrink(true)
+    picture.AddCssClass("media-view-video")
+    newVideoFrames($picture)
+}

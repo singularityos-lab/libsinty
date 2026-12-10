@@ -24,6 +24,12 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.qr` | `qr` | QR code encoding and drawing |
 | `sinty.charts` | `charts` | Trend lines and statistics for charts |
 | `sinty.plugins` | `plugins` | The signed plugin catalog and per-app plugin folders |
+| `sinty.i18n` | `i18n` | Translated strings and placeholders |
+| `sinty.textrecognition` | `textrecognition` | Text recognition in images and a view with selectable text |
+| `sinty.pdf` | `pdf` | PDF reading, writing, signing, redaction and archival conversion |
+| `sinty.print` | `print` | Printing over IPP: printers, options, media sizes and jobs |
+| `sinty.markup` | `markup` | Image markup editor: shapes, text, redaction and crop |
+| `sinty.media` | `media` | Audio and video playback through GStreamer, with a player view |
 
 The style sheets come from [libsingularity](https://github.com/singularityos-lab/libsingularity), where they also build the GTK theme: the `sinty.style` package lives next to them in `src/`.
 
