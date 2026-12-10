@@ -1,0 +1,269 @@
+package sinty.plugins
+
+import keyfile
+import sinty.i18n as i18n
+import sinty.system as system
+import sit.gio as gio
+import sit.glib as glib
+import sit.peas as peas
+import std.collections
+import std.fs
+import std.text
+import texts
+import xdg
+
+extern c fn nativeLanguageNames() **const u8 as g_get_language_names
+
+// Key of a .plugin file naming the app that ships the plugin.
+fn PluginAppKey() String {
+    "X-Singularity-App"
+}
+
+// Key of a .plugin file naming the gettext domain of its strings.
+fn PluginGettextDomainKey() String {
+    "X-Singularity-Gettext-Domain"
+}
+
+// Key of a .plugin file listing app IDs that host the plugin.
+fn PluginHostKey() String {
+    "X-Singularity-Host"
+}
+
+// Returns the app host IDs declared in a .plugin file.
+fn PluginHostsOf(info peas.PluginInfo) texts.List {
+    var hosts = texts.NewList()
+    const raw = info.GetExternalData(PluginHostKey())
+    if raw == "" return hosts
+    const parts = texts.Split(raw, 59)
+    var index = 0
+    while index < parts.Len() {
+        const entry = texts.Trim(parts.At(index))
+        if entry != "" {
+            hosts.Append($entry)
+        }
+        index += 1
+    }
+    hosts
+}
+
+// Tells whether info describes an app-hosted plugin rather than a shell one.
+fn IsAppPlugin(info peas.PluginInfo) bool {
+    PluginHostsOf(info).Len() > 0
+}
+
+// Tells whether info targets appId as one of its hosts.
+fn IsHostedBy(info peas.PluginInfo, appId String) bool {
+    PluginHostsOf(info).Contains(appId)
+}
+
+// Tells whether info was shipped by an app and is enabled by default.
+fn IsAppShipped(info peas.PluginInfo) bool {
+    texts.Trim(info.GetExternalData(PluginAppKey())) != ""
+}
+
+fn settingsStrings(settings gio.Settings, key String) texts.List {
+    var list = texts.NewList()
+    var values = settings.GetStrv(key)
+    while true {
+        match values.PopFront() {
+            Some(entry): list.Append($entry)
+            None: { break }
+        }
+    }
+    list
+}
+
+fn setSettingsStrings(
+    settings gio.Settings,
+    key String,
+    values texts.List
+) void {
+    var items = collections.NewList<String>()
+    var index = values.Len() - 1
+    while index >= 0 {
+        items.PushFront(values.At(index) + "")
+        index -= 1
+    }
+    discard gio.SettingsSetStrvList(settings, key, $items)
+}
+
+// Tells whether a plugin should be loaded under settings.
+fn IsPluginEnabled(settings gio.Settings, info peas.PluginInfo) bool {
+    const module = info.GetModuleName()
+    if settingsStrings(settings, "enabled-plugins").Contains(module) return true
+    if !IsAppShipped(info) return false
+    if !gio.SettingsHasKey(settings, "disabled-plugins") return true
+    !settingsStrings(settings, "disabled-plugins").Contains(module)
+}
+
+// Records whether a plugin is enabled under settings.
+fn SetPluginEnabled(
+    settings gio.Settings,
+    info peas.PluginInfo,
+    enabled bool
+) void {
+    const module = info.GetModuleName()
+    var on = settingsStrings(settings, "enabled-plugins").Without(module)
+    if enabled && !IsAppShipped(info) {
+        on.Append(module + "")
+    }
+    setSettingsStrings(settings, "enabled-plugins", on)
+    if !gio.SettingsHasKey(settings, "disabled-plugins") return
+    var off = settingsStrings(settings, "disabled-plugins").Without(module)
+    if !enabled && IsAppShipped(info) {
+        off.Append(module + "")
+    }
+    setSettingsStrings(settings, "disabled-plugins", off)
+}
+
+// Returns the gettext domain an app uses from its app ID and Exec program.
+fn DomainForApp(appId String, executable String) String {
+    const trimmedExe = texts.Trim(executable)
+    if trimmedExe != "" return glib.PathGetBasename(trimmedExe)
+    var id = appId + ""
+    if text.EndsWith(id, ".desktop") {
+        id = texts.Slice(id, 0, text.ByteLen(id) - 8)
+    }
+    var lastDot u64 = 0
+    var foundDot = false
+    var index u64 = 0
+    while index < text.ByteLen(id) {
+        if texts.ByteAt(id, index) == 46 {
+            lastDot = index
+            foundDot = true
+        }
+        index += 1
+    }
+    var tail = id + ""
+    if foundDot {
+        tail = texts.Slice(id, lastDot + 1, text.ByteLen(id))
+    }
+    "singularity-" + glib.Utf8Strdown(tail, -1)
+}
+
+// Returns the first directory holding a .mo catalog for domain and languages.
+fn FindLocaleDir(
+    domain String,
+    dirs texts.List,
+    languages texts.List
+) String {
+    var d = 0
+    while d < dirs.Len() {
+        const dir = dirs.At(d)
+        var l = 0
+        while l < languages.Len() {
+            const lang = languages.At(l)
+            var parts = texts.NewList()
+            parts.Append(dir + "")
+            parts.Append(lang + "")
+            parts.Append("LC_MESSAGES")
+            parts.Append(domain + ".mo")
+            const path = system.BuildFilename(parts)
+            const exists = fs.Exists(path) else {
+                l += 1
+                continue
+            }
+            if exists return dir + ""
+            l += 1
+        }
+        d += 1
+    }
+    ""
+}
+
+fn desktopExecForApp(appId String) String {
+    var filename = appId + ".desktop"
+    if text.EndsWith(appId, ".desktop") {
+        filename = appId + ""
+    }
+    const dirs = xdg.DataDirectories()
+    var index = 0
+    while index < dirs.Len() {
+        var parts = texts.NewList()
+        parts.Append(dirs.At(index) + "")
+        parts.Append("applications")
+        parts.Append(filename + "")
+        const path = system.BuildFilename(parts)
+        const opened = keyfile.Open(path, keyfile.NoFlags()) else {
+            index += 1
+            continue
+        }
+        const execLine = opened.String("Desktop Entry", "Exec") else {
+            return ""
+        }
+        match system.ShellParseArgv(execLine) {
+            Some(argv): {
+                if argv.Len() > 0 return argv.At(0) + ""
+            }
+            None: {}
+        }
+        return ""
+    }
+    ""
+}
+
+// Returns the gettext domain of a plugin, or empty when it declares none.
+fn PluginGettextDomain(info peas.PluginInfo) String {
+    const explicit = texts.Trim(info.GetExternalData(PluginGettextDomainKey()))
+    if explicit != "" return explicit
+    const app = texts.Trim(info.GetExternalData(PluginAppKey()))
+    if app == "" return ""
+    DomainForApp(app, desktopExecForApp(app))
+}
+
+fn appendLocaleDirs(&dirs texts.List, moduleDir String) void {
+    const marker = "/singularity/plugins"
+    const cut = texts.Cut(moduleDir, marker)
+    if cut.Found && cut.Before != "" {
+        dirs.Append(cut.Before + "/locale")
+        const libCut = texts.Cut(cut.Before, "/lib")
+        if libCut.Found {
+            dirs.Append(libCut.Before + "/share/locale")
+        } else {
+            dirs.Append(glib.PathGetDirname(cut.Before) + "/share/locale")
+        }
+    }
+    match glib.FileReadLink("/proc/self/exe") {
+        Ok(exe): {
+            const prefix = glib.PathGetDirname(glib.PathGetDirname(exe))
+            dirs.Append(prefix + "/share/locale")
+        }
+        Err(_): {}
+    }
+    dirs.Append("/opt/local/share/locale")
+    dirs.Append(xdg.DataHome() + "/locale")
+    const sysDirs = xdg.DataDirectories()
+    var index = 0
+    while index < sysDirs.Len() {
+        dirs.Append(sysDirs.At(index) + "/locale")
+        index += 1
+    }
+}
+
+fn languageNames() texts.List {
+    var result = texts.NewList()
+    // SAFETY: g_get_language_names returns a process-owned string vector.
+    unsafe {
+        var raw = glib.TextListFromPointer(nativeLanguageNames())
+        while true {
+            match raw.PopFront() {
+                Some(entry): result.Append($entry)
+                None: { break }
+            }
+        }
+    }
+    result
+}
+
+// Binds the gettext domain of a plugin so its strings translate in the host.
+fn BindPluginTranslations(info peas.PluginInfo) String {
+    const domain = PluginGettextDomain(info)
+    if domain == "" return ""
+    var dirs = texts.NewList()
+    appendLocaleDirs(&dirs, info.GetModuleDir())
+    const found = FindLocaleDir(domain, dirs, languageNames())
+    if found != "" {
+        i18n.SetLocale(domain, found)
+    }
+    domain
+}
