@@ -1,0 +1,952 @@
+package sinty.pdf
+
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.numeric as num
+import sit.glib as glib
+import std.text
+import texts
+
+// Tells what a redaction removed and whether anything is still visible
+// under the redacted areas.
+struct RedactionReport implements col.Cloner<RedactionReport> {
+    // Holds how many characters were removed.
+    GlyphsRemoved i32
+    // Holds how many pictures were removed whole.
+    ImagesRemoved i32
+    // Holds how many pictures were kept with the area painted black.
+    ImagesCleaned i32
+    // Holds how many drawn shapes were removed.
+    PathsRemoved i32
+    // Holds how many annotations were removed.
+    AnnotationsRemoved i32
+    // Tells whether a second reading found nothing left in the areas.
+    Verified bool
+    // Describes what is still visible in the areas.
+    Leftovers col.Vec<String>
+
+    // Returns an independent copy.
+    fn Clone(self) RedactionReport {
+        RedactionReport {
+            GlyphsRemoved = self.GlyphsRemoved
+            ImagesRemoved = self.ImagesRemoved
+            ImagesCleaned = self.ImagesCleaned
+            PathsRemoved = self.PathsRemoved
+            AnnotationsRemoved = self.AnnotationsRemoved
+            Verified = self.Verified
+            Leftovers = col.CloneTexts(self.Leftovers)
+        }
+    }
+}
+
+fn emptyRedaction() RedactionReport {
+    RedactionReport {
+        GlyphsRemoved = 0
+        ImagesRemoved = 0
+        ImagesCleaned = 0
+        PathsRemoved = 0
+        AnnotationsRemoved = 0
+        Verified = false
+        Leftovers = col.NewVec<String>()
+    }
+}
+
+struct redactEdit implements col.Cloner<redactEdit> {
+    Content i32
+    At i32
+    Remove bool
+    Prefix pendingPrefix
+
+    fn Clone(self) redactEdit {
+        redactEdit {
+            Content = self.Content
+            At = self.At
+            Remove = self.Remove
+            Prefix = self.Prefix.Clone()
+        }
+    }
+}
+
+fn hitsAreas(box Rect, areas col.Vec<Rect>) bool {
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        const covered = box.OverlapRatio(area) > 0.15 ||
+            box.CenterInside(area)
+        if box.Intersects(area) && covered return true
+    }
+    false
+}
+
+fn pathHits(box Rect, areas col.Vec<Rect>) bool {
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        if box.Intersects(area) && box.OverlapRatio(area) >= 0.5 return true
+    }
+    false
+}
+
+fn touchesAreas(box Rect, areas col.Vec<Rect>) bool {
+    var index = 0
+    while index < areas.Len() {
+        if box.Intersects(col.At(areas, index)) return true
+        index += 1
+    }
+    false
+}
+
+fn insideAreas(box Rect, areas col.Vec<Rect>) bool {
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        const inside = box.Left >= area.Left - 0.5 &&
+            box.Right <= area.Right + 0.5 && box.Bottom >= area.Bottom - 0.5 &&
+            box.Top <= area.Top + 0.5
+        if inside return true
+    }
+    false
+}
+
+fn axisAligned(matrix Matrix) bool {
+    num.Abs(matrix.B) < 0.000001 && num.Abs(matrix.C) < 0.000001
+}
+
+struct textRebuild {
+    Array i32
+    Keep num.Octets
+    Pending f64
+    Element i32
+    Hex bool
+
+    fn Flush(&self, &objects Objects) void {
+        if self.Keep.Len() > 0 {
+            const kept = objects.String(self.Keep, 0, self.Keep.Len(), self.Hex)
+            objects.Add(self.Array, kept)
+            self.Keep = num.NewOctets(0)
+        }
+    }
+
+    fn FlushMove(&self, &objects Objects) void {
+        if self.Pending != 0.0 {
+            const rounded = num.Round(self.Pending * 1000.0) / 1000.0
+            objects.Add(self.Array, objects.Number(rounded))
+            self.Pending = 0.0
+        }
+    }
+}
+
+fn glyphMove(item Item, glyph Glyph, size f64) f64 {
+    var word = 0.0
+    if glyph.Space {
+        word = item.WordSpacing
+    }
+    0.0 - (glyph.Width * size + item.CharSpacing + word) * 1000.0 / size
+}
+
+fn rebuildElement(
+    &list Operations,
+    item Item,
+    areas col.Vec<Rect>,
+    element i32,
+    &state textRebuild
+) void {
+    const data = list.Objects.Data(element)
+    var size = item.FontSize
+    if size == 0.0 {
+        size = 1.0
+    }
+    var index = 0
+    while index < item.Glyphs.Len() {
+        const glyph = col.At(item.Glyphs, index)
+        index += 1
+        if glyph.Element != state.Element {
+            continue
+        }
+        if hitsAreas(glyph.Box, areas) {
+            state.Flush(&list.Objects)
+            state.Pending += glyphMove(item, glyph, size)
+            continue
+        }
+        state.FlushMove(&list.Objects)
+        state.Keep.AppendRange(data, glyph.Offset, glyph.Length)
+    }
+}
+
+fn rebuildText(
+    &list Operations,
+    item Item,
+    areas col.Vec<Rect>
+) i32 {
+    const elements = textElements(list, item.Operation)
+    const array = list.Objects.Array()
+    var element = 0
+    while element < elements.Len() {
+        const value = num.Int(elements.At(element))
+        if !list.Objects.Is(value, .Text) {
+            list.Objects.Add(array, value)
+            element += 1
+            continue
+        }
+        var state = textRebuild {
+            Array = array
+            Keep = num.NewOctets(0)
+            Pending = 0.0
+            Element = element
+            Hex = list.Objects.IsHex(value)
+        }
+        rebuildElement(&list, item, areas, value, &state)
+        state.Flush(&list.Objects)
+        state.FlushMove(&list.Objects)
+        element += 1
+    }
+    const removed = removedGlyphs(item, areas)
+    var operands = num.NewNumbers()
+    operands.Push(f64.From(array))
+    list.Replace(item.Operation, "TJ", operands)
+    removed
+}
+
+fn removedGlyphs(item Item, areas col.Vec<Rect>) i32 {
+    var count = 0
+    var index = 0
+    while index < item.Glyphs.Len() {
+        if hitsAreas(col.At(item.Glyphs, index).Box, areas) {
+            count += 1
+        }
+        index += 1
+    }
+    count
+}
+
+fn hitsText(item Item, areas col.Vec<Rect>) bool {
+    removedGlyphs(item, areas) > 0
+}
+
+fn quotePrefix(list Operations, item Item) Option<pendingPrefix> {
+    const at = item.Operation
+    const name = list.Name(at)
+    if name != "'" && name != "\"" return .None
+    .Some(pendingPrefix {
+        Content = item.Content
+        At = at
+        Quote = name == "\""
+        WordSpacing = list.Operand(at, 0)
+        CharSpacing = list.Operand(at, 1)
+    })
+}
+
+fn addMapped(&unit Rect, matrix Matrix, x f64, y f64) void {
+    unit.Add(matrix.X(x, y), matrix.Y(x, y))
+}
+
+fn deviceArea(inverse Matrix, area Rect, width i32, height i32) Rect {
+    var unit = EmptyRect()
+    addMapped(&unit, inverse, area.Left, area.Bottom)
+    addMapped(&unit, inverse, area.Right, area.Bottom)
+    addMapped(&unit, inverse, area.Left, area.Top)
+    addMapped(&unit, inverse, area.Right, area.Top)
+    const w = f64.From(width)
+    const h = f64.From(height)
+    RectOf(
+        num.Max(0.0, num.Min(w, unit.Left * w)),
+        num.Max(0.0, num.Min(h, (1.0 - unit.Top) * h)),
+        num.Max(0.0, num.Min(w, unit.Right * w)),
+        num.Max(0.0, num.Min(h, (1.0 - unit.Bottom) * h))
+    )
+}
+
+fn paintBlack(&raster imaging.Raster, region Rect) void {
+    var y = num.Int(num.Floor(region.Bottom))
+    const bottom = num.Int(num.Ceil(region.Top))
+    const left = num.Int(num.Floor(region.Left))
+    const right = num.Int(num.Ceil(region.Right))
+    while y < bottom {
+        var x = left
+        while x < right {
+            const at = (y * raster.Width + x) * 3
+            raster.Pixels.Set(at, 0)
+            raster.Pixels.Set(at + 1, 0)
+            raster.Pixels.Set(at + 2, 0)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn blankPixels(&raster imaging.Raster, ctm Matrix, areas col.Vec<Rect>) void {
+    const inverse = ctm.Inverse()
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        const region = deviceArea(inverse, area, raster.Width, raster.Height)
+        paintBlack(&raster, region)
+    }
+}
+
+fn regionIsBlack(raster imaging.Raster, ctm Matrix, area Rect) bool {
+    const region = deviceArea(ctm.Inverse(), area, raster.Width, raster.Height)
+    var y = num.Int(num.Ceil(region.Bottom))
+    const bottom = num.Int(num.Floor(region.Top))
+    const left = num.Int(num.Ceil(region.Left))
+    const right = num.Int(num.Floor(region.Right))
+    while y < bottom {
+        var x = left
+        while x < right {
+            if !darkPixel(raster, (y * raster.Width + x) * 3) return false
+            x += 1
+        }
+        y += 1
+    }
+    true
+}
+
+fn darkPixel(raster imaging.Raster, at i32) bool {
+    raster.Pixels.At(at) <= 8 && raster.Pixels.At(at + 1) <= 8 &&
+        raster.Pixels.At(at + 2) <= 8
+}
+
+fn contentResources(&interpreter Interpreter, content i32) i32 {
+    var stream = interpreter.TakeContent(content)
+    const resources = stream.Resources
+    interpreter.PutContent(content, $stream)
+    resources
+}
+
+fn markModified(&interpreter Interpreter, content i32) void {
+    if content == 0 return
+    var stream = interpreter.TakeContent(content)
+    stream.Modified = true
+    interpreter.PutContent(content, $stream)
+}
+
+fn cleanImage(
+    &document Document,
+    &interpreter Interpreter,
+    item Item,
+    areas col.Vec<Rect>
+) bool {
+    const usable = item.XObject != "" && !insideAreas(item.Box, areas) &&
+        axisAligned(item.Ctm)
+    if !usable return false
+    const resources = contentResources(&interpreter, item.Content)
+    const objects = document.SubDictionary(resources, "XObject")
+    const listed = document.Objects.Get(objects, item.XObject)
+    const original = document.Resolve(listed)
+    const decoded = match DecodeImage(&document, original) {
+        Some(raster): raster
+        None: { return false }
+    }
+    var raster = RgbRaster(decoded)
+    blankPixels(&raster, item.Ctm, areas)
+    const fresh = match RasterImage(&document, raster, 90) {
+        Ok(reference): reference
+        Err(error): {
+            discard error
+            return false
+        }
+    }
+    const mask = document.Objects.Get(original, "SMask")
+    if mask >= 0 {
+        document.Objects.Set(document.Resolve(fresh), "SMask", mask)
+    }
+    const name = UniqueResource(document.Objects, objects, "Rx")
+    document.Objects.Set(objects, name, fresh)
+    var stream = interpreter.TakeContent(item.Content)
+    var operands = num.NewNumbers()
+    operands.Push(f64.From(stream.Operations.Objects.Name(name)))
+    stream.Operations.Replace(item.Operation, "Do", operands)
+    interpreter.PutContent(item.Content, $stream)
+    true
+}
+
+fn isPathBuilding(name String) bool {
+    name == "m" || name == "l" || name == "c" || name == "v" || name == "y" ||
+        name == "re" || name == "h"
+}
+
+fn removePath(
+    &interpreter Interpreter,
+    item Item,
+    &edits col.Vec<redactEdit>
+) void {
+    var stream = interpreter.TakeContent(item.Content)
+    var at = item.Start
+    while at >= 0 && at < item.Operation {
+        if isPathBuilding(stream.Operations.Name(at)) {
+            edits.Push(removalAt(item.Content, at))
+        }
+        at += 1
+    }
+    stream.Operations.Replace(item.Operation, "n", num.NewNumbers())
+    interpreter.PutContent(item.Content, $stream)
+}
+
+fn removalAt(content i32, at i32) redactEdit {
+    redactEdit {
+        Content = content
+        At = at
+        Remove = true
+        Prefix = pendingPrefix {
+            Content = content
+            At = at
+            Quote = false
+            WordSpacing = -1
+            CharSpacing = -1
+        }
+    }
+}
+
+struct redactPass {
+    Report RedactionReport
+    Edits col.Vec<redactEdit>
+}
+
+fn redactText(
+    &interpreter Interpreter,
+    item Item,
+    areas col.Vec<Rect>,
+    &pass redactPass
+) void {
+    if !hitsText(item, areas) return
+    var stream = interpreter.TakeContent(item.Content)
+    match quotePrefix(stream.Operations, item) {
+        Some(prefix): {
+            pass.Edits.Push(redactEdit {
+                Content = item.Content
+                At = item.Operation
+                Remove = false
+                Prefix = prefix
+            })
+        }
+        None: {}
+    }
+    pass.Report.GlyphsRemoved += rebuildText(&stream.Operations, item, areas)
+    interpreter.PutContent(item.Content, $stream)
+    markModified(&interpreter, item.Content)
+}
+
+fn redactImage(
+    &document Document,
+    &interpreter Interpreter,
+    item Item,
+    areas col.Vec<Rect>,
+    &pass redactPass
+) void {
+    if !touchesAreas(item.Box, areas) return
+    const cleaned = cleanImage(&document, &interpreter, item, areas)
+    if cleaned {
+        pass.Report.ImagesCleaned += 1
+    }
+    if !cleaned {
+        pass.Edits.Push(removalAt(item.Content, item.Operation))
+        pass.Report.ImagesRemoved += 1
+    }
+    markModified(&interpreter, item.Content)
+}
+
+fn redactItem(
+    &document Document,
+    &interpreter Interpreter,
+    item Item,
+    areas col.Vec<Rect>,
+    &pass redactPass
+) void {
+    if isText(item.Kind) {
+        redactText(&interpreter, item, areas, &pass)
+        return
+    }
+    if itemIsImage(item.Kind) {
+        redactImage(&document, &interpreter, item, areas, &pass)
+        return
+    }
+    if !isPath(item.Kind) || !pathHits(item.Box, areas) return
+    removePath(&interpreter, item, &pass.Edits)
+    pass.Report.PathsRemoved += 1
+    markModified(&interpreter, item.Content)
+}
+
+fn itemIsImage(kind ItemKind) bool {
+    match kind {
+        Image: true
+        _: false
+    }
+}
+
+fn applyEdits(&interpreter Interpreter, edits col.Vec<redactEdit>) void {
+    var sorted = col.CloneVec(edits)
+    sorted.Sort(
+        fn(left redactEdit, right redactEdit) i32 {
+            right.At - left.At
+        }
+    )
+    var index = 0
+    while index < sorted.Len() {
+        const change = col.At(sorted, index)
+        index += 1
+        var stream = interpreter.TakeContent(change.Content)
+        if change.Remove {
+            stream.Operations.RemoveAt(change.At)
+        }
+        if !change.Remove {
+            insertPrefix(&stream.Operations, change.Prefix)
+        }
+        interpreter.PutContent(change.Content, $stream)
+    }
+}
+
+fn clearWidget(&document Document, annotation AnnotationInfo) void {
+    if annotation.Subtype != "Widget" return
+    const empty = document.Objects.Text("")
+    document.Objects.Set(annotation.Dictionary, "V", empty)
+    const parentValue = document.Objects.Get(annotation.Dictionary, "Parent")
+    const parent = document.Resolve(parentValue)
+    if document.Objects.IsDictionary(parent) {
+        document.Objects.Set(parent, "V", document.Objects.Text(""))
+    }
+}
+
+fn removeCoveredAnnotations(
+    &document Document,
+    page i32,
+    areas col.Vec<Rect>
+) i32 {
+    const annotations = ListAnnotations(&document, page)
+    var removed = 0
+    var index = 0
+    while index < annotations.Len() {
+        const annotation = col.At(annotations, index)
+        index += 1
+        const covered = annotation.Subtype != "Popup" &&
+            touchesAreas(annotation.Box, areas)
+        if covered {
+            clearWidget(&document, annotation)
+            RemoveAnnotation(&document, page, annotation.Reference)
+            removed += 1
+        }
+    }
+    removed
+}
+
+fn overlayLabel(
+    &document Document,
+    page i32,
+    areas col.Vec<Rect>,
+    fill num.Numbers,
+    label String
+) String {
+    if label == "" return ""
+    var font = FontForPattern(&document, "sans-serif:bold")
+    if !font.Ready return ""
+    const resources = document.PageResources(page, true)
+    const fonts = document.SubDictionary(resources, "Font")
+    const name = UniqueResource(document.Objects, fonts, "RF")
+    document.Objects.Set(fonts, name, font.Reference)
+    const light = fill.At(0) * 0.3 + fill.At(1) * 0.59 + fill.At(2) * 0.11
+    var grey = "1"
+    if light > 0.5 {
+        grey = "0"
+    }
+    var out = ""
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        const size = num.Min(10.0, area.Height() * 0.7)
+        const width = font.Measure(label, size)
+        if width > area.Width() || size < 3.0 {
+            continue
+        }
+        const x = area.Left + (area.Width() - width) / 2.0
+        const y = area.Bottom + (area.Height() - size * 0.7) / 2.0
+        out = out + "q BT " + grey + " g /" + name + " " + shortNumber(size) +
+            " Tf 1 0 0 1 " + shortNumber(x) + " " + shortNumber(y) + " Tm " +
+            font.Hex(&document, label) + " Tj ET Q\n"
+    }
+    out
+}
+
+fn coverAreas(areas col.Vec<Rect>, fill num.Numbers) String {
+    var out = "q\n" + shortNumber(fill.At(0)) + " " + shortNumber(fill.At(1)) +
+        " " + shortNumber(fill.At(2)) + " rg\n"
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        out = out + shortNumber(area.Left) + " " + shortNumber(area.Bottom) +
+            " " + shortNumber(area.Width()) + " " + shortNumber(area.Height()) +
+            " re f\n"
+    }
+    out + "Q\n"
+}
+
+// Removes for good everything drawn inside the areas of a page: text,
+// shapes, parts of pictures and annotations, then paints the areas with a
+// fill colour and an optional label, and reads the page again to check.
+fn Redact(
+    &document Document,
+    page i32,
+    areas col.Vec<Rect>,
+    fill num.Numbers,
+    label String
+) RedactionReport {
+    var pass = redactPass {
+        Report = emptyRedaction()
+        Edits = col.NewVec<redactEdit>()
+    }
+    if areas.Len() == 0 return pass.Report.Clone()
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    const items = col.CloneVec(interpreter.Items)
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        redactItem(&document, &interpreter, item, areas, &pass)
+    }
+    applyEdits(&interpreter, pass.Edits)
+    CommitEdits(&document, &interpreter)
+    interpreter.Close()
+    var report = pass.Report.Clone()
+    report.AnnotationsRemoved = removeCoveredAnnotations(&document, page, areas)
+    VerifyRedaction(&document, page, areas, &report)
+    var color = num.NumbersOf([0.0, 0.0, 0.0])
+    if fill.Len() >= 3 {
+        color = fill.Copy()
+    }
+    const cover = coverAreas(areas, color) +
+        overlayLabel(&document, page, areas, color, label)
+    var data = num.NewOctets(0)
+    data.AppendText(cover)
+    document.AppendPageContent(page, data, false)
+    report
+}
+
+fn imageClean(
+    &document Document,
+    &interpreter Interpreter,
+    item Item,
+    area Rect
+) bool {
+    if !text.StartsWith(item.XObject, "Rx") return false
+    const resources = contentResources(&interpreter, item.Content)
+    const objects = document.Lookup(resources, "XObject")
+    const image = document.Lookup(objects, item.XObject)
+    match DecodeImage(&document, image) {
+        Some(raster): regionIsBlack(RgbRaster(raster), item.Ctm, area)
+        None: false
+    }
+}
+
+fn imageLeftover(
+    &document Document,
+    &interpreter Interpreter,
+    item Item,
+    areas col.Vec<Rect>
+) bool {
+    var index = 0
+    while index < areas.Len() {
+        const area = col.At(areas, index)
+        index += 1
+        if item.Box.Intersects(area) {
+            return !imageClean(&document, &interpreter, item, area)
+        }
+    }
+    false
+}
+
+fn textLeftovers(
+    item Item,
+    areas col.Vec<Rect>,
+    &report RedactionReport
+) void {
+    var index = 0
+    while index < item.Glyphs.Len() {
+        const glyph = col.At(item.Glyphs, index)
+        index += 1
+        const visible = texts.Trim(glyph.Text) != ""
+        if visible && hitsAreas(glyph.Box, areas) {
+            report.Leftovers.Push("text \"" + glyph.Text + "\"")
+        }
+    }
+}
+
+fn itemLeftovers(
+    &document Document,
+    &interpreter Interpreter,
+    item Item,
+    areas col.Vec<Rect>,
+    &report RedactionReport
+) void {
+    if isText(item.Kind) {
+        textLeftovers(item, areas, &report)
+        return
+    }
+    if itemIsImage(item.Kind) {
+        if imageLeftover(&document, &interpreter, item, areas) {
+            report.Leftovers.Push("image " + item.XObject)
+        }
+        return
+    }
+    if isPath(item.Kind) && pathHits(item.Box, areas) {
+        report.Leftovers.Push("vector graphics")
+    }
+}
+
+// Reads a redacted page again and lists anything still drawn inside the
+// areas; Verified is true when nothing is.
+fn VerifyRedaction(
+    &document Document,
+    page i32,
+    areas col.Vec<Rect>,
+    &report RedactionReport
+) void {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    report.Leftovers = col.NewVec<String>()
+    const items = col.CloneVec(interpreter.Items)
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        itemLeftovers(&document, &interpreter, item, areas, &report)
+    }
+    interpreter.Close()
+    report.Verified = report.Leftovers.Len() == 0
+}
+
+// Marks an area of a page for redaction with a Redact annotation, to be
+// applied later by ApplyMarkedRedactions.
+fn MarkRedaction(
+    &document Document,
+    page i32,
+    area Rect,
+    label String,
+    author String
+) i32 {
+    const mark = document.Objects.Dictionary()
+    document.Objects.Set(mark, "Subtype", document.Objects.Name("Redact"))
+    document.Objects.Set(mark, "Rect", document.Objects.Numbers(area.Numbers()))
+    const quads = num.NumbersOf([
+            area.Left, area.Top, area.Right, area.Top, area.Left, area.Bottom,
+            area.Right, area.Bottom
+        ])
+    document.Objects.Set(mark, "QuadPoints", document.Objects.Numbers(quads))
+    const inside = num.NumbersOf([0.0, 0.0, 0.0])
+    document.Objects.Set(mark, "IC", document.Objects.Numbers(inside))
+    const border = num.NumbersOf([0.9, 0.1, 0.1])
+    document.Objects.Set(mark, "C", document.Objects.Numbers(border))
+    if label != "" {
+        document.Objects.Set(mark, "OverlayText", document.Objects.Text(label))
+    }
+    if author != "" {
+        document.Objects.Set(mark, "T", document.Objects.Text(author))
+    }
+    const outline = "0.9 0.1 0.1 RG 1.5 w " + shortNumber(area.Left + 0.75) +
+        " " + shortNumber(area.Bottom + 0.75) + " " +
+        shortNumber(area.Width() - 1.5) + " " +
+        shortNumber(area.Height() - 1.5) + " re S\n"
+    const look = Appearance(&document, area, outline, -1)
+    document.Objects.Set(mark, "AP", look)
+    AddAnnotation(&document, page, mark)
+}
+
+struct markedAreas {
+    Areas col.Vec<Rect>
+    Label String
+    Fill num.Numbers
+}
+
+fn quadAreas(
+    &document Document,
+    mark AnnotationInfo,
+    &areas col.Vec<Rect>
+) void {
+    const quads = document.Lookup(mark.Dictionary, "QuadPoints")
+    const count = document.Objects.Len(quads)
+    if !document.Objects.Is(quads, .Array) || count < 8 {
+        areas.Push(mark.Box)
+        return
+    }
+    var index = 0
+    while index + 7 < count {
+        areas.Push(quadBox(&document, quads, index))
+        index += 8
+    }
+}
+
+fn readMark(&document Document, mark AnnotationInfo, &found markedAreas) void {
+    quadAreas(&document, mark, &found.Areas)
+    const label = document.Lookup(mark.Dictionary, "OverlayText")
+    if document.Objects.Is(label, .Text) {
+        found.Label = document.Objects.TextOf(label)
+    }
+    const inside = document.Lookup(mark.Dictionary, "IC")
+    const colored = document.Objects.Is(inside, .Array) &&
+        document.Objects.Len(inside) == 3
+    if colored {
+        found.Fill = numberList(&document, inside)
+    }
+}
+
+fn numberList(&document Document, list i32) num.Numbers {
+    var out = num.NewNumbers()
+    var index = 0
+    while index < document.Objects.Len(list) {
+        const value = document.Resolve(document.Objects.At(list, index))
+        out.Push(document.Objects.NumberOf(value, 0.0))
+        index += 1
+    }
+    out
+}
+
+fn markedOn(&document Document, page i32) markedAreas {
+    var found = markedAreas {
+        Areas = col.NewVec<Rect>()
+        Label = ""
+        Fill = num.NumbersOf([0.0, 0.0, 0.0])
+    }
+    const annotations = ListAnnotations(&document, page)
+    var index = 0
+    while index < annotations.Len() {
+        const mark = col.At(annotations, index)
+        index += 1
+        if mark.Subtype == "Redact" {
+            readMark(&document, mark, &found)
+            RemoveAnnotation(&document, page, mark.Reference)
+        }
+    }
+    found
+}
+
+// Applies every Redact annotation in a document and returns one report
+// per page that had any.
+fn ApplyMarkedRedactions(&document Document) col.Vec<RedactionReport> {
+    var reports = col.NewVec<RedactionReport>()
+    var page = 0
+    while page < document.PageCount() {
+        const found = markedOn(&document, page)
+        if found.Areas.Len() > 0 {
+            var report =
+                Redact(&document, page, found.Areas, found.Fill, found.Label)
+            reports.Push($report)
+        }
+        page += 1
+    }
+    reports
+}
+
+struct pageGlyphs {
+    Text String
+    Glyphs col.Vec<Glyph>
+    Starts num.Numbers
+    LastY f64
+
+    fn Add(&self, glyph Glyph) void {
+        const y = (glyph.Box.Bottom + glyph.Box.Top) / 2.0
+        const newLine = self.LastY != num.MaxReal() &&
+            num.Abs(y - self.LastY) > glyph.Box.Height() * 0.6
+        if newLine {
+            self.Text = self.Text + "\n"
+            self.Starts.Push(-1.0)
+        }
+        self.LastY = y
+        const size = text.ByteLen(glyph.Text)
+        if size == 0 return
+        var byte u64 = 0
+        while byte < size {
+            self.Starts.Push(f64.From(self.Glyphs.Len()))
+            byte += 1
+        }
+        self.Text = self.Text + glyph.Text
+        self.Glyphs.Push(glyph.Clone())
+    }
+}
+
+fn collectGlyphs(&document Document, page i32) pageGlyphs {
+    var interpreter = NewInterpreter()
+    interpreter.RunPage(&document, page)
+    var found = pageGlyphs {
+        Text = ""
+        Glyphs = col.NewVec<Glyph>()
+        Starts = num.NewNumbers()
+        LastY = num.MaxReal()
+    }
+    var index = 0
+    while index < interpreter.Items.Len() {
+        const item = col.At(interpreter.Items, index)
+        index += 1
+        if !isText(item.Kind) {
+            continue
+        }
+        var at = 0
+        while at < item.Glyphs.Len() {
+            found.Add(col.At(item.Glyphs, at))
+            at += 1
+        }
+    }
+    interpreter.Close()
+    found
+}
+
+fn matchBoxes(
+    found pageGlyphs,
+    start i32,
+    end i32,
+    &result col.Vec<Rect>
+) void {
+    var box = EmptyRect()
+    var lineY = num.MaxReal()
+    var at = start
+    while at < end && at < found.Starts.Len() {
+        const slot = num.Int(found.Starts.At(at))
+        at += 1
+        if slot < 0 {
+            continue
+        }
+        const glyph = col.At(found.Glyphs, slot)
+        const y = (glyph.Box.Bottom + glyph.Box.Top) / 2.0
+        const newLine = lineY != num.MaxReal() &&
+            num.Abs(y - lineY) > glyph.Box.Height() * 0.6
+        if newLine {
+            result.Push(box)
+            box = EmptyRect()
+        }
+        lineY = y
+        box.Union(glyph.Box)
+    }
+    if !box.IsEmpty() {
+        result.Push(box)
+    }
+}
+
+// Finds where a regular expression matches the text of a page and
+// returns one rectangle per line of each match, ready for Redact.
+fn FindRedactionAreas(
+    &document Document,
+    page i32,
+    pattern glib.Regex
+) col.Vec<Rect> {
+    var result = col.NewVec<Rect>()
+    const found = collectGlyphs(&document, page)
+    const info = pattern.Match(found.Text, glib.RegexMatchFlagsDefault())
+    var more = info.Matches()
+    while more {
+        match info.FetchPos(0) {
+            Some(span): matchBoxes(found, span.Start, span.End, &result)
+            None: {}
+        }
+        more = match info.Next() {
+            Ok(next): next
+            Err(error): {
+                discard error
+                false
+            }
+        }
+    }
+    result
+}
