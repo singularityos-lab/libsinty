@@ -1,0 +1,376 @@
+package sinty
+
+import sinty.collections as col
+import sinty.i18n
+import sit
+import std.text as text
+import texts
+
+// How a drive is doing, as the disk health service reports it.
+enum DriveCondition {
+    // Holds no verdict yet.
+    Unknown
+    // Holds a healthy drive.
+    Good
+    // Holds a drive with a few errors.
+    Watch
+    // Holds a worn drive.
+    Worn
+    // Holds a failing drive.
+    Failing
+}
+
+// Reads the condition text the service reports.
+fn DriveConditionParse(value String) DriveCondition {
+    if value == "good" return .Good
+    if value == "watch" return .Watch
+    if value == "worn" return .Worn
+    if value == "failing" return .Failing
+    .Unknown
+}
+
+// The health record of one drive.
+struct DriveHealth {
+    // Holds the stable key of the drive.
+    Key String
+    // Holds the device node when connected, or empty.
+    Device String
+    // Holds the model name.
+    Name String
+    // Holds the serial number.
+    Serial String
+    // Holds the size in bytes.
+    Size u64
+    // Holds how the drive is doing.
+    Condition DriveCondition
+    // Holds the reasons behind the condition.
+    Reasons texts.List
+    // Holds when the drive was last seen, in Unix seconds.
+    LastSeen i64
+    // Holds the real capacity when it is smaller than the reported one.
+    RealSize u64
+}
+
+// Returns the bus name of the disk health service.
+fn DriveHealthBusName() String {
+    "dev.sinty.DiskHealth"
+}
+
+// Returns the object path of the disk health service.
+fn DriveHealthObjectPath() String {
+    "/dev/sinty/DiskHealth"
+}
+
+// Returns the interface of the disk health service.
+fn DriveHealthInterface() String {
+    "dev.sinty.DiskHealth1"
+}
+
+fn driveHealthSignature() String {
+    "(sssstsasxt)"
+}
+
+// Tells whether the drive is worn or failing.
+fn DriveHealthTroubled(health DriveHealth) bool {
+    match health.Condition {
+        Worn: {
+            return true
+        }
+        Failing: {
+            return true
+        }
+        _: {}
+    }
+    false
+}
+
+// Reads one drive record from a variant.
+fn DriveHealthFrom(value Variant) Option<DriveHealth> {
+    if value.Len() < 9 return .None
+    .Some(DriveHealth {
+        Key = text.Copy(value.At(0).Text())
+        Device = text.Copy(value.At(1).Text())
+        Name = text.Copy(value.At(2).Text())
+        Serial = text.Copy(value.At(3).Text())
+        Size = value.At(4).Uint64()
+        Condition = DriveConditionParse(value.At(5).Text())
+        Reasons = value.At(6).Strings()
+        LastSeen = value.At(7).Int64()
+        RealSize = value.At(8).Uint64()
+    })
+}
+
+fn driveHealthCall(
+    method String,
+    parameters Variant,
+    limit i32,
+    $done fn(Option<Variant>, String) void
+) void {
+    match SystemBus() {
+        Some(bus): {
+            bus.CallWith(
+                DriveHealthBusName(),
+                DriveHealthObjectPath(),
+                DriveHealthInterface(),
+                method,
+                parameters,
+                2,
+                limit,
+                $done
+            )
+        }
+        None: {
+            done(.None, "The system bus is not available")
+        }
+    }
+}
+
+// Asks the health of one device; nothing when it is not known.
+fn DriveHealthLookup(
+    device String,
+    $done fn(Option<DriveHealth>, String) void
+) void {
+    if device == "" {
+        done(.None, "")
+        return
+    }
+    driveHealthCall(
+        "Health",
+        VariantTuple1(VariantText(device)),
+        5000,
+        fn(reply Option<Variant>, problem String) void capture($done) {
+            match reply {
+                Some(tuple): {
+                    if tuple.Len() == 0 {
+                        done(.None, "")
+                        return
+                    }
+                    done(DriveHealthFrom(tuple.At(0)), "")
+                }
+                None: {
+                    done(.None, problem)
+                }
+            }
+        }
+    )
+}
+
+// Lists every drive the health service knows.
+fn DriveHealthAll($done fn(Option<col.Vec<DriveHealth>>, String) void) void {
+    driveHealthCall(
+        "Drives",
+        VariantTuple0(),
+        5000,
+        fn(reply Option<Variant>, problem String) void capture($done) {
+            match reply {
+                Some(tuple): {
+                    var found = col.NewVec<DriveHealth>()
+                    if tuple.Len() > 0 {
+                        const list = tuple.At(0)
+                        var index = 0
+                        while index < list.Len() {
+                            const entry = list.At(index)
+                            index += 1
+                            match DriveHealthFrom(entry) {
+                                Some(health): found.Push($health)
+                                None: {}
+                            }
+                        }
+                    }
+                    done(.Some(found), "")
+                }
+                None: {
+                    done(.None, problem)
+                }
+            }
+        }
+    )
+}
+
+// Tells whether the health service owns its name on the system bus.
+fn DriveHealthServiceRunning($done fn(bool) void) void {
+    match SystemBus() {
+        Some(bus): {
+            bus.CallWith(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                VariantTuple1(VariantText(DriveHealthBusName())),
+                0,
+                2000,
+                fn(reply Option<Variant>, problem String) void capture($done) {
+                    discard problem
+                    match reply {
+                        Some(tuple): {
+                            if tuple.Len() == 0 {
+                                done(false)
+                                return
+                            }
+                            done(tuple.At(0).Bool())
+                        }
+                        None: {
+                            done(false)
+                        }
+                    }
+                }
+            )
+        }
+        None: {
+            done(false)
+        }
+    }
+}
+
+// Follows the health service and reports every change.
+struct DriveHealthMonitor {
+    // Holds the subscription on the system bus.
+    Subscription u32
+}
+
+// Starts following the health service.
+fn DriveHealthMonitorNew(
+    $changed fn(String, DriveCondition, texts.List, bool) void
+) DriveHealthMonitor {
+    const bus = match SystemBus() {
+        Some(found): found
+        None: {
+            return DriveHealthMonitor { Subscription = 0 }
+        }
+    }
+    const id = bus.Subscribe(
+        "",
+        DriveHealthInterface(),
+        "Changed",
+        DriveHealthObjectPath(),
+        "",
+        fn(sender String, args Variant) void capture($changed) {
+            discard sender
+            if args.Len() < 4 return
+            changed(
+                text.Copy(args.At(0).Text()),
+                DriveConditionParse(args.At(1).Text()),
+                args.At(2).Strings(),
+                args.At(3).Bool()
+            )
+        }
+    )
+    DriveHealthMonitor { Subscription = id }
+}
+
+// Stops following the health service.
+fn DriveHealthMonitorStop(monitor DriveHealthMonitor) void {
+    if monitor.Subscription == 0 return
+    match SystemBus() {
+        Some(bus): {
+            bus.Unsubscribe(monitor.Subscription)
+        }
+        None: {}
+    }
+}
+
+// Describes the condition in one line.
+fn DriveHealthSummary(health DriveHealth) String {
+    match health.Condition {
+        Good: {
+            return i18n.Tr("No problems found")
+        }
+        Watch: {
+            return i18n.Tr("A few errors, nothing to worry about yet")
+        }
+        Worn: {
+            return i18n.Tr("Worn, copy your files to another drive")
+        }
+        Failing: {
+            return i18n.Tr("Failing, copy your files now")
+        }
+        Unknown: {}
+    }
+    i18n.Tr("Not checked yet")
+}
+
+// Returns the icon that marks the condition.
+fn DriveHealthIcon(health DriveHealth) String {
+    match health.Condition {
+        Worn: {
+            return text.Copy("dialog-warning-symbolic")
+        }
+        Failing: {
+            return text.Copy("dialog-error-symbolic")
+        }
+        _: {}
+    }
+    text.Copy("emblem-ok-symbolic")
+}
+
+fn driveReasonHardware(reason String) String {
+    if reason == "fake-capacity" {
+        return i18n.Tr(
+            "It reports more space than it really has, files written " +
+            "past that point are lost."
+        )
+    }
+    if reason == "smart-failing" {
+        return i18n.Tr("The drive itself reports that it is failing.")
+    }
+    if reason == "smart-worn" {
+        return i18n.Tr("The drive reports damaged areas.")
+    }
+    if reason == "unreadable" {
+        return i18n.Tr("Some parts of the drive could not be read back.")
+    }
+    if reason == "read-only" {
+        return i18n.Tr(
+            "Files could no longer be saved, so the drive was switched " +
+            "to read only."
+        )
+    }
+    text.Copy("")
+}
+
+fn driveReasonRuntime(reason String) String {
+    if reason == "check-failed" {
+        return i18n.Tr(
+            "A check of a Startup Key, a Key backup or a backup on this " +
+            "drive failed."
+        )
+    }
+    if reason == "io-error" {
+        return i18n.Tr("Reading or writing failed several times.")
+    }
+    if reason == "timeout" {
+        return i18n.Tr("The drive stopped answering several times.")
+    }
+    if reason == "reset" {
+        return i18n.Tr(
+            "The drive disconnected and reconnected by itself several times."
+        )
+    }
+    if reason == "slow-writes" {
+        return i18n.Tr("Saving files became much slower than usual.")
+    }
+    text.Copy("")
+}
+
+// Explains one reason code.
+fn DriveHealthReasonText(reason String) String {
+    const hardware = driveReasonHardware(reason)
+    if hardware != "" return hardware
+    const runtime = driveReasonRuntime(reason)
+    if runtime != "" return runtime
+    text.Copy(reason)
+}
+
+// Explains every reason behind the condition, one per line.
+fn DriveHealthExplain(health DriveHealth) String {
+    var out = ""
+    var index = 0
+    while index < health.Reasons.Len() {
+        if out != "" {
+            out = out + "\n"
+        }
+        out = out + DriveHealthReasonText(health.Reasons.At(index))
+        index += 1
+    }
+    out
+}
