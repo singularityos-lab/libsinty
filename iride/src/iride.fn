@@ -1,0 +1,407 @@
+package sinty.iride.native
+
+import std.bytes
+
+extern c fn irideNativeCheck(data *const u8, len usize) i32 as iride_check
+
+extern c fn irideNativeLook(
+    data *const u8,
+    len usize,
+    scheme u32,
+    accented i32,
+    black **const u8,
+    blackLen *usize,
+    white **const u8,
+    whiteLen *usize
+) i32 as iride_look
+
+extern c fn irideNativeMotion(
+    data *const u8,
+    len usize,
+    pixels u32,
+    duration *u32,
+    size *u32,
+    workLen *usize
+) i32 as iride_motion
+
+extern c fn irideNativePrepare(
+    data *const u8,
+    len usize,
+    pixels u32,
+    work *u8,
+    workLen usize
+) i32 as iride_prepare
+
+extern c fn irideNativeFrame(
+    data *const u8,
+    len usize,
+    pixels u32,
+    msec f64,
+    work *const u8,
+    workLen usize,
+    out *u8,
+    outLen usize
+) i32 as iride_frame
+
+extern c fn irideNativeTint(
+    black *const u8,
+    white *const u8,
+    len usize,
+    rgb u32,
+    out *u8,
+    outLen usize
+) i32 as iride_tint
+
+extern c fn irideMalloc0(size usize) *u8 as g_malloc0
+
+extern c fn irideFree(mem *void) void as g_free
+
+// Color scheme passed to libiride variant/look selection.
+enum Scheme {
+    // Light appearance variant.
+    Light
+    // Dark appearance variant.
+    Dark
+}
+
+fn schemeCode(scheme Scheme) u32 {
+    match scheme {
+        Light: 0
+        Dark: 1
+    }
+}
+
+// Sentinel RGB value indicating no accent color tinting.
+fn NoAccent() u32 {
+    4294967295
+}
+
+// Decoded monochrome/accented variant slices returned by Look.
+struct LookResult {
+    // Primary monochrome/dark-or-light variant payload.
+    Black own bytes.Bytes
+    // Optional white mask variant payload for accent tinting.
+    White Option<own bytes.Bytes>
+}
+
+// Motion metadata returned by Motion.
+struct MotionInfo {
+    // Animation duration in milliseconds.
+    Duration u32
+    // Output pixel side length.
+    Side u32
+    // Required work buffer size in bytes.
+    WorkSize usize
+}
+
+// Owned mutable scratch buffer for iride_prepare and iride_frame.
+struct WorkBuffer {
+    ptr *u8
+    len usize
+
+    // Returns the buffer size in bytes.
+    fn Len(self) usize {
+        self.len
+    }
+
+    fn drop(&self) void {
+        // SAFETY: ptr was allocated by g_malloc0 or is null.
+        unsafe {
+            if !isNull(pointerCast<*void>(self.ptr)) {
+                irideFree(pointerCast<*void>(self.ptr))
+            }
+        }
+    }
+}
+
+// Allocates a zero-initialized WorkBuffer of size bytes.
+fn NewWorkBuffer(size usize) WorkBuffer {
+    if size == 0 {
+        // SAFETY: empty buffer uses a typed null pointer.
+        unsafe {
+            return WorkBuffer { ptr = pointerCast<*u8>(null<*void>()) len = 0 }
+        }
+    }
+    // SAFETY: g_malloc0 returns an owned allocation freed on drop.
+    unsafe {
+        const mem = irideMalloc0(size)
+        return WorkBuffer { ptr = mem len = size }
+    }
+}
+
+// Owned RGBA/BGRA pixel buffer for iride_frame and iride_tint.
+struct FrameBuffer {
+    ptr *u8
+    len usize
+
+    // Returns the buffer size in bytes.
+    fn Len(self) usize {
+        self.len
+    }
+
+    // Copies the current pixel contents into an owned bytes.Bytes.
+    fn CopyBytes(self) own bytes.Bytes {
+        if self.len == 0 {
+            return bytes.FromText("")
+        }
+        // SAFETY: ptr points to len valid readable bytes.
+        unsafe {
+            match bytes.CopyFromRaw(
+                pointerCast<*const u8>(self.ptr),
+                u64.From(self.len)
+            ) {
+                Ok(out): { return out }
+                Err(err): {
+                    discard err
+                    return bytes.FromText("")
+                }
+            }
+        }
+    }
+
+    fn drop(&self) void {
+        // SAFETY: ptr was allocated by g_malloc0 or is null.
+        unsafe {
+            if !isNull(pointerCast<*void>(self.ptr)) {
+                irideFree(pointerCast<*void>(self.ptr))
+            }
+        }
+    }
+}
+
+// Allocates a zero-initialized FrameBuffer for a side x side BGRA frame.
+fn NewFrameBuffer(side u32) FrameBuffer {
+    const total = usize.From(side) * usize.From(side) * 4
+    if total == 0 {
+        // SAFETY: empty buffer uses a typed null pointer.
+        unsafe {
+            return FrameBuffer { ptr = pointerCast<*u8>(null<*void>()) len = 0 }
+        }
+    }
+    // SAFETY: g_malloc0 returns an owned allocation freed on drop.
+    unsafe {
+        const mem = irideMalloc0(total)
+        return FrameBuffer { ptr = mem len = total }
+    }
+}
+
+fn copySliceToBytes(ptr *const u8, len usize) own bytes.Bytes {
+    if len == 0 {
+        return bytes.FromText("")
+    }
+    // SAFETY: ptr points to len readable bytes returned by libiride.
+    unsafe {
+        match bytes.CopyFromRaw(ptr, u64.From(len)) {
+            Ok(out): { return out }
+            Err(err): {
+                discard err
+                return bytes.FromText("")
+            }
+        }
+    }
+}
+
+struct irideSpan {
+    ptr *u8
+    len usize
+
+    fn drop(&self) void {
+        // SAFETY: ptr was allocated by g_malloc0 or is null.
+        unsafe {
+            if !isNull(pointerCast<*void>(self.ptr)) {
+                irideFree(pointerCast<*void>(self.ptr))
+            }
+        }
+    }
+}
+
+fn spanOf(data bytes.Bytes) Option<irideSpan> {
+    const size = match data.Len() {
+        Ok(v): v
+        Err(err): {
+            discard err
+            return .None
+        }
+    }
+    if size == 0 return .None
+    const count = usize.From(size)
+    // SAFETY: g_malloc0 allocates count bytes; CopyToRaw fills them safely.
+    unsafe {
+        const mem = irideMalloc0(count)
+        if isNull(pointerCast<*void>(mem)) return .None
+        match data.CopyToRaw(mem, size) {
+            Ok: {
+                return .Some(irideSpan { ptr = mem len = count })
+            }
+            Err(err): {
+                discard err
+                irideFree(pointerCast<*void>(mem))
+                return .None
+            }
+        }
+    }
+}
+
+// Validates whether data is a well-formed Iride archive.
+fn Check(data bytes.Bytes) bool {
+    const span = match spanOf(data) {
+        Some(s): s
+        None: { return false }
+    }
+    // SAFETY: span.ptr is valid for span.len bytes.
+    unsafe {
+        return irideNativeCheck(pointerCast<*const u8>(span.ptr), span.len) == 0
+    }
+}
+
+// Selects the variant(s) matching scheme and accenting from data.
+fn Look(data bytes.Bytes, scheme Scheme, accented bool) Option<LookResult> {
+    const span = match spanOf(data) {
+        Some(s): s
+        None: { return .None }
+    }
+    // SAFETY: out pointers receive slices inside span for the call duration.
+    unsafe {
+        var blackPtr = pointerCast<*const u8>(null<*void>())
+        var blackLen usize = 0
+        var whitePtr = pointerCast<*const u8>(null<*void>())
+        var whiteLen usize = 0
+        const acc = if accented { 1 } else { 0 }
+        const rc = irideNativeLook(
+            pointerCast<*const u8>(span.ptr),
+            span.len,
+            schemeCode(scheme),
+            acc,
+            addressOf(blackPtr),
+            addressOf(blackLen),
+            addressOf(whitePtr),
+            addressOf(whiteLen)
+        )
+        if rc != 0 || isNull(pointerCast<*void>(blackPtr)) || blackLen == 0 {
+            return .None
+        }
+        const black = copySliceToBytes(blackPtr, blackLen)
+        const white = if !isNull(pointerCast<*void>(whitePtr)) && whiteLen > 0 {
+            Option<own bytes.Bytes>.Some(copySliceToBytes(whitePtr, whiteLen))
+        } else {
+            Option<own bytes.Bytes>.None
+        }
+        return .Some(LookResult { Black = black White = white })
+    }
+}
+
+// Queries motion duration, output side length, and work buffer size.
+fn Motion(data bytes.Bytes, pixels u32) Option<MotionInfo> {
+    const span = match spanOf(data) {
+        Some(s): s
+        None: { return .None }
+    }
+    // SAFETY: out pointers are stack locals of exact C ABI types.
+    unsafe {
+        var duration u32 = 0
+        var side u32 = 0
+        var workLen usize = 0
+        const rc = irideNativeMotion(
+            pointerCast<*const u8>(span.ptr),
+            span.len,
+            pixels,
+            addressOf(duration),
+            addressOf(side),
+            addressOf(workLen)
+        )
+        if rc != 0 || side == 0 {
+            return .None
+        }
+        return .Some(MotionInfo {
+            Duration = duration
+            Side = side
+            WorkSize = workLen
+        })
+    }
+}
+
+// Initializes work for rendering animation frames at pixels resolution.
+fn Prepare(data bytes.Bytes, pixels u32, &work WorkBuffer) bool {
+    if work.len == 0 return false
+    const span = match spanOf(data) {
+        Some(s): s
+        None: { return false }
+    }
+    // SAFETY: span and work buffers are valid for their recorded lengths.
+    unsafe {
+        return irideNativePrepare(
+            pointerCast<*const u8>(span.ptr),
+            span.len,
+            pixels,
+            work.ptr,
+            work.len
+        ) == 0
+    }
+}
+
+// Renders one frame at msec into out.
+fn Frame(
+    data bytes.Bytes,
+    pixels u32,
+    msec f64,
+    work WorkBuffer,
+    out FrameBuffer
+) bool {
+    if work.len == 0 || out.len == 0 return false
+    const span = match spanOf(data) {
+        Some(s): s
+        None: { return false }
+    }
+    // SAFETY: span, work, and out buffers are valid for their lengths.
+    unsafe {
+        return irideNativeFrame(
+            pointerCast<*const u8>(span.ptr),
+            span.len,
+            pixels,
+            msec,
+            pointerCast<*const u8>(work.ptr),
+            work.len,
+            out.ptr,
+            out.len
+        ) == 0
+    }
+}
+
+// Tints black and white frames with rgb into out.
+fn Tint(
+    black FrameBuffer,
+    white FrameBuffer,
+    rgb u32,
+    &out FrameBuffer
+) bool {
+    if black.len == 0 || white.len != black.len || out.len != black.len {
+        return false
+    }
+    // SAFETY: all three buffers have identical valid length.
+    unsafe {
+        return irideNativeTint(
+            pointerCast<*const u8>(black.ptr),
+            pointerCast<*const u8>(white.ptr),
+            black.len,
+            rgb,
+            out.ptr,
+            out.len
+        ) == 0
+    }
+}
+
+// Tints pixels in-place using white and rgb.
+fn TintInPlace(pixels FrameBuffer, white FrameBuffer, rgb u32) bool {
+    if pixels.len == 0 || white.len != pixels.len return false
+    // SAFETY: pixels and white have identical valid length.
+    unsafe {
+        return irideNativeTint(
+            pointerCast<*const u8>(pixels.ptr),
+            pointerCast<*const u8>(white.ptr),
+            pixels.len,
+            rgb,
+            pixels.ptr,
+            pixels.len
+        ) == 0
+    }
+}
