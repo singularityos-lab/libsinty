@@ -1,0 +1,613 @@
+package sinty.print
+
+import sinty.collections as col
+import sinty.i18n
+import sinty.system as system
+import sit.gio as gio
+import std.env
+import std.format
+import std.parse
+import std.text
+import texts
+
+// Names an administrative action a print service may offer.
+enum BackendFeature {
+    // Adds a queue for a device address.
+    AddUri
+    // Adds a queue for a device found nearby.
+    AddDiscovered
+    // Removes a queue.
+    Remove
+    // Makes a queue the default.
+    SetDefault
+    // Pauses and resumes a queue.
+    Pause
+    // Shares a queue with the network.
+    Share
+    // Renames a queue or changes its location.
+    EditInfo
+    // Stores the options a queue starts with.
+    DefaultOptions
+    // Adds a queue with a legacy driver.
+    LegacyDriver
+    // Holds and releases jobs.
+    HoldJobs
+    // Lists finished jobs.
+    CompletedJobs
+}
+
+fn featureBit(feature BackendFeature) u32 {
+    match feature {
+        AddUri: 1
+        AddDiscovered: 2
+        Remove: 4
+        SetDefault: 8
+        Pause: 16
+        Share: 32
+        EditInfo: 64
+        DefaultOptions: 128
+        LegacyDriver: 256
+        HoldJobs: 512
+        CompletedJobs: 1024
+    }
+}
+
+// Describes the print service of the session and what it can do. Every
+// service answers the IPP dialect of the CUPS socket; they differ in the
+// administrative operations they offer.
+struct PrinterBackend {
+    // Holds "cups" or "torchio".
+    Id String
+    features u32
+
+    // Tells whether the service offers an action.
+    fn Can(self, feature BackendFeature) bool {
+        const bit = featureBit(feature)
+        (self.features & bit) == bit
+    }
+}
+
+fn cupsFeatures() u32 {
+    2047
+}
+
+fn torchioFeatures() u32 {
+    cupsFeatures() - featureBit(.Share) - featureBit(.LegacyDriver)
+}
+
+// Returns the print service of the session. SINGULARITY_PRINT_BACKEND
+// may force "cups" or "torchio"; otherwise Torchio is used when its
+// command is installed.
+fn DefaultPrinterBackend() PrinterBackend {
+    var forced = ""
+    var named = false
+    match env.Get("SINGULARITY_PRINT_BACKEND") {
+        Ok(found): {
+            match found {
+                Some(value): {
+                    forced = value
+                    named = true
+                }
+                None: {}
+            }
+        }
+        Err(error): {
+            discard error
+        }
+    }
+    const torchio = forced == "torchio" ||
+        (!named && system.FindProgram("torchio") != "")
+    if torchio {
+        return PrinterBackend { Id = "torchio" features = torchioFeatures() }
+    }
+    PrinterBackend { Id = "cups" features = cupsFeatures() }
+}
+
+// Describes a legacy driver a queue can use.
+struct LegacyDriver implements col.Cloner<LegacyDriver> {
+    // Holds the driver name the print service knows it by.
+    Id String
+    // Holds the printer make and model the driver is for.
+    MakeModel String
+    // Holds the printer make.
+    Make String
+
+    // Returns an independent copy.
+    fn Clone(self) LegacyDriver {
+        LegacyDriver {
+            Id = self.Id + ""
+            MakeModel = self.MakeModel + ""
+            Make = self.Make + ""
+        }
+    }
+}
+
+// Returns the CUPS operation code that lists legacy drivers.
+fn GetDriversOperation() u64 {
+    16396
+}
+
+// Builds the request that adds a queue for a device, with a legacy driver
+// or driverless when driver is empty.
+fn AddPrinterWithDriverRequest(
+    name String,
+    uri String,
+    info String,
+    location String,
+    driver String
+) PrintRequest {
+    var built = AddPrinterRequest(name, uri, info, location)
+    if driver == "" return built
+    built.Message.Put(
+        OperationGroup(),
+        "ppd-name",
+        TextValue(NameTag(), driver)
+    )
+    built
+}
+
+// Builds the request that shares a queue or stops sharing it.
+fn SetSharedRequest(name String, shared bool) PrintRequest {
+    var built = adminRequest(AddModifyPrinterOperation(), name)
+    built.Message.Put(
+        PrinterGroup(),
+        "printer-is-shared",
+        BooleanValue(shared)
+    )
+    built
+}
+
+// Builds the request that lists legacy drivers.
+fn DriversRequest() PrintRequest {
+    var message = request(GetDriversOperation())
+    requested(&message, "ppd-name ppd-make-and-model ppd-make")
+    PrintRequest { Message = message Resource = "/" }
+}
+
+fn driverBefore(left LegacyDriver, right LegacyDriver) bool {
+    text.Compare(texts.Lower(left.MakeModel), texts.Lower(right.MakeModel)) <
+        0
+}
+
+// Reads the drivers from an answer to DriversRequest, by make and model.
+fn DriversFrom(answer IppMessage) col.Vec<LegacyDriver> {
+    var list = col.NewVec<LegacyDriver>()
+    var index = 0
+    while index < answer.Groups.Len() {
+        const group = col.At(answer.Groups, index)
+        index += 1
+        const name = group.Text("ppd-name")
+        if name == "" || name == "everywhere" || name == "raw" continue
+        var model = group.Text("ppd-make-and-model")
+        if model == "" {
+            model = name + ""
+        }
+        const driver = LegacyDriver {
+            Id = name
+            MakeModel = model
+            Make = group.Text("ppd-make")
+        }
+        var place = list.Len()
+        while place > 0 && driverBefore(driver, col.At(list, place - 1)) {
+            place -= 1
+        }
+        list.Insert(place, $driver)
+    }
+    list
+}
+
+// Tells whether a group says the queue is the default one.
+fn printerTypeDefault(group IppGroup) bool {
+    (group.Integer("printer-type", 0) & 131072) != 0
+}
+
+// Names the default queue, or empty when there is none.
+task DefaultPrinter() String {
+    const asking = DefaultRequest()
+    const sending = spawn exchange($asking, .None)
+    const outcome = $sending.wait()
+    match outcome {
+        Ok(answer): {
+            if !answer.Succeeded() return ""
+            DefaultFrom(answer)
+        }
+        Err(error): {
+            discard error
+            ""
+        }
+    }
+}
+
+// Reads one queue.
+task GetPrinter($name String) Result<Option<Printer>, PrintError> {
+    const asking = PrinterRequest(name)
+    const sending = spawn Send($asking, .None)
+    const outcome = $sending.wait()
+    const answer = outcome else error {
+        return .Err(error)
+    }
+    const group = match answer.First(PrinterGroup()) {
+        Some(value): value
+        None: { return .Ok(.None) }
+    }
+    var found = PrinterFrom(group)
+    if found.Name == "" {
+        found.Name = name + ""
+    }
+    const preferring = spawn DefaultPrinter()
+    const preferred = $preferring.wait()
+    found.Default = preferred == found.Name
+    .Ok(.Some(found))
+}
+
+task jobOperation(operation u64, id i32) Result<void, PrintError> {
+    const built = JobRequest(operation, id)
+    const sending = spawn Send($built, .None)
+    const outcome = $sending.wait()
+    match outcome {
+        Ok(result): { discard result }
+        Err(problem): { return .Err(problem) }
+    }
+    .Ok
+}
+
+// Cancels a job.
+task CancelJob(id i32) Result<void, PrintError> {
+    const running = spawn jobOperation(CancelJobOperation(), id)
+    const result = $running.wait()
+    result
+}
+
+// Holds a job until it is released.
+task HoldJob(id i32) Result<void, PrintError> {
+    const running = spawn jobOperation(HoldJobOperation(), id)
+    const result = $running.wait()
+    result
+}
+
+// Releases a held job.
+task ReleaseJob(id i32) Result<void, PrintError> {
+    const running = spawn jobOperation(ReleaseJobOperation(), id)
+    const result = $running.wait()
+    result
+}
+
+task administer($built PrintRequest) Result<void, PrintError> {
+    const sending = spawn Send($built, .None)
+    const outcome = $sending.wait()
+    match outcome {
+        Ok(result): { discard result }
+        Err(problem): { return .Err(problem) }
+    }
+    .Ok
+}
+
+// Adds a queue for a device, with a legacy driver or driverless when
+// driver is empty.
+task AddPrinter(
+    $name String,
+    $uri String,
+    $info String,
+    $location String,
+    $driver String
+) Result<void, PrintError> {
+    const built = AddPrinterWithDriverRequest(
+        name,
+        uri,
+        info,
+        location,
+        driver
+    )
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Adds a queue for a device found nearby, named after what people chose.
+task AddDiscovered(
+    $device DiscoveredPrinter,
+    $name String
+) Result<void, PrintError> {
+    const built = AddPrinterRequest(
+        SanitizeName(name),
+        device.Uri,
+        name,
+        device.Location
+    )
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Removes a queue.
+task RemovePrinter($name String) Result<void, PrintError> {
+    const built = RemovePrinterRequest(name)
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Makes a queue the default.
+task SetDefaultPrinter($name String) Result<void, PrintError> {
+    const built = SetDefaultRequest(name)
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Pauses a queue, or resumes it and lets it take jobs again.
+task SetPaused($name String, paused bool) Result<void, PrintError> {
+    const built = PauseRequest(name, paused)
+    const running = spawn administer($built)
+    const outcome = $running.wait()
+    outcome else error {
+        return .Err(error)
+    }
+    if paused return .Ok
+    const accepting = AcceptRequest(name)
+    const accept = spawn administer($accepting)
+    const accepted = $accept.wait()
+    match accepted {
+        Ok: {}
+        Err(error): {
+            discard error
+        }
+    }
+    .Ok
+}
+
+// Shares a queue with the network, or stops sharing it.
+task SetShared(
+    $backend PrinterBackend,
+    $name String,
+    shared bool
+) Result<void, PrintError> {
+    if !backend.Can(.Share) {
+        return .Err(
+            printError(
+                .Unsupported,
+                i18n.Tr("Sharing is managed by the print service")
+            )
+        )
+    }
+    const built = SetSharedRequest(name, shared)
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Renames a queue or changes its location.
+task SetInfo(
+    $name String,
+    $info String,
+    $location String
+) Result<void, PrintError> {
+    const built = SetInfoRequest(name, info, location)
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Stores the options a queue starts with.
+task SetDefaultOptions(
+    $name String,
+    $options JobOptions
+) Result<void, PrintError> {
+    const built = SetDefaultsRequest(name, options)
+    const running = spawn administer($built)
+    const result = $running.wait()
+    result
+}
+
+// Lists devices that have no queue yet, driverless ones first.
+task Discover() Result<col.Vec<DiscoveredPrinter>, PrintError> {
+    const built = DevicesRequest()
+    const asking = spawn exchange($built, .None)
+    const outcome = $asking.wait()
+    const answer = outcome else error {
+        return .Err(error)
+    }
+    if answer.Code == 1030 return .Ok(col.NewVec<DiscoveredPrinter>())
+    CheckIpp(answer) else error {
+        return .Err(error)
+    }
+    .Ok(DevicesFrom(answer))
+}
+
+// Lists the legacy drivers of the print service.
+task LegacyDrivers(
+    $backend PrinterBackend
+) Result<col.Vec<LegacyDriver>, PrintError> {
+    if !backend.Can(.LegacyDriver) {
+        return .Err(
+            printError(
+                .Unsupported,
+                i18n.Tr("This print service does not use legacy drivers")
+            )
+        )
+    }
+    const built = DriversRequest()
+    const sending = spawn Send($built, .None)
+    const outcome = $sending.wait()
+    const answer = outcome else error {
+        return .Err(error)
+    }
+    .Ok(DriversFrom(answer))
+}
+
+// Holds where a device address points.
+struct DeviceAddress {
+    // Holds the host name or address.
+    Host String
+    // Holds the port.
+    Port u16
+    // Tells whether the device speaks TLS.
+    Secure bool
+    // Holds the HTTP path of the printer.
+    Resource String
+}
+
+fn parseDeviceHost(
+    authority String,
+    defaultPort u16,
+    secure bool,
+    resource String
+) Option<DeviceAddress> {
+    var host = authority + ""
+    var portText = ""
+    var port = defaultPort
+    if text.StartsWith(authority, "[") {
+        const closing = texts.Cut(authority, "]")
+        host = texts.Slice(closing.Before, 1, text.ByteLen(closing.Before))
+        if text.StartsWith(closing.After, ":") {
+            const after = closing.After + ""
+            portText = texts.Slice(after, 1, text.ByteLen(after))
+        }
+    } else {
+        const colon = texts.Cut(authority, ":")
+        if colon.Found {
+            host = colon.Before + ""
+            portText = colon.After + ""
+        }
+    }
+    if portText != "" {
+        const parsed = parse.U64(portText) else {
+            return .None
+        }
+        const narrowed = u16.From(parsed) else {
+            return .None
+        }
+        port = narrowed
+    }
+    if host == "" return .None
+    .Some(DeviceAddress {
+        Host = host
+        Port = port
+        Secure = secure
+        Resource = resource + ""
+    })
+}
+
+// Reads an ipp, ipps, http or https device address.
+fn ParseDeviceAddress(uri String) Option<DeviceAddress> {
+    const scheme = texts.Cut(uri, "://")
+    if !scheme.Found return .None
+    const kind = texts.Lower(scheme.Before)
+    const known = kind == "ipp" || kind == "ipps" || kind == "http" ||
+        kind == "https"
+    if !known return .None
+    const secure = kind == "ipps" || kind == "https"
+    var defaultPort u16 = 631
+    if kind == "http" {
+        defaultPort = 80
+    }
+    if kind == "https" {
+        defaultPort = 443
+    }
+    const pathCut = texts.Cut(scheme.After, "/")
+    var resource = "/"
+    if pathCut.Found {
+        resource = "/" + pathCut.After
+    }
+    const user = texts.Cut(pathCut.Before, "@")
+    const authority = user.After + "" if user.Found else pathCut.Before + ""
+    parseDeviceHost(authority, defaultPort, secure, resource)
+}
+
+fn deviceRequest(address DeviceAddress, length u64) String {
+    "POST " + address.Resource + " HTTP/1.1\r\n" + "Host: " + address.Host +
+        ":" + format.U64(u64.From(address.Port)) + "\r\n" +
+        "Content-Type: application/ipp\r\n" + "Content-Length: " +
+        format.U64(length) + "\r\n" + "Connection: close\r\n\r\n"
+}
+
+// Reads what a device can do by asking it directly, for example before a
+// queue exists or to read supply levels the print service does not relay.
+// It blocks, so call it from a worker thread.
+fn ProbeDevice(uri String) Result<IppGroup, PrintError> {
+    if text.StartsWith(uri, "dnssd://") {
+        return .Err(
+            printError(.Unsupported, i18n.Tr("Resolve the address first"))
+        )
+    }
+    const address = match ParseDeviceAddress(uri) {
+        Some(value): value
+        None: {
+            return .Err(
+                printError(.Invalid, i18n.Tr("This is not a printer address"))
+            )
+        }
+    }
+    var message = request(GetPrinterAttributesOperation())
+    message.Put(OperationGroup(), "printer-uri", TextValue(UriTag(), uri))
+    requested(&message, capabilityAttributes())
+    const body = EncodeIpp(message) else {
+        return .Err(
+            printError(.Invalid, i18n.Tr("The request could not be encoded"))
+        )
+    }
+    const length = body.Len() else {
+        return .Err(unreachable())
+    }
+    const sent = joined(deviceRequest(address, length), body, .None) else {
+        return .Err(unreachable())
+    }
+    const reply = gio.ExchangeOverSocket(
+        address.Host,
+        address.Port,
+        address.Secure,
+        true,
+        sent,
+        responseLimit(),
+        8
+    ) else {
+        return .Err(
+            printError(.Unreachable, i18n.Tr("The printer did not answer"))
+        )
+    }
+    const ipp = HttpBody(reply) else error {
+        return .Err(error)
+    }
+    const decoded = DecodeIpp(ipp) else {
+        return .Err(
+            printError(.Invalid, i18n.Tr("The printer answered badly"))
+        )
+    }
+    const DecodedIpp { Message Next } = decoded
+    discard Next
+    CheckIpp(Message) else error {
+        return .Err(error)
+    }
+    const group = match Message.First(PrinterGroup()) {
+        Some(value): value
+        None: {
+            return .Err(
+                printError(.NotFound, i18n.Tr("The device is not a printer"))
+            )
+        }
+    }
+    .Ok(group)
+}
+
+// Reads supply levels from the device itself when the print service has
+// none yet, for example before the first job of a queue. It blocks, so
+// call it from a worker thread.
+fn FillMarkers(&printer Printer) void {
+    if printer.Markers.Len() > 0 return
+    const ipp = text.StartsWith(printer.DeviceUri, "ipp://") ||
+        text.StartsWith(printer.DeviceUri, "ipps://")
+    if !ipp return
+    match ProbeDevice(printer.DeviceUri) {
+        Ok(group): {
+            printer.Markers = markersFrom(group)
+        }
+        Err(error): {
+            discard error
+        }
+    }
+}
+
+// Reads the supply levels in a group a device answered.
+fn MarkersFrom(group IppGroup) col.Vec<Marker> {
+    markersFrom(group)
+}
