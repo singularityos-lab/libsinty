@@ -1,0 +1,493 @@
+package sinty
+
+import keyfile
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+export c var sysThemeFollowing i32 as sinty_system_theme_following = 0
+
+export c var sysThemePending u32 as sinty_system_theme_pending = 0
+
+export c var sysThemeDesktop usize as sinty_system_theme_desktop = 0
+
+// Returns the base name of the generated GTK system theme.
+fn SystemThemeName() String {
+    "Singularity"
+}
+
+fn systemThemeGlassSuffix() String {
+    "-glass"
+}
+
+fn systemThemeGlassCss() String {
+    "window.background:not(.singularity-app):not(.popup):not(.tooltip) {" +
+        " background-color: alpha(@window_bg, 0.82); }\n" +
+        "window:not(.singularity-app) headerbar {" +
+        " background-color: alpha(@toolbar_bg, 0.55); }\n"
+}
+
+fn systemThemeDesktop() Option<gio.Settings> {
+    // SAFETY: main thread only; the cached desktop settings live for good.
+    unsafe {
+        if sysThemeDesktop == 0 return .None
+        return .Some(
+            gio.SettingsFrom(pointerFromAddress<*void>(sysThemeDesktop), false)
+        )
+    }
+}
+
+fn watchSystemThemeKey(settings gio.Settings, schema String, key String) void {
+    if !hasKey(schema, key) return
+    discard WatchSetting(settings, key, fn() void {
+        scheduleSystemTheme()
+    })
+}
+
+fn watchSystemThemeContrast() void {
+    match SafeSettings(contrastSchema()) {
+        Some(a11y): {
+            const kept = gio.SettingsFrom(gobject.Ref(a11y.Pointer()), false)
+            watchSystemThemeKey(kept, contrastSchema(), "high-contrast")
+        }
+        None: {}
+    }
+}
+
+// Follows desktop theme, accent, contrast and glass settings, keeping GTK
+// themes and settings.ini in sync.
+fn SystemThemeFollow() void {
+    // SAFETY: main thread only; following state lives for the process.
+    unsafe {
+        if sysThemeFollowing != 0 return
+        sysThemeFollowing = 1
+    }
+    match SafeSettings(desktopSchema()) {
+        Some(desktop): {
+            const kept = gobject.Ref(desktop.Pointer())
+            // SAFETY: main thread only; stored settings live for the process.
+            unsafe {
+                sysThemeDesktop = pointerAddress(kept)
+            }
+            const ref = gio.SettingsFrom(kept, false)
+            watchSystemThemeKey(ref, desktopSchema(), "accent-color")
+            watchSystemThemeKey(ref, desktopSchema(), "custom-accent-color")
+            watchSystemThemeKey(ref, desktopSchema(), "high-contrast")
+            watchSystemThemeKey(ref, desktopSchema(), "auto-gtk-theming")
+            watchSystemThemeKey(ref, desktopSchema(), "icon-theme")
+            watchSystemThemeKey(ref, desktopSchema(), "background-effect")
+            watchSystemThemeKey(ref, desktopSchema(), "dink")
+        }
+        None: {}
+    }
+    watchSystemThemeContrast()
+    const emitter = ensureThemeMode()
+    OnObjectEvent(emitter, "changed", fn() void {
+        scheduleSystemTheme()
+    })
+    scheduleSystemTheme()
+}
+
+fn systemThemeAutoEnabled(desktop Option<gio.Settings>) bool {
+    match desktop {
+        Some(settings): {
+            if !hasKey(desktopSchema(), "auto-gtk-theming") return true
+            return settings.GetBoolean("auto-gtk-theming")
+        }
+        None: {
+            return true
+        }
+    }
+}
+
+fn runScheduledSystemTheme() void {
+    const desktop = systemThemeDesktop()
+    const auto = systemThemeAutoEnabled(desktop)
+    const hex = accentHex(configuredAccent())
+    const fg = foregroundFor(hex)
+    const effect = ReadBackgroundEffect(desktop)
+    const glass = backgroundEffectCode(effect) != 0
+    SystemThemeSync(ThemeAppDark(), highContrast(), auto, hex, fg, glass)
+}
+
+fn scheduleSystemTheme() void {
+    // SAFETY: main thread only.
+    unsafe {
+        if sysThemePending != 0 return
+    }
+    const id = glib.IdleAddFull(0, fn() bool {
+        // SAFETY: main thread only.
+        unsafe {
+            sysThemePending = 0
+        }
+        runScheduledSystemTheme()
+        false
+    })
+    // SAFETY: main thread only.
+    unsafe {
+        sysThemePending = id
+    }
+}
+
+// Writes gtk-theme-name for a GTK version directory in settings.ini.
+fn SetSystemThemeName(version String, theme String) void {
+    writeSystemThemeSettings(version, .Some(text.Copy(theme)), .None)
+}
+
+fn syncInterfaceKey(settings gio.Settings, key String, value String) void {
+    if settings.GetString(key) != value {
+        discard settings.SetString(key, value)
+    }
+}
+
+fn optionalTheme(enabled bool, published String) Option<String> {
+    if !enabled return .None
+    .Some(text.Copy(published))
+}
+
+// Synchronizes GNOME interface settings, the published GTK theme variant,
+// and GTK 3/4 settings.ini files.
+fn SystemThemeSync(
+    dark bool,
+    contrast bool,
+    singularityTheme bool,
+    accent String,
+    accentFg String,
+    glass bool
+) void {
+    var published = ""
+    if singularityTheme {
+        const scheme = systemThemeScheme(dark, contrast)
+        published = SystemThemePublish(
+            scheme,
+            accent,
+            accentFg,
+            glass && !contrast
+        )
+    }
+    const icons = systemThemeIconTheme(accent)
+    match SafeSettings(interfaceSchema()) {
+        Some(settings): {
+            var colorScheme = "default"
+            if dark {
+                colorScheme = "prefer-dark"
+            }
+            discard settings.SetString("color-scheme", colorScheme)
+            syncSystemAccentName(settings, accent)
+            if singularityTheme {
+                syncInterfaceKey(settings, "gtk-theme", published)
+            }
+            syncInterfaceKey(settings, "icon-theme", icons)
+        }
+        None: {}
+    }
+    writeSystemThemeSettings(
+        "gtk-3.0",
+        optionalTheme(singularityTheme, published),
+        .Some(text.Copy(icons))
+    )
+    writeSystemThemeSettings(
+        "gtk-4.0",
+        optionalTheme(singularityTheme, published),
+        .Some(text.Copy(icons))
+    )
+}
+
+fn systemThemeIconTheme(accent String) String {
+    var chosen = brandIcons()
+    match systemThemeDesktop() {
+        Some(desktop): {
+            if hasKey(desktopSchema(), "icon-theme") {
+                const value = desktop.GetString("icon-theme")
+                if value != "" {
+                    chosen = value
+                }
+            }
+        }
+        None: {}
+    }
+    ResolveIconThemeFor(chosen, accent)
+}
+
+fn readSheetFile(baseDir String, version String, file String) Option<String> {
+    const path = baseDir + "/" + version + "/" + file
+    if !FileExists(path) return .None
+    .Some(ReadTextFile(path))
+}
+
+fn writeGtk4Sheets(
+    baseDir String,
+    dir String,
+    scheme String,
+    colors String
+) bool {
+    const schemes = texts.Split("light,dark,hc,hc-dark", 44)
+    const files = texts.Split(
+        "gtk.css,gtk-dark.css,gtk-hc.css,gtk-hc-dark.css",
+        44
+    )
+    var index = 0
+    while index < files.Len() {
+        var sheet = schemes.At(index)
+        if index == 0 {
+            sheet = text.Copy(scheme)
+        }
+        const raw = readSheetFile(
+            baseDir,
+            "gtk-4.0",
+            "singularity-" + sheet + ".css"
+        )
+        match raw {
+            Some(contents): {
+                const out = dir + "/gtk-4.0/" + files.At(index)
+                if !WriteTextFile(out, contents + colors) return false
+            }
+            None: {
+                return false
+            }
+        }
+        index += 1
+    }
+    true
+}
+
+fn writeGtk3Sheets(
+    baseDir String,
+    dir String,
+    scheme String,
+    colors String
+) bool {
+    var mainFile = "gtk.css"
+    if text.EndsWith(scheme, "dark") {
+        mainFile = "gtk-dark.css"
+    }
+    match readSheetFile(baseDir, "gtk-3.0", mainFile) {
+        Some(contents): {
+            if !WriteTextFile(dir + "/gtk-3.0/gtk.css", contents + colors) {
+                return false
+            }
+        }
+        None: {
+            return false
+        }
+    }
+    match readSheetFile(baseDir, "gtk-3.0", "gtk-dark.css") {
+        Some(contents): {
+            if !WriteTextFile(
+                dir + "/gtk-3.0/gtk-dark.css",
+                contents + colors
+            ) {
+                return false
+            }
+        }
+        None: {
+            return false
+        }
+    }
+    true
+}
+
+fn writePublishedThemeFiles(
+    baseDir String,
+    dir String,
+    name String,
+    scheme String,
+    colors String
+) bool {
+    if !MakeFolder(dir + "/gtk-4.0") return false
+    if !MakeFolder(dir + "/gtk-3.0") return false
+    if !writeGtk4Sheets(baseDir, dir, scheme, colors) return false
+    if !writeGtk3Sheets(baseDir, dir, scheme, colors) return false
+    const indexTheme = "[Desktop Entry]\nType=X-GNOME-Metatheme\nName=" +
+        name + "\nHidden=true\n"
+    WriteTextFile(dir + "/index.theme", indexTheme)
+}
+
+// Publishes an accent-tinted GTK 3/4 theme variant under the user themes
+// directory and returns its theme name.
+fn SystemThemePublish(
+    scheme String,
+    accent String,
+    accentFg String,
+    glass bool
+) String {
+    const themes = glib.GetUserDataDir() + "/themes"
+    const lowerAccent = texts.Lower(accent)
+    var suffix = ""
+    if glass {
+        suffix = systemThemeGlassSuffix()
+    }
+    const name = SystemThemeName() + "-" +
+        texts.Replace(lowerAccent, "#", "") + "-" + scheme + suffix
+    removeStaleSystemThemes(themes, name)
+    const baseDir = findSystemThemeBase()
+    if baseDir == "" return SystemThemeName()
+    var colors = "\n@define-color accent_color " + lowerAccent +
+        ";\n@define-color accent_fg_color " + texts.Lower(accentFg) + ";\n"
+    if glass {
+        colors = colors + systemThemeGlassCss()
+    }
+    const dir = themes + "/" + name
+    if !writePublishedThemeFiles(baseDir, dir, name, scheme, colors) {
+        return SystemThemeName()
+    }
+    name
+}
+
+fn syncSystemAccentName(iface gio.Settings, accent String) void {
+    if !hasKey(interfaceSchema(), "accent-color") return
+    const hex = texts.Lower(accent)
+    const hexes = accentHexes()
+    const names = accentNames()
+    var index = 0
+    while index < hexes.Len() {
+        if texts.Lower(hexes.At(index)) == hex {
+            const target = names.At(index)
+            if iface.GetString("accent-color") != target {
+                discard iface.SetString("accent-color", target)
+            }
+            return
+        }
+        index += 1
+    }
+}
+
+fn systemThemeScheme(dark bool, contrast bool) String {
+    if contrast {
+        if dark return "hc-dark"
+        return "hc"
+    }
+    if dark return "dark"
+    "light"
+}
+
+fn findSystemThemeBase() String {
+    var dirs = texts.NewList()
+    dirs.Append(glib.GetUserDataDir())
+    const system = SystemDataDirs()
+    var index = 0
+    while index < system.Len() {
+        dirs.Append(system.At(index))
+        index += 1
+    }
+    index = 0
+    while index < dirs.Len() {
+        const baseDir = dirs.At(index) + "/themes/" + SystemThemeName()
+        if FileExists(baseDir + "/gtk-4.0/singularity-light.css") {
+            return baseDir
+        }
+        index += 1
+    }
+    ""
+}
+
+fn removeStaleSystemThemes(themes String, keep String) void {
+    const entries = FolderNames(themes)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        if entry != keep && isSystemThemeVariant(entry) {
+            removeSystemThemeTree(themes + "/" + entry)
+        }
+        index += 1
+    }
+}
+
+fn isHexByte(code u64) bool {
+    (code >= 48 && code <= 57) || (code >= 97 && code <= 102) ||
+        (code >= 65 && code <= 70)
+}
+
+fn isSystemThemeScheme(value String) bool {
+    value == "light" || value == "dark" || value == "hc" || value == "hc-dark"
+}
+
+fn isSystemThemeVariant(entry String) bool {
+    const prefix = SystemThemeName() + "-"
+    if !text.StartsWith(entry, prefix) return false
+    var rest = texts.Slice(entry, text.ByteLen(prefix), text.ByteLen(entry))
+    const suffix = systemThemeGlassSuffix()
+    if text.EndsWith(rest, suffix) {
+        rest = texts.Slice(rest, 0, text.ByteLen(rest) - text.ByteLen(suffix))
+    }
+    const len = text.ByteLen(rest)
+    if len <= 7 return false
+    if texts.ByteAt(rest, 6) != 45 return false
+    const scheme = texts.Slice(rest, 7, len)
+    if !isSystemThemeScheme(scheme) return false
+    var index u64 = 0
+    while index < 6 {
+        if !isHexByte(texts.ByteAt(rest, index)) return false
+        index += 1
+    }
+    true
+}
+
+fn removeSystemThemeTree(path String) void {
+    const symlink = glib.FileTest(path, glib.FileTestIsSymlink())
+    if IsFolder(path) && !symlink {
+        const entries = FolderNames(path)
+        var index = 0
+        while index < entries.Len() {
+            removeSystemThemeTree(path + "/" + entries.At(index))
+            index += 1
+        }
+        discard RemoveFile(path)
+        return
+    }
+    discard RemoveFile(path)
+}
+
+fn writeSystemThemeSettings(
+    version String,
+    theme Option<String>,
+    icons Option<String>
+) void {
+    const dir = glib.GetUserConfigDir() + "/" + version
+    const path = dir + "/settings.ini"
+    var file = keyfile.New()
+    const flags = keyfile.Flags {
+        KeepComments = true
+        KeepTranslations = false
+    }
+    match keyfile.Open(path, flags) {
+        Ok(loaded): {
+            file = $loaded
+        }
+        Err(err): {
+            discard err
+        }
+    }
+    match file.RemoveKey("Settings", "gtk-application-prefer-dark-theme") {
+        Ok: {}
+        Err(err): {
+            discard err
+        }
+    }
+    match theme {
+        Some(value): {
+            match file.SetString("Settings", "gtk-theme-name", value) {
+                Ok: {}
+                Err(err): {
+                    discard err
+                }
+            }
+        }
+        None: {}
+    }
+    match icons {
+        Some(value): {
+            match file.SetString("Settings", "gtk-icon-theme-name", value) {
+                Ok: {}
+                Err(err): {
+                    discard err
+                }
+            }
+        }
+        None: {}
+    }
+    if !MakeFolder(dir) return
+    discard WriteTextFile(path, file.Text())
+}
