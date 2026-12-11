@@ -1,0 +1,314 @@
+package sinty
+
+import sinty.json as sjson
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+// Writes a value as JSON the way json-glib's json_gvariant_serialize does:
+// numbers and booleans as themselves, strings as strings, dictionaries
+// with string keys as objects, maybes as the value or null, and every
+// other container as an array.
+fn VariantToJson(value Variant) String {
+    const kind = value.TypeString()
+    if kind == "b" return if value.Bool() { "true" } else { "false" }
+    if kind == "y" return format.U64(u64.From(value.Byte()))
+    if kind == "n" return format.I64(i64.From(value.Int16()))
+    if kind == "q" return format.U64(u64.From(value.Uint16()))
+    if kind == "i" return format.I64(i64.From(value.Int32()))
+    if kind == "u" return format.U64(u64.From(value.Uint32()))
+    if kind == "x" return format.I64(value.Int64())
+    if kind == "t" return format.U64(value.Uint64())
+    if kind == "h" return format.I64(i64.From(value.Handle()))
+    if kind == "d" return sjson.DoubleText(value.Double())
+    if kind == "s" || kind == "o" || kind == "g" {
+        return texts.JSONText(value.Text())
+    }
+    if kind == "v" return VariantToJson(value.Unboxed())
+    if text.StartsWith(kind, "m") {
+        if value.Len() == 0 return "null"
+        return VariantToJson(value.At(0))
+    }
+    if text.StartsWith(kind, "a{") return dictionaryJson(value)
+    var out = "["
+    var index = 0
+    while index < value.Len() {
+        if index > 0 {
+            out += ","
+        }
+        out += VariantToJson(value.At(index))
+        index += 1
+    }
+    out + "]"
+}
+
+fn dictionaryJson(value Variant) String {
+    var out = "{"
+    var index = 0
+    while index < value.Len() {
+        const entry = value.At(index)
+        if index > 0 {
+            out += ","
+        }
+        const key = entry.At(0)
+        const name = if key.TypeString() == "s" { key.Text() } else {
+            key.PrintPlain()
+        }
+        out += texts.JSONText(name) + ":" + VariantToJson(entry.At(1))
+        index += 1
+    }
+    out + "}"
+}
+
+// Reads JSON text as a value of a type, such as "as" or "a{sv}", the way
+// json-glib's json_gvariant_deserialize does, or nothing when the JSON does
+// not fit the type.
+fn VariantFromJson(json String, kind String) Option<Variant> {
+    const parsed = tree.Parse(json) else {
+        return .None
+    }
+    variantOf($parsed, kind)
+}
+
+// Returns the length of the single complete type at the start of a type
+// string, or zero when it is not one.
+fn VariantTypeLength(kind String, start u64) u64 {
+    const size = text.ByteLen(kind)
+    if start >= size return 0
+    const code = texts.ByteAt(kind, start)
+    if code == 97 || code == 109 {
+        const inner = VariantTypeLength(kind, start + 1)
+        if inner == 0 return 0
+        return inner + 1
+    }
+    if code == 40 || code == 123 {
+        var closing u64 = 125
+        if code == 40 {
+            closing = 41
+        }
+        var at = start + 1
+        while at < size && texts.ByteAt(kind, at) != closing {
+            const inner = VariantTypeLength(kind, at)
+            if inner == 0 return 0
+            at += inner
+        }
+        if at >= size return 0
+        return at - start + 1
+    }
+    1
+}
+
+fn childTypes(kind String) texts.List {
+    var types = texts.NewList()
+    const end = text.ByteLen(kind) - 1
+    var at u64 = 1
+    while at < end {
+        const length = VariantTypeLength(kind, at)
+        if length == 0 return types
+        types.Append(texts.Slice(kind, at, at + length))
+        at += length
+    }
+    types
+}
+
+fn numberSpelling($value tree.Value) Option<String> {
+    match value {
+        Number(spelling): .Some(spelling)
+        Bool(flag): .Some(if flag { "1" } else { "0" })
+        _: .None
+    }
+}
+
+fn guessedType(value tree.Value) String {
+    match value {
+        Bool(_): "b"
+        Number(spelling): {
+            if text.Contains(spelling, ".") || text.Contains(spelling, "e") ||
+                text.Contains(spelling, "E") {
+                return "d"
+            }
+            "x"
+        }
+        Text(_): "s"
+        Array(_): "av"
+        Object(_): "a{sv}"
+        _: ""
+    }
+}
+
+fn variantOf($value tree.Value, kind String) Option<Variant> {
+    if kind == "b" return .Some(VariantBool(sjson.BoolOf(value)))
+    if kind == "s" || kind == "o" || kind == "g" {
+        const content = match sjson.TextOf(value) {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        if kind == "s" return .Some(VariantText(content))
+        if kind == "o" return .Some(VariantObjectPath(content))
+        return ParseVariant("g", texts.JSONText(content))
+    }
+    const scalar = text.Contains("ynqiuxthd", kind) &&
+        text.ByteLen(kind) == 1
+    if scalar {
+        const spelling = match numberSpelling($value) {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        return ParseVariant(kind, spelling)
+    }
+    if kind == "v" {
+        const guessed = guessedType(value)
+        if guessed == "" return .None
+        match variantOf($value, guessed) {
+            Some(inner): {
+                return .Some(VariantBoxed(inner))
+            }
+            None: {
+                return .None
+            }
+        }
+    }
+    if text.StartsWith(kind, "m") return maybeOf($value, kind)
+    if text.StartsWith(kind, "a{") return dictionaryOf($value, kind)
+    if text.StartsWith(kind, "a") return arrayOf($value, kind)
+    if text.StartsWith(kind, "(") return tupleOf($value, kind)
+    .None
+}
+
+fn maybeOf($value tree.Value, kind String) Option<Variant> {
+    if isNullValue(value) return ParseVariant(kind, "nothing")
+    const inner = texts.Slice(kind, 1, text.ByteLen(kind))
+    match variantOf($value, inner) {
+        Some(found): ParseVariant(kind, "just " + found.Print())
+        None: .None
+    }
+}
+
+fn arrayOf($value tree.Value, kind String) Option<Variant> {
+    const element = texts.Slice(kind, 1, text.ByteLen(kind))
+    var builder = NewVariantBuilder(kind)
+    match value {
+        Array(found): {
+            var items = found
+            var more = true
+            while more {
+                match items.PopFront() {
+                    Some(item): {
+                        match variantOf($item, element) {
+                            Some(child): builder.Add(child)
+                            None: {
+                                return .None
+                            }
+                        }
+                    }
+                    None: {
+                        more = false
+                    }
+                }
+            }
+        }
+        _: {
+            return .None
+        }
+    }
+    .Some(builder.End())
+}
+
+fn dictionaryOf($value tree.Value, kind String) Option<Variant> {
+    const entry = texts.Slice(kind, 1, text.ByteLen(kind))
+    const types = childTypes(entry)
+    if types.Len() != 2 return .None
+    const keyType = types.At(0)
+    const valueType = types.At(1)
+    var builder = NewVariantBuilder(kind)
+    match value {
+        Object(found): {
+            var members = found
+            var more = true
+            while more {
+                match members.PopFront() {
+                    Some(member): {
+                        const tree.ObjectEntry { Key as key Value as item } =
+                            member
+                        var pair = NewVariantBuilder(entry)
+                        match keyOf(key, keyType) {
+                            Some(named): pair.Add(named)
+                            None: {
+                                return .None
+                            }
+                        }
+                        match variantOf($item, valueType) {
+                            Some(child): pair.Add(child)
+                            None: {
+                                return .None
+                            }
+                        }
+                        builder.Add(pair.End())
+                    }
+                    None: {
+                        more = false
+                    }
+                }
+            }
+        }
+        _: {
+            return .None
+        }
+    }
+    .Some(builder.End())
+}
+
+fn keyOf(key String, kind String) Option<Variant> {
+    if kind == "s" return .Some(VariantText(key))
+    if kind == "o" return .Some(VariantObjectPath(key))
+    if kind == "g" return ParseVariant("g", texts.JSONText(key))
+    if kind == "b" return ParseVariant("b", key)
+    ParseVariant(kind, key)
+}
+
+fn tupleOf($value tree.Value, kind String) Option<Variant> {
+    const types = childTypes(kind)
+    var builder = NewVariantBuilder(kind)
+    match value {
+        Array(found): {
+            const wanted = u64.From(types.Len()) else {
+                return .None
+            }
+            if found.Len() != wanted return .None
+            var items = found
+            var index = 0
+            while index < types.Len() {
+                match items.PopFront() {
+                    Some(item): {
+                        match variantOf($item, types.At(index)) {
+                            Some(child): builder.Add(child)
+                            None: {
+                                return .None
+                            }
+                        }
+                    }
+                    None: {
+                        return .None
+                    }
+                }
+                index += 1
+            }
+        }
+        _: {
+            return .None
+        }
+    }
+    .Some(builder.End())
+}
+
+fn isNullValue(value tree.Value) bool {
+    match value {
+        Null: true
+        _: false
+    }
+}
