@@ -1,0 +1,606 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.bytes
+import std.json as tree
+import std.text
+import texts
+
+// Returns the local socket of the system image update service.
+fn UpdatedSocket() String {
+    "/run/updated.sock"
+}
+
+fn updatedBodyLimit() u64 {
+    65536
+}
+
+fn invalidUpdatedAnswer() String {
+    i18n.Tr("The update service sent an invalid answer")
+}
+
+fn statusCode(line String) i32 {
+    const parts = texts.Split(line, 32)
+    if parts.Len() < 2 return 0
+    const digits = parts.At(1)
+    const size = text.ByteLen(digits)
+    if size == 0 || size > 3 return 0
+    var code = 0
+    var index u64 = 0
+    while index < size {
+        const byte = texts.ByteAt(digits, index)
+        index += 1
+        if byte < 48 || byte > 57 return 0
+        const digit = i32.From(byte - 48) else {
+            return 0
+        }
+        code = code * 10 + digit
+    }
+    code
+}
+
+// Reads an HTTP answer of the updated daemon: the body when the status
+// is 2xx, otherwise the error it names.
+fn ReadUpdatedReply(raw String) Result<String, String> {
+    const head = texts.Cut(raw, "\r\n")
+    const code = statusCode(texts.Trim(head.Before))
+    if code == 0 return .Err(invalidUpdatedAnswer())
+    var body = ""
+    if head.Found {
+        const parts = texts.Cut(raw, "\r\n\r\n")
+        if parts.Found {
+            body = texts.Replace(texts.Replace(parts.After, "\r\n", ""), "\n",
+                "")
+        }
+    }
+    if text.ByteLen(body) > updatedBodyLimit() {
+        return .Err(invalidUpdatedAnswer())
+    }
+    if code >= 200 && code < 300 return .Ok(body)
+    var object = UpdatedObject(body)
+    const message = json.TakeText(&object, "error", "")
+    if message != "" return .Err(message)
+    .Err(i18n.Tr("The update service refused the request"))
+}
+
+fn exchangeUpdated(request String, seconds u32) Result<String, String> {
+    const reply = gio.ExchangeOverUnixSocket(
+        UpdatedSocket(),
+        bytes.FromText(request),
+        updatedBodyLimit() + 16384,
+        seconds
+    ) else error {
+        return .Err(error)
+    }
+    const raw = reply.Text() else {
+        return .Err(invalidUpdatedAnswer())
+    }
+    ReadUpdatedReply(raw)
+}
+
+// Sends an HTTP request to the updated daemon on a worker thread and
+// hands done the body of a 2xx answer, or the error; each step waits at
+// most seconds.
+fn UpdatedRequest(
+    method String,
+    path String,
+    seconds u32,
+    $done fn(Result<String, String>) void
+) void {
+    const request = method + " " + path + " HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    const queued = sinty.RunWithResult<Result<String, String>>(
+        fn() Result<String, String> capture($request, seconds) {
+            exchangeUpdated(request, seconds)
+        },
+        fn(reply Result<String, String>) void capture($done) {
+            done(reply)
+        }
+    )
+    if !queued {
+        glib.Warning("", "Updates: cannot reach " + UpdatedSocket())
+    }
+}
+
+// Reads an answer body as a JSON object; anything else is empty.
+fn UpdatedObject(body String) own tree.Object {
+    const parsed = tree.Parse(body) else {
+        return tree.NewObject()
+    }
+    match parsed {
+        Object(found): found
+        _: tree.NewObject()
+    }
+}
+
+
+
+
+// Tells whether a consent token of the updated daemon is 64 hexadecimal
+// digits.
+fn ValidConsentToken(token String) bool {
+    if text.ByteLen(token) != 64 return false
+    var index u64 = 0
+    while index < 64 {
+        const byte = texts.ByteAt(token, index)
+        index += 1
+        const digit = byte >= 48 && byte <= 57
+        const lower = byte >= 97 && byte <= 102
+        const upper = byte >= 65 && byte <= 70
+        if !digit && !lower && !upper return false
+    }
+    true
+}
+
+fn liveClassOf(&status tree.Object) String {
+    var live = match json.TakeObject(&status, "live") {
+        Some(found): found
+        None: {
+            return ""
+        }
+    }
+    if !json.TakeBool(&live, "eligible", false) return ""
+    const kind = json.TakeText(&live, "class", "")
+    if kind == "silent" || kind == "reload" || kind == "relogin" return kind
+    ""
+}
+
+fn clampPercent(value i64) f64 {
+    var percent = value
+    if percent < 0 {
+        percent = 0
+    }
+    if percent > 100 {
+        percent = 100
+    }
+    const ratio = match f64.From(percent) {
+        Ok(v): v
+        Err(_): 0.0
+    }
+    ratio / 100.0
+}
+
+fn imageLabel(
+    product String,
+    productVersion String,
+    build String,
+    latest String
+) String {
+    var label = latest + ""
+    if product != "" {
+        label = product + ""
+    }
+    if product != "" && productVersion != "" {
+        label = product + " " + productVersion
+    }
+    if build != "" {
+        label = i18n.Fill2("%s (%s)", label, build)
+    }
+    label
+}
+
+fn imageAutomatic($done fn(Option<bool>, String) void) void {
+    UpdatedRequest("GET", "/download/auto", 5, fn(reply Result<String,
+            String>) void capture(
+            $done
+        ) {
+            match reply {
+                Ok(body): {
+                    var object = UpdatedObject(body)
+                    done(.Some(json.TakeBool(&object, "auto", false)), "")
+                }
+                Err(problem): done(.None, problem)
+            }
+        })
+}
+
+fn imageSetAutomatic(enabled bool, $done fn(String) void) void {
+    var flag = "0"
+    if enabled {
+        flag = "1"
+    }
+    UpdatedRequest(
+        "POST",
+        "/download/auto?enable=" + flag,
+        5,
+        fn(reply Result<String, String>) void capture(enabled, $done) {
+            match reply {
+                Ok(body): {
+                    var object = UpdatedObject(body)
+                    if json.TakeBool(&object, "auto", !enabled) != enabled {
+                        done(
+                            i18n.Tr(
+                                "The update service did not change automatic " +
+                                "downloads"
+                            )
+                        )
+                        return
+                    }
+                    done("")
+                }
+                Err(problem): done(problem)
+            }
+        }
+    )
+}
+
+fn imageHistory($done fn(col.Vec<UpdateHistoryEntry>, String) void) void {
+    UpdatedRequest("GET", "/history", 5, fn(reply Result<String, String>) void
+        capture(
+            $done
+        ) {
+            var list = col.NewVec<UpdateHistoryEntry>()
+            match reply {
+                Ok(body): {
+                    var object = UpdatedObject(body)
+                    var items = match json.TakeArray(&object, "entries") {
+                        Some(found): found
+                        None: {
+                            done(list, "")
+                            return
+                        }
+                    }
+                    while true {
+                        const next = items.PopFront()
+                        match next {
+                            Some(node): {
+                                match node {
+                                    Object(found): {
+                                        var entry = found
+                                        list.Push(imageHistoryEntry(&entry))
+                                    }
+                                    _: {}
+                                }
+                            }
+                            None: {
+                                break
+                            }
+                        }
+                    }
+                    SortHistoryNewestFirst(&list)
+                    done(list, "")
+                }
+                Err(problem): {
+                    glib.Debug(
+                        "",
+                        "Updates: no history from " + UpdatedSocket() +
+                        ": " + problem
+                    )
+                    done(list, "")
+                }
+            }
+        })
+}
+
+fn imageHistoryEntry(&entry tree.Object) UpdateHistoryEntry {
+    const version = json.TakeText(&entry, "version", "")
+    const build = json.TakeText(&entry, "build", "")
+    const success = json.TakeBool(&entry, "success", true)
+    const time = json.TakeInt(&entry, "time", 0)
+    var detail = ""
+    if build != "" {
+        detail = i18n.Fill1(i18n.Tr("Build %s"), build)
+    }
+    UpdateHistoryEntry {
+        Title = imageHistoryTitle(version, success)
+        Detail = detail
+        Time = time
+        Success = success
+    }
+}
+
+methods UpdateProvider {
+    fn imageProbe(self, $done fn(bool) void) void {
+        if !sinty.FileExists(UpdatedSocket()) {
+            done(false)
+            return
+        }
+        const provider = self.handle()
+        UpdatedRequest("GET", "/status", 5, fn(reply Result<String,
+                String>) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Ok(body): {
+                        provider.imageApply(body)
+                        provider.setFlag("can-download", true)
+                        provider.setFlag("can-schedule", false)
+                        provider.setFlag("can-unschedule", false)
+                        provider.setFlag("can-cancel", true)
+                        provider.setFlag("has-history", true)
+                        imageAutomatic(fn(value Option<bool>,
+                                problem String) void capture(
+                                provider,
+                                $done
+                            ) {
+                                match value {
+                                    Some(found): {
+                                        discard found
+                                        provider.setFlag("system-downloads",
+                                            true)
+                                    }
+                                    None: {
+                                        glib.Debug(
+                                            "",
+                                            "Updates: " + UpdatedSocket() +
+                                            " keeps automatic downloads " +
+                                            "to the session: " +
+                                            problem
+                                        )
+                                        provider.setFlag("system-downloads",
+                                            false)
+                                    }
+                                }
+                                provider.setText(
+                                    "description",
+                                    i18n.Tr(
+                                        "Updated as a whole system image. " +
+                                        "Your files and apps stay as they are."
+                                    )
+                                )
+                                done(true)
+                            })
+                    }
+                    Err(problem): {
+                        glib.Debug(
+                            "",
+                            "Updates: " + UpdatedSocket() +
+                            " does not answer: " + problem
+                        )
+                        done(false)
+                    }
+                }
+            })
+    }
+
+    fn imageApply(self, body String) void {
+        var status = UpdatedObject(body)
+        const value = json.TakeText(&status, "state", "idle")
+        const latest = json.TakeText(&status, "latest", "")
+        const build = json.TakeText(&status, "product_build", "")
+        const product = json.TakeText(&status, "product_name", "")
+        const productVersion = json.TakeText(&status, "product_version", "")
+        const token = json.TakeText(&status, "consent_token", "")
+        const percent = json.TakeInt(&status, "percent", 0)
+        const heldUntil = json.TakeInt(&status, "held_until", 0)
+        const problem = json.TakeText(&status, "error", "")
+        const live = liveClassOf(&status)
+        var consent = ""
+        if ValidConsentToken(token) {
+            consent = token
+        }
+        self.setText("token", consent)
+        var liveClass = ""
+        if value == "ready" {
+            liveClass = live
+        }
+        self.setText("live", liveClass)
+        self.setText("name", system.OsName())
+        self.setText("current", system.OsName())
+        self.setText("error", "")
+        self.setProgress(-1.0)
+        self.setNumber("held", 0.0)
+        self.applyImageState(value, percent, heldUntil, problem)
+        var offered = false
+        match self.State() {
+            Available: {
+                offered = true
+            }
+            Downloading: {
+                offered = true
+            }
+            Scheduled: {
+                offered = true
+            }
+            Held: {
+                offered = true
+            }
+            _: {}
+        }
+        var available = ""
+        if offered {
+            available = imageLabel(product, productVersion, build, latest)
+        }
+        self.setText("available", available)
+        self.setLastCheck(unixNow())
+        self.changed()
+        self.imageFollow()
+    }
+
+    fn applyImageState(
+        self,
+        value String,
+        percent i64,
+        heldUntil i64,
+        problem String
+    ) void {
+        if value == "available" {
+            self.setState(.Available)
+            return
+        }
+        if value == "downloading" {
+            self.setState(.Downloading)
+            self.setProgress(clampPercent(percent))
+            return
+        }
+        if value == "ready" {
+            self.setState(.Scheduled)
+            return
+        }
+        if value == "held" {
+            self.setState(.Held)
+            const held = match f64.From(heldUntil) {
+                Ok(v): v
+                Err(_): 0.0
+            }
+            self.setNumber("held", held)
+            return
+        }
+        if value == "error" {
+            self.setState(.Failed)
+            self.setText("error", problem)
+            return
+        }
+        self.setState(.UpToDate)
+    }
+
+    fn imageFollow(self) void {
+        const current = self.number("poll", 0.0)
+        var downloading = false
+        match self.State() {
+            Downloading: {
+                downloading = true
+            }
+            _: {}
+        }
+        if !downloading {
+            if current != 0.0 {
+                const id = u32.From(current) else {
+                    return
+                }
+                discard glib.SourceRemove(id)
+                self.setNumber("poll", 0.0)
+            }
+            return
+        }
+        if current != 0.0 return
+        const provider = self.handle()
+        const id = glib.TimeoutAddFull(0, 1000, fn() bool capture(provider) {
+            provider.imageRefresh(fn() void {})
+            true
+        })
+        self.setNumber("poll", f64.From(id))
+    }
+
+    fn imageRefresh(self, $done fn() void) void {
+        const provider = self.handle()
+        UpdatedRequest("GET", "/status", 5, fn(reply Result<String,
+                String>) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Ok(body): provider.imageApply(body)
+                    Err(problem): glib.Debug(
+                        "",
+                        "Updates: refreshing " + UpdatedSocket() + " failed: " +
+                        problem
+                    )
+                }
+                done()
+            })
+    }
+
+    fn imageRun(
+        self,
+        method String,
+        path String,
+        seconds u32,
+        $done fn(String) void
+    ) void {
+        const provider = self.handle()
+        UpdatedRequest(method, path, seconds, fn(reply Result<String,
+                String>) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Ok(body): {
+                        provider.imageApply(body)
+                        done("")
+                    }
+                    Err(problem): {
+                        provider.fail(problem)
+                        done(problem)
+                    }
+                }
+            })
+    }
+
+    fn imageCheck(self, $done fn(String) void) void {
+        self.setState(.Checking)
+        self.setText("error", "")
+        self.changed()
+        self.imageRun("GET", "/check", 120, $done)
+    }
+
+    fn imageDownload(self, $done fn(String) void) void {
+        if sinty.ObjectText(self.pointer, "token") != "" {
+            self.imageDownloadWithToken($done)
+            return
+        }
+        const provider = self.handle()
+        self.imageRefresh(fn() void capture(provider, $done) {
+            provider.imageDownloadWithToken(fn(problem String) void capture(
+                    done
+                ) {
+                    done(problem)
+                })
+        })
+    }
+
+    fn imageDownloadWithToken(self, $done fn(String) void) void {
+        const token = sinty.ObjectText(self.pointer, "token")
+        if token == "" {
+            const problem = i18n.Tr("No update is ready to download")
+            self.fail(problem)
+            done(problem)
+            return
+        }
+        self.setState(.Downloading)
+        self.setProgress(0.0)
+        self.changed()
+        self.imageRun("POST", "/download?token=" + token, 30, $done)
+    }
+
+    fn imageCancel(self, $done fn(String) void) void {
+        const provider = self.handle()
+        UpdatedRequest("POST", "/download/cancel", 60, fn(reply Result<String,
+                String>) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Ok(body): {
+                        provider.imageApply(body)
+                        done("")
+                    }
+                    Err(problem): {
+                        const err = text.Copy(problem)
+                        provider.imageRefresh(fn() void capture($err, $done) {
+                                done(err)
+                            })
+                    }
+                }
+            })
+    }
+
+    fn imageApplyLive(self, $done fn(String) void) void {
+        const provider = self.handle()
+        UpdatedRequest("POST", "/apply-live", 300, fn(reply Result<String,
+                String>) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Ok(body): {
+                        discard body
+                        provider.imageRefresh(fn() void capture(done) {
+                                done("")
+                            })
+                    }
+                    Err(problem): {
+                        provider.setText("live", "")
+                        provider.fail(problem)
+                        done(problem)
+                    }
+                }
+            })
+    }
+}

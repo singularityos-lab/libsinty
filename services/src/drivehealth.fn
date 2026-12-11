@@ -1,0 +1,374 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.gio
+import std.text
+import texts
+
+// How worn a drive is, as the disk health service judges it.
+enum DriveCondition {
+    // Not checked yet.
+    Unknown
+    // No problems found.
+    Good
+    // A few errors, nothing to worry about yet.
+    Watch
+    // Worn: the files should move to another drive.
+    Worn
+    // Failing: the files should be copied now.
+    Failing
+}
+
+// Reads a condition as the service spells it.
+fn DriveConditionParse(state String) DriveCondition {
+    if state == "good" return .Good
+    if state == "watch" return .Watch
+    if state == "worn" return .Worn
+    if state == "failing" return .Failing
+    .Unknown
+}
+
+// Returns the D-Bus name of the disk health service.
+fn DriveHealthBusName() String {
+    "dev.sinty.DiskHealth"
+}
+
+// Returns the object path of the disk health service.
+fn DriveHealthObjectPath() String {
+    "/dev/sinty/DiskHealth"
+}
+
+// Returns the interface of the disk health service.
+fn DriveHealthInterface() String {
+    "dev.sinty.DiskHealth1"
+}
+
+// Returns the D-Bus type of one drive record.
+fn DriveHealthSignature() String {
+    "(sssstsasxt)"
+}
+
+// Holds what the disk health service knows about one removable drive.
+struct DriveHealth implements col.Cloner<DriveHealth> {
+    // The stable key the service keeps the drive under.
+    Key String
+    // The block device while it is plugged in, otherwise empty.
+    Device String
+    // The name of the drive.
+    Name String
+    // The serial number, or empty.
+    Serial String
+    // The size it reports, in bytes.
+    Size u64
+    // How worn it is.
+    Condition DriveCondition
+    // Why it is judged so, such as "fake-capacity".
+    Reasons texts.List
+    // When it was last seen, in Unix seconds.
+    LastSeen i64
+    // The space it really has when it lies about its size, or 0.
+    RealSize u64
+
+    // Returns an independent copy.
+    fn Clone(self) DriveHealth {
+        DriveHealth {
+            Key = self.Key + ""
+            Device = self.Device + ""
+            Name = self.Name + ""
+            Serial = self.Serial + ""
+            Size = self.Size
+            Condition = self.Condition
+            Reasons = cloneReasons(self.Reasons)
+            LastSeen = self.LastSeen
+            RealSize = self.RealSize
+        }
+    }
+
+    // Tells whether the drive is worn or failing.
+    fn Troubled(self) bool {
+        match self.Condition {
+            Worn: true
+            Failing: true
+            _: false
+        }
+    }
+
+    // Describes the condition in a short sentence.
+    fn Summary(self) String {
+        match self.Condition {
+            Good: i18n.Tr("No problems found")
+            Watch: i18n.Tr("A few errors, nothing to worry about yet")
+            Worn: i18n.Tr("Worn, copy your files to another drive")
+            Failing: i18n.Tr("Failing, copy your files now")
+            Unknown: i18n.Tr("Not checked yet")
+        }
+    }
+
+    // Returns the icon for the condition.
+    fn IconName(self) String {
+        match self.Condition {
+            Worn: "dialog-warning-symbolic"
+            Failing: "dialog-error-symbolic"
+            _: "emblem-ok-symbolic"
+        }
+    }
+
+    // Explains every reason, one per line.
+    fn Explain(self) String {
+        var lines = texts.NewList()
+        var index = 0
+        while index < self.Reasons.Len() {
+            lines.Append(DriveHealthReasonText(self.Reasons.At(index)))
+            index += 1
+        }
+        texts.Join(lines, "\n")
+    }
+}
+
+fn cloneReasons(reasons texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < reasons.Len() {
+        copied.Append(reasons.At(index) + "")
+        index += 1
+    }
+    copied
+}
+
+// Explains one reason the service gives.
+fn DriveHealthReasonText(reason String) String {
+    if reason == "fake-capacity" {
+        return i18n.Tr(
+            "It reports more space than it really has, " +
+            "files written past that point are lost."
+        )
+    }
+    if reason == "smart-failing" {
+        return i18n.Tr("The drive itself reports that it is failing.")
+    }
+    if reason == "smart-worn" return i18n.Tr("The drive reports damaged areas.")
+    if reason == "unreadable" {
+        return i18n.Tr("Some parts of the drive could not be read back.")
+    }
+    if reason == "read-only" {
+        return i18n.Tr(
+            "Files could no longer be saved, " +
+            "so the drive was switched to read only."
+        )
+    }
+    driveHealthFaultText(reason)
+}
+
+fn driveHealthFaultText(reason String) String {
+    if reason == "check-failed" {
+        return i18n.Tr(
+            "A check of a Startup Key, a Key backup " +
+            "or a backup on this drive failed."
+        )
+    }
+    if reason == "io-error" {
+        return i18n.Tr("Reading or writing failed several times.")
+    }
+    if reason == "timeout" {
+        return i18n.Tr("The drive stopped answering several times.")
+    }
+    if reason == "reset" {
+        return i18n.Tr(
+            "The drive disconnected and reconnected by itself several times."
+        )
+    }
+    if reason == "slow-writes" {
+        return i18n.Tr("Saving files became much slower than usual.")
+    }
+    reason + ""
+}
+
+// Reads one drive record, or nothing when it has another shape.
+fn DriveHealthFromVariant(value sinty.Variant) Option<DriveHealth> {
+    if !value.Is(DriveHealthSignature()) return .None
+    .Some(
+        DriveHealth {
+        Key = value.At(0).Text()
+        Device = value.At(1).Text()
+        Name = value.At(2).Text()
+        Serial = value.At(3).Text()
+        Size = value.At(4).Uint64()
+        Condition = DriveConditionParse(value.At(5).Text())
+        Reasons = value.At(6).Strings()
+        LastSeen = value.At(7).Int64()
+        RealSize = value.At(8).Uint64()
+    }
+    )
+}
+
+fn driveHealthCall(
+    method String,
+    parameters sinty.Variant,
+    $done fn(Option<sinty.Variant>) void
+) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            done(.None)
+            return
+        }
+    }
+    bus.CallWith(
+        DriveHealthBusName(),
+        DriveHealthObjectPath(),
+        DriveHealthInterface(),
+        method,
+        parameters,
+        sinty.BusCallNoAutoStart(),
+        5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            discard problem
+            done(reply)
+        }
+    )
+}
+
+// Asks for what is known about the drive behind a block device; the
+// handler gets nothing when the service does not know it or is absent.
+fn DriveHealthLookup(device String, $done fn(Option<DriveHealth>) void) void {
+    if device == "" {
+        done(.None)
+        return
+    }
+    driveHealthCall(
+        "Health",
+        sinty.VariantTuple1(sinty.VariantText(device)),
+        fn(reply Option<sinty.Variant>) void capture($done) {
+            match reply {
+                Some(found): {
+                    done(DriveHealthFromVariant(found.At(0)))
+                }
+                None: {
+                    done(.None)
+                }
+            }
+        }
+    )
+}
+
+// Asks for every drive the service remembers; the handler gets an empty
+// list when the service is absent.
+fn DriveHealthAll($done fn(col.Vec<DriveHealth>) void) void {
+    driveHealthCall(
+        "Drives",
+        sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>) void capture($done) {
+            var drives = col.NewVec<DriveHealth>()
+            match reply {
+                Some(answer): {
+                    const list = answer.At(0)
+                    var index = 0
+                    while index < list.Len() {
+                        match DriveHealthFromVariant(list.At(index)) {
+                            Some(drive): {
+                                drives.Push($drive)
+                            }
+                            None: {}
+                        }
+                        index += 1
+                    }
+                }
+                None: {}
+            }
+            done(drives)
+        }
+    )
+}
+
+// Tells the service how a backup to the drive behind a device went.
+fn DriveHealthReportBackup(device String, ok bool, detail String) void {
+    var builder = sinty.NewVariantBuilder("(ssbs)")
+    builder.Add(sinty.VariantText(device))
+    builder.Add(sinty.VariantText("backup"))
+    builder.Add(sinty.VariantBool(ok))
+    builder.Add(sinty.VariantText(detail))
+    driveHealthCall(
+        "Report",
+        builder.End(),
+        fn(reply Option<sinty.Variant>) void {
+            discard reply
+        }
+    )
+}
+
+// Holds one change the service announces.
+struct DriveHealthChange {
+    // The key of the drive.
+    Key String
+    // Its new condition.
+    Condition DriveCondition
+    // Why.
+    Reasons texts.List
+    // Whether the change deserves an alert.
+    Alert bool
+}
+
+// Follows the changes the service announces; returns the subscription
+// to pass to StopWatchingDriveHealth, or 0 without a system bus.
+fn WatchDriveHealth($changed fn(DriveHealthChange) void) u32 {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            return 0
+        }
+    }
+    bus.Subscribe(
+        "",
+        DriveHealthInterface(),
+        "Changed",
+        DriveHealthObjectPath(),
+        "",
+        fn(sender String, parameters sinty.Variant) void capture($changed) {
+            discard sender
+            if !parameters.Is("(ssasb)") return
+            changed(
+                DriveHealthChange {
+                Key = parameters.At(0).Text()
+                Condition = DriveConditionParse(parameters.At(1).Text())
+                Reasons = parameters.At(2).Strings()
+                Alert = parameters.At(3).Bool()
+            }
+            )
+        }
+    )
+}
+
+// Stops following the changes of a WatchDriveHealth subscription.
+fn StopWatchingDriveHealth(subscription u32) void {
+    if subscription == 0 return
+    match sinty.SystemBus() {
+        Some(bus): {
+            bus.Unsubscribe(subscription)
+        }
+        None: {}
+    }
+}
+
+fn devicePartOf(device String, candidate String) bool {
+    if candidate == device return true
+    if !text.StartsWith(candidate, device) return false
+    const deviceLen = text.ByteLen(device)
+    if text.ByteLen(candidate) <= deviceLen return false
+    const next = texts.ByteAt(candidate, deviceLen)
+    next == 112 || next >= 48 && next <= 57
+}
+
+// Returns the mount of a block device or of one of its partitions, such
+// as /dev/sdb1 for /dev/sdb, with its own reference; release it with
+// Release. Nothing when none is mounted.
+fn DriveMountFor(device String) Option<gio.Mount> {
+    if device == "" return .None
+    var monitor = gio.VolumeMonitorGet()
+    const wanted = text.Copy(device)
+    monitor.FindMount(fn(mount gio.Mount) bool capture($wanted) {
+        const candidate = mount.UnixDevice()
+        candidate != "" && devicePartOf(wanted, candidate)
+    })
+}

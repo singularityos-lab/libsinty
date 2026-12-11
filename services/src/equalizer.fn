@@ -1,0 +1,990 @@
+package sinty.services
+
+import keyfile
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.system as system
+import sit.glib
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+export c var equalizerState usize as sinty_equalizer_manager = 0
+
+// How many bands the equalizer has.
+fn EqualizerBandCount() i32 {
+    10
+}
+
+// The lowest gain of a band, in dB.
+fn EqualizerMinGain() f64 {
+    -12.0
+}
+
+// The highest gain of a band, in dB.
+fn EqualizerMaxGain() f64 {
+    12.0
+}
+
+fn equalizerNodePrefix() String {
+    "singularity-eq-"
+}
+
+// Returns the center frequency of a band in Hz.
+fn EqualizerFrequency(band i32) i32 {
+    const frequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    var index = band
+    if index < 0 {
+        index = 0
+    }
+    if index > 9 {
+        index = 9
+    }
+    const at = usize.From(index) else {
+        return 31
+    }
+    frequencies[at]
+}
+
+// Returns the short label of a band, such as "125" or "2k".
+fn EqualizerBandLabel(band i32) String {
+    const frequency = EqualizerFrequency(band)
+    if frequency >= 1000 {
+        return reals.Fixed(f64.From(frequency / 1000), 0) + "k"
+    }
+    reals.Fixed(f64.From(frequency), 0)
+}
+
+fn equalizerFilterLabel(band i32) String {
+    if band == 0 return "bq_lowshelf"
+    if band == EqualizerBandCount() - 1 return "bq_highshelf"
+    "bq_peaking"
+}
+
+fn equalizerQ(band i32) f64 {
+    if band == 0 || band == EqualizerBandCount() - 1 return 0.71
+    1.41
+}
+
+// Clamps a gain to the band range, rounded to a tenth of a dB.
+fn EqualizerClampGain(gain f64) f64 {
+    if gain != gain return 0.0
+    const clamped = reals.Clamped(gain, EqualizerMinGain(), EqualizerMaxGain())
+    reals.Rounded(clamped * 10.0) / 10.0
+}
+
+// Returns gains clamped to the band range.
+fn EqualizerNormalize(gains [10]f64) [10]f64 {
+    var result = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var index usize = 0
+    while index < 10 {
+        result[index] = EqualizerClampGain(gains[index])
+        index += 1
+    }
+    result
+}
+
+// Returns the preamp that keeps the loudest band from clipping.
+fn EqualizerPreamp(gains [10]f64) f64 {
+    const normal = EqualizerNormalize(gains)
+    var peak = 0.0
+    var index usize = 0
+    while index < 10 {
+        peak = reals.Larger(peak, normal[index])
+        index += 1
+    }
+    if peak > 0.0 return -peak
+    0.0
+}
+
+// Tells whether every band is at 0 dB.
+fn EqualizerIsFlat(gains [10]f64) bool {
+    const normal = EqualizerNormalize(gains)
+    var index usize = 0
+    while index < 10 {
+        if normal[index] != 0.0 return false
+        index += 1
+    }
+    true
+}
+
+// A named set of band gains.
+struct EqualizerPreset {
+    // The stable identifier.
+    Id String
+    // The name shown to people.
+    Name String
+    // The gain of each band in dB.
+    Gains [10]f64
+}
+
+// Returns a preset by position, in the order they are offered.
+fn EqualizerPresetAt(index i32) EqualizerPreset {
+    if index == 1 {
+        return EqualizerPreset {
+            Id = "bass"
+            Name = i18n.Tr("Bass Boost")
+            Gains = [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+    }
+    if index == 2 {
+        return EqualizerPreset {
+            Id = "treble"
+            Name = i18n.Tr("Treble Boost")
+            Gains = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 4.0, 5.0, 6.0]
+        }
+    }
+    if index == 3 {
+        return EqualizerPreset {
+            Id = "vocal"
+            Name = i18n.Tr("Vocal")
+            Gains = [-2.0, -2.0, -1.0, 1.0, 3.0, 4.0, 3.0, 1.0, 0.0, -1.0]
+        }
+    }
+    if index == 4 {
+        return EqualizerPreset {
+            Id = "loudness"
+            Name = i18n.Tr("Loudness")
+            Gains = [5.0, 4.0, 2.0, 0.0, -1.0, 0.0, 0.0, 2.0, 4.0, 5.0]
+        }
+    }
+    EqualizerPreset {
+        Id = "flat"
+        Name = i18n.Tr("Flat")
+        Gains = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+// Returns how many presets there are.
+fn EqualizerPresetCount() i32 {
+    5
+}
+
+// Returns a preset by identifier.
+fn EqualizerFindPreset(id String) Option<EqualizerPreset> {
+    var index = 0
+    while index < EqualizerPresetCount() {
+        const preset = EqualizerPresetAt(index)
+        if preset.Id == id return .Some(preset)
+        index += 1
+    }
+    .None
+}
+
+// Returns the preset whose gains match, or "custom".
+fn EqualizerMatchPreset(gains [10]f64) String {
+    const normal = EqualizerNormalize(gains)
+    var index = 0
+    while index < EqualizerPresetCount() {
+        const preset = EqualizerPresetAt(index)
+        index += 1
+        var same = true
+        var band usize = 0
+        while band < 10 {
+            if reals.Abs(preset.Gains[band] - normal[band]) > 0.05 {
+                same = false
+                break
+            }
+            band += 1
+        }
+        if same return text.Copy(preset.Id)
+    }
+    "custom"
+}
+
+// Returns the PipeWire node name of the equalizer for an output.
+fn EqualizerNodeName(device String) String {
+    const digest = glib.ComputeChecksum(.Sha256, bytes.FromText(device)) else {
+        return equalizerNodePrefix() + "000000000000"
+    }
+    equalizerNodePrefix() + texts.Slice(digest, 0, 12)
+}
+
+fn equalizerNumber(value f64) String {
+    reals.Fixed(value, 1)
+}
+
+// Writes a gain for people, such as "+3.5 dB" or "0 dB".
+fn EqualizerFormatGain(gain f64) String {
+    const shown = EqualizerClampGain(gain)
+    if shown == 0.0 return i18n.Tr("0 dB")
+    var signed = equalizerNumber(shown)
+    if shown > 0.0 {
+        signed = "+" + signed
+    }
+    i18n.Fill1(i18n.Tr("%s dB"), signed)
+}
+
+fn equalizerQuote(value String) String {
+    var result = "\""
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const code = texts.ByteAt(value, index)
+        const piece = texts.Slice(value, index, index + 1)
+        index += 1
+        if code == 10 || code == 13 continue
+        if code == 34 || code == 92 {
+            result += "\\"
+        }
+        result += piece
+    }
+    result + "\""
+}
+
+fn equalizerControlNames() texts.List {
+    var names = texts.NewList()
+    names.Append("eq_preamp:Gain")
+    var band = 1
+    while band <= EqualizerBandCount() {
+        names.Append("eq_band_" + reals.Fixed(f64.From(band), 0) + ":Gain")
+        band += 1
+    }
+    names
+}
+
+fn equalizerControlValues(gains [10]f64) [11]f32 {
+    const normal = EqualizerNormalize(gains)
+    var values [11]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    values[0] = equalizerFloat(EqualizerPreamp(normal))
+    var index usize = 0
+    while index < 10 {
+        values[index + 1] = equalizerFloat(normal[index])
+        index += 1
+    }
+    values
+}
+
+// Writes the PipeWire filter-chain configuration of an equalizer.
+fn EqualizerFilterChainConf(
+    node String,
+    description String,
+    target String,
+    gains [10]f64
+) String {
+    const normal = EqualizerNormalize(gains)
+    var out = "context.properties = {\n    log.level = 0\n}\n"
+    out += "context.spa-libs = {\n"
+    out += "    audio.convert.* = audioconvert/libspa-audioconvert\n"
+    out += "    support.* = support/libspa-support\n}\n"
+    out += "context.modules = [\n"
+    out += "    { name = libpipewire-module-rt flags = [ ifexists nofail ] }\n"
+    out += "    { name = libpipewire-module-protocol-native }\n"
+    out += "    { name = libpipewire-module-client-node }\n"
+    out += "    { name = libpipewire-module-adapter }\n"
+    out += "    { name = libpipewire-module-filter-chain\n        args = {\n"
+    out += "            node.description = " +
+        equalizerQuote(description) + "\n"
+    out += "            media.name = " + equalizerQuote(description) + "\n"
+    out += "            filter.graph = {\n                nodes = [\n"
+    out += "                    { type = builtin name = eq_preamp " +
+        "label = bq_highshelf control = { \"Freq\" = 0.0 \"Q\" = 1.0 " +
+        "\"Gain\" = " + equalizerNumber(EqualizerPreamp(normal)) + " } }\n"
+    var band = 0
+    while band < EqualizerBandCount() {
+        const at = usize.From(band) else {
+            break
+        }
+        out += "                    { type = builtin name = eq_band_" +
+            reals.Fixed(f64.From(band + 1), 0) + " label = " +
+            equalizerFilterLabel(band) + " control = { \"Freq\" = " +
+            reals.Fixed(f64.From(EqualizerFrequency(band)), 0) +
+            ".0 \"Q\" = " + reals.Fixed(equalizerQ(band), 2) +
+            " \"Gain\" = " + equalizerNumber(normal[at]) + " } }\n"
+        band += 1
+    }
+    out += "                ]\n                links = [\n"
+    out += "                    { output = \"eq_preamp:Out\" " +
+        "input = \"eq_band_1:In\" }\n"
+    band = 1
+    while band < EqualizerBandCount() {
+        out += "                    { output = \"eq_band_" +
+            reals.Fixed(f64.From(band), 0) + ":Out\" input = \"eq_band_" +
+            reals.Fixed(f64.From(band + 1), 0) + ":In\" }\n"
+        band += 1
+    }
+    out += "                ]\n            }\n"
+    out += "            audio.channels = 2\n"
+    out += "            audio.position = [ FL FR ]\n"
+    out += "            capture.props = {\n                node.name = " +
+        equalizerQuote(node) + "\n                media.class = Audio/Sink\n" +
+        "            }\n"
+    out += "            playback.props = {\n                node.name = " +
+        equalizerQuote(node + ".output") + "\n" +
+        "                node.passive = true\n" +
+        "                target.object = " + equalizerQuote(target) + "\n" +
+        "                node.target = " + equalizerQuote(target) + "\n" +
+        "                node.dont-reconnect = true\n            }\n"
+    out += "        }\n    }\n]\n"
+    out
+}
+
+// What the equalizer remembers for one output.
+struct EqualizerProfile {
+    // The output it applies to.
+    Device String
+    // Whether the equalizer runs on that output.
+    Enabled bool
+    // The preset chosen, or "custom".
+    Preset String
+    // The gain of each band in dB.
+    Gains [10]f64
+
+    // Returns an independent copy with normalized gains.
+    fn Copy(self) EqualizerProfile {
+        EqualizerProfile {
+            Device = text.Copy(self.Device)
+            Enabled = self.Enabled
+            Preset = text.Copy(self.Preset)
+            Gains = EqualizerNormalize(self.Gains)
+        }
+    }
+}
+
+fn newEqualizerProfile(device String) EqualizerProfile {
+    EqualizerProfile {
+        Device = text.Copy(device)
+        Enabled = false
+        Preset = "flat"
+        Gains = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+// Returns the file profiles are kept in.
+fn EqualizerStorePath() String {
+    glib.GetUserConfigDir() + "/singularity/equalizer.ini"
+}
+
+fn equalizerConfigValue(key String, fallback String) String {
+    var dirs = texts.NewList()
+    var configDirs = glib.GetSystemConfigDirs()
+    while true {
+        match configDirs.PopFront() {
+            Some(entry): {
+                dirs.Append($entry)
+            }
+            None: {
+                break
+            }
+        }
+    }
+    dirs.Append("/etc")
+    var index = 0
+    while index < dirs.Len() {
+        const path = dirs.At(index) + "/singularity/equalizer.conf"
+        index += 1
+        if !sinty.FileExists(path) continue
+        const file = keyfile.Open(path, keyfile.NoFlags()) else {
+            glib.Warning("", "EqualizerConfig: cannot read " + path)
+            continue
+        }
+        const value = file.String("Equalizer", key) else {
+            return text.Copy(fallback)
+        }
+        return texts.Trim(value)
+    }
+    text.Copy(fallback)
+}
+
+fn equalizerRuntimeDir() String {
+    glib.GetUserRuntimeDir() + "/singularity/equalizer"
+}
+
+fn equalizerStopStale(node String) void {
+    const pidPath = equalizerRuntimeDir() + "/" + node + ".pid"
+    const confPath = equalizerRuntimeDir() + "/" + node + ".conf"
+    if !sinty.FileExists(pidPath) return
+    const pid = equalizerParsePid(texts.Trim(sinty.ReadTextFile(pidPath)))
+    if pid <= 1 return
+    const line = system.ProcessCommandLine(pid)
+    if !text.Contains(line, confPath) return
+    discard system.SignalProcess(pid, system.SignalTerminate())
+}
+
+fn equalizerParsePid(value String) i32 {
+    var result i32 = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const code = texts.ByteAt(value, index)
+        if code < 48 || code > 57 return 0
+        const digit = i32.From(code - 48) else {
+            return 0
+        }
+        result = result * 10 + digit
+        if result > 4194304 return 0
+        index += 1
+    }
+    result
+}
+
+// Runs an equalizer per output, by starting PipeWire filter chains and
+// routing the default output through them.
+struct EqualizerManager {
+    pointer *void
+
+    fn audio(self) AudioManager {
+        AudioManagerDefault()
+    }
+
+    fn text(self, key String) String {
+        sinty.ObjectText(self.pointer, key)
+    }
+
+    fn setText(self, key String, value String) void {
+        sinty.SetObjectText(self.pointer, key, value)
+    }
+
+    fn flag(self, key String) bool {
+        sinty.ObjectNumber(self.pointer, key, 0.0) != 0.0
+    }
+
+    fn setFlag(self, key String, value bool) void {
+        const number = if value { 1.0 } else { 0.0 }
+        sinty.SetObjectNumber(self.pointer, key, number)
+    }
+
+    // Tells whether the backend probe finished.
+    fn Ready(self) bool {
+        self.flag("ready")
+    }
+
+    // Tells whether an equalizer backend works on this system.
+    fn Available(self) bool {
+        self.flag("available")
+    }
+
+    // Returns the backend name, "pipewire" or "none".
+    fn BackendName(self) String {
+        const name = self.text("backend-name")
+        if name == "" return "none"
+        name
+    }
+
+    // Returns the real output the equalizer follows.
+    fn OutputDevice(self) String {
+        self.text("output-device")
+    }
+
+    // Returns the description of that output.
+    fn OutputDescription(self) String {
+        self.text("output-description")
+    }
+
+    // Adds a handler run when the state or a profile changes.
+    fn OnChanged(self, $handler fn() void) void {
+        sinty.OnObjectEvent(self.pointer, "changed", $handler)
+    }
+
+    fn changed(self) void {
+        sinty.EmitObjectEvent(self.pointer, "changed")
+    }
+
+    fn running(self) String {
+        self.text("running-device")
+    }
+
+    // Tells whether an output name is one of the equalizer's own sinks.
+    fn IsVirtual(self, sinkName String) bool {
+        self.Available() && text.StartsWith(sinkName, equalizerNodePrefix())
+    }
+
+    fn defaultSink(self) AudioDevice {
+        const audio = self.audio()
+        const sinks = audio.Sinks()
+        var index = 0
+        while index < sinks.Len() {
+            const sink = col.At(sinks, index)
+            if sink.Index == audio.DefaultSinkIndex() return sink
+            index += 1
+        }
+        AudioDevice {
+            Index = 0
+            Name = ""
+            Description = ""
+            FriendlyName = ""
+            IsDefault = false
+            IconName = ""
+        }
+    }
+
+    fn defaultSinkName(self) String {
+        const sink = self.defaultSink()
+        text.Copy(sink.Name)
+    }
+
+    fn describe(self, device String) String {
+        const sinks = self.audio().Sinks()
+        var index = 0
+        while index < sinks.Len() {
+            const sink = col.At(sinks, index)
+            if sink.Name == device return text.Copy(sink.Description)
+            index += 1
+        }
+        text.Copy(device)
+    }
+
+    fn sinkExists(self, name String) bool {
+        const sinks = self.audio().Sinks()
+        var index = 0
+        while index < sinks.Len() {
+            if col.At(sinks, index).Name == name return true
+            index += 1
+        }
+        false
+    }
+
+    fn ownerOf(self, virtualSink String) String {
+        const sinks = self.audio().Sinks()
+        var index = 0
+        while index < sinks.Len() {
+            const sink = col.At(sinks, index)
+            index += 1
+            if self.IsVirtual(sink.Name) continue
+            if EqualizerNodeName(sink.Name) == virtualSink {
+                return text.Copy(sink.Name)
+            }
+        }
+        ""
+    }
+
+    // Returns the real output behind the default one.
+    fn RoutedDefault(self) String {
+        const name = self.defaultSinkName()
+        if name != "" && self.IsVirtual(name) && self.running() != "" {
+            return self.running()
+        }
+        name
+    }
+
+    fn onAudioChanged(self) void {
+        const current = self.defaultSinkName()
+        if current == "" return
+        const pending = self.text("pending-route")
+        if pending != "" && self.sinkExists(pending) {
+            self.setText("pending-route", "")
+            if current != pending {
+                self.audio().SetDefaultSink(pending)
+            }
+            return
+        }
+        const real = self.realOutput(current)
+        if real == "" return
+        if real != self.OutputDevice() {
+            self.setText("output-device", real)
+            self.setText("output-description", self.describe(real))
+            self.changed()
+        }
+        if real == self.OutputDevice() &&
+            self.OutputDescription() != self.describe(real) {
+            self.setText("output-description", self.describe(real))
+            self.changed()
+        }
+        self.sync()
+    }
+
+    fn realOutput(self, current String) String {
+        if !self.IsVirtual(current) return text.Copy(current)
+        const running = self.running()
+        if running != "" return running
+        self.ownerOf(current)
+    }
+
+    fn storeFile(self) keyfile.KeyFile {
+        const path = EqualizerStorePath()
+        if !sinty.FileExists(path) return keyfile.New()
+        const file = keyfile.Open(path, keyfile.NoFlags()) else {
+            glib.Warning("", "Equalizer: cannot read " + path)
+            return keyfile.New()
+        }
+        file
+    }
+
+    // Returns the profile kept for an output.
+    fn ProfileFor(self, device String) EqualizerProfile {
+        var profile = newEqualizerProfile(device)
+        const file = self.storeFile()
+        if !file.HasGroup(device) return profile
+        match file.Boolean(device, "Enabled") {
+            Ok(value): {
+                profile.Enabled = value
+            }
+            Err(problem): {}
+        }
+        match file.String(device, "Preset") {
+            Ok(value): {
+                profile.Preset = value
+            }
+            Err(problem): {}
+        }
+        match file.String(device, "Gains") {
+            Ok(value): {
+                const parts = texts.Split(value, 59)
+                var gains = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                var index = 0
+                while index < 10 && index < parts.Len() {
+                    const at = usize.From(index) else {
+                        break
+                    }
+                    gains[at] = equalizerParse(texts.Trim(parts.At(index)))
+                    index += 1
+                }
+                profile.Gains = EqualizerNormalize(gains)
+            }
+            Err(problem): {}
+        }
+        profile
+    }
+
+    // Tells whether an equalizer runs now.
+    fn IsActive(self) bool {
+        self.running() != ""
+    }
+
+    // Tells whether an output plays through the equalizer.
+    fn IsEqualizing(self, sinkName String) bool {
+        self.running() != "" && self.running() == sinkName
+    }
+
+    // Stores a profile and applies it.
+    fn SaveProfile(self, profile EqualizerProfile) void {
+        var file = self.storeFile()
+        const device = text.Copy(profile.Device)
+        match file.SetBoolean(device, "Enabled", profile.Enabled) {
+            Ok: {}
+            Err(error): {
+                discard error
+                glib.Warning("", "Equalizer: cannot save output " + device)
+                return
+            }
+        }
+        match file.SetString(device, "Preset", profile.Preset) {
+            Ok: {}
+            Err(error): {
+                discard error
+                glib.Warning("", "Equalizer: cannot save preset for " + device)
+                return
+            }
+        }
+        const normal = EqualizerNormalize(profile.Gains)
+        var parts = texts.NewList()
+        var index usize = 0
+        while index < 10 {
+            parts.Append(equalizerNumber(normal[index]))
+            index += 1
+        }
+        match file.SetString(device, "Gains", texts.Join(parts, ";")) {
+            Ok: {}
+            Err(error): {
+                discard error
+                glib.Warning("", "Equalizer: cannot save bands for " + device)
+                return
+            }
+        }
+        const path = EqualizerStorePath()
+        discard sinty.MakePrivateFolder(glib.PathGetDirname(path))
+        if !sinty.WritePrivateFile(path, file.Text()) {
+            glib.Warning("", "Equalizer: cannot save: " + path)
+        }
+        const live = device == self.running() && profile.Enabled
+        if live && self.Available() {
+            self.update(device, normal)
+        }
+        if !(live && self.Available()) {
+            self.sync()
+        }
+        self.changed()
+    }
+
+    fn update(self, device String, gains [10]f64) void {
+        const node = EqualizerNodeName(device)
+        const confPath = equalizerRuntimeDir() + "/" + node + ".conf"
+        if sinty.FileExists(confPath) {
+            var description = self.text("description." + device)
+            if description == "" {
+                description = text.Copy(device)
+            }
+            const conf = EqualizerFilterChainConf(
+                node,
+                description,
+                device,
+                gains
+            )
+            discard sinty.WritePrivateFile(confPath, conf)
+        }
+        const names = equalizerControlNames()
+        const values = equalizerControlValues(gains)
+        const probe = sinty.NewStateObject()
+        const results = probe.Pointer()
+        sinty.SetObjectReference(self.pointer, "update-result", results)
+        discard sinty.RunInThread(
+            fn() void capture(node, names, values, results) {
+                const code = system.AudioSetControls(node, names, values)
+                sinty.SetObjectNumber(results, "code", f64.From(code))
+            },
+            fn() void capture(node, results) {
+                const code = sinty.ObjectNumber(results, "code", 0.0)
+                if code == -2.0 {
+                    glib.Warning(
+                        "",
+                        "Equalizer: live update failed: equalizer node " +
+                        node + " not found"
+                    )
+                    return
+                }
+                if code < 0.0 {
+                    glib.Warning(
+                        "",
+                        "Equalizer: live update failed: equalizer node " +
+                        node + " refused the gains"
+                    )
+                }
+            }
+        )
+    }
+
+    fn sync(self) void {
+        if !self.Ready() return
+        if self.flag("busy") {
+            self.setFlag("dirty", true)
+            return
+        }
+        self.setFlag("busy", true)
+        while true {
+            self.setFlag("dirty", false)
+            self.syncOnce()
+            if !self.flag("dirty") break
+        }
+        self.setFlag("busy", false)
+    }
+
+    fn syncOnce(self) void {
+        const device = self.OutputDevice()
+        if !self.Available() || device == "" return
+        const profile = self.ProfileFor(device)
+        const want = profile.Enabled
+        const old = self.running()
+        if old != "" && (!want || old != device) {
+            const current = self.defaultSinkName()
+            if self.IsVirtual(current) && self.sinkExists(old) {
+                self.audio().SetDefaultSink(old)
+            }
+            self.setText("running-device", "")
+            self.remove(old)
+            self.changed()
+        }
+        if !want || self.running() == device return
+        const description = i18n.Fill1(
+            i18n.Tr("%s with Equalizer"),
+            self.describe(device)
+        )
+        if !self.apply(device, description, profile.Gains) return
+        self.setText("running-device", device)
+        const sink = EqualizerNodeName(device)
+        self.setText("pending-route", sink)
+        sinty.SetObjectNumber(self.pointer, "route-attempts", 0.0)
+        const pointer = self.pointer
+        const wanted = text.Copy(device)
+        discard glib.TimeoutAddFull(0, 300, fn() bool capture(
+                pointer,
+                wanted
+            ) {
+                const manager = EqualizerManager { pointer = pointer }
+                manager.audio().Refresh()
+                const attempts = sinty.ObjectNumber(pointer, "route-attempts",
+                    0.0)
+                sinty.SetObjectNumber(pointer, "route-attempts", attempts + 1.0)
+                if attempts + 1.0 >= 20.0 {
+                    manager.setText("pending-route", "")
+                }
+                manager.text("pending-route") != "" &&
+                    manager.running() == wanted
+            })
+        self.changed()
+    }
+
+    fn apply(self, device String, description String, gains [10]f64) bool {
+        const node = EqualizerNodeName(device)
+        if self.text("chain." + device) != "" {
+            self.update(device, gains)
+            return true
+        }
+        const dir = equalizerRuntimeDir()
+        discard sinty.MakePrivateFolder(dir)
+        equalizerStopStale(node)
+        const confPath = dir + "/" + node + ".conf"
+        self.setText("description." + device, description)
+        const conf = EqualizerFilterChainConf(node, description, device, gains)
+        if !sinty.WritePrivateFile(confPath, conf) {
+            glib.Warning(
+                "",
+                "Equalizer: cannot start for " + device + ": cannot write " +
+                confPath
+            )
+            return false
+        }
+        var command = collections.NewQueue<String>()
+        command.Enqueue("pipewire")
+        command.Enqueue("-c")
+        command.Enqueue(text.Copy(confPath))
+        const pointer = self.pointer
+        const owner = text.Copy(device)
+        const started = glib.SpawnWatchedSilent(
+            $command,
+            fn(status i32) void capture(pointer, owner) {
+                discard status
+                sinty.SetObjectText(pointer, "chain." + owner, "")
+            }
+        )
+        match started {
+            Ok(pid): {
+                const id = reals.Fixed(f64.From(pid), 0)
+                self.setText("chain." + device, id)
+                discard sinty.WritePrivateFile(dir + "/" + node + ".pid", id)
+                true
+            }
+            Err(problem): {
+                glib.Warning(
+                    "",
+                    "Equalizer: cannot start for " + device + ": " + problem
+                )
+                false
+            }
+        }
+    }
+
+    fn remove(self, device String) void {
+        const node = EqualizerNodeName(device)
+        const pid = equalizerParsePid(self.text("chain." + device))
+        if pid > 1 {
+            self.setText("chain." + device, "")
+            discard system.SignalProcess(pid, system.SignalTerminate())
+        }
+        equalizerStopStale(node)
+        discard glib.Unlink(equalizerRuntimeDir() + "/" + node + ".pid")
+        discard glib.Unlink(equalizerRuntimeDir() + "/" + node + ".conf")
+    }
+
+    // Stops every equalizer and routes back to the real output.
+    fn Shutdown(self) void {
+        const current = self.defaultSinkName()
+        const old = self.running()
+        if old != "" && self.IsVirtual(current) && self.sinkExists(old) {
+            self.audio().SetDefaultSink(old)
+        }
+        const devices = self.chains()
+        var index = 0
+        while index < devices.Len() {
+            const pid = equalizerParsePid(
+                self.text("chain." + devices.At(index))
+            )
+            index += 1
+            if pid > 1 {
+                discard system.SignalProcess(pid, system.SignalTerminate())
+            }
+        }
+        self.setText("running-device", "")
+    }
+
+    fn chains(self) texts.List {
+        var found = texts.NewList()
+        const sinks = self.audio().Sinks()
+        var index = 0
+        while index < sinks.Len() {
+            const entry = col.At(sinks, index)
+            const name = text.Copy(entry.Name)
+            index += 1
+            if self.text("chain." + name) != "" {
+                found.Append($name)
+            }
+        }
+        var running = self.running()
+        if running != "" && !found.Contains(running) {
+            found.Append($running)
+        }
+        found
+    }
+
+    fn init(self) void {
+        const choice = equalizerConfigValue("Backend", "auto")
+        if choice == "none" || choice == "command" {
+            self.setFlag("ready", true)
+            self.onAudioChanged()
+            self.changed()
+            return
+        }
+        if glib.FindProgramInPath("pipewire") == "" {
+            self.setFlag("ready", true)
+            self.onAudioChanged()
+            self.changed()
+            return
+        }
+        const probe = sinty.NewStateObject()
+        const results = probe.Pointer()
+        sinty.SetObjectReference(self.pointer, "probe", results)
+        const pointer = self.pointer
+        discard sinty.RunInThread(
+            fn() void capture(results) {
+                const reachable = system.AudioGraphReachable()
+                const number = if reachable { 1.0 } else { 0.0 }
+                sinty.SetObjectNumber(results, "reachable", number)
+            },
+            fn() void capture(pointer, results) {
+                const manager = EqualizerManager { pointer = pointer }
+                if sinty.ObjectNumber(results, "reachable", 0.0) != 0.0 {
+                    manager.setFlag("available", true)
+                    manager.setText("backend-name", "pipewire")
+                }
+                manager.setFlag("ready", true)
+                manager.onAudioChanged()
+                manager.changed()
+            }
+        )
+    }
+}
+
+fn equalizerParse(value String) f64 {
+    const scanned = reals.Scan(value)
+    if scanned.Used == 0 || scanned.Overflow return 0.0
+    scanned.Value
+}
+
+fn equalizerObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(equalizerState))
+    }
+}
+
+// Returns the equalizer of the process, started on first use.
+fn EqualizerManagerDefault() EqualizerManager {
+    const pointer = equalizerObject()
+    const manager = EqualizerManager { pointer = pointer }
+    if sinty.ObjectHas(pointer, "started") return manager
+    sinty.SetObjectText(pointer, "started", "1")
+    const audio = AudioManagerDefault()
+    audio.OnDevicesChanged(fn() void capture(pointer) {
+        EqualizerManager { pointer = pointer }.onAudioChanged()
+    })
+    audio.OnStateChanged(fn() void capture(pointer) {
+        EqualizerManager { pointer = pointer }.onAudioChanged()
+    })
+    audio.SetSinkRedirect(fn(name String) String capture(pointer) {
+        const shown = EqualizerManager { pointer = pointer }
+        if shown.running() == "" || !shown.IsVirtual(name) return ""
+        shown.running()
+    })
+    manager.init()
+    manager
+}
+
+fn equalizerFloat(value f64) f32 {
+    match f32.From(value) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0.0
+        }
+    }
+}

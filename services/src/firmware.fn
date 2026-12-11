@@ -1,0 +1,845 @@
+package sinty.services
+
+import download
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.system as system
+import sit.gio as gio
+import sit.glib
+import std.fs
+import std.text
+import texts
+import xdg
+
+fn fwupdName() String {
+    "org.freedesktop.fwupd"
+}
+
+fn fwupdPath() String {
+    "/"
+}
+
+fn fwupdInterface() String {
+    "org.freedesktop.fwupd"
+}
+
+fn firmwareFetchLimit() u64 {
+    268435456
+}
+
+fn interactiveCall() u32 {
+    2
+}
+
+// Describes one entry of an update history: a system update, a package
+// transaction or a firmware update.
+struct UpdateHistoryEntry implements col.Cloner<UpdateHistoryEntry> {
+    // Holds what happened, ready to show.
+    Title String
+    // Holds the details, such as the version or the packages.
+    Detail String
+    // Holds the time in seconds since 1970, 0 when unknown.
+    Time i64
+    // Tells whether the update went in.
+    Success bool
+
+    // Returns an independent copy.
+    fn Clone(self) UpdateHistoryEntry {
+        UpdateHistoryEntry {
+            Title = self.Title + ""
+            Detail = self.Detail + ""
+            Time = self.Time
+            Success = self.Success
+        }
+    }
+}
+
+// Sorts history entries newest first.
+fn SortHistoryNewestFirst(&entries col.Vec<UpdateHistoryEntry>) void {
+    entries.Sort(fn(first UpdateHistoryEntry, second UpdateHistoryEntry) i32 {
+        if first.Time > second.Time return -1
+        if first.Time < second.Time return 1
+        0
+    })
+}
+
+// Describes one firmware release offered for a device.
+struct FirmwareRelease implements col.Cloner<FirmwareRelease> {
+    // Holds the version.
+    Version String
+    // Holds the name.
+    Name String
+    // Holds a one-line summary.
+    Summary String
+    // Holds the release notes as plain text.
+    Notes String
+    // Holds where the release can be downloaded.
+    Uri String
+    // Holds the expected checksum, hexadecimal.
+    Checksum String
+    // Names the remote that offers it.
+    RemoteId String
+    // Holds the size in bytes.
+    Size u64
+    // Holds how urgent the release is, 0 when unknown.
+    Urgency u32
+
+    // Returns an independent copy.
+    fn Clone(self) FirmwareRelease {
+        FirmwareRelease {
+            Version = self.Version + ""
+            Name = self.Name + ""
+            Summary = self.Summary + ""
+            Notes = self.Notes + ""
+            Uri = self.Uri + ""
+            Checksum = self.Checksum + ""
+            RemoteId = self.RemoteId + ""
+            Size = self.Size
+            Urgency = self.Urgency
+        }
+    }
+}
+
+// Reads a release from an a{sv} dictionary of fwupd.
+fn FirmwareReleaseOf(values sinty.Variant) FirmwareRelease {
+    var release = FirmwareRelease {
+        Version = TextOf(values, "Version", "")
+        Name = TextOf(values, "Name", "")
+        Summary = TextOf(values, "Summary", "")
+        Notes = MarkupToText(TextOf(values, "Description", ""))
+        Uri = TextOf(values, "Uri", "")
+        Checksum = ""
+        RemoteId = TextOf(values, "RemoteId", "")
+        Size = Uint64Of(values, "Size", 0)
+        Urgency = Uint32Of(values, "Urgency", 0)
+    }
+    const locations = StringsOf(values, "Locations")
+    if locations.Len() > 0 {
+        release.Uri = locations.At(0)
+    }
+    match values.Lookup("Checksum") {
+        Some(value): {
+            if value.Is("s") {
+                release.Checksum = value.Text()
+            }
+            if value.Is("as") {
+                const sums = value.Strings()
+                if sums.Len() > 0 {
+                    release.Checksum = sums.At(sums.Len() - 1)
+                }
+            }
+        }
+        None: {}
+    }
+    release
+}
+
+fn firmwareFlagUpdatable() u64 {
+    2
+}
+
+fn firmwareFlagRequireAc() u64 {
+    8
+}
+
+fn firmwareFlagNeedsReboot() u64 {
+    256
+}
+
+fn firmwareFlagNeedsShutdown() u64 {
+    131072
+}
+
+// Describes a device whose firmware fwupd knows.
+struct FirmwareDevice implements col.Cloner<FirmwareDevice> {
+    // Holds the fwupd device id.
+    Id String
+    // Holds the name.
+    Name String
+    // Holds the vendor.
+    Vendor String
+    // Holds the running firmware version.
+    Version String
+    // Holds a one-line summary.
+    Summary String
+    // Names the fwupd plugin.
+    Plugin String
+    // Holds the error of the last update.
+    UpdateError String
+    // Holds the fwupd device flags.
+    Flags u64
+    // Holds the state of the last update.
+    UpdateState u32
+    // Holds the icon names.
+    Icons texts.List
+    // Holds the releases on offer, newest first.
+    Upgrades col.Vec<FirmwareRelease>
+
+    // Tells whether the firmware can be updated.
+    fn Updatable(self) bool {
+        (self.Flags & firmwareFlagUpdatable()) != 0
+    }
+
+    // Tells whether an update waits for a restart.
+    fn NeedsRestart(self) bool {
+        const flags = firmwareFlagNeedsReboot() | firmwareFlagNeedsShutdown()
+        (self.Flags & flags) != 0 || self.UpdateState == 4
+    }
+
+    // Tells whether the computer must be plugged in to update.
+    fn RequiresAc(self) bool {
+        (self.Flags & firmwareFlagRequireAc()) != 0
+    }
+
+    // Returns the newest release on offer, if any.
+    fn Latest(self) Option<FirmwareRelease> {
+        if self.Upgrades.Len() == 0 return .None
+        .Some(col.At(self.Upgrades, 0))
+    }
+
+    // Returns an independent copy.
+    fn Clone(self) FirmwareDevice {
+        FirmwareDevice {
+            Id = self.Id + ""
+            Name = self.Name + ""
+            Vendor = self.Vendor + ""
+            Version = self.Version + ""
+            Summary = self.Summary + ""
+            Plugin = self.Plugin + ""
+            UpdateError = self.UpdateError + ""
+            Flags = self.Flags
+            UpdateState = self.UpdateState
+            Icons = copyTextList(self.Icons)
+            Upgrades = col.CloneVec(self.Upgrades)
+        }
+    }
+}
+
+fn copyTextList(source texts.List) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < source.Len() {
+        out.Append(text.Copy(source.At(index)))
+        index += 1
+    }
+    out
+}
+
+// Reads a device from an a{sv} dictionary of fwupd.
+fn FirmwareDeviceOf(values sinty.Variant) FirmwareDevice {
+    FirmwareDevice {
+        Id = TextOf(values, "DeviceId", "")
+        Name = TextOf(values, "Name", "")
+        Vendor = TextOf(values, "Vendor", "")
+        Version = TextOf(values, "Version", "")
+        Summary = TextOf(values, "Summary", "")
+        Plugin = TextOf(values, "Plugin", "")
+        UpdateError = TextOf(values, "UpdateError", "")
+        Flags = Uint64Of(values, "Flags", 0)
+        UpdateState = Uint32Of(values, "UpdateState", 0)
+        Icons = StringsOf(values, "Icon")
+        Upgrades = col.NewVec<FirmwareRelease>()
+    }
+}
+
+// Describes a source of firmware metadata.
+struct FirmwareRemote implements col.Cloner<FirmwareRemote> {
+    // Holds the id.
+    Id String
+    // Holds the title.
+    Title String
+    // Holds the metadata address.
+    Uri String
+    // Tells whether it is enabled.
+    Enabled bool
+    // Holds the fwupd remote kind; 1 downloads metadata.
+    Kind u32
+    // Holds when the metadata changed, in seconds since 1970.
+    Modified u64
+
+    // Tells whether its metadata is downloaded from an address.
+    fn Downloads(self) bool {
+        self.Kind == 1 && self.Uri != ""
+    }
+
+    // Returns an independent copy.
+    fn Clone(self) FirmwareRemote {
+        FirmwareRemote {
+            Id = self.Id + ""
+            Title = self.Title + ""
+            Uri = self.Uri + ""
+            Enabled = self.Enabled
+            Kind = self.Kind
+            Modified = self.Modified
+        }
+    }
+}
+
+// Reads a remote from an a{sv} dictionary of fwupd.
+fn FirmwareRemoteOf(values sinty.Variant) FirmwareRemote {
+    var remote = FirmwareRemote {
+        Id = TextOf(values, "RemoteId", "")
+        Title = TextOf(values, "Title", "")
+        Uri = TextOf(values, "Uri", "")
+        Enabled = false
+        Kind = Uint32Of(values, "Type", 0)
+        Modified = Uint64Of(values, "ModificationTime", 0)
+    }
+    match values.Lookup("Flags") {
+        Some(value): {
+            if value.Is("t") {
+                remote.Enabled = (value.Uint64() & 1) != 0
+            }
+        }
+        None: {}
+    }
+    match values.Lookup("Enabled") {
+        Some(value): {
+            if value.Is("b") {
+                remote.Enabled = value.Bool()
+            }
+        }
+        None: {}
+    }
+    remote
+}
+
+// Holds what the fwupd daemon reports about itself.
+struct FirmwareDaemon {
+    // Holds the daemon version.
+    DaemonVersion String
+    // Holds the host security id, such as HSI:2.
+    HostSecurityId String
+    // Tells whether an update waits for a restart.
+    PendingReboot bool
+}
+
+fn firmwareCall(
+    bus sinty.Bus,
+    method String,
+    parameters sinty.Variant,
+    limit i32
+) Result<sinty.Variant, String> {
+    bus.CallSync(fwupdName(), fwupdPath(), fwupdInterface(), method, parameters,
+        limit)
+}
+
+// Tells whether fwupd runs or can be started on the system bus.
+fn FirmwareServicePresent(bus sinty.Bus) bool {
+    present(bus, fwupdName())
+}
+
+// Reads the daemon properties; it blocks, so call it from a worker.
+fn ReadFirmwareDaemon(bus sinty.Bus) Result<FirmwareDaemon, String> {
+    const reply = bus.CallSync(
+        fwupdName(),
+        fwupdPath(),
+        "org.freedesktop.DBus.Properties",
+        "GetAll",
+        sinty.VariantTuple1(sinty.VariantText(fwupdInterface())),
+        15000
+    ) else error {
+        return .Err(StripRemoteError(error))
+    }
+    const values = reply.At(0)
+    .Ok(
+        FirmwareDaemon {
+        DaemonVersion = TextOf(values, "DaemonVersion", "")
+        HostSecurityId = TextOf(values, "HostSecurityId", "")
+        PendingReboot = BoolOf(values, "PendingReboot", false)
+    }
+    )
+}
+
+// Calls a handler when fwupd reports a change of its devices or state:
+// every signal of its interface, Changed and the Device ones; returns the
+// subscription for sinty.Bus.Unsubscribe.
+fn WatchFirmware(bus sinty.Bus, $changed fn() void) u32 {
+    bus.Subscribe(
+        fwupdName(),
+        fwupdInterface(),
+        "",
+        fwupdPath(),
+        "",
+        fn(sender String, parameters sinty.Variant) void capture($changed) {
+            discard sender
+            discard parameters
+            changed()
+        }
+    )
+}
+
+fn quietUpgradeError(message String) bool {
+    const name = RemoteErrorName(message)
+    text.EndsWith(name, ".NothingToDo") || text.EndsWith(name, ".NotFound") ||
+        text.EndsWith(name, ".NotSupported")
+}
+
+fn loadUpgrades(bus sinty.Bus, &device FirmwareDevice) void {
+    const reply = firmwareCall(
+        bus,
+        "GetUpgrades",
+        sinty.VariantTuple1(sinty.VariantText(device.Id)),
+        30000
+    ) else error {
+        if !quietUpgradeError(error) {
+            glib.Debug("", "Firmware: GetUpgrades " + device.Id + " failed: " +
+                error)
+        }
+        return
+    }
+    const items = reply.At(0)
+    var index = 0
+    while index < items.Len() {
+        device.Upgrades.Push(FirmwareReleaseOf(items.At(index)))
+        index += 1
+    }
+}
+
+// Lists the devices fwupd knows with their releases on offer, those with
+// an update first; it blocks, so call it from a worker.
+fn FirmwareDevices(bus sinty.Bus) Result<col.Vec<FirmwareDevice>, String> {
+    var list = col.NewVec<FirmwareDevice>()
+    const reply = firmwareCall(bus, "GetDevices", sinty.VariantTuple0(),
+        30000) else error {
+        return .Err(StripRemoteError(error))
+    }
+    const items = reply.At(0)
+    var index = 0
+    while index < items.Len() {
+        var device = FirmwareDeviceOf(items.At(index))
+        index += 1
+        if device.Id == "" || device.Name == "" continue
+        if device.Updatable() {
+            loadUpgrades(bus, &device)
+        }
+        list.Push($device)
+    }
+    list.Sort(fn(first FirmwareDevice, second FirmwareDevice) i32 {
+        const firstUp = first.Upgrades.Len() > 0
+        const secondUp = second.Upgrades.Len() > 0
+        if firstUp && !secondUp return -1
+        if secondUp && !firstUp return 1
+        system.Collate(first.Name, second.Name)
+    })
+    .Ok(list)
+}
+
+// Lists the sources of firmware metadata; it blocks.
+fn FirmwareRemotes(bus sinty.Bus) Result<col.Vec<FirmwareRemote>, String> {
+    var list = col.NewVec<FirmwareRemote>()
+    const reply = firmwareCall(bus, "GetRemotes", sinty.VariantTuple0(),
+        15000) else error {
+        return .Err(StripRemoteError(error))
+    }
+    const items = reply.At(0)
+    var index = 0
+    while index < items.Len() {
+        list.Push(FirmwareRemoteOf(items.At(index)))
+        index += 1
+    }
+    .Ok(list)
+}
+
+// Lists the host security attributes; it blocks.
+fn FirmwareSecurityAttrs(bus sinty.Bus) Result<col.Vec<SecurityAttr>, String> {
+    var list = col.NewVec<SecurityAttr>()
+    const reply = firmwareCall(
+        bus,
+        "GetHostSecurityAttrs",
+        sinty.VariantTuple0(),
+        30000
+    ) else error {
+        return .Err(StripRemoteError(error))
+    }
+    const items = reply.At(0)
+    var index = 0
+    while index < items.Len() {
+        list.Push(SecurityAttrOf(items.At(index)))
+        index += 1
+    }
+    .Ok(list)
+}
+
+// Lists the firmware updates done, newest first; it blocks.
+fn FirmwareHistory(bus sinty.Bus) Result<col.Vec<UpdateHistoryEntry>, String> {
+    var list = col.NewVec<UpdateHistoryEntry>()
+    const reply = firmwareCall(bus, "GetHistory", sinty.VariantTuple0(),
+        30000) else error {
+        if text.EndsWith(RemoteErrorName(error), ".NothingToDo") {
+            return .Ok(list)
+        }
+        return .Err(StripRemoteError(error))
+    }
+    const items = reply.At(0)
+    var index = 0
+    while index < items.Len() {
+        list.Push(FirmwareHistoryEntry(items.At(index)))
+        index += 1
+    }
+    SortHistoryNewestFirst(&list)
+    .Ok(list)
+}
+
+// Turns one fwupd history dictionary into a history entry.
+fn FirmwareHistoryEntry(values sinty.Variant) UpdateHistoryEntry {
+    const device = FirmwareDeviceOf(values)
+    var version = device.Version + ""
+    match values.Lookup("Release") {
+        Some(releases): {
+            if releases.Is("aa{sv}") && releases.Len() > 0 {
+                const named = TextOf(releases.At(0), "Version", "")
+                if named != "" {
+                    version = named
+                }
+            }
+        }
+        None: {}
+    }
+    var stamp = Uint64Of(values, "Modified", 0)
+    if stamp == 0 {
+        stamp = Uint64Of(values, "Created", 0)
+    }
+    const time = match i64.From(stamp) {
+        Ok(v): v
+        Err(_): 0
+    }
+    const failed = device.UpdateState == 3 || device.UpdateState == 5
+    var title = i18n.Fill1(i18n.Tr("%s Updated"), device.Name)
+    if failed {
+        title = i18n.Fill1(i18n.Tr("%s Update Failed"), device.Name)
+    }
+    var detail = ""
+    if version != "" {
+        detail = i18n.Fill1(i18n.Tr("Version %s"), version)
+    }
+    if device.UpdateState == 4 {
+        detail = i18n.Fill1(i18n.Tr("%s, waiting for a restart"), detail)
+    }
+    if failed && device.UpdateError != "" {
+        detail = device.UpdateError + ""
+    }
+    UpdateHistoryEntry {
+        Title = title
+        Detail = detail
+        Time = time
+        Success = !failed
+    }
+}
+
+fn fileUri(uri String) bool {
+    text.StartsWith(uri, "file://") || text.StartsWith(uri, "/")
+}
+
+fn uriBaseName(uri String) String {
+    const query = texts.Cut(uri, "?")
+    const parts = texts.Split(query.Before, 47)
+    const last = parts.At(parts.Len() - 1)
+    if last == "" return "download"
+    last
+}
+
+// Returns where a download of an address is kept in the cache.
+fn FirmwareCachePath(uri String) String {
+    const digest = glib.ComputeChecksumForString(glib.ChecksumType.Sha256, uri)
+    const prefix = texts.Slice(digest, 0, 12)
+    FirmwareCacheDirectory() + "/" + prefix + "-" + uriBaseName(uri)
+}
+
+// Returns the directory that keeps firmware downloads.
+fn FirmwareCacheDirectory() String {
+    xdg.CacheHome() + "/singularity/firmware"
+}
+
+// Downloads an address, or copies a local file, into the firmware cache
+// and returns its path; it blocks, so call it from a worker.
+fn FetchFirmwareToCache(uri String) Result<String, String> {
+    if glib.MkdirWithParents(FirmwareCacheDirectory(), 448) != 0 {
+        return .Err(i18n.Tr("The download cannot be stored"))
+    }
+    const target = FirmwareCachePath(uri)
+    if fileUri(uri) {
+        var source = uri + ""
+        if text.StartsWith(uri, "file://") {
+            const path = texts.Slice(uri, 7, text.ByteLen(uri))
+            const unescaped = texts.UnescapeURLPath(path) else {
+                return .Err(i18n.Fill1(i18n.Tr("Cannot open %s"), path))
+            }
+            source = unescaped
+        }
+        fs.CopyFile(source, target) else {
+            return .Err(i18n.Fill1(i18n.Tr("Cannot open %s"), source))
+        }
+        return .Ok(target)
+    }
+    if !text.StartsWith(uri, "https://") && !text.StartsWith(uri, "http://") {
+        return .Err(i18n.Fill1(i18n.Tr("Unsupported download location %s"),
+                uri))
+    }
+    const address = uri + ""
+    const destination = target + ""
+    const fetching = spawn download.FetchToAtMost($address, $destination,
+        firmwareFetchLimit())
+    const outcome = $fetching.wait()
+    const size = outcome else error {
+        return .Err(firmwareFetchError(error))
+    }
+    discard size
+    .Ok(target)
+}
+
+fn firmwareFetchError(error download.Error) String {
+    match error {
+        TooLarge: i18n.Tr("The download is larger than expected")
+        Status(code): i18n.Fill1(i18n.Tr("The download failed: %s"), "${code}")
+        _: i18n.Fill1(i18n.Tr("The download failed: %s"),
+            download.Describe(error))
+    }
+}
+
+// Checks a downloaded file against a hexadecimal SHA-1, SHA-256 or
+// SHA-512 checksum; any other length is not checked.
+fn VerifyFirmwareChecksum(path String, expected String) Result<void, String> {
+    const length = text.ByteLen(expected)
+    var kind = glib.ChecksumType.Sha256
+    if length == 40 {
+        kind = .Sha1
+    } else {
+        if length == 128 {
+            kind = .Sha512
+        } else {
+            if length != 64 return .Ok
+        }
+    }
+    const digest = glib.ChecksumFile(kind, path) else error {
+        return .Err(error)
+    }
+    if texts.Lower(digest) != texts.Lower(expected) {
+        return .Err(i18n.Tr("The downloaded firmware failed the checksum"))
+    }
+    .Ok
+}
+
+fn callWithFiles(
+    bus sinty.Bus,
+    method String,
+    parameters sinty.Variant,
+    files [String]
+) Result<void, String> {
+    // SAFETY: the bus is live and the tuple holds one handle per file.
+    unsafe {
+        const reply = gio.CallWithFilesSync(
+            bus.Pointer(),
+            fwupdName(),
+            fwupdPath(),
+            fwupdInterface(),
+            method,
+            parameters.Pointer(),
+            files,
+            2,
+            2147483647
+        ) else error {
+            return .Err(StripRemoteError(error))
+        }
+        discard sinty.VariantFromFull(reply)
+    }
+    .Ok
+}
+
+fn removeQuietly(path String) void {
+    fs.RemoveFile(path) else {
+        glib.Debug("", "Firmware: cannot remove " + path)
+        return
+    }
+}
+
+// Downloads the metadata of every enabled remote and hands it to fwupd;
+// returns how many remotes were refreshed. It blocks.
+fn RefreshFirmwareMetadata(bus sinty.Bus) Result<i32, String> {
+    const remotes = FirmwareRemotes(bus) else error {
+        return .Err(error)
+    }
+    var refreshed = 0
+    var last = ""
+    var index = 0
+    while index < remotes.Len() {
+        const remote = col.At(remotes, index)
+        index += 1
+        if !remote.Enabled || !remote.Downloads() continue
+        const data = FetchFirmwareToCache(remote.Uri) else error {
+            glib.Warning("", "Firmware: refreshing " + remote.Id + " failed: " +
+                error)
+            last = error
+            continue
+        }
+        const signature = FetchFirmwareToCache(remote.Uri +
+            ".jcat") else error {
+            glib.Warning("", "Firmware: refreshing " + remote.Id + " failed: " +
+                error)
+            last = error
+            continue
+        }
+        const parameters = sinty.VariantTuple3(
+            sinty.VariantText(remote.Id),
+            sinty.VariantHandle(0),
+            sinty.VariantHandle(1)
+        )
+        const sent = callWithFiles(
+            bus,
+            "UpdateMetadata",
+            parameters,
+            [text.Copy(data), text.Copy(signature)]
+        )
+        removeQuietly(data)
+        removeQuietly(signature)
+        sent else error {
+            glib.Warning("", "Firmware: refreshing " + remote.Id + " failed: " +
+                error)
+            last = error
+            continue
+        }
+        refreshed += 1
+    }
+    if refreshed == 0 && last != "" return .Err(last)
+    .Ok(refreshed)
+}
+
+// Downloads a release, checks it and installs it on a device. It blocks.
+fn InstallFirmware(
+    bus sinty.Bus,
+    device FirmwareDevice,
+    release FirmwareRelease
+) Result<void, String> {
+    if release.Uri == "" {
+        return .Err(i18n.Tr("This firmware has no download location"))
+    }
+    const file = FetchFirmwareToCache(release.Uri) else error {
+        return .Err(error)
+    }
+    if release.Checksum != "" {
+        VerifyFirmwareChecksum(file, release.Checksum) else error {
+            removeQuietly(file)
+            return .Err(error)
+        }
+    }
+    var options = sinty.NewVariantBuilder("a{sv}")
+    options.AddEntry("reason", sinty.VariantText("user-action"))
+    const parameters = sinty.VariantTuple3(
+        sinty.VariantText(device.Id),
+        sinty.VariantHandle(0),
+        options.End()
+    )
+    const sent = callWithFiles(bus, "Install", parameters, [text.Copy(file)])
+    removeQuietly(file)
+    sent
+}
+
+// Returns the HSI level of a host security id such as HSI:2!, or -1.
+fn HsiLevel(hostSecurityId String) i32 {
+    if !text.StartsWith(hostSecurityId, "HSI:") return -1
+    if text.ByteLen(hostSecurityId) < 5 return -1
+    const digit = texts.ByteAt(hostSecurityId, 4)
+    if digit < 48 || digit > 57 return -1
+    const level = i32.From(digit - 48) else {
+        return -1
+    }
+    level
+}
+
+// Tells whether a host security id reports a runtime issue, a ! after
+// the level.
+fn HsiHasRuntimeIssue(hostSecurityId String) bool {
+    if !text.StartsWith(hostSecurityId, "HSI:") return false
+    if text.ByteLen(hostSecurityId) < 6 return false
+    texts.ByteAt(hostSecurityId, 5) == 33
+}
+
+fn appendTagBreak(&out String, tag String) void {
+    if tag == "li" {
+        out = text.Copy(out) + "\n• "
+        return
+    }
+    const breaks = tag == "p" || tag == "/p" || tag == "ul" || tag == "ol" ||
+        tag == "/ul" || tag == "/ol"
+    if breaks {
+        out = text.Copy(out) + "\n"
+    }
+}
+
+fn findByte(value String, from u64, wanted u64) i64 {
+    const size = text.ByteLen(value)
+    var index = from
+    while index < size {
+        if texts.ByteAt(value, index) == wanted {
+            const found = i64.From(index) else {
+                return -1
+            }
+            return found
+        }
+        index += 1
+    }
+    - 1
+}
+
+fn stripTags(markup String) String {
+    const size = text.ByteLen(markup)
+    var out = ""
+    var index u64 = 0
+    while index < size {
+        const open = findByte(markup, index, 60)
+        if open < 0 {
+            out = out + texts.Slice(markup, index, size)
+            break
+        }
+        const openAt = u64.From(open) else {
+            break
+        }
+        out = out + texts.Slice(markup, index, openAt)
+        const close = findByte(markup, openAt, 62)
+        if close < 0 break
+        const closeAt = u64.From(close) else {
+            break
+        }
+        const tag = texts.Lower(texts.Trim(texts.Slice(markup, openAt + 1,
+                    closeAt)))
+        appendTagBreak(&out, tag)
+        index = closeAt + 1
+    }
+    out
+}
+
+fn unescapeEntities(value String) String {
+    var out = texts.Replace(value, "&lt;", "<")
+    out = texts.Replace(out, "&gt;", ">")
+    out = texts.Replace(out, "&quot;", "\"")
+    out = texts.Replace(out, "&apos;", "'")
+    texts.Replace(out, "&amp;", "&")
+}
+
+// Turns the AppStream markup of release notes into plain text: list items
+// become bullet lines, paragraphs are kept apart by one empty line.
+fn MarkupToText(markup String) String {
+    if texts.Trim(markup) == "" return ""
+    const plain = unescapeEntities(stripTags(markup))
+    const rows = texts.Lines(plain)
+    var lines = texts.NewList()
+    var blank = false
+    var index = 0
+    while index < rows.Len() {
+        const line = texts.Join(texts.Fields(rows.At(index)), " ")
+        index += 1
+        if line == "" {
+            if lines.Len() > 0 && !blank {
+                blank = true
+            }
+            continue
+        }
+        if blank && !text.StartsWith(line, "•") {
+            lines.Append("")
+        }
+        blank = false
+        lines.Append($line)
+    }
+    texts.Join(lines, "\n")
+}

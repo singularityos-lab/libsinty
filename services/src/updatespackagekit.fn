@@ -1,0 +1,913 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.system as system
+import sit.glib
+import texts
+
+fn packageKitName() String {
+    "org.freedesktop.PackageKit"
+}
+
+fn packageKitPath() String {
+    "/org/freedesktop/PackageKit"
+}
+
+fn packageKitOffline() String {
+    "org.freedesktop.PackageKit.Offline"
+}
+
+fn packageKitTransaction() String {
+    "org.freedesktop.PackageKit.Transaction"
+}
+
+fn packageKitUnavailable() String {
+    i18n.Tr("PackageKit is not available")
+}
+
+fn roleUpdatePackages() u32 {
+    22
+}
+
+fn roleUpgradeSystem() u32 {
+    29
+}
+
+fn packageKitHistoryTitle(succeeded bool, role u32, count i32) String {
+    if role == roleUpgradeSystem() {
+        if !succeeded return i18n.Tr("System Upgrade Failed")
+        return i18n.Tr("System Upgrade")
+    }
+    if !succeeded return i18n.Tr("Update Failed")
+    i18n.Fill1(
+        i18n.TrN("%d Package Updated", "%d Packages Updated", count),
+        "${count}"
+    )
+}
+
+// Turns one PackageKit old transaction into a history entry.
+fn PackageKitHistoryEntry(
+    timespec String,
+    succeeded bool,
+    role u32,
+    data String
+) UpdateHistoryEntry {
+    var names = texts.NewList()
+    const lines = texts.Split(data, 10)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Split(lines.At(index), 9)
+        index += 1
+        if fields.Len() < 2 continue
+        const name = texts.Split(fields.At(1), 59).At(0)
+        if name != "" && !names.Contains(name) {
+            names.Append($name)
+        }
+    }
+    const count = names.Len()
+    const title = packageKitHistoryTitle(succeeded, role, count)
+    var shown = texts.NewList()
+    var position = 0
+    while position < count && position < 6 {
+        shown.Append(names.At(position))
+        position += 1
+    }
+    var detail = texts.Join(shown, ", ")
+    if count > shown.Len() {
+        const more = count - shown.Len()
+        detail = i18n.Fill2(i18n.Tr("%s and %d more"), detail, "${more}")
+    }
+    var time i64 = 0
+    match glib.UnixFromIso8601(timespec) {
+        Some(seconds): {
+            time = seconds
+        }
+        None: {}
+    }
+    UpdateHistoryEntry {
+        Title = title
+        Detail = detail
+        Time = time
+        Success = succeeded
+    }
+}
+
+fn pkSubscriptionKeys() [6]String {
+    ["sub-0", "sub-1", "sub-2", "sub-3", "sub-4", "sub-5"]
+}
+
+fn pkComplete(transaction *void, failure String) void {
+    if sinty.ObjectHas(transaction, "completed") return
+    sinty.SetObjectText(transaction, "completed", "1")
+    match sinty.SystemBus() {
+        Some(bus): {
+            const keys = pkSubscriptionKeys()
+            var index usize = 0
+            while index < 6 {
+                const id = u32.From(sinty.ObjectNumber(transaction, keys[index],
+                        0.0)) else {
+                    index += 1
+                    continue
+                }
+                index += 1
+                bus.Unsubscribe(id)
+            }
+        }
+        None: {}
+    }
+    var problem = failure + ""
+    const exit = sinty.ObjectNumber(transaction, "exit", 0.0)
+    if problem == "" && exit == 3.0 {
+        problem = i18n.Tr("The update was cancelled")
+    }
+    if problem == "" && exit != 1.0 {
+        problem = sinty.ObjectText(transaction, "error-text")
+        if problem == "" {
+            problem = i18n.Tr("PackageKit could not finish the request")
+        }
+    }
+    sinty.EmitObjectText(transaction, "complete", problem)
+    const owner = sinty.ObjectPointer(transaction, "owner")
+    sinty.ForgetObjectData(owner, sinty.ObjectText(transaction, "key"))
+}
+
+fn pkSubscribe(
+    bus sinty.Bus,
+    transaction *void,
+    index usize,
+    member String
+) void {
+    const path = sinty.ObjectText(transaction, "path")
+    const memberName = member + ""
+    const id = bus.Subscribe(
+        packageKitName(),
+        packageKitTransaction(),
+        member,
+        path,
+        "",
+        fn(sender String, parameters sinty.Variant) void capture(
+            transaction,
+            $memberName
+        ) {
+            discard sender
+            pkSignal(transaction, memberName, parameters)
+        }
+    )
+    sinty.SetObjectNumber(transaction, pkSubscriptionKeys()[index],
+        f64.From(id))
+}
+
+fn pkSignal(transaction *void, member String, parameters sinty.Variant) void {
+    if member == "Package" {
+        sinty.EmitObjectPointer(transaction, "package", parameters.Pointer())
+        return
+    }
+    if member == "Packages" {
+        const items = parameters.At(0)
+        var index = 0
+        while index < items.Len() {
+            const item = items.At(index)
+            index += 1
+            sinty.EmitObjectPointer(transaction, "package", item.Pointer())
+        }
+        return
+    }
+    if member == "Transaction" {
+        sinty.EmitObjectPointer(transaction, "transaction",
+            parameters.Pointer())
+        return
+    }
+    if member == "ErrorCode" {
+        sinty.SetObjectText(transaction, "error-text", parameters.At(1).Text())
+        return
+    }
+    sinty.SetObjectNumber(transaction, "exit",
+        f64.From(parameters.At(0).Uint32()))
+    sinty.SetObjectText(transaction, "finished", "1")
+    if sinty.ObjectHas(transaction, "returned") {
+        pkComplete(transaction, "")
+    }
+}
+
+fn pkWatch(bus sinty.Bus, transaction *void) void {
+    pkSubscribe(bus, transaction, 0, "Package")
+    pkSubscribe(bus, transaction, 1, "Packages")
+    pkSubscribe(bus, transaction, 2, "Transaction")
+    pkSubscribe(bus, transaction, 3, "ErrorCode")
+    pkSubscribe(bus, transaction, 4, "Finished")
+    const id = bus.Subscribe(
+        packageKitName(),
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        sinty.ObjectText(transaction, "path"),
+        "",
+        fn(sender String, parameters sinty.Variant) void capture(transaction) {
+            discard sender
+            match parameters.At(1).Lookup("Percentage") {
+                Some(value): {
+                    if value.Is("u") {
+                        sinty.EmitObjectNumber(
+                            transaction,
+                            "percentage",
+                            f64.From(value.Uint32())
+                        )
+                    }
+                }
+                None: {}
+            }
+        }
+    )
+    sinty.SetObjectNumber(transaction, pkSubscriptionKeys()[5], f64.From(id))
+}
+
+// Runs a method on a PackageKit transaction and calls done with an empty
+// text once it finished, or with the error.
+fn pkRun(
+    transaction *void,
+    method String,
+    parameters sinty.Variant,
+    $done fn(String) void
+) void {
+    sinty.OnObjectText(transaction, "complete", $done)
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            pkComplete(transaction, packageKitUnavailable())
+            return
+        }
+    }
+    bus.CallWith(
+        packageKitName(),
+        sinty.ObjectText(transaction, "path"),
+        packageKitTransaction(),
+        method,
+        parameters,
+        interactiveCall(),
+        -1,
+        fn(reply Option<sinty.Variant>, failure String) void capture(
+            transaction
+        ) {
+            match reply {
+                Some(value): {
+                    discard value
+                    sinty.SetObjectText(transaction, "returned", "1")
+                    if sinty.ObjectHas(transaction, "finished") {
+                        pkComplete(transaction, "")
+                    }
+                }
+                None: pkComplete(transaction, StripRemoteError(failure))
+            }
+        }
+    )
+}
+
+fn appendHistory(transaction *void, entry UpdateHistoryEntry) void {
+    var builder = sinty.NewVariantBuilder("a(ssxb)")
+    match sinty.ObjectVariant(transaction, "entries") {
+        Some(stored): {
+            var index = 0
+            while index < stored.Len() {
+                builder.Add(stored.At(index))
+                index += 1
+            }
+        }
+        None: {}
+    }
+    var item = sinty.NewVariantBuilder("(ssxb)")
+    item.Add(sinty.VariantText(entry.Title))
+    item.Add(sinty.VariantText(entry.Detail))
+    item.Add(sinty.VariantInt64(entry.Time))
+    item.Add(sinty.VariantBool(entry.Success))
+    builder.Add(item.End())
+    sinty.SetObjectVariant(transaction, "entries", builder.End())
+}
+
+fn appendFound(transaction *void, item sinty.Variant) void {
+    var builder = sinty.NewVariantBuilder("a(uss)")
+    match sinty.ObjectVariant(transaction, "found") {
+        Some(stored): {
+            var index = 0
+            while index < stored.Len() {
+                builder.Add(stored.At(index))
+                index += 1
+            }
+        }
+        None: {}
+    }
+    builder.Add(item)
+    sinty.SetObjectVariant(transaction, "found", builder.End())
+}
+
+methods UpdateProvider {
+    fn packageKitBusCall(
+        self,
+        iface String,
+        method String,
+        parameters sinty.Variant,
+        flags u32,
+        limit i32,
+        $done fn(Option<sinty.Variant>, String) void
+    ) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: {
+                done(.None, packageKitUnavailable())
+                return
+            }
+        }
+        bus.CallWith(
+            packageKitName(),
+            packageKitPath(),
+            iface,
+            method,
+            parameters,
+            flags,
+            limit,
+            $done
+        )
+    }
+
+    fn packageKitProperty(
+        self,
+        iface String,
+        property String,
+        $done fn(Option<sinty.Variant>, String) void
+    ) void {
+        self.packageKitBusCall(
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            sinty.VariantTuple2(sinty.VariantText(iface),
+                sinty.VariantText(property)),
+            0,
+            10000,
+            fn(reply Option<sinty.Variant>, failure String) void
+            capture($done) {
+                match reply {
+                    Some(value): done(.Some(value.At(0).Unboxed()), "")
+                    None: done(.None, failure)
+                }
+            }
+        )
+    }
+
+    fn packageKitFlag(self, property String, $done fn(bool) void) void {
+        self.packageKitProperty(
+            packageKitOffline(),
+            property,
+            fn(value Option<sinty.Variant>, failure String) void
+            capture($done) {
+                discard failure
+                match value {
+                    Some(found): done(found.Is("b") && found.Bool())
+                    None: done(false)
+                }
+            }
+        )
+    }
+
+    fn packageKitProbe(self, $done fn(bool) void) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: {
+                done(false)
+                return
+            }
+        }
+        const provider = self.handle()
+        ServicePresentAsync(bus, packageKitName(), fn(found bool) void capture(
+                provider,
+                $done
+            ) {
+                if !found {
+                    done(false)
+                    return
+                }
+                provider.packageKitProperty(
+                    "org.freedesktop.PackageKit",
+                    "BackendName",
+                    fn(value Option<sinty.Variant>, failure String) void
+                    capture(
+                        provider,
+                        done
+                    ) {
+                        const backend = match value {
+                            Some(found): {
+                                if found.Is("s") {
+                                    found.Text()
+                                } else {
+                                    ""
+                                }
+                            }
+                            None: {
+                                glib.Warning(
+                                    "",
+                                    "Updates: PackageKit is not usable: " +
+                                    failure
+                                )
+                                done(false)
+                                return
+                            }
+                        }
+                        provider.packageKitProbed(backend, fn() void
+                            capture(done) {
+                                done(true)
+                            })
+                    }
+                )
+            })
+    }
+
+    fn packageKitProbed(self, backend String, $done fn() void) void {
+        self.setText("name", i18n.Tr("System Packages"))
+        var description = i18n.Tr("Updated through PackageKit")
+        if backend != "" {
+            description = i18n.Fill1(
+                i18n.Tr("Updated through PackageKit, using %s"),
+                backend
+            )
+        }
+        self.setText("description", description)
+        self.setText("current", system.OsName())
+        self.setFlag("can-download", true)
+        self.setFlag("can-schedule", true)
+        self.setFlag("can-unschedule", true)
+        self.setFlag("has-history", true)
+        const provider = self.handle()
+        self.packageKitReadOffline(fn() void capture(provider, $done) {
+            provider.packageKitReadLastCheck(fn() void capture(done) {
+                    done()
+                })
+        })
+    }
+
+    fn packageKitReadOffline(self, $done fn() void) void {
+        const provider = self.handle()
+        self.packageKitFlag("UpdateTriggered", fn(triggered bool) void capture(
+                provider,
+                $done
+            ) {
+                provider.packageKitFlag("UpdatePrepared", fn(prepared bool) void
+                    capture(
+                        provider,
+                        triggered,
+                        done
+                    ) {
+                        if !triggered && !prepared {
+                            provider.setState(.Idle)
+                            done()
+                            return
+                        }
+                        provider.packageKitReadPrepared(triggered, fn() void
+                            capture(
+                                done
+                            ) {
+                                done()
+                            })
+                    })
+            })
+    }
+
+    fn packageKitReadPrepared(self, triggered bool, $done fn() void) void {
+        const provider = self.handle()
+        self.packageKitBusCall(
+            packageKitOffline(),
+            "GetPrepared",
+            sinty.VariantTuple0(),
+            0,
+            10000,
+            fn(reply Option<sinty.Variant>, failure String) void capture(
+                provider,
+                triggered,
+                $done
+            ) {
+                match reply {
+                    Some(value): {
+                        const ids = value.At(0).Strings()
+                        var packages = col.NewVec<UpdatePackage>()
+                        var index = 0
+                        while index < ids.Len() {
+                            packages.Push(PackageFromId(ids.At(index), "",
+                                    false))
+                            index += 1
+                        }
+                        provider.setPackages(packages)
+                        sinty.SetObjectVariant(
+                            provider.pointer,
+                            "ids",
+                            sinty.VariantStrings(ids)
+                        )
+                    }
+                    None: glib.Debug("", "Updates: GetPrepared failed: " +
+                        failure)
+                }
+                var state = UpdateState.Ready
+                if triggered {
+                    state = .Scheduled
+                }
+                provider.setState(state)
+                done()
+            }
+        )
+    }
+
+    fn packageKitReadLastCheck(self, $done fn() void) void {
+        const provider = self.handle()
+        self.packageKitBusCall(
+            "org.freedesktop.PackageKit",
+            "GetTimeSinceAction",
+            sinty.VariantTuple1(sinty.VariantUint32(13)),
+            0,
+            10000,
+            fn(reply Option<sinty.Variant>, failure String) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Some(value): {
+                        const seconds = value.At(0).Uint32()
+                        if seconds > 0 && seconds < 4294967295 {
+                            provider.setLastCheck(unixNow() - i64.From(seconds))
+                        }
+                    }
+                    None: glib.Debug(
+                        "",
+                        "Updates: GetTimeSinceAction failed: " + failure
+                    )
+                }
+                done()
+            }
+        )
+    }
+
+    fn packageKitIds(self) texts.List {
+        match sinty.ObjectVariant(self.pointer, "ids") {
+            Some(stored): stored.Strings()
+            None: texts.NewList()
+        }
+    }
+
+    fn packageKitStart(self, $ready fn(*void, String) void) void {
+        const provider = self.handle()
+        self.packageKitBusCall(
+            "org.freedesktop.PackageKit",
+            "CreateTransaction",
+            sinty.VariantTuple0(),
+            0,
+            10000,
+            fn(reply Option<sinty.Variant>, failure String) void capture(
+                provider,
+                $ready
+            ) {
+                match reply {
+                    Some(value): {
+                        const path = value.At(0).Text()
+                        const transaction = provider.packageKitOpen(path)
+                        provider.packageKitHints(transaction, fn() void capture(
+                                transaction,
+                                $ready
+                            ) {
+                                ready(transaction, "")
+                            })
+                    }
+                    None: {
+                        // SAFETY: callers check the error before using it.
+                        unsafe {
+                            ready(null<*void>(), StripRemoteError(failure))
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    fn packageKitOpen(self, path String) *void {
+        const count = self.number("transactions", 0.0) + 1.0
+        self.setNumber("transactions", count)
+        const key = "pk-transaction-${reals.Whole(count)}"
+        const state = sinty.NewStateObject()
+        const transaction = state.Pointer()
+        sinty.SetObjectReference(self.pointer, key, transaction)
+        sinty.SetObjectText(transaction, "key", key)
+        sinty.SetObjectText(transaction, "path", path)
+        sinty.SetObjectPointer(transaction, "owner", self.pointer)
+        match sinty.SystemBus() {
+            Some(bus): pkWatch(bus, transaction)
+            None: {}
+        }
+        transaction
+    }
+
+    fn packageKitHints(self, transaction *void, $done fn() void) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: {
+                done()
+                return
+            }
+        }
+        var hints = texts.NewList()
+        hints.Append("interactive=true")
+        bus.Call(
+            packageKitName(),
+            sinty.ObjectText(transaction, "path"),
+            packageKitTransaction(),
+            "SetHints",
+            sinty.VariantTuple1(sinty.VariantStrings(hints)),
+            10000,
+            fn(reply Option<sinty.Variant>, failure String) void
+            capture($done) {
+                match reply {
+                    Some(value): {
+                        discard value
+                    }
+                    None: glib.Debug("", "Updates: SetHints failed: " + failure)
+                }
+                done()
+            }
+        )
+    }
+
+    fn packageKitFollowPercentage(self, transaction *void) void {
+        const provider = self.handle()
+        sinty.OnObjectNumber(transaction, "percentage", fn(value f64) void
+            capture(
+                provider
+            ) {
+                var progress = -1.0
+                if value <= 100.0 {
+                    progress = value / 100.0
+                }
+                provider.setProgress(progress)
+                provider.changed()
+            })
+    }
+
+    fn packageKitCheck(self, $done fn(String) void) void {
+        self.setState(.Checking)
+        self.setProgress(-1.0)
+        self.setText("error", "")
+        self.changed()
+        const provider = self.handle()
+        self.packageKitStart(fn(transaction *void, problem String) void capture(
+                provider,
+                $done
+            ) {
+                if problem != "" {
+                    provider.fail(problem)
+                    done(problem)
+                    return
+                }
+                provider.packageKitFollowPercentage(transaction)
+                pkRun(
+                    transaction,
+                    "RefreshCache",
+                    sinty.VariantTuple1(sinty.VariantBool(false)),
+                    fn(failure String) void capture(provider, done) {
+                        if failure != "" {
+                            provider.fail(failure)
+                            done(failure)
+                            return
+                        }
+                        provider.packageKitGetUpdates(fn(outcome String) void
+                            capture(
+                                done
+                            ) {
+                                done(outcome)
+                            })
+                    }
+                )
+            })
+    }
+
+    fn packageKitGetUpdates(self, $done fn(String) void) void {
+        const provider = self.handle()
+        self.packageKitStart(fn(transaction *void, problem String) void capture(
+                provider,
+                $done
+            ) {
+                if problem != "" {
+                    provider.fail(problem)
+                    done(problem)
+                    return
+                }
+                sinty.OnObjectPointer(transaction, "package", fn(raw *void) void
+                    capture(
+                        transaction
+                    ) {
+                        appendFound(transaction,
+                            sinty.VariantBorrowed(raw).Copy())
+                    })
+                pkRun(
+                    transaction,
+                    "GetUpdates",
+                    sinty.VariantTuple1(sinty.VariantUint64(2)),
+                    fn(failure String) void capture(provider, transaction,
+                        done) {
+                        if failure != "" {
+                            provider.fail(failure)
+                            done(failure)
+                            return
+                        }
+                        provider.packageKitFound(transaction)
+                        done("")
+                    }
+                )
+            })
+    }
+
+    fn packageKitFound(self, transaction *void) void {
+        var ids = texts.NewList()
+        var packages = col.NewVec<UpdatePackage>()
+        match sinty.ObjectVariant(transaction, "found") {
+            Some(found): {
+                var index = 0
+                while index < found.Len() {
+                    const item = found.At(index)
+                    index += 1
+                    const id = item.At(1).Text()
+                    ids.Append(id + "")
+                    packages.Push(
+                        PackageFromId(id, item.At(2).Text(),
+                            item.At(0).Uint32() == 8)
+                    )
+                }
+            }
+            None: {}
+        }
+        sinty.SetObjectVariant(self.pointer, "ids", sinty.VariantStrings(ids))
+        self.setPackages(packages)
+        self.setLastCheck(unixNow())
+        self.setProgress(-1.0)
+        self.setText("available", "")
+        var state = UpdateState.UpToDate
+        if packages.Len() > 0 {
+            state = .Available
+        }
+        self.setState(state)
+        self.changed()
+    }
+
+    fn packageKitDownload(self, $done fn(String) void) void {
+        const ids = self.packageKitIds()
+        if ids.Len() == 0 {
+            done(i18n.Tr("There are no updates to download"))
+            return
+        }
+        self.setState(.Downloading)
+        self.setProgress(0.0)
+        self.setText("error", "")
+        self.changed()
+        const provider = self.handle()
+        self.packageKitStart(fn(transaction *void, problem String) void capture(
+                provider,
+                ids,
+                $done
+            ) {
+                if problem != "" {
+                    provider.fail(problem)
+                    done(problem)
+                    return
+                }
+                provider.packageKitFollowPercentage(transaction)
+                pkRun(
+                    transaction,
+                    "UpdatePackages",
+                    sinty.VariantTuple2(sinty.VariantUint64(10),
+                        sinty.VariantStrings(ids)),
+                    fn(failure String) void capture(provider, done) {
+                        if failure != "" {
+                            provider.fail(failure)
+                            done(failure)
+                            return
+                        }
+                        provider.setProgress(-1.0)
+                        provider.setState(.Ready)
+                        provider.changed()
+                        done("")
+                    }
+                )
+            })
+    }
+
+    fn packageKitSchedule(self, $done fn(String) void) void {
+        const provider = self.handle()
+        self.packageKitBusCall(
+            packageKitOffline(),
+            "Trigger",
+            sinty.VariantTuple1(sinty.VariantText("reboot")),
+            interactiveCall(),
+            -1,
+            fn(reply Option<sinty.Variant>, failure String) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Some(value): {
+                        discard value
+                        provider.setState(.Scheduled)
+                        provider.changed()
+                        done("")
+                    }
+                    None: {
+                        const problem = StripRemoteError(failure)
+                        provider.fail(problem)
+                        done(problem)
+                    }
+                }
+            }
+        )
+    }
+
+    fn packageKitUnschedule(self, $done fn(String) void) void {
+        const provider = self.handle()
+        self.packageKitBusCall(
+            packageKitOffline(),
+            "Cancel",
+            sinty.VariantTuple0(),
+            interactiveCall(),
+            -1,
+            fn(reply Option<sinty.Variant>, failure String) void capture(
+                provider,
+                $done
+            ) {
+                match reply {
+                    Some(value): {
+                        discard value
+                        provider.setState(.Ready)
+                        provider.changed()
+                        done("")
+                    }
+                    None: done(StripRemoteError(failure))
+                }
+            }
+        )
+    }
+
+    fn packageKitHistory(
+        self,
+        $done fn(col.Vec<UpdateHistoryEntry>, String) void
+    ) void {
+        self.packageKitStart(fn(transaction *void, problem String) void capture(
+                $done
+            ) {
+                if problem != "" {
+                    done(col.NewVec<UpdateHistoryEntry>(), problem)
+                    return
+                }
+                sinty.OnObjectPointer(transaction, "transaction",
+                    fn(raw *void) void capture(
+                        transaction
+                    ) {
+                        const parameters = sinty.VariantBorrowed(raw)
+                        const role = parameters.At(3).Uint32()
+                        if role != roleUpdatePackages() &&
+                            role != roleUpgradeSystem() {
+                            return
+                        }
+                        appendHistory(
+                            transaction,
+                            PackageKitHistoryEntry(
+                                parameters.At(1).Text(),
+                                parameters.At(2).Bool(),
+                                role,
+                                parameters.At(5).Text()
+                            )
+                        )
+                    })
+                pkRun(
+                    transaction,
+                    "GetOldTransactions",
+                    sinty.VariantTuple1(sinty.VariantUint32(50)),
+                    fn(failure String) void capture(transaction, done) {
+                        var list = col.NewVec<UpdateHistoryEntry>()
+                        if failure != "" {
+                            done(list, failure)
+                            return
+                        }
+                        match sinty.ObjectVariant(transaction, "entries") {
+                            Some(stored): {
+                                var index = 0
+                                while index < stored.Len() {
+                                    const item = stored.At(index)
+                                    index += 1
+                                    list.Push(
+                                        UpdateHistoryEntry {
+                                        Title = item.At(0).Text()
+                                        Detail = item.At(1).Text()
+                                        Time = item.At(2).Int64()
+                                        Success = item.At(3).Bool()
+                                    }
+                                    )
+                                }
+                            }
+                            None: {}
+                        }
+                        SortHistoryNewestFirst(&list)
+                        done(list, "")
+                    }
+                )
+            })
+    }
+}
