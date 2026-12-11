@@ -1,0 +1,2384 @@
+package sinty.network
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.fs
+import std.text as text
+import texts
+
+fn nmHotspotId() String {
+    "Singularity Hotspot"
+}
+
+fn nmWiredShareId() String {
+    "Singularity Wired Sharing"
+}
+
+fn nmIsVpnType(kind String) bool {
+    kind == "vpn" || kind == "wireguard"
+}
+
+fn nmVpnFailureMessage(reason u32) String {
+    if reason == NmActiveReasonValue(.LoginFailed) {
+        return "VPN authentication failed"
+    }
+    if reason == NmActiveReasonValue(.NoSecrets) {
+        return "VPN credentials are missing"
+    }
+    if reason == NmActiveReasonValue(.ConnectTimeout) ||
+        reason == NmActiveReasonValue(.ServiceStartTimeout) {
+        return "VPN connection timed out"
+    }
+    if reason == NmActiveReasonValue(.IpConfigInvalid) {
+        return "The VPN returned an invalid network configuration"
+    }
+    if reason == NmActiveReasonValue(.ServiceStartFailed) ||
+        reason == NmActiveReasonValue(.ServiceStopped) {
+        return "The VPN service could not start"
+    }
+    "VPN connection failed"
+}
+
+fn nmEmitActionResult(
+    statePtr *void,
+    sigKey String,
+    success bool,
+    message String
+) void {
+    sinty.SetObjectNumber(
+        statePtr,
+        sigKey + ":ok",
+        if success { 1.0 } else { 0.0 }
+    )
+    sinty.SetObjectText(statePtr, sigKey + ":msg", message)
+    sinty.EmitObjectEvent(statePtr, sigKey)
+}
+
+fn nmProbeEthernetChipset(iface String) String {
+    const ueventPath = "/sys/class/net/" + iface + "/device/uevent"
+    const raw = fs.ReadTextSync(ueventPath, 16384) else {
+        return ""
+    }
+    const lines = nmSplitByte(raw, 10)
+    var i i32 = 0
+    while i < lines.Len() {
+        const line = lines.At(i)
+        i += 1
+        if nmHasPrefix(line, "DRIVER=") {
+            return texts.Trim(texts.Slice(line, 7, text.ByteLen(line)))
+        }
+    }
+    ""
+}
+
+fn nmProbeEthernetCapability(iface String) String {
+    const speedPath = "/sys/class/net/" + iface + "/speed"
+    const raw = fs.ReadTextSync(speedPath, 128) else {
+        return ""
+    }
+    const mbps = match nmParseI64(texts.Trim(raw)) {
+        Some(v): { v }
+        None: { return "" }
+    }
+    if mbps <= 0 return ""
+    if mbps >= 1000 {
+        const whole = mbps / 1000
+        const rem = (mbps % 1000) / 100
+        const wU = u32.From(whole) else {
+            return ""
+        }
+        if rem == 0 return nmU32Text(wU) + " GbE"
+        const rU = u32.From(rem) else {
+            return nmU32Text(wU) + " GbE"
+        }
+        return nmU32Text(wU) + "." + nmU32Text(rU) + " GbE"
+    }
+    const mU = u32.From(mbps) else {
+        return ""
+    }
+    nmU32Text(mU) + " Mbps"
+}
+
+fn nmWrapperHasClient(statePtr *void) bool {
+    !isNull(sinty.ObjectPointer(statePtr, "nmw-client"))
+}
+
+fn nmWrapperClient(statePtr *void) Option<NmClient> {
+    const ptr = sinty.ObjectPointer(statePtr, "nmw-client")
+    if isNull(ptr) return .None
+    .Some(NmClient { statePtr = ptr })
+}
+
+fn nmWrapperLinkState(client NmClient, active String) VpnLinkState {
+    if client.HasInterface(active, NmVpnIface()) {
+        const st = client.PropUint(active, NmVpnIface(), "VpnState")
+        if st == NmVpnStateValue(.Activated) return .Connected
+        if st == NmVpnStateValue(.Disconnected) ||
+            st == NmVpnStateValue(.Failed) {
+            return .Disconnected
+        }
+        return .Connecting
+    }
+    const ast = client.ActiveState(active)
+    if ast == NmActiveStateValue(.Activated) return .Connected
+    if ast == NmActiveStateValue(.Activating) return .Connecting
+    .Disconnected
+}
+
+fn nmWrapperUpdateState(statePtr *void) void {
+    const client = match nmWrapperClient(statePtr) {
+        Some(c): { c }
+        None: { return }
+    }
+    const wifiEn = client.WirelessEnabled()
+    const wwanOff = !client.WwanEnabled()
+    const airplane = !wifiEn && wwanOff
+    sinty.SetObjectNumber(
+        statePtr,
+        "nmw-wifi-enabled",
+        if wifiEn { 1.0 } else { 0.0 }
+    )
+    sinty.SetObjectNumber(
+        statePtr,
+        "nmw-airplane",
+        if airplane { 1.0 } else { 0.0 }
+    )
+    const ethDevs = nmListFromKey(statePtr, "nmw-eth-devs")
+    var ethDev = sinty.ObjectText(statePtr, "nmw-eth-dev")
+    var i i32 = 0
+    while i < ethDevs.Len() {
+        const cand = ethDevs.At(i)
+        i += 1
+        if client.DeviceState(cand) == NmDeviceStateValue(.Activated) {
+            ethDev = text.Copy(cand)
+            sinty.SetObjectText(statePtr, "nmw-eth-dev", ethDev)
+            break
+        }
+    }
+    const wiredConn = ethDev != "" &&
+        client.DeviceState(ethDev) == NmDeviceStateValue(.Activated)
+    sinty.SetObjectNumber(
+        statePtr,
+        "nmw-wired-connected",
+        if wiredConn { 1.0 } else { 0.0 }
+    )
+    nmWrapperUpdateWifiLabel(statePtr, client, wifiEn)
+    sinty.EmitObjectEvent(statePtr, "nmw-state-changed")
+}
+
+fn nmWrapperUpdateWifiLabel(
+    statePtr *void,
+    client NmClient,
+    wifiEn bool
+) void {
+    if !wifiEn {
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-wifi-icon",
+            "network-wireless-disabled-symbolic"
+        )
+        sinty.SetObjectText(statePtr, "nmw-wifi-ssid", "Wi-Fi Disabled")
+        return
+    }
+    const active = match client.PrimaryConnection() {
+        Some(a): { a }
+        None: {
+            sinty.SetObjectText(statePtr, "nmw-wifi-ssid", "Disconnected")
+            sinty.SetObjectText(
+                statePtr,
+                "nmw-wifi-icon",
+                "network-wireless-offline-symbolic"
+            )
+            return
+        }
+    }
+    if client.ActiveType(active) != "802-11-wireless" {
+        sinty.SetObjectText(statePtr, "nmw-wifi-ssid", "Connected")
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-wifi-icon",
+            "network-wired-symbolic"
+        )
+        return
+    }
+    sinty.SetObjectText(statePtr, "nmw-wifi-ssid", client.ActiveId(active))
+    const wifiDev = sinty.ObjectText(statePtr, "nmw-wifi-dev")
+    if wifiDev == "" {
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-wifi-icon",
+            "network-wireless-connected-symbolic"
+        )
+        return
+    }
+    match client.PropPath(wifiDev, NmWirelessIface(), "ActiveAccessPoint") {
+        Some(ap): {
+            const s = client.PropUint(ap, NmApIface(), "Strength")
+            const icon = if s < 25 {
+                "network-wireless-signal-weak-symbolic"
+            } else {
+                if s < 50 {
+                    "network-wireless-signal-ok-symbolic"
+                } else {
+                    if s < 75 {
+                        "network-wireless-signal-good-symbolic"
+                    } else {
+                        "network-wireless-signal-excellent-symbolic"
+                    }
+                }
+            }
+            sinty.SetObjectText(statePtr, "nmw-wifi-icon", icon)
+        }
+        None: {
+            sinty.SetObjectText(
+                statePtr,
+                "nmw-wifi-icon",
+                "network-wireless-connected-symbolic"
+            )
+        }
+    }
+}
+
+fn nmWrapperUpdateVpnState(statePtr *void) void {
+    var active = ""
+    match nmWrapperClient(statePtr) {
+        Some(client): {
+            const acs = client.ActiveConnections()
+            var i i32 = 0
+            while i < acs.Len() {
+                const ac = acs.At(i)
+                i += 1
+                if nmIsVpnType(client.ActiveType(ac)) {
+                    active = text.Copy(ac)
+                    break
+                }
+            }
+            if active != "" {
+                sinty.SetObjectText(
+                    statePtr,
+                    "nmw-vpn-name",
+                    client.ActiveId(active)
+                )
+                const st = nmWrapperLinkState(client, active)
+                const connected = match st {
+                    Connected: { true }
+                    _: { false }
+                }
+                const icon = match st {
+                    Connected: { "network-vpn-symbolic" }
+                    Connecting: { "network-vpn-acquiring-symbolic" }
+                    Disconnected: { "network-vpn-no-route-symbolic" }
+                }
+                sinty.SetObjectNumber(
+                    statePtr,
+                    "nmw-vpn-active",
+                    if connected { 1.0 } else { 0.0 }
+                )
+                sinty.SetObjectText(statePtr, "nmw-vpn-icon", icon)
+            } else {
+                sinty.SetObjectNumber(statePtr, "nmw-vpn-active", 0.0)
+                sinty.SetObjectText(statePtr, "nmw-vpn-name", "")
+                sinty.SetObjectText(
+                    statePtr,
+                    "nmw-vpn-icon",
+                    "network-vpn-symbolic"
+                )
+            }
+        }
+        None: {
+            sinty.SetObjectNumber(statePtr, "nmw-vpn-active", 0.0)
+            sinty.SetObjectText(statePtr, "nmw-vpn-name", "")
+            sinty.SetObjectText(
+                statePtr,
+                "nmw-vpn-icon",
+                "network-vpn-symbolic"
+            )
+        }
+    }
+    sinty.EmitObjectEvent(statePtr, "nmw-vpn-state-changed")
+}
+
+fn nmWrapperRefreshSharing(statePtr *void) void {
+    var wifiAp = false
+    var ethShare = false
+    match nmWrapperClient(statePtr) {
+        Some(client): {
+            const acs = client.ActiveConnections()
+            var i i32 = 0
+            while i < acs.Len() {
+                const ac = acs.At(i)
+                i += 1
+                const connPath = match client.ActiveConnection(ac) {
+                    Some(p): { p }
+                    None: { continue }
+                }
+                const conn = match client.Connection(connPath) {
+                    Some(c): { c }
+                    None: { continue }
+                }
+                if conn.IsHotspot() {
+                    wifiAp = true
+                }
+                if client.ActiveType(ac) == "802-3-ethernet" &&
+                    conn.Ipv4Method() == "shared" {
+                    ethShare = true
+                }
+            }
+        }
+        None: {}
+    }
+    const prevAp = sinty.ObjectNumber(statePtr, "nmw-hotspot-active", 0.0) !=
+        0.0
+    const prevEth = sinty.ObjectNumber(statePtr, "nmw-eth-share-active", 0.0) !=
+        0.0
+    if wifiAp != prevAp || ethShare != prevEth {
+        sinty.SetObjectNumber(
+            statePtr,
+            "nmw-hotspot-active",
+            if wifiAp { 1.0 } else { 0.0 }
+        )
+        sinty.SetObjectNumber(
+            statePtr,
+            "nmw-eth-share-active",
+            if ethShare { 1.0 } else { 0.0 }
+        )
+        sinty.EmitObjectEvent(statePtr, "nmw-hotspot-state-changed")
+    }
+}
+
+fn nmWrapperRegisterDevice(statePtr *void, client NmClient, path String) void {
+    const kind = client.DeviceType(path)
+    if kind == NmDeviceTypeValue(.Wifi) {
+        const prev = nmListFromKey(statePtr, "nmw-wifi-devs")
+        if prev.Contains(path) return
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-wifi-devs",
+            nmListAddUnique(sinty.ObjectText(statePtr, "nmw-wifi-devs"), path)
+        )
+        sinty.SetObjectNumber(statePtr, "nmw-has-wifi", 1.0)
+        if sinty.ObjectText(statePtr, "nmw-wifi-dev") == "" {
+            sinty.SetObjectText(statePtr, "nmw-wifi-dev", path)
+        }
+        sinty.EmitObjectEvent(statePtr, "nmw-aps-changed")
+        return
+    }
+    if kind == NmDeviceTypeValue(.Ethernet) {
+        const prev = nmListFromKey(statePtr, "nmw-eth-devs")
+        if prev.Contains(path) return
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-eth-devs",
+            nmListAddUnique(sinty.ObjectText(statePtr, "nmw-eth-devs"), path)
+        )
+        sinty.SetObjectNumber(statePtr, "nmw-has-eth", 1.0)
+        if sinty.ObjectText(statePtr, "nmw-eth-dev") == "" {
+            sinty.SetObjectText(statePtr, "nmw-eth-dev", path)
+        }
+        const iface = client.DeviceIface(path)
+        const conn = client.DeviceState(path) == NmDeviceStateValue(.Activated)
+        sinty.SetObjectText(statePtr, "nmw-port-iface:" + path, iface)
+        sinty.SetObjectNumber(
+            statePtr,
+            "nmw-port-conn:" + path,
+            if conn { 1.0 } else { 0.0 }
+        )
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-port-chip:" + path,
+            nmProbeEthernetChipset(iface)
+        )
+        sinty.SetObjectText(
+            statePtr,
+            "nmw-port-cap:" + path,
+            nmProbeEthernetCapability(iface)
+        )
+        sinty.EmitObjectEvent(statePtr, "nmw-eth-ports-changed")
+    }
+}
+
+fn nmWrapperHandleObjectRemoved(statePtr *void, path String) void {
+    const wifiDevs = nmListFromKey(statePtr, "nmw-wifi-devs")
+    if wifiDevs.Contains(path) {
+        const next = nmListRemoveItem(
+            sinty.ObjectText(statePtr, "nmw-wifi-devs"),
+            path
+        )
+        sinty.SetObjectText(statePtr, "nmw-wifi-devs", next)
+        const rem = nmListFromKey(statePtr, "nmw-wifi-devs")
+        if sinty.ObjectText(statePtr, "nmw-wifi-dev") == path {
+            sinty.SetObjectText(
+                statePtr,
+                "nmw-wifi-dev",
+                if rem.Len() > 0 { rem.At(0) } else { "" }
+            )
+        }
+        sinty.SetObjectNumber(
+            statePtr,
+            "nmw-has-wifi",
+            if rem.Len() > 0 { 1.0 } else { 0.0 }
+        )
+        sinty.EmitObjectEvent(statePtr, "nmw-aps-changed")
+        nmWrapperUpdateState(statePtr)
+        return
+    }
+    const ethDevs = nmListFromKey(statePtr, "nmw-eth-devs")
+    if ethDevs.Contains(path) {
+        const next = nmListRemoveItem(
+            sinty.ObjectText(statePtr, "nmw-eth-devs"),
+            path
+        )
+        sinty.SetObjectText(statePtr, "nmw-eth-devs", next)
+        sinty.ForgetObjectData(statePtr, "nmw-port-iface:" + path)
+        sinty.ForgetObjectData(statePtr, "nmw-port-conn:" + path)
+        sinty.ForgetObjectData(statePtr, "nmw-port-chip:" + path)
+        sinty.ForgetObjectData(statePtr, "nmw-port-cap:" + path)
+        const rem = nmListFromKey(statePtr, "nmw-eth-devs")
+        if sinty.ObjectText(statePtr, "nmw-eth-dev") == path {
+            sinty.SetObjectText(
+                statePtr,
+                "nmw-eth-dev",
+                if rem.Len() > 0 { rem.At(0) } else { "" }
+            )
+        }
+        sinty.SetObjectNumber(
+            statePtr,
+            "nmw-has-eth",
+            if rem.Len() > 0 { 1.0 } else { 0.0 }
+        )
+        sinty.EmitObjectEvent(statePtr, "nmw-eth-ports-changed")
+        nmWrapperUpdateState(statePtr)
+        return
+    }
+    nmWrapperUpdateVpnState(statePtr)
+    nmWrapperRefreshSharing(statePtr)
+}
+
+fn nmWrapperHandlePropsChanged(
+    statePtr *void,
+    path String,
+    iface String
+) void {
+    const client = match nmWrapperClient(statePtr) {
+        Some(c): { c }
+        None: { return }
+    }
+    if path == NmPath() {
+        nmWrapperUpdateState(statePtr)
+        nmWrapperUpdateVpnState(statePtr)
+        nmWrapperRefreshSharing(statePtr)
+        return
+    }
+    if iface == NmWirelessIface() {
+        sinty.EmitObjectEvent(statePtr, "nmw-aps-changed")
+        nmWrapperUpdateState(statePtr)
+        return
+    }
+    if iface == NmApIface() {
+        const wifiDevs = nmListFromKey(statePtr, "nmw-wifi-devs")
+        var i i32 = 0
+        while i < wifiDevs.Len() {
+            const d = wifiDevs.At(i)
+            i += 1
+            match client.PropPath(d, NmWirelessIface(), "ActiveAccessPoint") {
+                Some(ap): {
+                    if ap == path {
+                        nmWrapperUpdateState(statePtr)
+                    }
+                }
+                None: {}
+            }
+        }
+        return
+    }
+    if iface == NmDeviceIface() {
+        const ethDevs = nmListFromKey(statePtr, "nmw-eth-devs")
+        if ethDevs.Contains(path) {
+            const active = client.DeviceState(path) ==
+                NmDeviceStateValue(.Activated)
+            sinty.SetObjectNumber(
+                statePtr,
+                "nmw-port-conn:" + path,
+                if active { 1.0 } else { 0.0 }
+            )
+            sinty.EmitObjectEvent(statePtr, "nmw-eth-ports-changed")
+        }
+        nmWrapperUpdateState(statePtr)
+        return
+    }
+    if iface == NmActiveIface() || iface == NmVpnIface() {
+        nmWrapperUpdateVpnState(statePtr)
+        nmWrapperRefreshSharing(statePtr)
+    }
+}
+
+fn nmWrapperApplyWifiLoop(statePtr *void) void {
+    const client = match nmWrapperClient(statePtr) {
+        Some(c): { c }
+        None: {
+            sinty.SetObjectNumber(statePtr, "nmw-wifi-inflight", 0.0)
+            return
+        }
+    }
+    sinty.SetObjectNumber(statePtr, "nmw-wifi-inflight", 1.0)
+    const target = sinty.ObjectNumber(statePtr, "nmw-wifi-req", 0.0) != 0.0
+    client.SetProperty(
+        NmPath(),
+        NmIface(),
+        "WirelessEnabled",
+        sinty.VariantBool(target),
+        fn(err String) void capture(statePtr, target) {
+            const latest = sinty.ObjectNumber(statePtr, "nmw-wifi-req", 0.0) !=
+                0.0
+            if err == "" && target != latest {
+                nmWrapperApplyWifiLoop(statePtr)
+                return
+            }
+            sinty.SetObjectNumber(statePtr, "nmw-wifi-inflight", 0.0)
+            nmWrapperUpdateState(statePtr)
+        }
+    )
+}
+
+fn nmDisableVpnAutoconnect(
+    statePtr *void,
+    conn NmConnection,
+    $done fn(bool) void
+) void {
+    if !conn.Autoconnect() {
+        done(true)
+        return
+    }
+    var changes = col.NewVec<NmSettingChange>()
+    changes.Push(NmChangeSet("autoconnect", sinty.VariantBool(false)))
+    var c = conn.Clone()
+    const updated = c.Changed("connection", changes)
+    c.Commit(
+        updated,
+        fn(err String) void capture(statePtr, $done) {
+            if err != "" {
+                nmEmitActionResult(
+                    statePtr,
+                    "nmw-vpn-action-result",
+                    false,
+                    "Could not save VPN state: " + err
+                )
+                done(false)
+                return
+            }
+            done(true)
+        }
+    )
+}
+
+fn nmDeactivateVpn(
+    statePtr *void,
+    conn NmConnection,
+    saveState bool,
+    $done fn(bool) void
+) void {
+    if !nmWrapperHasClient(statePtr) {
+        done(false)
+        return
+    }
+    const cCopy = conn.Clone()
+    const afterSave = fn(ok bool) void capture(statePtr, $cCopy, $done) {
+        if !ok {
+            done(false)
+            return
+        }
+        const client = match nmWrapperClient(statePtr) {
+            Some(c): { c }
+            None: {
+                done(false)
+                return
+            }
+        }
+        const uuid = cCopy.Uuid()
+        var activePath = ""
+        const acs = client.ActiveConnections()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            if client.ActiveUuid(ac) == uuid &&
+                nmIsVpnType(client.ActiveType(ac)) {
+                activePath = text.Copy(ac)
+                break
+            }
+        }
+        if activePath == "" {
+            done(true)
+            return
+        }
+        client.Deactivate(
+            activePath,
+            fn(err String) void capture(statePtr, $done) {
+                if err != "" {
+                    nmEmitActionResult(
+                        statePtr,
+                        "nmw-vpn-action-result",
+                        false,
+                        "Could not disconnect VPN: " + err
+                    )
+                    done(false)
+                    return
+                }
+                done(true)
+            }
+        )
+    }
+    if saveState {
+        nmDisableVpnAutoconnect(statePtr, conn, $afterSave)
+    } else {
+        afterSave(true)
+    }
+}
+
+fn nmDeactivateVpnListStep(
+    statePtr *void,
+    list col.Vec<NmConnection>,
+    idx i32,
+    cbPtr *void
+) void {
+    if idx >= list.Len() {
+        sinty.SetObjectNumber(cbPtr, "ok", 1.0)
+        sinty.EmitObjectEvent(cbPtr, "done")
+        return
+    }
+    const target = col.At(list, idx).Clone()
+    var copy = col.NewVec<NmConnection>()
+    var i i32 = 0
+    while i < list.Len() {
+        copy.Push(col.At(list, i).Clone())
+        i += 1
+    }
+    nmDeactivateVpn(
+        statePtr,
+        target,
+        true,
+        fn(ok bool) void capture(statePtr, $copy, idx, cbPtr) {
+            if !ok {
+                sinty.SetObjectNumber(cbPtr, "ok", 0.0)
+                sinty.EmitObjectEvent(cbPtr, "done")
+                return
+            }
+            nmDeactivateVpnListStep(statePtr, copy, idx + 1, cbPtr)
+        }
+    )
+}
+
+fn nmDeactivateVpnList(
+    statePtr *void,
+    list col.Vec<NmConnection>,
+    $done fn(bool) void
+) void {
+    const cbObj = sinty.NewStateObject()
+    const cbPtr = gobject.Ref(cbObj.Pointer())
+    sinty.OnObjectEvent(
+        cbPtr,
+        "done",
+        fn() void capture(cbPtr, $done) {
+            const ok = sinty.ObjectNumber(cbPtr, "ok", 0.0) != 0.0
+            gobject.Unref(cbPtr)
+            done(ok)
+        }
+    )
+    nmDeactivateVpnListStep(statePtr, list, 0, cbPtr)
+}
+
+fn nmDeleteConnectionsById(
+    statePtr *void,
+    id String,
+    $done fn() void
+) void {
+    const client = match nmWrapperClient(statePtr) {
+        Some(c): { c }
+        None: {
+            done()
+            return
+        }
+    }
+    var toDelete = col.NewVec<NmConnection>()
+    const all = client.Connections()
+    var i i32 = 0
+    while i < all.Len() {
+        const c = col.At(all, i)
+        i += 1
+        if c.Id() == id {
+            toDelete.Push(c.Clone())
+        }
+    }
+    const cbObj = sinty.NewStateObject()
+    const cbPtr = gobject.Ref(cbObj.Pointer())
+    sinty.OnObjectEvent(
+        cbPtr,
+        "done",
+        fn() void capture(cbPtr, $done) {
+            gobject.Unref(cbPtr)
+            done()
+        }
+    )
+    nmDeleteConnList(toDelete, 0, cbPtr)
+}
+
+fn nmDeleteConnList(
+    list col.Vec<NmConnection>,
+    idx i32,
+    cbPtr *void
+) void {
+    if idx >= list.Len() {
+        sinty.EmitObjectEvent(cbPtr, "done")
+        return
+    }
+    const cur = col.At(list, idx).Clone()
+    var copy = col.NewVec<NmConnection>()
+    var i i32 = 0
+    while i < list.Len() {
+        copy.Push(col.At(list, i).Clone())
+        i += 1
+    }
+    cur.Delete(
+        fn(_ String) void capture($copy, idx, cbPtr) {
+            nmDeleteConnList(copy, idx + 1, cbPtr)
+        }
+    )
+}
+
+fn nmDisconnectActiveListStep(
+    client NmClient,
+    actives texts.List,
+    idx i32,
+    cbPtr *void
+) void {
+    if idx >= actives.Len() {
+        sinty.SetObjectNumber(cbPtr, "ok", 1.0)
+        sinty.EmitObjectEvent(cbPtr, "done")
+        return
+    }
+    const ac = actives.At(idx)
+    const cli = client.Clone()
+    const copy = nmCopyList(actives)
+    client.Deactivate(
+        ac,
+        fn(err String) void capture($cli, $copy, idx, cbPtr) {
+            if err != "" {
+                sinty.SetObjectNumber(cbPtr, "ok", 0.0)
+                sinty.EmitObjectEvent(cbPtr, "done")
+                return
+            }
+            nmDisconnectActiveListStep(cli, copy, idx + 1, cbPtr)
+        }
+    )
+}
+
+fn nmDisconnectActiveList(
+    client NmClient,
+    actives texts.List,
+    $done fn(bool) void
+) void {
+    const cbObj = sinty.NewStateObject()
+    const cbPtr = gobject.Ref(cbObj.Pointer())
+    sinty.OnObjectEvent(
+        cbPtr,
+        "done",
+        fn() void capture(cbPtr, $done) {
+            const ok = sinty.ObjectNumber(cbPtr, "ok", 0.0) != 0.0
+            gobject.Unref(cbPtr)
+            done(ok)
+        }
+    )
+    nmDisconnectActiveListStep(client, actives, 0, cbPtr)
+}
+
+struct nmWifiChoice {
+    Device String
+    HasAp bool
+    Ap NmAccessPoint
+}
+
+// High-level NetworkManager controller for Wi-Fi, Ethernet, VPN, hotspot,
+// sharing and Dynamic Internet.
+struct NetworkManagerWrapper {
+    statePtr *void
+    // Dynamic Internet manager owned by this wrapper.
+    DynamicInternet DynamicInternetManager
+
+    // Releases underlying NetworkManager client and Dynamic Internet timers.
+    fn Close(&self) void {
+        self.DynamicInternet.Stop()
+        match nmWrapperClient(self.statePtr) {
+            Some(c): {
+                var owned = c
+                owned.Close()
+                sinty.SetObjectPointer(self.statePtr, "nmw-client", nmNullPtr())
+            }
+            None: {}
+        }
+        if !isNull(self.statePtr) {
+            gobject.Unref(self.statePtr)
+            self.statePtr = nmNullPtr()
+        }
+    }
+
+    // Reports whether Wi-Fi radio is currently enabled.
+    fn WifiEnabled(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-wifi-enabled", 1.0) != 0.0
+    }
+
+    // Reports whether at least one Wi-Fi device is present.
+    fn HasWifi(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-has-wifi", 0.0) != 0.0
+    }
+
+    // Reports whether both Wi-Fi and WWAN radios are disabled.
+    fn IsAirplaneMode(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-airplane", 0.0) != 0.0
+    }
+
+    // Reports whether a wired Ethernet device is activated.
+    fn IsWiredConnected(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-wired-connected", 0.0) != 0.0
+    }
+
+    // Returns the current Wi-Fi / network status icon name.
+    fn WifiIcon(self) String {
+        const s = sinty.ObjectText(self.statePtr, "nmw-wifi-icon")
+        if s == "" return "network-wireless-symbolic"
+        s
+    }
+
+    // Returns the active Wi-Fi SSID or status text.
+    fn WifiSsid(self) String {
+        const s = sinty.ObjectText(self.statePtr, "nmw-wifi-ssid")
+        if s == "" return "Disconnected"
+        s
+    }
+
+    // Reports whether a VPN tunnel is currently connected.
+    fn VpnActive(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-vpn-active", 0.0) != 0.0
+    }
+
+    // Returns the active VPN connection name.
+    fn VpnName(self) String {
+        sinty.ObjectText(self.statePtr, "nmw-vpn-name")
+    }
+
+    // Returns the current VPN status icon name.
+    fn VpnIcon(self) String {
+        const s = sinty.ObjectText(self.statePtr, "nmw-vpn-icon")
+        if s == "" return "network-vpn-symbolic"
+        s
+    }
+
+    // Reports whether a Wi-Fi AP hotspot is currently active.
+    fn WifiHotspotActive(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-hotspot-active", 0.0) != 0.0
+    }
+
+    // Reports whether Ethernet internet sharing is currently active.
+    fn EthernetSharingActive(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-eth-share-active", 0.0) != 0.0
+    }
+
+    // Reports whether at least one Ethernet device is present.
+    fn HasEthernet(self) bool {
+        sinty.ObjectNumber(self.statePtr, "nmw-has-eth", 0.0) != 0.0
+    }
+
+    // Enables or disables Dynamic Internet and persists the GSettings flag.
+    fn SetDynamicInternetEnabled(&self, enabled bool) void {
+        if gio.SchemaHasKey("dev.sinty.desktop", "dynamic-internet-enabled") {
+            match sinty.SafeSettings("dev.sinty.desktop") {
+                Some(cfg): {
+                    discard cfg.SetBoolean("dynamic-internet-enabled", enabled)
+                }
+                None: {}
+            }
+        }
+        self.DynamicInternet.SetActive(enabled)
+    }
+
+    // Connects a listener for AccessPointsChanged.
+    fn ConnectAccessPointsChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.statePtr, "nmw-aps-changed", $handler)
+    }
+
+    // Disconnects an AccessPointsChanged listener.
+    fn DisconnectAccessPointsChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.statePtr, "nmw-aps-changed", id)
+    }
+
+    // Connects a listener for StateChanged.
+    fn ConnectStateChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.statePtr, "nmw-state-changed", $handler)
+    }
+
+    // Disconnects a StateChanged listener.
+    fn DisconnectStateChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.statePtr, "nmw-state-changed", id)
+    }
+
+    // Connects a listener for VpnStateChanged.
+    fn ConnectVpnStateChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(
+            self.statePtr,
+            "nmw-vpn-state-changed",
+            $handler
+        )
+    }
+
+    // Disconnects a VpnStateChanged listener.
+    fn DisconnectVpnStateChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-vpn-state-changed",
+            id
+        )
+    }
+
+    // Connects a listener for VpnConnectionsChanged.
+    fn ConnectVpnConnectionsChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(
+            self.statePtr,
+            "nmw-vpn-conns-changed",
+            $handler
+        )
+    }
+
+    // Disconnects a VpnConnectionsChanged listener.
+    fn DisconnectVpnConnectionsChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-vpn-conns-changed",
+            id
+        )
+    }
+
+    // Connects a listener for VpnActionResult(success, message).
+    fn ConnectVpnActionResult(self, $handler fn(bool, String) void) i32 {
+        const ptr = self.statePtr
+        sinty.ConnectObjectEvent(
+            ptr,
+            "nmw-vpn-action-result",
+            fn() void capture(ptr, $handler) {
+                handler(
+                    sinty.ObjectNumber(
+                        ptr,
+                        "nmw-vpn-action-result:ok",
+                        0.0
+                    ) != 0.0,
+                    sinty.ObjectText(ptr, "nmw-vpn-action-result:msg")
+                )
+            }
+        )
+    }
+
+    // Disconnects a VpnActionResult listener.
+    fn DisconnectVpnActionResult(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-vpn-action-result",
+            id
+        )
+    }
+
+    // Connects a listener for HotspotStateChanged.
+    fn ConnectHotspotStateChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(
+            self.statePtr,
+            "nmw-hotspot-state-changed",
+            $handler
+        )
+    }
+
+    // Disconnects a HotspotStateChanged listener.
+    fn DisconnectHotspotStateChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-hotspot-state-changed",
+            id
+        )
+    }
+
+    // Connects a listener for SharingActionResult(success, message).
+    fn ConnectSharingActionResult(self, $handler fn(bool, String) void) i32 {
+        const ptr = self.statePtr
+        sinty.ConnectObjectEvent(
+            ptr,
+            "nmw-sharing-action-result",
+            fn() void capture(ptr, $handler) {
+                handler(
+                    sinty.ObjectNumber(
+                        ptr,
+                        "nmw-sharing-action-result:ok",
+                        0.0
+                    ) != 0.0,
+                    sinty.ObjectText(ptr, "nmw-sharing-action-result:msg")
+                )
+            }
+        )
+    }
+
+    // Disconnects a SharingActionResult listener.
+    fn DisconnectSharingActionResult(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-sharing-action-result",
+            id
+        )
+    }
+
+    // Connects a listener for EthernetPortsChanged.
+    fn ConnectEthernetPortsChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(
+            self.statePtr,
+            "nmw-eth-ports-changed",
+            $handler
+        )
+    }
+
+    // Disconnects an EthernetPortsChanged listener.
+    fn DisconnectEthernetPortsChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-eth-ports-changed",
+            id
+        )
+    }
+
+    // Connects a listener for WifiConnectionsChanged.
+    fn ConnectWifiConnectionsChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(
+            self.statePtr,
+            "nmw-wifi-conns-changed",
+            $handler
+        )
+    }
+
+    // Disconnects a WifiConnectionsChanged listener.
+    fn DisconnectWifiConnectionsChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(
+            self.statePtr,
+            "nmw-wifi-conns-changed",
+            id
+        )
+    }
+
+    // Lists all discovered wired Ethernet ports with probed chipset/capability.
+    fn EthernetPorts(self) col.Vec<EthernetPortInfo> {
+        var out = col.NewVec<EthernetPortInfo>()
+        const ethDevs = nmListFromKey(self.statePtr, "nmw-eth-devs")
+        var i i32 = 0
+        while i < ethDevs.Len() {
+            const p = ethDevs.At(i)
+            i += 1
+            const iface = sinty.ObjectText(
+                self.statePtr,
+                "nmw-port-iface:" + p
+            )
+            const chip = sinty.ObjectText(
+                self.statePtr,
+                "nmw-port-chip:" + p
+            )
+            out.Push(
+                EthernetPortInfo {
+                Iface = iface
+                Connected = sinty.ObjectNumber(
+                    self.statePtr,
+                    "nmw-port-conn:" + p,
+                    0.0
+                ) != 0.0
+                Chipset = chip
+                Capability = sinty.ObjectText(
+                    self.statePtr,
+                    "nmw-port-cap:" + p
+                )
+            }
+            )
+        }
+        out
+    }
+
+    // Toggles Wi-Fi radio state, coalescing rapid requests in flight.
+    fn ToggleWifi(self) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return }
+        }
+        const inflight = sinty.ObjectNumber(
+            self.statePtr,
+            "nmw-wifi-inflight",
+            0.0
+        ) != 0.0
+        const current = if inflight {
+            sinty.ObjectNumber(self.statePtr, "nmw-wifi-req", 0.0) != 0.0
+        } else {
+            client.WirelessEnabled()
+        }
+        sinty.SetObjectNumber(
+            self.statePtr,
+            "nmw-wifi-req",
+            if !current { 1.0 } else { 0.0 }
+        )
+        if !inflight {
+            nmWrapperApplyWifiLoop(self.statePtr)
+        }
+    }
+
+    // Toggles airplane mode by disabling or enabling both Wi-Fi and WWAN.
+    fn ToggleAirplaneMode(self) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return }
+        }
+        const turnOn = !self.IsAirplaneMode()
+        client.SetProperty(
+            NmPath(),
+            NmIface(),
+            "WirelessEnabled",
+            sinty.VariantBool(!turnOn),
+            fn(_ String) void {}
+        )
+        client.SetProperty(
+            NmPath(),
+            NmIface(),
+            "WwanEnabled",
+            sinty.VariantBool(!turnOn),
+            fn(_ String) void {}
+        )
+    }
+
+    // Requests a Wi-Fi scan on all discovered wireless devices.
+    fn RequestScan(self) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return }
+        }
+        const devs = nmListFromKey(self.statePtr, "nmw-wifi-devs")
+        var i i32 = 0
+        while i < devs.Len() {
+            client.RequestScan(devs.At(i), fn(_ String) void {})
+            i += 1
+        }
+    }
+
+    fn deviceAccessPoints(
+        self,
+        client NmClient,
+        device String
+    ) col.Vec<NmAccessPoint> {
+        var result = col.NewVec<NmAccessPoint>()
+        const paths = client.PropPaths(
+            device,
+            NmWirelessIface(),
+            "AccessPoints"
+        )
+        var i i32 = 0
+        while i < paths.Len() {
+            match client.AccessPoint(paths.At(i), device) {
+                Some(ap): { result.Push($ap) }
+                None: {}
+            }
+            i += 1
+        }
+        result
+    }
+
+    // Returns all discovered Wi-Fi access points across wireless devices.
+    fn AccessPoints(self) col.Vec<NmAccessPoint> {
+        var result = col.NewVec<NmAccessPoint>()
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return result }
+        }
+        const devs = nmListFromKey(self.statePtr, "nmw-wifi-devs")
+        var i i32 = 0
+        while i < devs.Len() {
+            const aps = self.deviceAccessPoints(client, devs.At(i))
+            var j i32 = 0
+            while j < aps.Len() {
+                result.Push(col.At(aps, j).Clone())
+                j += 1
+            }
+            i += 1
+        }
+        result
+    }
+
+    // Reports whether a saved non-hotspot Wi-Fi profile exists for ssid.
+    fn HasSavedWifi(self, ssid String) bool {
+        match self.SavedWifiConnection(ssid) {
+            Some(_): { true }
+            None: { false }
+        }
+    }
+
+    fn freeWifiDevice(self, client NmClient) String {
+        const devs = nmListFromKey(self.statePtr, "nmw-wifi-devs")
+        var i i32 = 0
+        while i < devs.Len() {
+            const d = devs.At(i)
+            i += 1
+            match client.DeviceActive(d) {
+                Some(_): {}
+                None: { return text.Copy(d) }
+            }
+        }
+        ""
+    }
+
+    fn selectWifiDevice(
+        self,
+        client NmClient,
+        requested Option<NmAccessPoint>
+    ) nmWifiChoice {
+        const primaryDev = sinty.ObjectText(self.statePtr, "nmw-wifi-dev")
+        const emptyAp = NmAccessPoint {
+            Path = ""
+            Device = ""
+            Ssid = ""
+            Strength = 0
+            Secured = false
+            Frequency = 0
+        }
+        const req = match requested {
+            Some(ap): { ap.Clone() }
+            None: {
+                const freeDev = if self.DynamicInternet.Enabled() {
+                    self.freeWifiDevice(client)
+                } else {
+                    ""
+                }
+                return nmWifiChoice {
+                    Device = if freeDev != "" { freeDev } else { primaryDev }
+                    HasAp = false
+                    Ap = emptyAp
+                }
+            }
+        }
+        var owner = ""
+        const devs = nmListFromKey(self.statePtr, "nmw-wifi-devs")
+        var i i32 = 0
+        while i < devs.Len() {
+            const d = devs.At(i)
+            i += 1
+            const aps = self.deviceAccessPoints(client, d)
+            var j i32 = 0
+            while j < aps.Len() {
+                const cand = col.At(aps, j)
+                j += 1
+                if cand.Path == req.Path {
+                    owner = text.Copy(d)
+                }
+                const devIdle = match client.DeviceActive(d) {
+                    Some(_): { false }
+                    None: { true }
+                }
+                if self.DynamicInternet.Enabled() &&
+                    devIdle &&
+                    cand.Ssid == req.Ssid {
+                    return nmWifiChoice {
+                        Device = text.Copy(d)
+                        HasAp = true
+                        Ap = cand.Clone()
+                    }
+                }
+            }
+        }
+        nmWifiChoice {
+            Device = if owner != "" { owner } else { primaryDev }
+            HasAp = true
+            Ap = req.Clone()
+        }
+    }
+
+    // Activates a saved Wi-Fi connection for ssid on the best available device.
+    fn ActivateSavedWifi(
+        self,
+        ssid String,
+        ap Option<NmAccessPoint>
+    ) bool {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return false }
+        }
+        if sinty.ObjectText(self.statePtr, "nmw-wifi-dev") == "" return false
+        const choice = self.selectWifiDevice(client, ap)
+        if choice.Device == "" return false
+        const conn = match self.SavedWifiConnection(ssid) {
+            Some(c): { c }
+            None: { return false }
+        }
+        const spec = if choice.HasAp { text.Copy(choice.Ap.Path) } else { "" }
+        client.Activate(conn.Path, choice.Device, spec, fn(_ String) void {})
+        true
+    }
+
+    fn deviceSsid(self, client NmClient, device String) String {
+        match client.PropPath(device, NmWirelessIface(), "ActiveAccessPoint") {
+            Some(ap): { client.ApSsid(ap) }
+            None: { "" }
+        }
+    }
+
+    // Returns the SSID active on the primary wireless device, or None.
+    fn ActiveWifiSsid(self) Option<String> {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return .None }
+        }
+        const dev = sinty.ObjectText(self.statePtr, "nmw-wifi-dev")
+        if dev == "" return .None
+        const ssid = self.deviceSsid(client, dev)
+        if ssid == "" return .None
+        .Some(ssid)
+    }
+
+    // Reports whether any wireless device is currently connected to ssid.
+    fn IsWifiConnected(self, ssid String) bool {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return false }
+        }
+        const devs = nmListFromKey(self.statePtr, "nmw-wifi-devs")
+        var i i32 = 0
+        while i < devs.Len() {
+            if self.deviceSsid(client, devs.At(i)) == ssid return true
+            i += 1
+        }
+        false
+    }
+
+    // Returns all saved VPN and WireGuard connection profiles.
+    fn VpnConnections(self) col.Vec<NmConnection> {
+        var result = col.NewVec<NmConnection>()
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return result }
+        }
+        const all = client.Connections()
+        var i i32 = 0
+        while i < all.Len() {
+            const c = col.At(all, i)
+            i += 1
+            if nmIsVpnType(c.ConnectionType()) {
+                result.Push(c.Clone())
+            }
+        }
+        result
+    }
+
+    // Returns the current VpnLinkState for conn.
+    fn VpnLinkStateOf(self, conn NmConnection) VpnLinkState {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return .Disconnected }
+        }
+        const uuid = conn.Uuid()
+        const acs = client.ActiveConnections()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            if client.ActiveUuid(ac) == uuid {
+                return nmWrapperLinkState(client, ac)
+            }
+        }
+        .Disconnected
+    }
+
+    // Returns all saved non-hotspot Wi-Fi connection profiles.
+    fn SavedWifiConnections(self) col.Vec<NmConnection> {
+        var result = col.NewVec<NmConnection>()
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return result }
+        }
+        const all = client.Connections()
+        var i i32 = 0
+        while i < all.Len() {
+            const c = col.At(all, i)
+            i += 1
+            if c.ConnectionType() != "802-11-wireless" || c.IsHotspot() {
+                continue
+            }
+            result.Push(c.Clone())
+        }
+        result
+    }
+
+    // Finds a saved non-hotspot Wi-Fi connection matching ssid.
+    fn SavedWifiConnection(self, ssid String) Option<NmConnection> {
+        const saved = self.SavedWifiConnections()
+        var i i32 = 0
+        while i < saved.Len() {
+            const c = col.At(saved, i)
+            i += 1
+            match c.WifiSsid() {
+                Some(s): {
+                    if s == ssid return .Some(c.Clone())
+                }
+                None: {}
+            }
+        }
+        .None
+    }
+
+    // Finds the active or matching saved Ethernet connection for iface.
+    fn WiredConnection(self, iface String) Option<NmConnection> {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return .None }
+        }
+        match client.DeviceByIface(iface) {
+            Some(dev): {
+                match client.DeviceActive(dev) {
+                    Some(active): {
+                        match client.ActiveConnection(active) {
+                            Some(cp): {
+                                match client.Connection(cp) {
+                                    Some(conn): { return .Some(conn) }
+                                    None: {}
+                                }
+                            }
+                            None: {}
+                        }
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        var hasFallback = false
+        var fallback = NewDetachedConnection(sinty.VariantTuple0())
+        const all = client.Connections()
+        var i i32 = 0
+        while i < all.Len() {
+            const c = col.At(all, i)
+            i += 1
+            if c.ConnectionType() != "802-3-ethernet" continue
+            match c.InterfaceName() {
+                Some(bound): {
+                    if bound == iface return .Some(c.Clone())
+                }
+                None: {
+                    if !hasFallback {
+                        fallback = c.Clone()
+                        hasFallback = true
+                    }
+                }
+            }
+        }
+        if hasFallback return .Some(fallback)
+        .None
+    }
+
+    // Returns device info for the active device carrying conn, or None.
+    fn ActiveDevice(self, conn NmConnection) Option<NmDeviceInfo> {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return .None }
+        }
+        const acs = client.ActiveConnections()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            match client.ActiveConnection(ac) {
+                Some(cp): {
+                    if cp == conn.Path {
+                        const devs = client.ActiveDevices(ac)
+                        if devs.Len() > 0 {
+                            return .Some(client.DeviceInfo(devs.At(0)))
+                        }
+                        return .None
+                    }
+                }
+                None: {}
+            }
+        }
+        .None
+    }
+
+    // Disconnects all active instances of conn; done gets true on success.
+    fn DisconnectConnection(
+        self,
+        conn NmConnection,
+        $done fn(bool) void
+    ) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: {
+                done(false)
+                return
+            }
+        }
+        var matching = texts.NewList()
+        const acs = client.ActiveConnections()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            match client.ActiveConnection(ac) {
+                Some(cp): {
+                    if cp == conn.Path {
+                        matching.Append(text.Copy(ac))
+                    }
+                }
+                None: {}
+            }
+        }
+        nmDisconnectActiveList(client, matching, $done)
+    }
+
+    // Disconnects and deletes conn; done gets true on success.
+    fn ForgetConnection(
+        self,
+        conn NmConnection,
+        $done fn(bool) void
+    ) void {
+        const ptr = self.statePtr
+        const cCopy = conn.Clone()
+        self.DisconnectConnection(
+            conn,
+            fn(_ bool) void capture(ptr, $cCopy, $done) {
+                cCopy.Delete(
+                    fn(err String) void capture(ptr, $done) {
+                        if err != "" {
+                            done(false)
+                            return
+                        }
+                        sinty.EmitObjectEvent(ptr, "nmw-wifi-conns-changed")
+                        done(true)
+                    }
+                )
+            }
+        )
+    }
+
+    // Commits IPv4 settings and reconnects if active; done gets "" or error.
+    fn SaveIpv4(
+        self,
+        conn NmConnection,
+        manual bool,
+        address String,
+        gateway String,
+        dns texts.List,
+        onlyDns bool,
+        autoconnect bool,
+        $done fn(String) void
+    ) void {
+        const updated = match BuildIpv4Changes(
+            conn,
+            manual,
+            address,
+            gateway,
+            dns,
+            onlyDns,
+            autoconnect
+        ) {
+            Ok(v): { v }
+            Err(e): {
+                done(e)
+                return
+            }
+        }
+        const devPath = match self.ActiveDevice(conn) {
+            Some(info): { text.Copy(info.Path) }
+            None: { "" }
+        }
+        var c = conn.Clone()
+        const ptr = self.statePtr
+        const connPath = text.Copy(conn.Path)
+        const cForDisc = conn.Clone()
+        const cbObj = sinty.NewStateObject()
+        const cbPtr = gobject.Ref(cbObj.Pointer())
+        sinty.OnObjectEvent(
+            cbPtr,
+            "done",
+            fn() void capture(cbPtr, $done) {
+                const err = sinty.ObjectText(cbPtr, "err")
+                gobject.Unref(cbPtr)
+                done(err)
+            }
+        )
+        c.Commit(
+            updated,
+            fn(err String) void capture(
+                ptr,
+                $devPath,
+                $connPath,
+                $cForDisc,
+                cbPtr
+            ) {
+                if err != "" {
+                    sinty.SetObjectText(cbPtr, "err", err)
+                    sinty.EmitObjectEvent(cbPtr, "done")
+                    return
+                }
+                if devPath == "" {
+                    sinty.SetObjectText(cbPtr, "err", "")
+                    sinty.EmitObjectEvent(cbPtr, "done")
+                    return
+                }
+                const client = match nmWrapperClient(ptr) {
+                    Some(cl): { cl }
+                    None: {
+                        sinty.SetObjectText(cbPtr, "err", "")
+                        sinty.EmitObjectEvent(cbPtr, "done")
+                        return
+                    }
+                }
+                var matching = texts.NewList()
+                const acs = client.ActiveConnections()
+                var i i32 = 0
+                while i < acs.Len() {
+                    const ac = acs.At(i)
+                    i += 1
+                    match client.ActiveConnection(ac) {
+                        Some(cp): {
+                            if cp == cForDisc.Path {
+                                matching.Append(text.Copy(ac))
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                nmDisconnectActiveList(
+                    client,
+                    matching,
+                    fn(_ bool) void capture(ptr, $connPath, $devPath, cbPtr) {
+                        match nmWrapperClient(ptr) {
+                            Some(cl): {
+                                cl.Activate(
+                                    connPath,
+                                    devPath,
+                                    "",
+                                    fn(aErr String) void capture(cbPtr) {
+                                        sinty.SetObjectText(cbPtr, "err", aErr)
+                                        sinty.EmitObjectEvent(cbPtr, "done")
+                                    }
+                                )
+                            }
+                            None: {
+                                sinty.SetObjectText(cbPtr, "err", "")
+                                sinty.EmitObjectEvent(cbPtr, "done")
+                            }
+                        }
+                    }
+                )
+            }
+        )
+    }
+
+    // Commits home/metered network classification; done gets "" or error.
+    fn SaveNetworkKind(
+        self,
+        conn NmConnection,
+        home bool,
+        metered bool,
+        $done fn(String) void
+    ) void {
+        var c = conn.Clone()
+        c.Commit(BuildKindChanges(conn, home, metered), $done)
+    }
+
+    // Disables autoconnect and disconnects a VPN connection.
+    fn DeactivateConnection(
+        self,
+        conn NmConnection,
+        $done fn() void
+    ) void {
+        const ptr = self.statePtr
+        nmDeactivateVpn(
+            ptr,
+            conn,
+            true,
+            fn(ok bool) void capture(ptr, $done) {
+                if ok {
+                    nmEmitActionResult(
+                        ptr,
+                        "nmw-vpn-action-result",
+                        true,
+                        "VPN disconnected"
+                    )
+                }
+                nmWrapperUpdateVpnState(ptr)
+                done()
+            }
+        )
+    }
+
+    // Disconnects and deletes a VPN connection profile.
+    fn DeleteVpn(self, conn NmConnection, $done fn() void) void {
+        const ptr = self.statePtr
+        const cCopy = conn.Clone()
+        nmDeactivateVpn(
+            ptr,
+            conn,
+            false,
+            fn(ok bool) void capture(ptr, $cCopy, $done) {
+                if !ok {
+                    done()
+                    return
+                }
+                cCopy.Delete(
+                    fn(err String) void capture(ptr, $done) {
+                        if err != "" {
+                            nmEmitActionResult(
+                                ptr,
+                                "nmw-vpn-action-result",
+                                false,
+                                "Could not remove VPN: " + err
+                            )
+                            done()
+                            return
+                        }
+                        nmEmitActionResult(
+                            ptr,
+                            "nmw-vpn-action-result",
+                            true,
+                            "VPN removed"
+                        )
+                        sinty.EmitObjectEvent(ptr, "nmw-vpn-conns-changed")
+                        done()
+                    }
+                )
+            }
+        )
+    }
+
+    // Disables autoconnect on other active VPNs, disconnects them, then
+    // activates conn.
+    fn ActivateVpn(self, conn NmConnection, $done fn() void) void {
+        const ptr = self.statePtr
+        const client = match nmWrapperClient(ptr) {
+            Some(c): { c }
+            None: {
+                nmEmitActionResult(
+                    ptr,
+                    "nmw-vpn-action-result",
+                    false,
+                    "NetworkManager unavailable"
+                )
+                done()
+                return
+            }
+        }
+        var activeVpns = col.NewVec<NmConnection>()
+        const acs = client.ActiveConnections()
+        const targetUuid = conn.Uuid()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            if !nmIsVpnType(client.ActiveType(ac)) ||
+                client.ActiveUuid(ac) == targetUuid {
+                continue
+            }
+            match client.ActiveConnection(ac) {
+                Some(cp): {
+                    match client.Connection(cp) {
+                        Some(other): { activeVpns.Push($other) }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        const targetPath = text.Copy(conn.Path)
+        nmDeactivateVpnList(
+            ptr,
+            activeVpns,
+            fn(ok bool) void capture(ptr, $targetPath, $done) {
+                if !ok {
+                    done()
+                    return
+                }
+                match nmWrapperClient(ptr) {
+                    Some(cl): {
+                        cl.Activate(
+                            targetPath,
+                            "",
+                            "",
+                            fn(err String) void capture(ptr, $done) {
+                                if err != "" {
+                                    nmEmitActionResult(
+                                        ptr,
+                                        "nmw-vpn-action-result",
+                                        false,
+                                        "Could not connect VPN: " + err
+                                    )
+                                }
+                                nmWrapperUpdateVpnState(ptr)
+                                done()
+                            }
+                        )
+                    }
+                    None: {
+                        nmWrapperUpdateVpnState(ptr)
+                        done()
+                    }
+                }
+            }
+        )
+    }
+
+    fn addVpnConnection(
+        self,
+        settings sinty.Variant,
+        okMsg String,
+        $done fn(bool) void
+    ) void {
+        const ptr = self.statePtr
+        const client = match nmWrapperClient(ptr) {
+            Some(c): { c }
+            None: {
+                nmEmitActionResult(
+                    ptr,
+                    "nmw-vpn-action-result",
+                    false,
+                    "NetworkManager unavailable"
+                )
+                done(false)
+                return
+            }
+        }
+        const msgOwned = text.Copy(okMsg)
+        client.AddConnection(
+            settings,
+            fn(_ String, err String) void capture(ptr, $msgOwned, $done) {
+                if err != "" {
+                    nmEmitActionResult(
+                        ptr,
+                        "nmw-vpn-action-result",
+                        false,
+                        "Failed to add VPN: " + err
+                    )
+                    done(false)
+                    return
+                }
+                nmEmitActionResult(
+                    ptr,
+                    "nmw-vpn-action-result",
+                    true,
+                    msgOwned
+                )
+                sinty.EmitObjectEvent(ptr, "nmw-vpn-conns-changed")
+                done(true)
+            }
+        )
+    }
+
+    // Imports a .nmconnection, WireGuard .conf or OpenVPN .ovpn file.
+    fn ImportVpn(self, filePath String, $done fn(bool) void) void {
+        const lower = texts.Lower(filePath)
+        var name = glib.PathGetBasename(filePath)
+        const dot = nmFindLastByte(name, 46)
+        if dot > 0 {
+            const dotU = u64.From(dot) else {
+                done(false)
+                return
+            }
+            name = texts.Slice(name, 0, dotU)
+        }
+        const parsed = if nmHasSuffix(lower, ".nmconnection") {
+            match keyfile.Open(filePath, keyfile.NoFlags()) {
+                Ok(kf): { ImportKeyfile(kf) }
+                Err(_): {.Err("Could not open keyfile " + filePath) }
+            }
+        } else {
+            match fs.ReadTextSync(filePath, 4194304) {
+                Ok(raw): {
+                    if nmHasSuffix(lower, ".conf") {
+                        ImportWireguardConf(raw, name)
+                    } else {
+                        const certs = glib.GetUserDataDir() +
+                            "/networkmanagement/certificates"
+                        ImportOpenvpn(raw, name, certs)
+                    }
+                }
+                Err(_): {.Err("Could not read " + filePath) }
+            }
+        }
+        match parsed {
+            Ok(settings): {
+                self.addVpnConnection(settings, "VPN imported", $done)
+            }
+            Err(e): {
+                nmEmitActionResult(
+                    self.statePtr,
+                    "nmw-vpn-action-result",
+                    false,
+                    "Import failed: " + e
+                )
+                done(false)
+            }
+        }
+    }
+
+    // Adds a manually configured OpenVPN connection.
+    fn AddOpenvpn(
+        self,
+        name String,
+        gateway String,
+        username String,
+        password String,
+        caPath String,
+        $done fn(bool) void
+    ) void {
+        const settings = ImportOpenvpnManual(
+            name,
+            gateway,
+            username,
+            password,
+            caPath
+        )
+        self.addVpnConnection(settings, "VPN added", $done)
+    }
+
+    // Adds a manually configured WireGuard connection.
+    fn AddWireguard(
+        self,
+        name String,
+        privateKey String,
+        address String,
+        dns String,
+        peerPublicKey String,
+        endpoint String,
+        allowedIps String,
+        presharedKey String,
+        $done fn(bool) void
+    ) void {
+        match ImportWireguardManual(
+            name,
+            privateKey,
+            address,
+            dns,
+            peerPublicKey,
+            endpoint,
+            allowedIps,
+            presharedKey
+        ) {
+            Ok(settings): {
+                self.addVpnConnection(settings, "WireGuard VPN added", $done)
+            }
+            Err(e): {
+                nmEmitActionResult(
+                    self.statePtr,
+                    "nmw-vpn-action-result",
+                    false,
+                    "Failed to add VPN: " + e
+                )
+                done(false)
+            }
+        }
+    }
+
+    // Connects to a Wi-Fi access point with an optional password.
+    fn ConnectToAp(self, ap NmAccessPoint, password String) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return }
+        }
+        if sinty.ObjectText(self.statePtr, "nmw-wifi-dev") == "" return
+        const choice = self.selectWifiDevice(client, .Some(ap.Clone()))
+        if choice.Device == "" || !choice.HasAp return
+        client.AddAndActivate(
+            BuildWifiSettings(ap.Ssid, password),
+            choice.Device,
+            choice.Ap.Path,
+            fn(_ String) void {}
+        )
+    }
+
+    // Reports whether the primary active connection is Wi-Fi.
+    fn WifiIsUpstream(self) bool {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return false }
+        }
+        match client.PrimaryConnection() {
+            Some(active): { client.ActiveType(active) == "802-11-wireless" }
+            None: { false }
+        }
+    }
+
+    // Reports whether starting a hotspot will disconnect the upstream Wi-Fi.
+    fn HotspotNeedsDisconnect(self) bool {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return false }
+        }
+        self.freeWifiDevice(client) == "" && self.WifiIsUpstream()
+    }
+
+    // Starts a Wi-Fi AP hotspot on a free or primary wireless device.
+    fn StartWifiHotspot(
+        self,
+        ssid String,
+        password String,
+        wpa3 bool
+    ) void {
+        const ptr = self.statePtr
+        const wifiDev = sinty.ObjectText(ptr, "nmw-wifi-dev")
+        if !nmWrapperHasClient(ptr) || wifiDev == "" {
+            nmEmitActionResult(
+                ptr,
+                "nmw-sharing-action-result",
+                false,
+                "No WiFi device available"
+            )
+            return
+        }
+        const ssidOwned = text.Copy(ssid)
+        const pwOwned = text.Copy(password)
+        const freeDev = match nmWrapperClient(ptr) {
+            Some(cl): { self.freeWifiDevice(cl) }
+            None: { "" }
+        }
+        const hostDev = if freeDev != "" { freeDev } else { wifiDev }
+        nmDeleteConnectionsById(
+            ptr,
+            nmHotspotId(),
+            fn() void capture(ptr, $ssidOwned, $pwOwned, wpa3, $hostDev) {
+                match nmWrapperClient(ptr) {
+                    Some(cl): {
+                        cl.AddAndActivate(
+                            BuildHotspotSettings(
+                                nmHotspotId(),
+                                ssidOwned,
+                                pwOwned,
+                                wpa3
+                            ),
+                            hostDev,
+                            "",
+                            fn(err String) void capture(ptr) {
+                                if err != "" {
+                                    nmEmitActionResult(
+                                        ptr,
+                                        "nmw-sharing-action-result",
+                                        false,
+                                        "Could not start hotspot: " + err
+                                    )
+                                    return
+                                }
+                                nmEmitActionResult(
+                                    ptr,
+                                    "nmw-sharing-action-result",
+                                    true,
+                                    "Hotspot started"
+                                )
+                            }
+                        )
+                    }
+                    None: {}
+                }
+            }
+        )
+    }
+
+    // Stops any active Wi-Fi AP hotspot and removes its temporary profile.
+    fn StopWifiHotspot(self) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return }
+        }
+        const acs = client.ActiveConnections()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            match client.ActiveConnection(ac) {
+                Some(cp): {
+                    match client.Connection(cp) {
+                        Some(conn): {
+                            if conn.IsHotspot() {
+                                client.Deactivate(ac, fn(_ String) void {})
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        nmDeleteConnectionsById(self.statePtr, nmHotspotId(), fn() void {})
+    }
+
+    fn shareEthernetDevice(self, client NmClient) String {
+        var upIface = ""
+        match client.PrimaryConnection() {
+            Some(primary): {
+                const devs = client.ActiveDevices(primary)
+                if devs.Len() > 0 {
+                    upIface = client.DeviceIface(devs.At(0))
+                }
+            }
+            None: {}
+        }
+        const ethDevs = nmListFromKey(self.statePtr, "nmw-eth-devs")
+        var i i32 = 0
+        while i < ethDevs.Len() {
+            const d = ethDevs.At(i)
+            i += 1
+            if upIface != "" && client.DeviceIface(d) == upIface continue
+            return text.Copy(d)
+        }
+        ""
+    }
+
+    // Starts Ethernet internet sharing on a spare wired port.
+    fn StartEthernetSharing(self) void {
+        const ptr = self.statePtr
+        const dev = match nmWrapperClient(ptr) {
+            Some(cl): { self.shareEthernetDevice(cl) }
+            None: { "" }
+        }
+        if dev == "" {
+            nmEmitActionResult(
+                ptr,
+                "nmw-sharing-action-result",
+                false,
+                "No spare wired port to share on"
+            )
+            return
+        }
+        nmDeleteConnectionsById(
+            ptr,
+            nmWiredShareId(),
+            fn() void capture(ptr, $dev) {
+                match nmWrapperClient(ptr) {
+                    Some(cl): {
+                        cl.AddAndActivate(
+                            BuildWiredShareSettings(nmWiredShareId()),
+                            dev,
+                            "",
+                            fn(err String) void capture(ptr) {
+                                if err != "" {
+                                    nmEmitActionResult(
+                                        ptr,
+                                        "nmw-sharing-action-result",
+                                        false,
+                                        "Could not start wired sharing: " + err
+                                    )
+                                    return
+                                }
+                                nmEmitActionResult(
+                                    ptr,
+                                    "nmw-sharing-action-result",
+                                    true,
+                                    "Wired sharing started"
+                                )
+                            }
+                        )
+                    }
+                    None: {}
+                }
+            }
+        )
+    }
+
+    // Stops active Ethernet internet sharing and removes its temporary profile.
+    fn StopEthernetSharing(self) void {
+        const client = match nmWrapperClient(self.statePtr) {
+            Some(c): { c }
+            None: { return }
+        }
+        const acs = client.ActiveConnections()
+        var i i32 = 0
+        while i < acs.Len() {
+            const ac = acs.At(i)
+            i += 1
+            if client.ActiveType(ac) != "802-3-ethernet" continue
+            match client.ActiveConnection(ac) {
+                Some(cp): {
+                    match client.Connection(cp) {
+                        Some(conn): {
+                            if conn.Ipv4Method() == "shared" {
+                                client.Deactivate(ac, fn(_ String) void {})
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        nmDeleteConnectionsById(self.statePtr, nmWiredShareId(), fn() void {})
+    }
+}
+
+// Generates a random 8-character hotspot password without ambiguous letters.
+fn GenerateHotspotPassword() String {
+    const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+    var out = ""
+    var i i32 = 0
+    while i < 8 {
+        const idx = glib.RandomIntRange(0, 32)
+        const idxU = u64.From(idx) else {
+            break
+        }
+        out = out + texts.Slice(alphabet, idxU, idxU + 1)
+        i += 1
+    }
+    out
+}
+
+fn nmWrapperWireClient(statePtr *void, client NmClient) void {
+    sinty.SetObjectPointer(statePtr, "nmw-client", client.statePtr)
+    const devs = client.Devices()
+    var i i32 = 0
+    while i < devs.Len() {
+        nmWrapperRegisterDevice(statePtr, client, devs.At(i))
+        i += 1
+    }
+    discard client.ConnectPropertiesChanged(
+        fn(path String, iface String) void capture(statePtr) {
+            nmWrapperHandlePropsChanged(statePtr, path, iface)
+        }
+    )
+    discard client.ConnectObjectAdded(
+        fn(path String) void capture(statePtr) {
+            const cl = match nmWrapperClient(statePtr) {
+                Some(c): { c }
+                None: { return }
+            }
+            if cl.HasInterface(path, NmDeviceIface()) {
+                nmWrapperRegisterDevice(statePtr, cl, path)
+                nmWrapperUpdateState(statePtr)
+                return
+            }
+            if cl.HasInterface(path, NmActiveIface()) {
+                nmWrapperUpdateVpnState(statePtr)
+                nmWrapperRefreshSharing(statePtr)
+            }
+        }
+    )
+    discard client.ConnectObjectRemoved(
+        fn(path String) void capture(statePtr) {
+            nmWrapperHandleObjectRemoved(statePtr, path)
+        }
+    )
+    discard client.ConnectActiveStateChanged(
+        fn(path String, st u32, reason u32) void capture(statePtr) {
+            nmWrapperUpdateVpnState(statePtr)
+            nmWrapperRefreshSharing(statePtr)
+            const cl = match nmWrapperClient(statePtr) {
+                Some(c): { c }
+                None: { return }
+            }
+            if !nmIsVpnType(cl.ActiveType(path)) return
+            if st == NmActiveStateValue(.Activated) {
+                nmEmitActionResult(
+                    statePtr,
+                    "nmw-vpn-action-result",
+                    true,
+                    "VPN connected"
+                )
+                return
+            }
+            if st == NmActiveStateValue(.Deactivated) &&
+                reason != NmActiveReasonValue(.None) &&
+                reason != NmActiveReasonValue(.UserDisconnected) &&
+                reason != NmActiveReasonValue(.ConnectionRemoved) {
+                nmEmitActionResult(
+                    statePtr,
+                    "nmw-vpn-action-result",
+                    false,
+                    nmVpnFailureMessage(reason)
+                )
+            }
+        }
+    )
+    discard client.ConnectVpnStateChanged(
+        fn(path String, st u32, reason u32) void capture(statePtr) {
+            discard path
+            discard st
+            discard reason
+            nmWrapperUpdateVpnState(statePtr)
+        }
+    )
+    discard client.ConnectConnectionAdded(
+        fn(conn NmConnection) void capture(statePtr) {
+            sinty.EmitObjectEvent(statePtr, "nmw-vpn-conns-changed")
+            if conn.ConnectionType() == "802-11-wireless" {
+                sinty.EmitObjectEvent(statePtr, "nmw-wifi-conns-changed")
+            }
+        }
+    )
+    discard client.ConnectConnectionRemoved(
+        fn(conn NmConnection) void capture(statePtr) {
+            sinty.EmitObjectEvent(statePtr, "nmw-vpn-conns-changed")
+            if conn.ConnectionType() == "802-11-wireless" {
+                sinty.EmitObjectEvent(statePtr, "nmw-wifi-conns-changed")
+            }
+        }
+    )
+    discard client.ConnectConnectionUpdated(
+        fn(conn NmConnection) void capture(statePtr) {
+            if nmIsVpnType(conn.ConnectionType()) {
+                sinty.EmitObjectEvent(statePtr, "nmw-vpn-conns-changed")
+            }
+            if conn.ConnectionType() == "802-11-wireless" {
+                sinty.EmitObjectEvent(statePtr, "nmw-wifi-conns-changed")
+            }
+            nmWrapperRefreshSharing(statePtr)
+        }
+    )
+    nmWrapperUpdateState(statePtr)
+    nmWrapperUpdateVpnState(statePtr)
+    nmWrapperRefreshSharing(statePtr)
+}
+
+// Creates a NetworkManagerWrapper and begins asynchronous NmClient discovery.
+fn NewNetworkManagerWrapper() NetworkManagerWrapper {
+    const stateObj = sinty.NewStateObject()
+    const statePtr = gobject.Ref(stateObj.Pointer())
+    sinty.SetObjectNumber(statePtr, "nmw-wifi-enabled", 1.0)
+    sinty.SetObjectText(
+        statePtr,
+        "nmw-wifi-icon",
+        "network-wireless-symbolic"
+    )
+    sinty.SetObjectText(statePtr, "nmw-wifi-ssid", "Disconnected")
+    sinty.SetObjectText(statePtr, "nmw-vpn-icon", "network-vpn-symbolic")
+    var dyn = NewDynamicInternetManager()
+    if gio.SchemaHasKey("dev.sinty.desktop", "dynamic-internet-enabled") {
+        match sinty.SafeSettings("dev.sinty.desktop") {
+            Some(cfg): {
+                dyn.SetActive(cfg.GetBoolean("dynamic-internet-enabled"))
+            }
+            None: {}
+        }
+    }
+    const dimPtr = dyn.statePtr
+    CreateNmClient(
+        fn(res Option<NmClient>, err String) void capture(statePtr, dimPtr) {
+            discard err
+            match res {
+                Some(client): {
+                    nmWrapperWireClient(statePtr, client)
+                    const backend = NewNmDynamicInternetBackend(client)
+                    sinty.SetObjectText(
+                        dimPtr,
+                        "dim-backend-name",
+                        backend.Name()
+                    )
+                    sinty.EmitObjectEvent(dimPtr, "dim-changed")
+                }
+                None: {}
+            }
+        }
+    )
+    NetworkManagerWrapper {
+        statePtr = statePtr
+        DynamicInternet = dyn
+    }
+}

@@ -1,0 +1,1593 @@
+package sinty.network
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.glib as glib
+import std.fs
+import std.text as text
+import texts
+
+extern c fn nmChmodRaw(path *const u8, mode u32) i32 as chmod
+
+fn nmBase64Value(c u64) i32 {
+    if c >= 65 && c <= 90 {
+        const v = i32.From(c - 65) else {
+            return -1
+        }
+        return v
+    }
+    if c >= 97 && c <= 122 {
+        const v = i32.From(c - 71) else {
+            return -1
+        }
+        return v
+    }
+    if c >= 48 && c <= 57 {
+        const v = i32.From(c + 4) else {
+            return -1
+        }
+        return v
+    }
+    if c == 43 return 62
+    if c == 47 return 63
+    - 1
+}
+
+fn nmValidWireguardKey(raw String) Result<String, String> {
+    const k = texts.Trim(raw)
+    if text.ByteLen(k) != 44 {
+        return .Err("Invalid WireGuard key")
+    }
+    if texts.ByteAt(k, 43) != 61 {
+        return .Err("Invalid WireGuard key")
+    }
+    var i u64 = 0
+    while i < 43 {
+        if nmBase64Value(texts.ByteAt(k, i)) < 0 {
+            return .Err("Invalid WireGuard key")
+        }
+        i += 1
+    }
+    .Ok(k)
+}
+
+fn nmAddBaseConnection(
+    &s NmSettings,
+    name String,
+    kind String,
+    autoconnect bool
+) void {
+    s.SetText("connection", "id", name)
+    s.SetText("connection", "uuid", NmNewUuid())
+    s.SetText("connection", "type", kind)
+    s.SetBool("connection", "autoconnect", autoconnect)
+}
+
+struct nmCidrResult {
+    Has4 bool
+    Has6 bool
+}
+
+struct nmParsedCidr {
+    Ip String
+    Prefix u32
+    IsV6 bool
+}
+
+fn nmParseCidrItem(item String) Result<nmParsedCidr, String> {
+    const v6 = nmFindByte(item, 58) >= 0
+    var prefix u32 = if v6 { 128 } else { 32 }
+    var ip = text.Copy(item)
+    const slash = nmFindByte(item, 47)
+    if slash >= 0 {
+        const slashU = u64.From(slash) else {
+            return .Err("Invalid address " + item)
+        }
+        ip = texts.Trim(texts.Slice(item, 0, slashU))
+        const pText = texts.Trim(
+            texts.Slice(item, slashU + 1, text.ByteLen(item))
+        )
+        const parsed = match nmParseU64(pText) {
+            Some(n): { n }
+            None: { return .Err("Invalid address " + item) }
+        }
+        if parsed > u64.From(prefix) {
+            return .Err("Invalid address " + item)
+        }
+        const p32 = u32.From(parsed) else {
+            return .Err("Invalid address " + item)
+        }
+        prefix = p32
+    }
+    const isV4 = NmIpv4Valid(ip)
+    const isV6 = !isV4 && NmIpv6Valid(ip)
+    if !isV4 && !isV6 {
+        return .Err("Invalid address " + item)
+    }
+    .Ok(
+        nmParsedCidr {
+        Ip = ip
+        Prefix = prefix
+        IsV6 = isV6
+    }
+    )
+}
+
+fn nmAddCidrs(
+    &s NmSettings,
+    list String,
+    initialHas4 bool,
+    initialHas6 bool
+) Result<nmCidrResult, String> {
+    var has4 = initialHas4
+    var has6 = initialHas6
+    var addr4 = sinty.NewVariantBuilder("aa{sv}")
+    var addr6 = sinty.NewVariantBuilder("aa{sv}")
+    const parts = nmSplitByte(list, 44)
+    var i i32 = 0
+    while i < parts.Len() {
+        const item = texts.Trim(parts.At(i))
+        i += 1
+        if item == "" continue
+        const c = match nmParseCidrItem(item) {
+            Ok(val): { val }
+            Err(e): { return .Err(e) }
+        }
+        var entry = sinty.NewVariantBuilder("a{sv}")
+        entry.AddEntry("address", sinty.VariantText(c.Ip))
+        entry.AddEntry("prefix", sinty.VariantUint32(c.Prefix))
+        if c.IsV6 {
+            addr6.Add(entry.End())
+            has6 = true
+        } else {
+            addr4.Add(entry.End())
+            has4 = true
+        }
+    }
+    if has4 {
+        s.Set("ipv4", "address-data", addr4.End())
+    }
+    if has6 {
+        s.Set("ipv6", "address-data", addr6.End())
+    }
+    .Ok(
+        nmCidrResult {
+        Has4 = has4
+        Has6 = has6
+    }
+    )
+}
+
+fn nmStoreDnsLists(
+    &s NmSettings,
+    v4 col.Vec<nmU32Item>,
+    v6 texts.List
+) void {
+    if v4.Len() > 0 {
+        var b4 = sinty.NewVariantBuilder("au")
+        var j i32 = 0
+        while j < v4.Len() {
+            b4.Add(sinty.VariantUint32(col.At(v4, j).V))
+            j += 1
+        }
+        s.Set("ipv4", "dns", b4.End())
+    }
+    if v6.Len() > 0 {
+        var b6 = sinty.NewVariantBuilder("aay")
+        var k i32 = 0
+        while k < v6.Len() {
+            match NmIpv6Bytes(v6.At(k)) {
+                Some(raw): { b6.Add(nmVariantByteArray(raw)) }
+                None: {}
+            }
+            k += 1
+        }
+        s.Set("ipv6", "dns", b6.End())
+    }
+}
+
+fn nmAddDns(&s NmSettings, list String) String {
+    var v4 = col.NewVec<nmU32Item>()
+    var v6 = texts.NewList()
+    const parts = nmSplitByte(list, 44)
+    var i i32 = 0
+    while i < parts.Len() {
+        const item = texts.Trim(parts.At(i))
+        i += 1
+        if item == "" continue
+        if NmIpv4Valid(item) {
+            v4.Push(nmU32Item { V = NmIpv4Value(item) })
+            continue
+        }
+        if NmIpv6Valid(item) {
+            v6.Append(text.Copy(item))
+            continue
+        }
+        return "Invalid DNS server " + item
+    }
+    nmStoreDnsLists(&s, v4, v6)
+    ""
+}
+
+fn nmSetIpMethods(&s NmSettings, has4 bool, has6 bool) void {
+    if !has4 && !has6 {
+        s.SetText("ipv4", "method", "auto")
+        s.SetText("ipv6", "method", "auto")
+        return
+    }
+    s.SetText("ipv4", "method", if has4 { "manual" } else { "disabled" })
+    s.SetText("ipv6", "method", if has6 { "manual" } else { "disabled" })
+}
+
+fn nmSplitTrimmedComma(raw String) texts.List {
+    var out = texts.NewList()
+    const parts = nmSplitByte(raw, 44)
+    var i i32 = 0
+    while i < parts.Len() {
+        const item = texts.Trim(parts.At(i))
+        i += 1
+        if item != "" {
+            out.Append($item)
+        }
+    }
+    out
+}
+
+fn nmSplitListValue(raw String) texts.List {
+    const normalized = nmReplaceChar(raw, 44, ";")
+    var out = texts.NewList()
+    const parts = nmSplitByte(normalized, 59)
+    var i i32 = 0
+    while i < parts.Len() {
+        const item = texts.Trim(parts.At(i))
+        i += 1
+        if item != "" {
+            out.Append($item)
+        }
+    }
+    out
+}
+
+// Builds a WireGuard connection settings Variant from manual form fields.
+fn ImportWireguardManual(
+    name String,
+    privateKey String,
+    address String,
+    dns String,
+    peerPublicKey String,
+    endpoint String,
+    allowedIps String,
+    presharedKey String
+) Result<sinty.Variant, String> {
+    var s = NewNmSettings()
+    nmAddBaseConnection(&s, name, "wireguard", false)
+    const priv = nmValidWireguardKey(privateKey) else {
+        return .Err("Invalid WireGuard key")
+    }
+    const pub = nmValidWireguardKey(peerPublicKey) else {
+        return .Err("Invalid WireGuard key")
+    }
+    s.SetText("wireguard", "private-key", priv)
+    var peer = sinty.NewVariantBuilder("a{sv}")
+    peer.AddEntry("public-key", sinty.VariantText(pub))
+    const ep = texts.Trim(endpoint)
+    if ep != "" {
+        peer.AddEntry("endpoint", sinty.VariantText(ep))
+    }
+    const psk = texts.Trim(presharedKey)
+    if psk != "" {
+        const validPsk = nmValidWireguardKey(psk) else {
+            return .Err("Invalid WireGuard key")
+        }
+        peer.AddEntry("preshared-key", sinty.VariantText(validPsk))
+    }
+    const aips = if texts.Trim(allowedIps) != "" {
+        texts.Trim(allowedIps)
+    } else {
+        "0.0.0.0/0, ::/0"
+    }
+    peer.AddEntry(
+        "allowed-ips",
+        sinty.VariantStrings(nmSplitTrimmedComma(aips))
+    )
+    var peers = sinty.NewVariantBuilder("aa{sv}")
+    peers.Add(peer.End())
+    s.Set("wireguard", "peers", peers.End())
+    const cidrs = nmAddCidrs(&s, address, false, false) else {
+        return .Err("Invalid address " + address)
+    }
+    nmSetIpMethods(&s, cidrs.Has4, cidrs.Has6)
+    const dnsErr = nmAddDns(&s, dns)
+    if dnsErr != "" return .Err(dnsErr)
+    .Ok(s.Build())
+}
+
+fn nmParseWgInterfaceLine(
+    &s NmSettings,
+    k String,
+    v String,
+    &addresses String,
+    &dns String
+) String {
+    if k == "privatekey" {
+        const priv = nmValidWireguardKey(v) else {
+            return "Invalid WireGuard key"
+        }
+        s.SetText("wireguard", "private-key", priv)
+        return ""
+    }
+    if k == "listenport" {
+        const n = match nmParseU64(v) {
+            Some(val): { val }
+            None: { 0 }
+        }
+        const u = u32.From(n) else {
+            return ""
+        }
+        s.SetUint32("wireguard", "listen-port", u)
+        return ""
+    }
+    if k == "fwmark" {
+        const n = match nmParseU64(v) {
+            Some(val): { val }
+            None: { 0 }
+        }
+        const u = u32.From(n) else {
+            return ""
+        }
+        s.SetUint32("wireguard", "fwmark", u)
+        return ""
+    }
+    if k == "mtu" {
+        const n = match nmParseU64(v) {
+            Some(val): { val }
+            None: { 0 }
+        }
+        const u = u32.From(n) else {
+            return ""
+        }
+        s.SetUint32("wireguard", "mtu", u)
+        return ""
+    }
+    if k == "address" {
+        const prev = text.Copy(addresses)
+        addresses = if prev == "" {
+            text.Copy(v)
+        } else {
+            prev + "," + v
+        }
+        return ""
+    }
+    if k == "dns" {
+        const prev = text.Copy(dns)
+        dns = if prev == "" { text.Copy(v) } else { prev + "," + v }
+        return ""
+    }
+    ""
+}
+
+fn nmParseWgPeerLine(
+    &peer sinty.VariantBuilder,
+    k String,
+    v String,
+    &hasKey bool
+) String {
+    if k == "publickey" {
+        const pub = nmValidWireguardKey(v) else {
+            return "Invalid WireGuard key"
+        }
+        peer.AddEntry("public-key", sinty.VariantText(pub))
+        hasKey = true
+        return ""
+    }
+    if k == "presharedkey" {
+        const psk = nmValidWireguardKey(v) else {
+            return "Invalid WireGuard key"
+        }
+        peer.AddEntry("preshared-key", sinty.VariantText(psk))
+        return ""
+    }
+    if k == "endpoint" {
+        peer.AddEntry("endpoint", sinty.VariantText(v))
+        return ""
+    }
+    if k == "persistentkeepalive" {
+        const n = match nmParseU64(v) {
+            Some(val): { val }
+            None: { 0 }
+        }
+        const u = u32.From(n) else {
+            return ""
+        }
+        peer.AddEntry("persistent-keepalive", sinty.VariantUint32(u))
+        return ""
+    }
+    if k == "allowedips" {
+        peer.AddEntry(
+            "allowed-ips",
+            sinty.VariantStrings(nmSplitTrimmedComma(v))
+        )
+        return ""
+    }
+    "Unknown peer key " + k
+}
+
+fn nmWgStripComment(raw String) String {
+    const hash = nmFindByte(raw, 35)
+    if hash < 0 return texts.Trim(raw)
+    const hU = u64.From(hash) else {
+        return texts.Trim(raw)
+    }
+    texts.Trim(texts.Slice(raw, 0, hU))
+}
+
+fn nmWgFilterDnsIps(dns String) String {
+    var dnsIps = texts.NewList()
+    const rawDns = nmSplitByte(dns, 44)
+    var dIdx i32 = 0
+    while dIdx < rawDns.Len() {
+        const item = texts.Trim(rawDns.At(dIdx))
+        dIdx += 1
+        if item != "" && (NmIpv4Valid(item) || NmIpv6Valid(item)) {
+            dnsIps.Append($item)
+        }
+    }
+    nmJoinList(dnsIps, ",")
+}
+
+fn nmWgHandleAssignment(
+    &s NmSettings,
+    &peer sinty.VariantBuilder,
+    section String,
+    stripped String,
+    &addresses String,
+    &dns String,
+    &peerKey bool
+) String {
+    const eq = nmFindByte(stripped, 61)
+    if eq < 0 || section == "" return "Unreadable line: " + stripped
+    const eqU = u64.From(eq) else {
+        return "Unreadable line: " + stripped
+    }
+    const k = texts.Lower(texts.Trim(texts.Slice(stripped, 0, eqU)))
+    const v = texts.Trim(
+        texts.Slice(stripped, eqU + 1, text.ByteLen(stripped))
+    )
+    if section == "[interface]" {
+        return nmParseWgInterfaceLine(&s, k, v, &addresses, &dns)
+    }
+    nmParseWgPeerLine(&peer, k, v, &peerKey)
+}
+
+fn nmWgStartSection(
+    &peers sinty.VariantBuilder,
+    &peer sinty.VariantBuilder,
+    hadPeer bool,
+    hadKey bool,
+    &hasPeer bool,
+    &peerKey bool,
+    &peerCount i32,
+    &section String,
+    stripped String
+) String {
+    const sec = texts.Lower(stripped)
+    section = text.Copy(sec)
+    if sec == "[peer]" {
+        if hadPeer {
+            if !hadKey return "A peer has no public key"
+            peers.Add(peer.End())
+        }
+        peer = sinty.NewVariantBuilder("a{sv}")
+        hasPeer = true
+        peerKey = false
+        peerCount += 1
+        return ""
+    }
+    if sec != "[interface]" return "Unknown section " + stripped
+    ""
+}
+
+fn nmWgFinalize(
+    &s NmSettings,
+    &peers sinty.VariantBuilder,
+    &peer sinty.VariantBuilder,
+    hasPeer bool,
+    peerKey bool,
+    peerCount i32,
+    addresses String,
+    dns String
+) Result<sinty.Variant, String> {
+    if hasPeer {
+        if !peerKey return .Err("A peer has no public key")
+        peers.Add(peer.End())
+    }
+    if peerCount > 0 {
+        s.Set("wireguard", "peers", peers.End())
+    }
+    const cidrs = match nmAddCidrs(&s, addresses, false, false) {
+        Ok(c): { c }
+        Err(e): { return .Err(e) }
+    }
+    nmSetIpMethods(&s, cidrs.Has4, cidrs.Has6)
+    const dnsErr = nmAddDns(&s, nmWgFilterDnsIps(dns))
+    if dnsErr != "" return .Err(dnsErr)
+    .Ok(s.Build())
+}
+
+// Parses a wg-quick .conf text into a WireGuard connection settings Variant.
+fn ImportWireguardConf(
+    contents String,
+    name String
+) Result<sinty.Variant, String> {
+    var s = NewNmSettings()
+    nmAddBaseConnection(&s, name, "wireguard", false)
+    s.Group("wireguard")
+    var peers = sinty.NewVariantBuilder("aa{sv}")
+    var peer = sinty.NewVariantBuilder("a{sv}")
+    var hasPeer = false
+    var peerKey = false
+    var peerCount i32 = 0
+    var section = ""
+    var addresses = ""
+    var dns = ""
+    const lines = nmSplitByte(contents, 10)
+    var i i32 = 0
+    while i < lines.Len() {
+        const stripped = nmWgStripComment(lines.At(i))
+        i += 1
+        if stripped == "" continue
+        if nmHasPrefix(stripped, "[") {
+            const sErr = nmWgStartSection(
+                &peers,
+                &peer,
+                hasPeer,
+                peerKey,
+                &hasPeer,
+                &peerKey,
+                &peerCount,
+                &section,
+                stripped
+            )
+            if sErr != "" return .Err(sErr)
+            continue
+        }
+        const aErr = nmWgHandleAssignment(
+            &s,
+            &peer,
+            section,
+            stripped,
+            &addresses,
+            &dns,
+            &peerKey
+        )
+        if aErr != "" return .Err(aErr)
+    }
+    nmWgFinalize(
+        &s,
+        &peers,
+        &peer,
+        hasPeer,
+        peerKey,
+        peerCount,
+        addresses,
+        dns
+    )
+}
+
+fn nmIsBoolKey(k String) bool {
+    k == "autoconnect" || k == "read-only" || k == "ignore-auto-dns" ||
+        k == "ignore-auto-routes" || k == "never-default" ||
+        k == "may-fail" || k == "hidden" || k == "dhcp-send-hostname" ||
+        k == "auto-negotiate" || k == "private-key-flags-only" ||
+        k == "autoconnect-slaves" || k == "ip4-auto-default-route" ||
+        k == "ip6-auto-default-route" || k == "persistent"
+}
+
+fn nmIsInt32Key(k String) bool {
+    k == "autoconnect-priority" || k == "autoconnect-retries" ||
+        k == "dns-priority" || k == "metered" || k == "auth-retries" ||
+        k == "lldp" || k == "mdns" || k == "llmnr" ||
+        k == "dhcp-timeout" || k == "ip6-privacy" ||
+        k == "addr-gen-mode" || k == "wait-device-timeout" ||
+        k == "dns-over-tls" || k == "required-timeout" ||
+        k == "dhcp-hostname-flags" || k == "pmf"
+}
+
+fn nmIsUint32Key(k String) bool {
+    k == "mtu" || k == "listen-port" || k == "fwmark" ||
+        k == "persistent-keepalive" || k == "channel" ||
+        k == "wep-key-type" || k == "speed" || k == "psk-flags" ||
+        k == "password-flags" || k == "private-key-flags" ||
+        k == "preshared-key-flags" || k == "wep-key-flags" ||
+        k == "secret-flags" || k == "powersave" ||
+        k == "mac-address-randomization" || k == "wake-on-lan" ||
+        k == "route-table" || k == "ipv4.route-table" ||
+        k == "multi-connect" || k == "ip-tunnel-flags" ||
+        k == "tx-power" || k == "rate" || k == "gateway-ping-timeout" ||
+        k == "stable-id-flags"
+}
+
+fn nmIsListKey(k String) bool {
+    k == "dns-search" || k == "allowed-ips" || k == "dns-options" ||
+        k == "permissions" || k == "secondaries" ||
+        k == "mac-address-blacklist" || k == "mac-address-denylist" ||
+        k == "seen-bssids" || k == "routing-rules-names"
+}
+
+fn nmIsMacKey(k String) bool {
+    k == "mac-address" || k == "cloned-mac-address" || k == "bssid"
+}
+
+fn nmParseMacBytes(raw String) Option<col.Vec<nmByte>> {
+    const parts = nmSplitByte(raw, 58)
+    var out = col.NewVec<nmByte>()
+    var i i32 = 0
+    while i < parts.Len() {
+        const val = match nmParseHexU16(parts.At(i)) {
+            Some(n): { n }
+            None: { return .None }
+        }
+        if val > 255 return .None
+        const b = u8.From(val) else {
+            return .None
+        }
+        out.Push(nmByte { V = b })
+        i += 1
+    }
+    .Some(out)
+}
+
+fn nmTypedSpecialValue(
+    group String,
+    k String,
+    v String
+) Result<sinty.Variant, String> {
+    if nmIsListKey(k) {
+        return .Ok(sinty.VariantStrings(nmSplitListValue(v)))
+    }
+    if nmIsMacKey(k) {
+        const raw = match nmParseMacBytes(v) {
+            Some(b): { b }
+            None: {
+                return .Err(group + "." + k + " is not a hardware address")
+            }
+        }
+        return .Ok(nmVariantByteArray(raw))
+    }
+    if group == "802-1x" &&
+        (nmHasSuffix(k, "-cert") || nmHasSuffix(k, "private-key")) {
+        const path = if nmHasPrefix(v, "file://") {
+            text.Copy(v)
+        } else {
+            "file://" + v
+        }
+        var raw = col.NewVec<nmByte>()
+        const length = text.ByteLen(path)
+        var i u64 = 0
+        while i < length {
+            const b = u8.From(texts.ByteAt(path, i)) else {
+                break
+            }
+            raw.Push(nmByte { V = b })
+            i += 1
+        }
+        raw.Push(nmByte { V = 0 })
+        return .Ok(nmVariantByteArray(raw))
+    }
+    .Ok(sinty.VariantText(v))
+}
+
+fn nmTypedKeyfileValue(
+    group String,
+    k String,
+    v String
+) Result<sinty.Variant, String> {
+    if nmIsBoolKey(k) {
+        const ok = v == "true" || v == "false" || v == "yes" || v == "no" ||
+            v == "1" || v == "0"
+        if !ok return .Err(group + "." + k + " is not a boolean")
+        return .Ok(sinty.VariantBool(v == "true" || v == "yes" || v == "1"))
+    }
+    if nmIsInt32Key(k) {
+        const n = match nmParseI64(v) {
+            Some(val): { val }
+            None: { return .Err(group + "." + k + " is not a number") }
+        }
+        const n32 = i32.From(n) else {
+            return .Err(group + "." + k + " is not a number")
+        }
+        return .Ok(sinty.VariantInt32(n32))
+    }
+    if nmIsUint32Key(k) {
+        const n = match nmParseU64(v) {
+            Some(val): { val }
+            None: { return .Err(group + "." + k + " is not a number") }
+        }
+        const n32 = u32.From(n) else {
+            return .Err(group + "." + k + " is not a number")
+        }
+        return .Ok(sinty.VariantUint32(n32))
+    }
+    if k == "route-metric" {
+        const n = match nmParseI64(v) {
+            Some(val): { val }
+            None: { return .Err(group + "." + k + " is not a number") }
+        }
+        return .Ok(sinty.VariantInt64(n))
+    }
+    if k == "timestamp" {
+        const n = match nmParseU64(v) {
+            Some(val): { val }
+            None: { return .Err(group + "." + k + " is not a number") }
+        }
+        return .Ok(sinty.VariantUint64(n))
+    }
+    nmTypedSpecialValue(group, k, v)
+}
+
+fn nmCanonicalGroup(g String) String {
+    if g == "ethernet" return "802-3-ethernet"
+    if g == "wifi" return "802-11-wireless"
+    if g == "wifi-security" return "802-11-wireless-security"
+    if g == "802-1x" return "802-1x"
+    text.Copy(g)
+}
+
+fn nmIsRouteKey(k String, options bool) bool {
+    var rest = text.Copy(k)
+    if options {
+        if !nmHasSuffix(rest, "_options") return false
+        rest = texts.Slice(rest, 0, text.ByteLen(rest) - 8)
+    }
+    if nmHasPrefix(rest, "routes") {
+        rest = texts.Slice(rest, 6, text.ByteLen(rest))
+    } else {
+        if nmHasPrefix(rest, "route") {
+            rest = texts.Slice(rest, 5, text.ByteLen(rest))
+        } else {
+            return false
+        }
+    }
+    match nmParseU64(rest) {
+        Some(_): { true }
+        None: { false }
+    }
+}
+
+fn nmImportKeyfileWgPeer(
+    kf keyfile.KeyFile,
+    rawGroup String
+) Result<sinty.Variant, String> {
+    const pubRaw = texts.Slice(rawGroup, 15, text.ByteLen(rawGroup))
+    const pub = nmValidWireguardKey(pubRaw) else {
+        return .Err("Invalid WireGuard key")
+    }
+    var peer = sinty.NewVariantBuilder("a{sv}")
+    peer.AddEntry("public-key", sinty.VariantText(pub))
+    const keys = kf.Keys(rawGroup) else {
+        return .Ok(peer.End())
+    }
+    var i i32 = 0
+    while i < keys.Len() {
+        const k = keys.At(i)
+        i += 1
+        const vRaw = kf.Value(rawGroup, k) else {
+            continue
+        }
+        const v = texts.Trim(vRaw)
+        if k == "allowed-ips" {
+            peer.AddEntry(k, sinty.VariantStrings(nmSplitListValue(v)))
+            continue
+        }
+        if k == "persistent-keepalive" || k == "preshared-key-flags" {
+            const n = match nmParseU64(v) {
+                Some(val): { val }
+                None: { 0 }
+            }
+            const u = u32.From(n) else {
+                continue
+            }
+            peer.AddEntry(k, sinty.VariantUint32(u))
+            continue
+        }
+        peer.AddEntry(k, sinty.VariantText(v))
+    }
+    .Ok(peer.End())
+}
+
+fn nmImportKeyfileVpnGroup(
+    &s NmSettings,
+    kf keyfile.KeyFile,
+    rawGroup String,
+    group String
+) String {
+    var dict = sinty.NewVariantBuilder("a{ss}")
+    var count i32 = 0
+    const keys = kf.Keys(rawGroup) else {
+        return ""
+    }
+    var i i32 = 0
+    while i < keys.Len() {
+        const k = keys.At(i)
+        i += 1
+        const v = kf.Value(rawGroup, k) else {
+            continue
+        }
+        if group == "vpn" &&
+            (k == "service-type" || k == "user-name" ||
+            k == "persistent" || k == "timeout") {
+            if k == "persistent" {
+                const tv = match nmTypedKeyfileValue(group, k, texts.Trim(v)) {
+                    Ok(val): { val }
+                    Err(e): { return e }
+                }
+                s.Set("vpn", k, tv)
+                continue
+            }
+            if k == "timeout" {
+                const n = match nmParseU64(v) {
+                    Some(val): { val }
+                    None: { 0 }
+                }
+                const u = u32.From(n) else {
+                    continue
+                }
+                s.SetUint32("vpn", k, u)
+                continue
+            }
+            s.SetText("vpn", k, texts.Trim(v))
+            continue
+        }
+        var pair = sinty.NewVariantBuilder("{ss}")
+        pair.Add(sinty.VariantText(k))
+        pair.Add(sinty.VariantText(v))
+        dict.Add(pair.End())
+        count += 1
+    }
+    if count > 0 {
+        const field = if group == "vpn" { "data" } else { "secrets" }
+        s.Set("vpn", field, dict.End())
+    }
+    ""
+}
+
+fn nmBuildRouteVariant(group String, v String) sinty.Variant {
+    const parts = nmSplitByte(v, 44)
+    const destParts = nmSplitByte(texts.Trim(parts.At(0)), 47)
+    var route = sinty.NewVariantBuilder("a{sv}")
+    route.AddEntry("dest", sinty.VariantText(destParts.At(0)))
+    var prefix u32 = if group == "ipv4" { 32 } else { 128 }
+    if destParts.Len() > 1 {
+        const p = match nmParseU64(destParts.At(1)) {
+            Some(val): { val }
+            None: { u64.From(prefix) }
+        }
+        const p32 = u32.From(p) else {
+            return route.End()
+        }
+        prefix = p32
+    }
+    route.AddEntry("prefix", sinty.VariantUint32(prefix))
+    if parts.Len() > 1 {
+        const nh = texts.Trim(parts.At(1))
+        if nh != "" && nh != "0.0.0.0" && nh != "::" {
+            route.AddEntry("next-hop", sinty.VariantText(nh))
+        }
+    }
+    if parts.Len() > 2 {
+        const mText = texts.Trim(parts.At(2))
+        if mText != "" {
+            const m = match nmParseU64(mText) {
+                Some(val): { val }
+                None: { 0 }
+            }
+            const m32 = u32.From(m) else {
+                return route.End()
+            }
+            route.AddEntry("metric", sinty.VariantUint32(m32))
+        }
+    }
+    route.End()
+}
+
+fn nmKeyfileHandleRegularKey(
+    &s NmSettings,
+    kf keyfile.KeyFile,
+    rawGroup String,
+    group String,
+    k String,
+    v String,
+    &addresses String,
+    &routes sinty.VariantBuilder,
+    &routeCount i32
+) String {
+    const isIp = group == "ipv4" || group == "ipv6"
+    if isIp && (nmHasPrefix(k, "address") || nmHasPrefix(k, "addresses")) {
+        const parts = nmSplitByte(v, 44)
+        const first = texts.Trim(parts.At(0))
+        const prev = text.Copy(addresses)
+        addresses = if prev == "" { first } else { prev + "," + first }
+        if parts.Len() > 1 &&
+            texts.Trim(parts.At(1)) != "" &&
+            !kf.HasKey(rawGroup, "gateway") {
+            s.SetText(group, "gateway", texts.Trim(parts.At(1)))
+        }
+        return ""
+    }
+    if isIp && k == "dns" {
+        return nmAddDns(&s, nmJoinList(nmSplitListValue(v), ","))
+    }
+    if isIp && nmIsRouteKey(k, false) {
+        routes.Add(nmBuildRouteVariant(group, v))
+        routeCount += 1
+        return ""
+    }
+    if nmIsRouteKey(k, true) return ""
+    if group == "connection" && k == "type" {
+        s.SetText(group, k, nmCanonicalGroup(v))
+        return ""
+    }
+    if group == "802-11-wireless" && k == "ssid" {
+        const rawSsid = kf.String(rawGroup, k) else {
+            return ""
+        }
+        s.Set(group, k, NmSsidBytes(rawSsid))
+        return ""
+    }
+    const tv = match nmTypedKeyfileValue(group, k, v) {
+        Ok(val): { val }
+        Err(e): { return e }
+    }
+    s.Set(group, k, tv)
+    ""
+}
+
+fn nmImportKeyfileRegularGroup(
+    &s NmSettings,
+    kf keyfile.KeyFile,
+    rawGroup String,
+    group String
+) String {
+    var addresses = ""
+    var routes = sinty.NewVariantBuilder("aa{sv}")
+    var routeCount i32 = 0
+    const keys = kf.Keys(rawGroup) else {
+        return ""
+    }
+    var i i32 = 0
+    while i < keys.Len() {
+        const k = keys.At(i)
+        i += 1
+        const vRaw = kf.Value(rawGroup, k) else {
+            continue
+        }
+        const kErr = nmKeyfileHandleRegularKey(
+            &s,
+            kf,
+            rawGroup,
+            group,
+            k,
+            texts.Trim(vRaw),
+            &addresses,
+            &routes,
+            &routeCount
+        )
+        if kErr != "" return kErr
+    }
+    if addresses != "" {
+        match nmAddCidrs(&s, addresses, false, false) {
+            Ok(_): {}
+            Err(e): { return e }
+        }
+    }
+    if routeCount > 0 {
+        s.Set(group, "route-data", routes.End())
+    }
+    ""
+}
+
+fn nmImportOneKeyfileGroup(
+    &s NmSettings,
+    &peers sinty.VariantBuilder,
+    &peerCount i32,
+    kf keyfile.KeyFile,
+    rawGroup String
+) String {
+    if nmHasPrefix(rawGroup, "wireguard-peer.") {
+        const p = match nmImportKeyfileWgPeer(kf, rawGroup) {
+            Ok(val): { val }
+            Err(e): { return e }
+        }
+        peers.Add(p)
+        peerCount += 1
+        return ""
+    }
+    const group = nmCanonicalGroup(rawGroup)
+    s.Group(group)
+    if group == "vpn" || group == "vpn-secrets" {
+        return nmImportKeyfileVpnGroup(&s, kf, rawGroup, group)
+    }
+    nmImportKeyfileRegularGroup(&s, kf, rawGroup, group)
+}
+
+// Converts a parsed .nmconnection KeyFile into a settings Variant.
+fn ImportKeyfile(kf keyfile.KeyFile) Result<sinty.Variant, String> {
+    var s = NewNmSettings()
+    var peers = sinty.NewVariantBuilder("aa{sv}")
+    var peerCount i32 = 0
+    const groups = kf.Groups()
+    var i i32 = 0
+    while i < groups.Len() {
+        const gErr = nmImportOneKeyfileGroup(
+            &s,
+            &peers,
+            &peerCount,
+            kf,
+            groups.At(i)
+        )
+        i += 1
+        if gErr != "" return .Err(gErr)
+    }
+    if peerCount > 0 {
+        s.Set("wireguard", "peers", peers.End())
+    }
+    if !s.HasKey("connection", "type") {
+        return .Err("The file has no connection type")
+    }
+    if !s.HasKey("connection", "uuid") {
+        s.SetText("connection", "uuid", NmNewUuid())
+    }
+    .Ok(s.Build())
+}
+
+fn nmWriteInlineCert(
+    dir String,
+    name String,
+    tag String,
+    body String
+) Result<String, String> {
+    match fs.CreateDirectory(dir) {
+        Ok: {}
+        Err(_): {}
+    }
+    const safe = nmReplaceChar(nmReplaceChar(name, 47, "_"), 32, "_")
+    const path = dir + "/" + safe + "-" + tag + ".pem"
+    const content = texts.Trim(body) + "\n"
+    fs.WriteTextAtomic(path, content, 1048576) else {
+        return .Err("Could not write inline certificate " + path)
+    }
+    const dirC = glib.NewCText(dir)
+    const pathC = glib.NewCText(path)
+    // SAFETY: chmod on newly created certificate directory and file.
+    unsafe {
+        discard nmChmodRaw(dirC.Pointer(), 448)
+        discard nmChmodRaw(pathC.Pointer(), 384)
+    }
+    .Ok(path)
+}
+
+fn nmWord(words texts.List, idx i32) String {
+    if idx < words.Len() return text.Copy(words.At(idx))
+    ""
+}
+
+fn nmOvpnSet(
+    &map col.Map<nmStrItem>,
+    &keys texts.List,
+    k String,
+    v String
+) void {
+    if !keys.Contains(k) {
+        keys.Append(text.Copy(k))
+    }
+    map.Set(text.Copy(k), nmStrItem { V = text.Copy(v) })
+}
+
+fn nmOvpnIsSimpleKey(cmd String) bool {
+    cmd == "dev-type" || cmd == "ca" || cmd == "key" ||
+        cmd == "tls-crypt" || cmd == "cipher" || cmd == "data-ciphers" ||
+        cmd == "auth" || cmd == "remote-cert-tls" || cmd == "ping" ||
+        cmd == "ping-restart" || cmd == "ping-exit" ||
+        cmd == "tls-version-min"
+}
+
+fn nmOvpnApplyMtuTuning(
+    &data col.Map<nmStrItem>,
+    &keys texts.List,
+    cmd String,
+    a1 String,
+    &authUserPass bool
+) void {
+    if cmd == "tun-mtu" {
+        nmOvpnSet(&data, &keys, "tunnel-mtu", a1)
+        return
+    }
+    if cmd == "fragment" {
+        nmOvpnSet(&data, &keys, "fragment-size", a1)
+        return
+    }
+    if cmd == "mssfix" {
+        const val = if a1 != "" { text.Copy(a1) } else { "yes" }
+        nmOvpnSet(&data, &keys, "mssfix", val)
+        return
+    }
+    if cmd == "float" {
+        nmOvpnSet(&data, &keys, "float", "yes")
+        return
+    }
+    if cmd == "reneg-sec" {
+        nmOvpnSet(&data, &keys, "reneg-seconds", a1)
+        return
+    }
+    if cmd == "auth-user-pass" {
+        authUserPass = true
+    }
+}
+
+fn nmOvpnApplyTuning(
+    &data col.Map<nmStrItem>,
+    &keys texts.List,
+    cmd String,
+    a1 String,
+    a2 String,
+    &authUserPass bool
+) void {
+    if cmd == "comp-lzo" {
+        const val = if a1 != "" { text.Copy(a1) } else { "adaptive" }
+        nmOvpnSet(&data, &keys, "comp-lzo", val)
+        return
+    }
+    if cmd == "compress" {
+        const val = if a1 != "" { text.Copy(a1) } else { "yes" }
+        nmOvpnSet(&data, &keys, "compress", val)
+        return
+    }
+    if cmd == "verify-x509-name" {
+        const val = if a2 != "" { a2 + ":" + a1 } else { "subject:" + a1 }
+        nmOvpnSet(&data, &keys, "verify-x509-name", val)
+        return
+    }
+    nmOvpnApplyMtuTuning(&data, &keys, cmd, a1, &authUserPass)
+}
+
+fn nmOvpnApplyRemote(
+    &data col.Map<nmStrItem>,
+    &keys texts.List,
+    a1 String,
+    a2 String,
+    a3 String
+) void {
+    var r = text.Copy(a1)
+    if a2 != "" {
+        r = r + ":" + a2
+    }
+    if a3 != "" {
+        r = r + ":" + a3
+    }
+    const next = match col.Get(data, "remote") {
+        Some(prev): { prev.V + ", " + r }
+        None: { r }
+    }
+    nmOvpnSet(&data, &keys, "remote", next)
+}
+
+fn nmOvpnApplyAuthDirective(
+    &data col.Map<nmStrItem>,
+    &keys texts.List,
+    cmd String,
+    a1 String,
+    a2 String,
+    &authUserPass bool,
+    &hasCert bool
+) void {
+    if cmd == "cert" {
+        nmOvpnSet(&data, &keys, "cert", a1)
+        hasCert = true
+        return
+    }
+    if cmd == "tls-auth" {
+        nmOvpnSet(&data, &keys, "ta", a1)
+        if a2 != "" {
+            nmOvpnSet(&data, &keys, "ta-dir", a2)
+        }
+        return
+    }
+    if cmd == "key-direction" {
+        nmOvpnSet(&data, &keys, "ta-dir", a1)
+        return
+    }
+    nmOvpnApplyTuning(&data, &keys, cmd, a1, a2, &authUserPass)
+}
+
+fn nmOvpnApplyDirective(
+    &data col.Map<nmStrItem>,
+    &keys texts.List,
+    words texts.List,
+    &authUserPass bool,
+    &hasCert bool
+) void {
+    if words.Len() == 0 return
+    const cmd = words.At(0)
+    const a1 = nmWord(words, 1)
+    const a2 = nmWord(words, 2)
+    const a3 = nmWord(words, 3)
+    if cmd == "remote" {
+        nmOvpnApplyRemote(&data, &keys, a1, a2, a3)
+        return
+    }
+    if cmd == "port" {
+        nmOvpnSet(&data, &keys, "port", a1)
+        return
+    }
+    if cmd == "proto" {
+        if nmHasPrefix(a1, "tcp") {
+            nmOvpnSet(&data, &keys, "proto-tcp", "yes")
+        }
+        return
+    }
+    if cmd == "dev" {
+        const dt = if nmHasPrefix(a1, "tap") { "tap" } else { "tun" }
+        nmOvpnSet(&data, &keys, "dev-type", dt)
+        return
+    }
+    if nmOvpnIsSimpleKey(cmd) {
+        nmOvpnSet(&data, &keys, cmd, a1)
+        return
+    }
+    nmOvpnApplyAuthDirective(
+        &data,
+        &keys,
+        cmd,
+        a1,
+        a2,
+        &authUserPass,
+        &hasCert
+    )
+}
+
+fn nmOvpnStoreInlineBlock(
+    &data col.Map<nmStrItem>,
+    &keys texts.List,
+    block String,
+    path String,
+    &hasCert bool
+) void {
+    if block == "ca" || block == "key" || block == "tls-crypt" ||
+        block == "tls-crypt-v2" {
+        nmOvpnSet(&data, &keys, block, path)
+        return
+    }
+    if block == "cert" {
+        nmOvpnSet(&data, &keys, "cert", path)
+        hasCert = true
+        return
+    }
+    if block == "tls-auth" {
+        nmOvpnSet(&data, &keys, "ta", path)
+    }
+}
+
+fn nmOvpnBuildDataDict(
+    data col.Map<nmStrItem>,
+    keyList texts.List
+) sinty.Variant {
+    const keys = keyList.Sorted()
+    var dict = sinty.NewVariantBuilder("a{ss}")
+    var k i32 = 0
+    while k < keys.Len() {
+        const key = keys.At(k)
+        k += 1
+        match col.Get(data, key) {
+            Some(val): {
+                var pair = sinty.NewVariantBuilder("{ss}")
+                pair.Add(sinty.VariantText(key))
+                pair.Add(sinty.VariantText(val.V))
+                dict.Add(pair.End())
+            }
+            None: {}
+        }
+    }
+    dict.End()
+}
+
+fn nmOvpnCloseBlock(
+    &data col.Map<nmStrItem>,
+    &keyList texts.List,
+    certDir String,
+    name String,
+    block String,
+    body String,
+    &hasCert bool
+) String {
+    const tag = if block == "tls-auth" { "ta" } else { text.Copy(block) }
+    const path = match nmWriteInlineCert(certDir, name, tag, body) {
+        Ok(p): { p }
+        Err(e): { return e }
+    }
+    nmOvpnStoreInlineBlock(&data, &keyList, block, path, &hasCert)
+    ""
+}
+
+fn nmOvpnProcessLine(
+    &data col.Map<nmStrItem>,
+    &keyList texts.List,
+    certDir String,
+    name String,
+    raw String,
+    &block String,
+    &body String,
+    &authUserPass bool,
+    &hasCert bool
+) String {
+    const line = texts.Trim(raw)
+    const curBlock = text.Copy(block)
+    if curBlock != "" {
+        if line == "</" + curBlock + ">" {
+            const bErr = nmOvpnCloseBlock(
+                &data,
+                &keyList,
+                certDir,
+                name,
+                curBlock,
+                text.Copy(body),
+                &hasCert
+            )
+            if bErr != "" return bErr
+            block = ""
+            body = ""
+        } else {
+            const prev = text.Copy(body)
+            body = prev + raw + "\n"
+        }
+        return ""
+    }
+    if line == "" || nmHasPrefix(line, "#") || nmHasPrefix(line, ";") {
+        return ""
+    }
+    if nmHasPrefix(line, "<") &&
+        nmHasSuffix(line, ">") &&
+        !nmHasPrefix(line, "</") {
+        block = texts.Slice(line, 1, text.ByteLen(line) - 1)
+        return ""
+    }
+    nmOvpnApplyDirective(
+        &data,
+        &keyList,
+        nmSplitWhitespace(line),
+        &authUserPass,
+        &hasCert
+    )
+    ""
+}
+
+// Parses an OpenVPN .ovpn profile into a NetworkManager settings Variant.
+fn ImportOpenvpn(
+    contents String,
+    name String,
+    certDir String
+) Result<sinty.Variant, String> {
+    var data = col.NewMap<nmStrItem>()
+    var keyList = texts.NewList()
+    var block = ""
+    var body = ""
+    var authUserPass = false
+    var hasCert = false
+    const lines = nmSplitByte(contents, 10)
+    var i i32 = 0
+    while i < lines.Len() {
+        const lErr = nmOvpnProcessLine(
+            &data,
+            &keyList,
+            certDir,
+            name,
+            lines.At(i),
+            &block,
+            &body,
+            &authUserPass,
+            &hasCert
+        )
+        i += 1
+        if lErr != "" return .Err(lErr)
+    }
+    if block != "" {
+        return .Err("The <" + block + "> block is not closed")
+    }
+    match col.Get(data, "remote") {
+        Some(_): {}
+        None: { return .Err("The file names no server") }
+    }
+    const connType = if authUserPass {
+        if hasCert { "password-tls" } else { "password" }
+    } else {
+        "tls"
+    }
+    nmOvpnSet(&data, &keyList, "connection-type", connType)
+    if authUserPass {
+        nmOvpnSet(&data, &keyList, "password-flags", "1")
+    }
+    var s = NewNmSettings()
+    nmAddBaseConnection(&s, name, "vpn", false)
+    s.SetText("vpn", "service-type", "org.freedesktop.NetworkManager.openvpn")
+    s.Set("vpn", "data", nmOvpnBuildDataDict(data, keyList))
+    s.SetText("ipv4", "method", "auto")
+    s.SetText("ipv6", "method", "auto")
+    .Ok(s.Build())
+}
+
+// Builds an OpenVPN password-mode settings Variant from manual form fields.
+fn ImportOpenvpnManual(
+    name String,
+    gateway String,
+    username String,
+    password String,
+    caPath String
+) sinty.Variant {
+    var data = sinty.NewVariantBuilder("a{ss}")
+    if texts.Trim(caPath) != "" {
+        var caPair = sinty.NewVariantBuilder("{ss}")
+        caPair.Add(sinty.VariantText("ca"))
+        caPair.Add(sinty.VariantText(caPath))
+        data.Add(caPair.End())
+    }
+    var typePair = sinty.NewVariantBuilder("{ss}")
+    typePair.Add(sinty.VariantText("connection-type"))
+    typePair.Add(sinty.VariantText("password"))
+    data.Add(typePair.End())
+    var remPair = sinty.NewVariantBuilder("{ss}")
+    remPair.Add(sinty.VariantText("remote"))
+    remPair.Add(sinty.VariantText(gateway))
+    data.Add(remPair.End())
+    var userPair = sinty.NewVariantBuilder("{ss}")
+    userPair.Add(sinty.VariantText("username"))
+    userPair.Add(sinty.VariantText(username))
+    data.Add(userPair.End())
+    var secrets = sinty.NewVariantBuilder("a{ss}")
+    var pwPair = sinty.NewVariantBuilder("{ss}")
+    pwPair.Add(sinty.VariantText("password"))
+    pwPair.Add(sinty.VariantText(password))
+    secrets.Add(pwPair.End())
+    var s = NewNmSettings()
+    nmAddBaseConnection(&s, name, "vpn", false)
+    s.SetText("vpn", "service-type", "org.freedesktop.NetworkManager.openvpn")
+    s.Set("vpn", "data", data.End())
+    s.Set("vpn", "secrets", secrets.End())
+    s.SetText("ipv4", "method", "auto")
+    s.SetText("ipv6", "method", "auto")
+    s.Build()
+}
+
+// Builds a Wi-Fi infrastructure connection settings Variant.
+fn BuildWifiSettings(ssid String, password String) sinty.Variant {
+    var s = NewNmSettings()
+    s.Set("802-11-wireless", "ssid", NmSsidBytes(ssid))
+    if password != "" {
+        s.SetText("802-11-wireless-security", "key-mgmt", "wpa-psk")
+        s.SetText("802-11-wireless-security", "psk", password)
+    }
+    s.Build()
+}
+
+// Builds a Wi-Fi AP hotspot connection settings Variant.
+fn BuildHotspotSettings(
+    id String,
+    ssid String,
+    password String,
+    wpa3 bool
+) sinty.Variant {
+    var s = NewNmSettings()
+    nmAddBaseConnection(&s, id, "802-11-wireless", false)
+    s.Set("802-11-wireless", "ssid", NmSsidBytes(ssid))
+    s.SetText("802-11-wireless", "mode", "ap")
+    s.SetText("802-11-wireless", "band", "bg")
+    s.SetText(
+        "802-11-wireless-security",
+        "key-mgmt",
+        if wpa3 { "sae" } else { "wpa-psk" }
+    )
+    s.SetText("802-11-wireless-security", "psk", password)
+    s.SetText("ipv4", "method", "shared")
+    s.SetText("ipv6", "method", "ignore")
+    s.Build()
+}
+
+// Builds an Ethernet internet-sharing connection settings Variant.
+fn BuildWiredShareSettings(id String) sinty.Variant {
+    var s = NewNmSettings()
+    nmAddBaseConnection(&s, id, "802-3-ethernet", false)
+    s.Group("802-3-ethernet")
+    s.SetText("ipv4", "method", "shared")
+    s.SetText("ipv6", "method", "ignore")
+    s.Build()
+}
+
+// Produces updated settings toggling home firewall zone and metered mode.
+fn BuildKindChanges(
+    conn NmConnection,
+    home bool,
+    metered bool
+) sinty.Variant {
+    var changes = col.NewVec<NmSettingChange>()
+    const zone = if home { "home" } else { "public" }
+    changes.Push(NmChangeSet("zone", sinty.VariantText(zone)))
+    const meteredVal = if metered { NmMeteredYes() } else { NmMeteredNo() }
+    const meteredI32 = i32.From(meteredVal) else {
+        return conn.Settings.Copy()
+    }
+    changes.Push(NmChangeSet("metered", sinty.VariantInt32(meteredI32)))
+    conn.Changed("connection", changes)
+}
+
+// Produces updated IPv4 and autoconnect settings, or a localized error string.
+fn BuildIpv4Changes(
+    conn NmConnection,
+    manual bool,
+    address String,
+    gateway String,
+    dns texts.List,
+    onlyDns bool,
+    autoconnect bool
+) Result<sinty.Variant, String> {
+    var ip4 = col.NewVec<NmSettingChange>()
+    ip4.Push(NmChangeRemove("addresses"))
+    ip4.Push(NmChangeRemove("address-data"))
+    ip4.Push(NmChangeRemove("dns-data"))
+    ip4.Push(NmChangeRemove("gateway"))
+    if manual {
+        const parts = nmSplitByte(texts.Trim(address), 47)
+        var prefix u32 = 24
+        if parts.Len() > 1 {
+            const p = match nmParseU64(parts.At(1)) {
+                Some(n): { n }
+                None: { 0 }
+            }
+            const p32 = u32.From(p) else {
+                return .Err(i18n.Tr("The address is not valid"))
+            }
+            prefix = p32
+        }
+        if !NmIpv4Valid(parts.At(0)) || prefix < 1 || prefix > 32 {
+            return .Err(i18n.Tr("The address is not valid"))
+        }
+        var entry = sinty.NewVariantBuilder("a{sv}")
+        entry.AddEntry("address", sinty.VariantText(texts.Trim(parts.At(0))))
+        entry.AddEntry("prefix", sinty.VariantUint32(prefix))
+        var list = sinty.NewVariantBuilder("aa{sv}")
+        list.Add(entry.End())
+        ip4.Push(NmChangeSet("address-data", list.End()))
+        const gw = texts.Trim(gateway)
+        if gw != "" {
+            if !NmIpv4Valid(gw) {
+                return .Err(i18n.Tr("The gateway is not valid"))
+            }
+            ip4.Push(NmChangeSet("gateway", sinty.VariantText(gw)))
+        }
+    }
+    var servers = sinty.NewVariantBuilder("au")
+    var i i32 = 0
+    while i < dns.Len() {
+        const srv = dns.At(i)
+        i += 1
+        if !NmIpv4Valid(srv) {
+            return .Err(
+                i18n.Fill1(i18n.Tr("The DNS server %s is not valid"), srv)
+            )
+        }
+        servers.Add(sinty.VariantUint32(NmIpv4Value(srv)))
+    }
+    ip4.Push(NmChangeSet("dns", servers.End()))
+    ip4.Push(
+        NmChangeSet(
+            "method",
+            sinty.VariantText(if manual { "manual" } else { "auto" })
+        )
+    )
+    ip4.Push(
+        NmChangeSet("ignore-auto-dns", sinty.VariantBool(!manual && onlyDns))
+    )
+    var con = col.NewVec<NmSettingChange>()
+    con.Push(NmChangeSet("autoconnect", sinty.VariantBool(autoconnect)))
+    const withIp = NewDetachedConnection(conn.Changed("ipv4", ip4))
+    .Ok(withIp.Changed("connection", con))
+}

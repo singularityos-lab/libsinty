@@ -1,0 +1,1414 @@
+package sinty.network
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.text as text
+import texts
+
+extern c fn nmSocketClientNew() *void as g_socket_client_new
+
+extern c fn nmSocketClientSetProxy(
+    client *void,
+    enable i32
+) void as g_socket_client_set_enable_proxy
+
+extern c fn nmSocketClientSetLocal(
+    client *void,
+    address *void
+) void as g_socket_client_set_local_address
+
+extern c fn nmSocketClientConnectHost(
+    client *void,
+    host *const u8,
+    port u16,
+    cancellable *void,
+    callback extern c fn(*void, *void, *void) void,
+    data *void
+) void as g_socket_client_connect_to_host_async
+
+extern c fn nmSocketClientConnectFinish(
+    client *void,
+    result *void,
+    errSlot **void
+) *void as g_socket_client_connect_to_host_finish
+
+extern c fn nmInetAddrFromString(
+    value *const u8
+) *void as g_inet_address_new_from_string
+
+extern c fn nmInetSocketAddrNew(
+    addr *void,
+    port u16
+) *void as g_inet_socket_address_new
+
+extern c fn nmSocketConnGetSocket(
+    conn *void
+) *void as g_socket_connection_get_socket
+
+extern c fn nmSocketGetFd(sock *void) i32 as g_socket_get_fd
+
+extern c fn nmIoStreamClose(
+    stream *void,
+    cancellable *void,
+    errSlot **void
+) i32 as g_io_stream_close
+
+extern c fn nmSetsockopt(
+    fd i32,
+    level i32,
+    optname i32,
+    optval *const void,
+    optlen u32
+) i32 as setsockopt
+
+extern c fn nmMonotonicTime() i64 as g_get_monotonic_time
+
+// Computes the Dynamic Internet selection score for uplink.
+fn DynamicInternetScore(uplink InternetUplink) i32 {
+    if !uplink.Reachable || uplink.Captive return -1000
+    var value = 1000 - uplink.LossPercent * 4
+    if uplink.LatencyMs >= 0 {
+        const penalty = uplink.LatencyMs * 2
+        value -= if penalty < 500 { penalty } else { 500 }
+    }
+    if uplink.Metered {
+        value -= 200
+    }
+    value
+}
+
+// Reports whether Dynamic Internet should switch from current to candidate.
+fn DynamicInternetShouldSwitch(
+    current InternetUplink,
+    candidate InternetUplink,
+    lastSwitchAt i64,
+    now i64
+) bool {
+    if candidate.Id == current.Id ||
+        !candidate.Reachable ||
+        candidate.Captive {
+        return false
+    }
+    if current.Failures >= 2 && candidate.Successes >= 1 return true
+    candidate.Successes >= 3 &&
+        candidate.Score >= current.Score + 80 &&
+        now - lastSwitchAt >= 20000000
+}
+
+fn nmIsUplinkType(kind u32) bool {
+    kind == NmDeviceTypeValue(.Ethernet) ||
+        kind == NmDeviceTypeValue(.Wifi) ||
+        kind == NmDeviceTypeValue(.Modem) ||
+        kind == NmDeviceTypeValue(.Bt)
+}
+
+fn nmUplinkKindFor(kind u32) InternetUplinkKind {
+    if kind == NmDeviceTypeValue(.Ethernet) return .Ethernet
+    if kind == NmDeviceTypeValue(.Wifi) return .Wifi
+    if kind == NmDeviceTypeValue(.Modem) || kind == NmDeviceTypeValue(.Bt) {
+        return .Mobile
+    }
+    .Other
+}
+
+fn nmUplinkDisplayName(
+    client NmClient,
+    device String,
+    active String
+) String {
+    const iface = client.DeviceIface(device)
+    if client.DeviceType(device) == NmDeviceTypeValue(.Ethernet) {
+        return "Ethernet (" + iface + ")"
+    }
+    client.ActiveId(active) + " (" + iface + ")"
+}
+
+fn nmMetricOfApplied(applied sinty.Variant, group String) Option<i64> {
+    const g = match applied.Lookup(group) {
+        Some(v): { v }
+        None: { return .None }
+    }
+    if !g.Is("a{sv}") return .None
+    match g.Lookup("route-metric") {
+        Some(v): {
+            if v.Is("x") return .Some(v.Int64())
+            .Some(-1)
+        }
+        None: {.Some(-1) }
+    }
+}
+
+fn nmBindSocketToDevice(sockPtr *void, ifaceName String) bool {
+    if isNull(sockPtr) return false
+    const cName = glib.NewCText(ifaceName)
+    const lenU = u32.From(text.ByteLen(ifaceName) + 1) else {
+        return false
+    }
+    // SAFETY: SOL_SOCKET=1, SO_BINDTODEVICE=25 on Linux; cName NUL-terminated.
+    unsafe {
+        const fd = nmSocketGetFd(sockPtr)
+        if fd < 0 return false
+        return nmSetsockopt(
+            fd,
+            1,
+            25,
+            pointerCast<*const void>(cName.Pointer()),
+            lenU
+        ) == 0
+    }
+}
+
+fn nmConnectLatency(
+    ifaceName String,
+    sourceIp String,
+    target String,
+    $done fn(i32) void
+) void {
+    const srcC = glib.NewCText(sourceIp)
+    var srcAddr = nmNullPtr()
+    // SAFETY: g_inet_address_new_from_string returns owned handle or null.
+    unsafe {
+        srcAddr = nmInetAddrFromString(srcC.Pointer())
+    }
+    if isNull(srcAddr) {
+        done(-1)
+        return
+    }
+    const cancel = gio.NewCancellable()
+    const cancelPtr = gobject.Ref(cancel.Pointer())
+    const stateObj = sinty.NewStateObject()
+    const statePtr = gobject.Ref(stateObj.Pointer())
+    const timerId = glib.TimeoutAddFull(
+        200,
+        800,
+        fn() bool capture(cancelPtr, statePtr) {
+            sinty.SetObjectNumber(statePtr, "probe-timer", 0.0)
+            gio.CancellableFrom(cancelPtr, false).Cancel()
+            false
+        }
+    )
+    sinty.SetObjectNumber(statePtr, "probe-timer", f64.From(timerId))
+    const ifaceOwned = text.Copy(ifaceName)
+    var started i64 = 0
+    var scPtr = nmNullPtr()
+    // SAFETY: creates GSocketClient, binds local address and connects async.
+    unsafe {
+        scPtr = nmSocketClientNew()
+        nmSocketClientSetProxy(scPtr, 0)
+        const localSock = nmInetSocketAddrNew(srcAddr, 0)
+        nmSocketClientSetLocal(scPtr, localSock)
+        gobject.Unref(localSock)
+        gobject.Unref(srcAddr)
+        started = nmMonotonicTime()
+    }
+    const evCb = cCallback<extern c fn(*void, i32, *void, *void, *void) void>(
+        fn(
+            source *void,
+            ev i32,
+            connectable *void,
+            stream *void
+        ) void capture(statePtr, cancelPtr, $ifaceOwned) {
+            discard source
+            discard connectable
+            if ev != 2 || isNull(stream) return
+            // SAFETY: stream is GSocketConnection during CONNECTING event.
+            unsafe {
+                const sock = nmSocketConnGetSocket(stream)
+                if !nmBindSocketToDevice(sock, ifaceOwned) {
+                    sinty.SetObjectNumber(statePtr, "bind-failed", 1.0)
+                    gio.CancellableFrom(cancelPtr, false).Cancel()
+                }
+            }
+        },
+        userData = 5
+    )
+    const evNative = $evCb.IntoNative()
+    discard gobject.Connect(
+        scPtr,
+        "event",
+        pointerAddress(evNative.Function),
+        evNative.Data,
+        pointerAddress(evNative.Destroy)
+    )
+    const finCb = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(source *void, result *void) void capture(
+            scPtr,
+            cancelPtr,
+            statePtr,
+            started,
+            $done
+        ) {
+            discard source
+            const tId = nmU32FromF64(
+                sinty.ObjectNumber(statePtr, "probe-timer", 0.0)
+            )
+            if tId != 0 {
+                discard glib.SourceRemove(tId)
+                sinty.SetObjectNumber(statePtr, "probe-timer", 0.0)
+            }
+            var ms i32 = -1
+            // SAFETY: finishes async connect and closes stream if established.
+            unsafe {
+                const conn = nmSocketClientConnectFinish(
+                    scPtr,
+                    result,
+                    pointerCast<**void>(nmNullPtr())
+                )
+                if !isNull(conn) {
+                    discard nmIoStreamClose(
+                        conn,
+                        nmNullPtr(),
+                        pointerCast<**void>(nmNullPtr())
+                    )
+                    gobject.Unref(conn)
+                    if sinty.ObjectNumber(statePtr, "bind-failed", 0.0) == 0.0 {
+                        const elapsed = (nmMonotonicTime() - started) / 1000
+                        const e32 = i32.From(elapsed) else {
+                            ms = 0
+                            gobject.Unref(scPtr)
+                            gobject.Unref(cancelPtr)
+                            gobject.Unref(statePtr)
+                            done(ms)
+                            return
+                        }
+                        ms = e32
+                    }
+                }
+            }
+            gobject.Unref(scPtr)
+            gobject.Unref(cancelPtr)
+            gobject.Unref(statePtr)
+            done(ms)
+        },
+        userData = 3
+    )
+    const finNative = $finCb.IntoNativeOnce()
+    const targetC = glib.NewCText(target)
+    // SAFETY: targetC is copied by GIO; finNative runs once.
+    unsafe {
+        nmSocketClientConnectHost(
+            scPtr,
+            targetC.Pointer(),
+            443,
+            cancelPtr,
+            finNative.Function,
+            finNative.Data
+        )
+    }
+}
+
+fn nmMeasureLatency(
+    client NmClient,
+    device String,
+    probeTarget i32,
+    $done fn(i32) void
+) void {
+    var source = client.IpAddress(device, false)
+    var ipv6 = false
+    if source == "" {
+        source = client.IpAddress(device, true)
+        ipv6 = true
+    }
+    if source == "" {
+        done(-1)
+        return
+    }
+    const iface = client.DeviceIface(device)
+    const first = if ipv6 {
+        if probeTarget == 0 {
+            "2606:4700:4700::1111"
+        } else {
+            "2001:4860:4860::8888"
+        }
+    } else {
+        if probeTarget == 0 { "1.1.1.1" } else { "8.8.8.8" }
+    }
+    const second = if ipv6 {
+        if probeTarget == 0 {
+            "2001:4860:4860::8888"
+        } else {
+            "2606:4700:4700::1111"
+        }
+    } else {
+        if probeTarget == 0 { "8.8.8.8" } else { "1.1.1.1" }
+    }
+    const cbObj = sinty.NewStateObject()
+    const cbPtr = gobject.Ref(cbObj.Pointer())
+    sinty.OnObjectEvent(
+        cbPtr,
+        "done",
+        fn() void capture(cbPtr, $done) {
+            const ms = nmI32FromF64(sinty.ObjectNumber(cbPtr, "ms", -1.0))
+            gobject.Unref(cbPtr)
+            done(ms)
+        }
+    )
+    const ifaceOwned = text.Copy(iface)
+    const srcOwned = text.Copy(source)
+    nmConnectLatency(
+        iface,
+        source,
+        first,
+        fn(ms i32) void capture($ifaceOwned, $srcOwned, $second, cbPtr) {
+            if ms >= 0 {
+                sinty.SetObjectNumber(cbPtr, "ms", f64.From(ms))
+                sinty.EmitObjectEvent(cbPtr, "done")
+                return
+            }
+            nmConnectLatency(
+                ifaceOwned,
+                srcOwned,
+                second,
+                fn(ms2 i32) void capture(cbPtr) {
+                    sinty.SetObjectNumber(cbPtr, "ms", f64.From(ms2))
+                    sinty.EmitObjectEvent(cbPtr, "done")
+                }
+            )
+        }
+    )
+}
+
+fn nmReapplyMetrics(
+    client NmClient,
+    device String,
+    hasM4 bool,
+    m4 i64,
+    hasM6 bool,
+    m6 i64,
+    cbPtr *void
+) void {
+    const devOwned = text.Copy(device)
+    const cli = client.Clone()
+    client.Call(
+        device,
+        NmDeviceIface(),
+        "GetAppliedConnection",
+        sinty.VariantTuple1(sinty.VariantUint32(0)),
+        fn(reply Option<sinty.Variant>, err String) void capture(
+            $cli,
+            $devOwned,
+            hasM4,
+            m4,
+            hasM6,
+            m6,
+            cbPtr
+        ) {
+            const val = match reply {
+                Some(v): { v.Copy() }
+                None: {
+                    sinty.SetObjectText(cbPtr, "err", err)
+                    sinty.EmitObjectEvent(cbPtr, "done")
+                    return
+                }
+            }
+            const applied = NewDetachedConnection(val.At(0))
+            const version = val.At(1).Uint64()
+            var settings = applied.Settings.Copy()
+            if hasM4 && applied.HasSetting("ipv4") {
+                var c = col.NewVec<NmSettingChange>()
+                c.Push(NmChangeSet("route-metric", sinty.VariantInt64(m4)))
+                settings = NewDetachedConnection(settings).Changed("ipv4", c)
+            }
+            if hasM6 && applied.HasSetting("ipv6") {
+                var c = col.NewVec<NmSettingChange>()
+                c.Push(NmChangeSet("route-metric", sinty.VariantInt64(m6)))
+                settings = NewDetachedConnection(settings).Changed("ipv6", c)
+            }
+            const params = sinty.VariantTuple3(
+                settings,
+                sinty.VariantUint64(version),
+                sinty.VariantUint32(0)
+            )
+            cli.Call(
+                devOwned,
+                NmDeviceIface(),
+                "Reapply",
+                params,
+                fn(rep Option<sinty.Variant>, rErr String) void capture(cbPtr) {
+                    match rep {
+                        Some(_): { sinty.SetObjectText(cbPtr, "err", "") }
+                        None: { sinty.SetObjectText(cbPtr, "err", rErr) }
+                    }
+                    sinty.EmitObjectEvent(cbPtr, "done")
+                }
+            )
+        }
+    )
+}
+
+// NetworkManager-backed Dynamic Internet probe and route-metric switcher.
+struct NmDynamicInternetBackend {
+    client NmClient
+    statePtr *void
+
+    // Returns a handle referencing the same backend state.
+    fn Clone(self) NmDynamicInternetBackend {
+        NmDynamicInternetBackend {
+            client = self.client.Clone()
+            statePtr = gobject.Ref(self.statePtr)
+        }
+    }
+
+    // Returns the backend name ("NetworkManager").
+    fn Name(self) String {
+        "NetworkManager"
+    }
+
+    // Connects a listener invoked when devices or active connections change.
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.statePtr, "di-changed", $handler)
+    }
+
+    // Disconnects a Changed listener.
+    fn DisconnectChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.statePtr, "di-changed", id)
+    }
+
+    // Disconnects NmClient listeners and releases internal state.
+    fn Close(&self) void {
+        if isNull(self.statePtr) return
+        const idAdd = nmI32FromF64(
+            sinty.ObjectNumber(self.statePtr, "di-add-id", 0.0)
+        )
+        const idRem = nmI32FromF64(
+            sinty.ObjectNumber(self.statePtr, "di-rem-id", 0.0)
+        )
+        self.client.DisconnectObjectAdded(idAdd)
+        self.client.DisconnectObjectRemoved(idRem)
+        gobject.Unref(self.statePtr)
+        self.statePtr = nmNullPtr()
+    }
+
+    fn activeUplinks(self) texts.List {
+        var out = texts.NewList()
+        const devs = self.client.Devices()
+        var i i32 = 0
+        while i < devs.Len() {
+            const d = devs.At(i)
+            i += 1
+            if nmIsUplinkType(self.client.DeviceType(d)) &&
+                self.client.DeviceState(d) == NmDeviceStateValue(.Activated) {
+                out.Append(text.Copy(d))
+            }
+        }
+        out
+    }
+
+    // Probes all active non-VPN uplinks and delivers results to done.
+    fn Probe(self, $done fn(col.Vec<InternetUplink>, String) void) void {
+        const devs = self.client.Devices()
+        var targets = texts.NewList()
+        var i i32 = 0
+        while i < devs.Len() {
+            const d = devs.At(i)
+            i += 1
+            if !nmIsUplinkType(self.client.DeviceType(d)) continue
+            if self.client.DeviceState(d) != NmDeviceStateValue(.Activated) {
+                continue
+            }
+            const active = match self.client.DeviceActive(d) {
+                Some(a): { a }
+                None: { continue }
+            }
+            if self.client.PropBool(active, NmActiveIface(), "Vpn", false) {
+                continue
+            }
+            targets.Append(text.Copy(d))
+        }
+        const pt = nmI32FromF64(
+            sinty.ObjectNumber(self.statePtr, "di-probe-target", 0.0)
+        )
+        sinty.SetObjectNumber(
+            self.statePtr,
+            "di-probe-target",
+            f64.From((pt + 1) % 2)
+        )
+        const cbObj = sinty.NewStateObject()
+        const cbPtr = gobject.Ref(cbObj.Pointer())
+        sinty.OnObjectEvent(
+            cbPtr,
+            "done",
+            fn() void capture(cbPtr, $done) {
+                const count = nmI32FromF64(
+                    sinty.ObjectNumber(cbPtr, "cnt", 0.0)
+                )
+                var out = col.NewVec<InternetUplink>()
+                var k i32 = 0
+                while k < count {
+                    const p = "u:" + nmI32Text(k) + ":"
+                    const kindCode = nmU32FromF64(
+                        sinty.ObjectNumber(cbPtr, p + "kind", 0.0)
+                    )
+                    var item = NewInternetUplink(
+                        sinty.ObjectText(cbPtr, p + "id"),
+                        sinty.ObjectText(cbPtr, p + "iface"),
+                        sinty.ObjectText(cbPtr, p + "name"),
+                        nmUplinkKindFor(kindCode)
+                    )
+                    item.Primary = sinty.ObjectNumber(
+                        cbPtr,
+                        p + "prim",
+                        0.0
+                    ) != 0.0
+                    item.Captive = sinty.ObjectNumber(
+                        cbPtr,
+                        p + "cap",
+                        0.0
+                    ) != 0.0
+                    item.Metered = sinty.ObjectNumber(
+                        cbPtr,
+                        p + "met",
+                        0.0
+                    ) != 0.0
+                    item.LatencyMs = nmI32FromF64(
+                        sinty.ObjectNumber(cbPtr, p + "lat", -1.0)
+                    )
+                    item.Reachable = sinty.ObjectNumber(
+                        cbPtr,
+                        p + "reach",
+                        0.0
+                    ) != 0.0
+                    out.Push($item)
+                    k += 1
+                }
+                gobject.Unref(cbPtr)
+                done(out, "")
+            }
+        )
+        nmProbeUplinkList(self.client.Clone(), targets, 0, pt, cbPtr)
+    }
+
+    // Promotes uplinkId to preferred metric inside a NetworkManager checkpoint.
+    fn Prefer(self, uplinkId String, $done fn(String) void) void {
+        const devices = self.activeUplinks()
+        var preferred = ""
+        var i i32 = 0
+        while i < devices.Len() {
+            const d = devices.At(i)
+            i += 1
+            if self.client.DeviceIface(d) == uplinkId {
+                preferred = text.Copy(d)
+            }
+        }
+        if preferred == "" {
+            done("Connection is no longer available")
+            return
+        }
+        var ao = sinty.NewVariantBuilder("ao")
+        var j i32 = 0
+        while j < devices.Len() {
+            ao.Add(sinty.VariantObjectPath(devices.At(j)))
+            j += 1
+        }
+        const params = sinty.VariantTuple3(
+            ao.End(),
+            sinty.VariantUint32(12),
+            sinty.VariantUint32(8)
+        )
+        const cbObj = sinty.NewStateObject()
+        const cbPtr = gobject.Ref(cbObj.Pointer())
+        sinty.OnObjectEvent(
+            cbPtr,
+            "done",
+            fn() void capture(cbPtr, $done) {
+                const err = sinty.ObjectText(cbPtr, "err")
+                gobject.Unref(cbPtr)
+                done(err)
+            }
+        )
+        const cli = self.client.Clone()
+        const statePtr = self.statePtr
+        self.client.Call(
+            NmPath(),
+            NmIface(),
+            "CheckpointCreate",
+            params,
+            fn(reply Option<sinty.Variant>, err String) void capture(
+                $cli,
+                statePtr,
+                $devices,
+                $preferred,
+                cbPtr
+            ) {
+                const ckpt = match reply {
+                    Some(v): { v.At(0).Text() }
+                    None: {
+                        sinty.SetObjectText(cbPtr, "err", err)
+                        sinty.EmitObjectEvent(cbPtr, "done")
+                        return
+                    }
+                }
+                nmPreferApplyStep(
+                    cli,
+                    statePtr,
+                    devices,
+                    0,
+                    preferred,
+                    ckpt,
+                    cbPtr
+                )
+            }
+        )
+    }
+
+    // Restores original IPv4/IPv6 route metrics for modified uplinks.
+    fn Reset(self, $done fn(String) void) void {
+        const devices = self.activeUplinks()
+        const cbObj = sinty.NewStateObject()
+        const cbPtr = gobject.Ref(cbObj.Pointer())
+        sinty.OnObjectEvent(
+            cbPtr,
+            "done",
+            fn() void capture(cbPtr, $done) {
+                const err = sinty.ObjectText(cbPtr, "err")
+                gobject.Unref(cbPtr)
+                done(err)
+            }
+        )
+        nmResetStep(self.client.Clone(), self.statePtr, devices, 0, cbPtr)
+    }
+}
+
+fn nmProbeUplinkList(
+    client NmClient,
+    targets texts.List,
+    idx i32,
+    probeTarget i32,
+    cbPtr *void
+) void {
+    if idx >= targets.Len() {
+        sinty.EmitObjectEvent(cbPtr, "done")
+        return
+    }
+    const dev = targets.At(idx)
+    const active = match client.DeviceActive(dev) {
+        Some(a): { a }
+        None: {
+            nmProbeUplinkList(client, targets, idx + 1, probeTarget, cbPtr)
+            return
+        }
+    }
+    const iface = client.DeviceIface(dev)
+    const dName = nmUplinkDisplayName(client, dev, active)
+    const devType = client.DeviceType(dev)
+    const primary = client.PropBool(active, NmActiveIface(), "Default", false)
+    const captive = client.PropUint(
+        dev,
+        NmDeviceIface(),
+        "Ip4Connectivity"
+    ) == NmConnectivityPortal()
+    const m = client.PropUint(dev, NmDeviceIface(), "Metered")
+    const metered = m == NmMeteredYes() || m == NmMeteredGuessYes()
+    const cli = client.Clone()
+    const targetsCopy = nmCopyList(targets)
+    nmMeasureLatency(
+        client,
+        dev,
+        probeTarget,
+        fn(ms i32) void capture(
+            $cli,
+            $targetsCopy,
+            idx,
+            probeTarget,
+            $iface,
+            $dName,
+            devType,
+            primary,
+            captive,
+            metered,
+            cbPtr
+        ) {
+            const slot = nmI32FromF64(sinty.ObjectNumber(cbPtr, "cnt", 0.0))
+            const p = "u:" + nmI32Text(slot) + ":"
+            sinty.SetObjectText(cbPtr, p + "id", iface)
+            sinty.SetObjectText(cbPtr, p + "iface", iface)
+            sinty.SetObjectText(cbPtr, p + "name", dName)
+            sinty.SetObjectNumber(cbPtr, p + "kind", f64.From(devType))
+            sinty.SetObjectNumber(
+                cbPtr,
+                p + "prim",
+                if primary { 1.0 } else { 0.0 }
+            )
+            sinty.SetObjectNumber(
+                cbPtr,
+                p + "cap",
+                if captive { 1.0 } else { 0.0 }
+            )
+            sinty.SetObjectNumber(
+                cbPtr,
+                p + "met",
+                if metered { 1.0 } else { 0.0 }
+            )
+            sinty.SetObjectNumber(cbPtr, p + "lat", f64.From(ms))
+            const reach = !captive && ms >= 0
+            sinty.SetObjectNumber(
+                cbPtr,
+                p + "reach",
+                if reach { 1.0 } else { 0.0 }
+            )
+            sinty.SetObjectNumber(cbPtr, "cnt", f64.From(slot + 1))
+            nmProbeUplinkList(
+                cli,
+                targetsCopy,
+                idx + 1,
+                probeTarget,
+                cbPtr
+            )
+        }
+    )
+}
+
+fn nmRollbackCheckpoint(
+    client NmClient,
+    checkpoint String,
+    origErr String,
+    cbPtr *void
+) void {
+    const errOwned = text.Copy(origErr)
+    client.Call(
+        NmPath(),
+        NmIface(),
+        "CheckpointRollback",
+        sinty.VariantTuple1(sinty.VariantObjectPath(checkpoint)),
+        fn(rep Option<sinty.Variant>, rErr String) void capture(
+            $errOwned,
+            cbPtr
+        ) {
+            discard rep
+            discard rErr
+            sinty.SetObjectText(cbPtr, "err", errOwned)
+            sinty.EmitObjectEvent(cbPtr, "done")
+        }
+    )
+}
+
+fn nmPreferSetMetric(
+    client NmClient,
+    statePtr *void,
+    device String,
+    metric i64,
+    cbPtr *void
+) void {
+    const devOwned = text.Copy(device)
+    const cli = client.Clone()
+    client.Call(
+        device,
+        NmDeviceIface(),
+        "GetAppliedConnection",
+        sinty.VariantTuple1(sinty.VariantUint32(0)),
+        fn(reply Option<sinty.Variant>, err String) void capture(
+            $cli,
+            statePtr,
+            $devOwned,
+            metric,
+            cbPtr
+        ) {
+            const val = match reply {
+                Some(v): { v.Copy() }
+                None: {
+                    sinty.SetObjectText(cbPtr, "err", err)
+                    sinty.EmitObjectEvent(cbPtr, "done")
+                    return
+                }
+            }
+            const applied = val.At(0)
+            const iface = cli.DeviceIface(devOwned)
+            const m4 = nmMetricOfApplied(applied, "ipv4")
+            const m6 = nmMetricOfApplied(applied, "ipv6")
+            var has4 = false
+            match m4 {
+                Some(orig4): {
+                    has4 = true
+                    const k4 = "di-orig4:" + iface
+                    if !sinty.ObjectHas(statePtr, k4) {
+                        sinty.SetObjectNumber(
+                            statePtr,
+                            k4,
+                            nmF64FromI64(orig4)
+                        )
+                    }
+                }
+                None: {}
+            }
+            var has6 = false
+            match m6 {
+                Some(orig6): {
+                    has6 = true
+                    const k6 = "di-orig6:" + iface
+                    if !sinty.ObjectHas(statePtr, k6) {
+                        sinty.SetObjectNumber(
+                            statePtr,
+                            k6,
+                            nmF64FromI64(orig6)
+                        )
+                    }
+                }
+                None: {}
+            }
+            const saved = sinty.ObjectText(statePtr, "di-orig-ifaces")
+            sinty.SetObjectText(
+                statePtr,
+                "di-orig-ifaces",
+                nmListAddUnique(saved, iface)
+            )
+            nmReapplyMetrics(cli, devOwned, has4, metric, has6, metric, cbPtr)
+        }
+    )
+}
+
+fn nmPreferApplyStep(
+    client NmClient,
+    statePtr *void,
+    devices texts.List,
+    idx i32,
+    preferred String,
+    checkpoint String,
+    cbPtr *void
+) void {
+    if idx >= devices.Len() {
+        const pt = nmI32FromF64(
+            sinty.ObjectNumber(statePtr, "di-probe-target", 0.0)
+        )
+        const cli = client.Clone()
+        const ckpt = text.Copy(checkpoint)
+        nmMeasureLatency(
+            client,
+            preferred,
+            pt,
+            fn(ms i32) void capture($cli, $ckpt, cbPtr) {
+                if ms < 0 {
+                    nmRollbackCheckpoint(
+                        cli,
+                        ckpt,
+                        "The selected connection failed its safety check",
+                        cbPtr
+                    )
+                    return
+                }
+                cli.Call(
+                    NmPath(),
+                    NmIface(),
+                    "CheckpointDestroy",
+                    sinty.VariantTuple1(sinty.VariantObjectPath(ckpt)),
+                    fn(rep Option<sinty.Variant>, dErr String) void capture(
+                        cbPtr
+                    ) {
+                        match rep {
+                            Some(_): { sinty.SetObjectText(cbPtr, "err", "") }
+                            None: { sinty.SetObjectText(cbPtr, "err", dErr) }
+                        }
+                        sinty.EmitObjectEvent(cbPtr, "done")
+                    }
+                )
+            }
+        )
+        return
+    }
+    const dev = devices.At(idx)
+    const metric i64 = if dev == preferred { 50 } else { 600 }
+    const cli = client.Clone()
+    const devsCopy = nmCopyList(devices)
+    const prefCopy = text.Copy(preferred)
+    const ckptCopy = text.Copy(checkpoint)
+    const stepObj = sinty.NewStateObject()
+    const stepPtr = gobject.Ref(stepObj.Pointer())
+    sinty.OnObjectEvent(
+        stepPtr,
+        "done",
+        fn() void capture(
+            $cli,
+            statePtr,
+            $devsCopy,
+            idx,
+            $prefCopy,
+            $ckptCopy,
+            stepPtr,
+            cbPtr
+        ) {
+            const err = sinty.ObjectText(stepPtr, "err")
+            gobject.Unref(stepPtr)
+            if err != "" {
+                nmRollbackCheckpoint(cli, ckptCopy, err, cbPtr)
+                return
+            }
+            nmPreferApplyStep(
+                cli,
+                statePtr,
+                devsCopy,
+                idx + 1,
+                prefCopy,
+                ckptCopy,
+                cbPtr
+            )
+        }
+    )
+    nmPreferSetMetric(client, statePtr, dev, metric, stepPtr)
+}
+
+fn nmResetStep(
+    client NmClient,
+    statePtr *void,
+    devices texts.List,
+    idx i32,
+    cbPtr *void
+) void {
+    if idx >= devices.Len() {
+        const saved = nmListFromKey(statePtr, "di-orig-ifaces")
+        var k i32 = 0
+        while k < saved.Len() {
+            const iface = saved.At(k)
+            k += 1
+            sinty.ForgetObjectData(statePtr, "di-orig4:" + iface)
+            sinty.ForgetObjectData(statePtr, "di-orig6:" + iface)
+        }
+        sinty.SetObjectText(statePtr, "di-orig-ifaces", "")
+        sinty.SetObjectText(cbPtr, "err", "")
+        sinty.EmitObjectEvent(cbPtr, "done")
+        return
+    }
+    const dev = devices.At(idx)
+    const iface = client.DeviceIface(dev)
+    const k4 = "di-orig4:" + iface
+    const k6 = "di-orig6:" + iface
+    const has4 = sinty.ObjectHas(statePtr, k4)
+    const has6 = sinty.ObjectHas(statePtr, k6)
+    if !has4 && !has6 {
+        nmResetStep(client, statePtr, devices, idx + 1, cbPtr)
+        return
+    }
+    const m4 = i64.From(nmI32FromF64(sinty.ObjectNumber(statePtr, k4, -1.0)))
+    const m6 = i64.From(nmI32FromF64(sinty.ObjectNumber(statePtr, k6, -1.0)))
+    const cli = client.Clone()
+    const devsCopy = nmCopyList(devices)
+    const stepObj = sinty.NewStateObject()
+    const stepPtr = gobject.Ref(stepObj.Pointer())
+    sinty.OnObjectEvent(
+        stepPtr,
+        "done",
+        fn() void capture($cli, statePtr, $devsCopy, idx, stepPtr, cbPtr) {
+            const err = sinty.ObjectText(stepPtr, "err")
+            gobject.Unref(stepPtr)
+            if err != "" {
+                sinty.SetObjectText(cbPtr, "err", err)
+                sinty.EmitObjectEvent(cbPtr, "done")
+                return
+            }
+            nmResetStep(cli, statePtr, devsCopy, idx + 1, cbPtr)
+        }
+    )
+    nmReapplyMetrics(client, dev, has4, m4, has6, m6, stepPtr)
+}
+
+// Creates a Dynamic Internet backend backed by client.
+fn NewNmDynamicInternetBackend(client NmClient) NmDynamicInternetBackend {
+    const stateObj = sinty.NewStateObject()
+    const statePtr = gobject.Ref(stateObj.Pointer())
+    const cli = client.Clone()
+    const idAdd = client.ConnectObjectAdded(
+        fn(path String) void capture($cli, statePtr) {
+            if cli.HasInterface(path, NmActiveIface()) ||
+                cli.HasInterface(path, NmDeviceIface()) {
+                sinty.EmitObjectEvent(statePtr, "di-changed")
+            }
+        }
+    )
+    const idRem = client.ConnectObjectRemoved(
+        fn(path String) void capture(statePtr) {
+            discard path
+            sinty.EmitObjectEvent(statePtr, "di-changed")
+        }
+    )
+    sinty.SetObjectNumber(statePtr, "di-add-id", f64.From(idAdd))
+    sinty.SetObjectNumber(statePtr, "di-rem-id", f64.From(idRem))
+    NmDynamicInternetBackend {
+        client = client.Clone()
+        statePtr = statePtr
+    }
+}
+
+// Automatic multi-uplink internet manager using DynamicInternetPolicy.
+struct DynamicInternetManager {
+    statePtr *void
+    hasBackend bool
+    backend NmDynamicInternetBackend
+    uplinks col.Vec<InternetUplink>
+    history col.Map<InternetUplink>
+
+    // Connects a listener invoked when status or uplinks change.
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.statePtr, "dim-changed", $handler)
+    }
+
+    // Disconnects a Changed listener.
+    fn DisconnectChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.statePtr, "dim-changed", id)
+    }
+
+    // Reports whether Dynamic Internet is enabled.
+    fn Enabled(self) bool {
+        sinty.ObjectNumber(self.statePtr, "dim-enabled", 0.0) != 0.0
+    }
+
+    // Returns the active backend name.
+    fn BackendName(self) String {
+        sinty.ObjectText(self.statePtr, "dim-backend-name")
+    }
+
+    // Returns the currently preferred uplink id.
+    fn PreferredId(self) String {
+        sinty.ObjectText(self.statePtr, "dim-preferred-id")
+    }
+
+    // Returns the human-readable status label.
+    fn Status(self) String {
+        const s = sinty.ObjectText(self.statePtr, "dim-status")
+        if s == "" return "Off"
+        s
+    }
+
+    // Returns the last error message, if any.
+    fn LastError(self) String {
+        sinty.ObjectText(self.statePtr, "dim-last-error")
+    }
+
+    // Reports whether a backend is currently attached.
+    fn HasBackend(self) bool {
+        self.hasBackend
+    }
+
+    // Returns the latest measured uplink snapshot.
+    fn Uplinks(self) col.Vec<InternetUplink> {
+        var copy = col.NewVec<InternetUplink>()
+        var i i32 = 0
+        while i < self.uplinks.Len() {
+            copy.Push(col.At(self.uplinks, i).Clone())
+            i += 1
+        }
+        copy
+    }
+
+    // Attaches backend as the active Dynamic Internet backend.
+    fn SetBackend(&self, backend NmDynamicInternetBackend) void {
+        self.stopTimer()
+        if self.hasBackend {
+            const prevId = nmI32FromF64(
+                sinty.ObjectNumber(self.statePtr, "dim-b-sig", 0.0)
+            )
+            self.backend.DisconnectChanged(prevId)
+        }
+        self.backend = backend.Clone()
+        self.hasBackend = true
+        sinty.SetObjectText(self.statePtr, "dim-backend-name", backend.Name())
+        const ptr = self.statePtr
+        const sigId = self.backend.ConnectChanged(
+            fn() void capture(ptr) {
+                if sinty.ObjectNumber(ptr, "dim-enabled", 0.0) != 0.0 {
+                    sinty.EmitObjectEvent(ptr, "dim-trigger-probe")
+                }
+            }
+        )
+        sinty.SetObjectNumber(self.statePtr, "dim-b-sig", f64.From(sigId))
+        if self.Enabled() {
+            self.start()
+        }
+        sinty.EmitObjectEvent(self.statePtr, "dim-changed")
+    }
+
+    // Attaches backend only if no backend is attached yet.
+    fn SetFallbackBackend(&self, backend NmDynamicInternetBackend) void {
+        if !self.hasBackend {
+            self.SetBackend(backend)
+        }
+    }
+
+    // Enables or disables Dynamic Internet monitoring and route switching.
+    fn SetActive(&self, value bool) void {
+        if self.Enabled() == value return
+        sinty.SetObjectNumber(
+            self.statePtr,
+            "dim-enabled",
+            if value { 1.0 } else { 0.0 }
+        )
+        sinty.SetObjectText(self.statePtr, "dim-last-error", "")
+        if value {
+            self.start()
+            return
+        }
+        self.stopTimer()
+        sinty.SetObjectText(self.statePtr, "dim-preferred-id", "")
+        sinty.SetObjectText(self.statePtr, "dim-status", "Off")
+        if self.hasBackend {
+            const ptr = self.statePtr
+            self.backend.Reset(
+                fn(err String) void capture(ptr) {
+                    if err != "" {
+                        sinty.SetObjectText(ptr, "dim-last-error", err)
+                        sinty.EmitObjectEvent(ptr, "dim-changed")
+                    }
+                }
+            )
+        }
+        sinty.EmitObjectEvent(self.statePtr, "dim-changed")
+    }
+
+    // Stops polling timers and disconnects backend signals.
+    fn Stop(&self) void {
+        self.stopTimer()
+        if self.hasBackend {
+            const prevId = nmI32FromF64(
+                sinty.ObjectNumber(self.statePtr, "dim-b-sig", 0.0)
+            )
+            self.backend.DisconnectChanged(prevId)
+            self.backend.Close()
+            self.hasBackend = false
+        }
+    }
+
+    // Triggers an immediate probe if enabled and a backend is attached.
+    fn Refresh(&self) void {
+        if !self.Enabled() || !self.hasBackend return
+        self.runProbe()
+    }
+
+    fn start(&self) void {
+        if !self.hasBackend {
+            sinty.SetObjectText(
+                self.statePtr,
+                "dim-status",
+                "Waiting for a network backend"
+            )
+            sinty.EmitObjectEvent(self.statePtr, "dim-changed")
+            return
+        }
+        sinty.SetObjectText(self.statePtr, "dim-status", "Checking connections")
+        self.runProbe()
+        if nmU32FromF64(
+            sinty.ObjectNumber(self.statePtr, "dim-timer", 0.0)
+        ) == 0 {
+            const ptr = self.statePtr
+            const tId = glib.TimeoutAddSecondsFull(
+                200,
+                3,
+                fn() bool capture(ptr) {
+                    if sinty.ObjectNumber(ptr, "dim-enabled", 0.0) == 0.0 {
+                        sinty.SetObjectNumber(ptr, "dim-timer", 0.0)
+                        return false
+                    }
+                    sinty.EmitObjectEvent(ptr, "dim-trigger-probe")
+                    true
+                }
+            )
+            sinty.SetObjectNumber(self.statePtr, "dim-timer", f64.From(tId))
+        }
+        sinty.EmitObjectEvent(self.statePtr, "dim-changed")
+    }
+
+    fn stopTimer(&self) void {
+        const tId = nmU32FromF64(
+            sinty.ObjectNumber(self.statePtr, "dim-timer", 0.0)
+        )
+        if tId != 0 {
+            discard glib.SourceRemove(tId)
+            sinty.SetObjectNumber(self.statePtr, "dim-timer", 0.0)
+        }
+        sinty.SetObjectNumber(self.statePtr, "dim-probing", 0.0)
+    }
+
+    fn runProbe(&self) void {
+        if !self.Enabled() || !self.hasBackend return
+        if sinty.ObjectNumber(self.statePtr, "dim-probing", 0.0) != 0.0 return
+        if sinty.ObjectNumber(self.statePtr, "dim-switching", 0.0) != 0.0 return
+        sinty.SetObjectNumber(self.statePtr, "dim-probing", 1.0)
+        const ptr = self.statePtr
+        const backend = self.backend.Clone()
+        self.backend.Probe(
+            fn(obs col.Vec<InternetUplink>, err String) void capture(
+                ptr,
+                $backend
+            ) {
+                sinty.SetObjectNumber(ptr, "dim-probing", 0.0)
+                if sinty.ObjectNumber(ptr, "dim-enabled", 0.0) == 0.0 return
+                if err != "" {
+                    sinty.SetObjectText(ptr, "dim-last-error", err)
+                    sinty.SetObjectText(
+                        ptr,
+                        "dim-status",
+                        "Could not check connections"
+                    )
+                    sinty.EmitObjectEvent(ptr, "dim-changed")
+                    return
+                }
+                nmApplyProbeObservations(ptr, backend, obs)
+            }
+        )
+    }
+}
+
+fn nmDescribeUplink(uplink InternetUplink) String {
+    if uplink.LatencyMs >= 0 {
+        return uplink.DisplayName + ", " + nmI32Text(uplink.LatencyMs) + " ms"
+    }
+    text.Copy(uplink.DisplayName)
+}
+
+fn nmUpdateUplinkHistory(ptr *void, &u InternetUplink) void {
+    const kSucc = "dim-h-succ:" + u.Id
+    const kFail = "dim-h-fail:" + u.Id
+    const kLat = "dim-h-lat:" + u.Id
+    const kLoss = "dim-h-loss:" + u.Id
+    if sinty.ObjectHas(ptr, kSucc) {
+        const pSucc = nmI32FromF64(sinty.ObjectNumber(ptr, kSucc, 0.0))
+        const pFail = nmI32FromF64(sinty.ObjectNumber(ptr, kFail, 0.0))
+        const pLat = nmI32FromF64(sinty.ObjectNumber(ptr, kLat, -1.0))
+        const pLoss = nmI32FromF64(sinty.ObjectNumber(ptr, kLoss, 100.0))
+        u.Successes = if u.Reachable { pSucc + 1 } else { 0 }
+        u.Failures = if u.Reachable { 0 } else { pFail + 1 }
+        if u.LatencyMs >= 0 && pLat >= 0 {
+            u.LatencyMs = (pLat * 3 + u.LatencyMs) / 4
+        }
+        const nextLoss = if u.Reachable {
+            (pLoss * 3) / 4
+        } else {
+            pLoss + 25
+        }
+        u.LossPercent = if nextLoss > 100 { 100 } else { nextLoss }
+    } else {
+        u.Successes = if u.Reachable { 1 } else { 0 }
+        u.Failures = if u.Reachable { 0 } else { 1 }
+        u.LossPercent = if u.Reachable { 0 } else { 100 }
+    }
+    u.Score = DynamicInternetScore(u)
+    sinty.SetObjectNumber(ptr, kSucc, f64.From(u.Successes))
+    sinty.SetObjectNumber(ptr, kFail, f64.From(u.Failures))
+    sinty.SetObjectNumber(ptr, kLat, f64.From(u.LatencyMs))
+    sinty.SetObjectNumber(ptr, kLoss, f64.From(u.LossPercent))
+}
+
+fn nmApplyProbeObservations(
+    ptr *void,
+    backend NmDynamicInternetBackend,
+    obs col.Vec<InternetUplink>
+) void {
+    var currentIdx i32 = -1
+    var bestIdx i32 = -1
+    var bestScore i32 = -10000
+    var updated = col.NewVec<InternetUplink>()
+    var i i32 = 0
+    while i < obs.Len() {
+        var u = col.At(obs, i).Clone()
+        nmUpdateUplinkHistory(ptr, &u)
+        if u.Primary {
+            currentIdx = i
+            sinty.SetObjectText(ptr, "dim-preferred-id", u.Id)
+        }
+        if !u.Captive && u.Reachable && (bestIdx < 0 || u.Score > bestScore) {
+            bestIdx = i
+            bestScore = u.Score
+        }
+        updated.Push($u)
+        i += 1
+    }
+    sinty.SetObjectText(ptr, "dim-last-error", "")
+    if bestIdx < 0 {
+        const msg = if updated.Len() == 0 {
+            "No active connections"
+        } else {
+            "No connection has internet access"
+        }
+        sinty.SetObjectText(ptr, "dim-status", msg)
+        sinty.EmitObjectEvent(ptr, "dim-changed")
+        return
+    }
+    const best = col.At(updated, bestIdx)
+    if currentIdx < 0 {
+        if best.Successes >= 1 {
+            nmDynamicSwitchTo(ptr, backend, best.Clone())
+        }
+        return
+    }
+    const current = col.At(updated, currentIdx)
+    sinty.SetObjectText(ptr, "dim-preferred-id", current.Id)
+    sinty.SetObjectText(ptr, "dim-status", nmDescribeUplink(current))
+    var now i64 = 0
+    // SAFETY: g_get_monotonic_time returns monotonic microseconds.
+    unsafe {
+        now = nmMonotonicTime()
+    }
+    const lastSw = i64.From(
+        nmU64FromF64(sinty.ObjectNumber(ptr, "dim-last-switch", 0.0))
+    ) else {
+        sinty.EmitObjectEvent(ptr, "dim-changed")
+        return
+    }
+    if DynamicInternetShouldSwitch(current, best, lastSw, now) {
+        nmDynamicSwitchTo(ptr, backend, best.Clone())
+    } else {
+        sinty.EmitObjectEvent(ptr, "dim-changed")
+    }
+}
+
+fn nmDynamicSwitchTo(
+    ptr *void,
+    backend NmDynamicInternetBackend,
+    uplink InternetUplink
+) void {
+    if sinty.ObjectNumber(ptr, "dim-enabled", 0.0) == 0.0 return
+    if sinty.ObjectNumber(ptr, "dim-switching", 0.0) != 0.0 return
+    sinty.SetObjectNumber(ptr, "dim-switching", 1.0)
+    sinty.SetObjectText(ptr, "dim-status", "Switching to " + uplink.DisplayName)
+    sinty.EmitObjectEvent(ptr, "dim-changed")
+    const target = uplink.Clone()
+    const bCopy = backend.Clone()
+    backend.Prefer(
+        uplink.Id,
+        fn(err String) void capture(ptr, $bCopy, $target) {
+            if err == "" {
+                sinty.SetObjectText(ptr, "dim-preferred-id", target.Id)
+                var now i64 = 0
+                // SAFETY: g_get_monotonic_time returns monotonic microseconds.
+                unsafe {
+                    now = nmMonotonicTime()
+                }
+                sinty.SetObjectNumber(
+                    ptr,
+                    "dim-last-switch",
+                    nmF64FromI64(now)
+                )
+                sinty.SetObjectText(ptr, "dim-status", nmDescribeUplink(target))
+                sinty.SetObjectText(ptr, "dim-last-error", "")
+            } else {
+                sinty.SetObjectText(ptr, "dim-last-error", err)
+                sinty.SetObjectText(
+                    ptr,
+                    "dim-status",
+                    "Could not switch connections"
+                )
+            }
+            sinty.SetObjectNumber(ptr, "dim-switching", 0.0)
+            if sinty.ObjectNumber(ptr, "dim-enabled", 0.0) == 0.0 {
+                bCopy.Reset(fn(_ String) void {})
+            }
+            sinty.EmitObjectEvent(ptr, "dim-changed")
+        }
+    )
+}
+
+// Creates a DynamicInternetManager with no backend attached yet.
+fn NewDynamicInternetManager() DynamicInternetManager {
+    const stateObj = sinty.NewStateObject()
+    const statePtr = gobject.Ref(stateObj.Pointer())
+    sinty.SetObjectText(statePtr, "dim-status", "Off")
+    DynamicInternetManager {
+        statePtr = statePtr
+        hasBackend = false
+        backend = NmDynamicInternetBackend {
+            client = NmClient { statePtr = nmNullPtr() }
+            statePtr = nmNullPtr()
+        }
+        uplinks = col.NewVec<InternetUplink>()
+        history = col.NewMap<InternetUplink>()
+    }
+}

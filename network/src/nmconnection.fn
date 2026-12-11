@@ -1,0 +1,339 @@
+package sinty.network
+
+import sinty
+import sinty.collections as col
+import std.text as text
+import texts
+
+// Saved or detached NetworkManager connection profile.
+struct NmConnection implements col.Cloner<NmConnection> {
+    // D-Bus object path (empty when detached).
+    Path String
+    // Connection settings dictionary ("a{sa{sv}}").
+    Settings sinty.Variant
+    // Borrowed NmClient state object pointer (null when detached).
+    clientState *void
+
+    // Returns a copy of this NmConnection handle.
+    fn Clone(self) NmConnection {
+        NmConnection {
+            Path = text.Copy(self.Path)
+            Settings = self.Settings.Copy()
+            clientState = self.clientState
+        }
+    }
+
+    // Looks up a key within a setting group ("a{sv}").
+    fn Value(self, setting String, key String) Option<sinty.Variant> {
+        const group = match self.Settings.Lookup(setting) {
+            Some(g): { g }
+            None: { return .None }
+        }
+        if !group.Is("a{sv}") return .None
+        group.Lookup(key)
+    }
+
+    // Reports whether setting group exists in this connection.
+    fn HasSetting(self, setting String) bool {
+        match self.Settings.Lookup(setting) {
+            Some(g): { g.Is("a{sv}") }
+            None: { false }
+        }
+    }
+
+    fn textOf(self, setting String, key String) String {
+        match self.Value(setting, key) {
+            Some(v): {
+                if v.Is("s") return v.Text()
+                ""
+            }
+            None: { "" }
+        }
+    }
+
+    // Returns the connection id.
+    fn Id(self) String {
+        self.textOf("connection", "id")
+    }
+
+    // Returns the connection UUID.
+    fn Uuid(self) String {
+        self.textOf("connection", "uuid")
+    }
+
+    // Returns the connection type (e.g. "802-11-wireless", "vpn").
+    fn ConnectionType(self) String {
+        self.textOf("connection", "type")
+    }
+
+    // Returns the bound interface name, or None.
+    fn InterfaceName(self) Option<String> {
+        const name = self.textOf("connection", "interface-name")
+        if name == "" return .None
+        .Some(name)
+    }
+
+    // Reports whether autoconnect is enabled (defaults to true).
+    fn Autoconnect(self) bool {
+        match self.Value("connection", "autoconnect") {
+            Some(v): {
+                if !v.Is("b") return true
+                v.Bool()
+            }
+            None: { true }
+        }
+    }
+
+    // Reports whether the connection firewall zone is home or trusted.
+    fn HomeNetwork(self) bool {
+        const zone = self.textOf("connection", "zone")
+        zone == "home" || zone == "trusted"
+    }
+
+    // Reports whether the connection is metered.
+    fn Metered(self) bool {
+        match self.Value("connection", "metered") {
+            Some(v): {
+                if v.Is("i") {
+                    const m = u32.From(v.Int32()) else {
+                        return false
+                    }
+                    if m == NmMeteredYes() || m == NmMeteredGuessYes() {
+                        return true
+                    }
+                    if m == NmMeteredNo() || m == NmMeteredGuessNo() {
+                        return false
+                    }
+                }
+            }
+            None: {}
+        }
+        const kind = self.ConnectionType()
+        kind == "gsm" || kind == "cdma" || kind == "bluetooth"
+    }
+
+    // Returns the decoded Wi-Fi SSID, or None.
+    fn WifiSsid(self) Option<String> {
+        match self.Value("802-11-wireless", "ssid") {
+            Some(v): {
+                if !v.Is("ay") return .None
+                .Some(NmSsidText(v))
+            }
+            None: {.None }
+        }
+    }
+
+    // Returns the Wi-Fi mode (defaults to "infrastructure").
+    fn WifiMode(self) String {
+        const mode = self.textOf("802-11-wireless", "mode")
+        if mode == "" return "infrastructure"
+        mode
+    }
+
+    // Reports whether this profile is a Wi-Fi AP hotspot.
+    fn IsHotspot(self) bool {
+        self.ConnectionType() == "802-11-wireless" && self.WifiMode() == "ap"
+    }
+
+    // Returns the IPv4 method (defaults to "auto").
+    fn Ipv4Method(self) String {
+        const method = self.textOf("ipv4", "method")
+        if method == "" return "auto"
+        method
+    }
+
+    // Returns the IPv4 gateway address.
+    fn Ipv4Gateway(self) String {
+        self.textOf("ipv4", "gateway")
+    }
+
+    // Reports whether automatic DNS servers are ignored for IPv4.
+    fn Ipv4IgnoreAutoDns(self) bool {
+        match self.Value("ipv4", "ignore-auto-dns") {
+            Some(v): { v.Is("b") && v.Bool() }
+            None: { false }
+        }
+    }
+
+    // Returns configured IPv4 addresses in CIDR notation.
+    fn Ipv4Addresses(self) texts.List {
+        var out = texts.NewList()
+        match self.Value("ipv4", "address-data") {
+            Some(data): {
+                if data.Is("aa{sv}") {
+                    var i i32 = 0
+                    const count = data.Len()
+                    while i < count {
+                        const entry = data.At(i)
+                        i += 1
+                        const addr = entry.LookupText("address", "")
+                        if addr == "" continue
+                        const prefix = nmLookupU32(entry, "prefix", 32)
+                        out.Append(addr + "/" + nmU32Text(prefix))
+                    }
+                    return out
+                }
+            }
+            None: {}
+        }
+        match self.Value("ipv4", "addresses") {
+            Some(legacy): {
+                if legacy.Is("aau") {
+                    var i i32 = 0
+                    const count = legacy.Len()
+                    while i < count {
+                        const entry = legacy.At(i)
+                        i += 1
+                        if entry.Len() < 2 continue
+                        const ip = NmIpv4Text(entry.At(0).Uint32())
+                        const p = entry.At(1).Uint32()
+                        out.Append(ip + "/" + nmU32Text(p))
+                    }
+                }
+            }
+            None: {}
+        }
+        out
+    }
+
+    // Returns configured IPv4 DNS server addresses.
+    fn Ipv4Dns(self) texts.List {
+        var out = texts.NewList()
+        match self.Value("ipv4", "dns-data") {
+            Some(data): {
+                if data.Is("as") return data.Strings()
+            }
+            None: {}
+        }
+        match self.Value("ipv4", "dns") {
+            Some(legacy): {
+                if legacy.Is("au") {
+                    var i i32 = 0
+                    const count = legacy.Len()
+                    while i < count {
+                        out.Append(NmIpv4Text(legacy.At(i).Uint32()))
+                        i += 1
+                    }
+                }
+            }
+            None: {}
+        }
+        out
+    }
+
+    // Returns a new "a{sa{sv}}" Variant with changes merged into setting.
+    fn Changed(
+        self,
+        setting String,
+        changes col.Vec<NmSettingChange>
+    ) sinty.Variant {
+        var outer = sinty.NewVariantBuilder("a{sa{sv}}")
+        var seen = false
+        var i i32 = 0
+        const count = self.Settings.Len()
+        while i < count {
+            const group = self.Settings.At(i)
+            i += 1
+            if group.Len() != 2 continue
+            const name = group.At(0).Text()
+            const inner = group.At(1)
+            var entry = sinty.NewVariantBuilder("{sa{sv}}")
+            entry.Add(sinty.VariantText(name))
+            if name != setting {
+                entry.Add(inner)
+            } else {
+                seen = true
+                entry.Add(NmMerge(.Some(inner), changes))
+            }
+            outer.Add(entry.End())
+        }
+        if !seen {
+            var entry = sinty.NewVariantBuilder("{sa{sv}}")
+            entry.Add(sinty.VariantText(setting))
+            entry.Add(NmMerge(.None, changes))
+            outer.Add(entry.End())
+        }
+        outer.End()
+    }
+
+    // Saves updated settings back to NetworkManager; done gets "" or error.
+    fn Commit(
+        &self,
+        newSettings sinty.Variant,
+        $done fn(String) void
+    ) void {
+        if isNull(self.clientState) || self.Path == "" {
+            done("The connection is not saved")
+            return
+        }
+        const saved = newSettings.Copy()
+        const statePtr = self.clientState
+        const path = text.Copy(self.Path)
+        nmClientCallRaw(
+            statePtr,
+            self.Path,
+            NmConnectionIface(),
+            "Update",
+            sinty.VariantTuple1(newSettings.Copy()),
+            fn(reply Option<sinty.Variant>, err String) void capture(
+                statePtr,
+                $path,
+                $saved,
+                $done
+            ) {
+                match reply {
+                    Some(_): {
+                        sinty.SetObjectVariant(
+                            statePtr,
+                            "om-conn:" + path,
+                            saved.Copy()
+                        )
+                        done("")
+                    }
+                    None: { done(err) }
+                }
+            }
+        )
+        self.Settings = newSettings.Copy()
+    }
+
+    // Deletes this connection profile from NetworkManager; done gets "" or err.
+    fn Delete(self, $done fn(String) void) void {
+        if isNull(self.clientState) || self.Path == "" {
+            done("The connection is not saved")
+            return
+        }
+        nmClientCallRaw(
+            self.clientState,
+            self.Path,
+            NmConnectionIface(),
+            "Delete",
+            sinty.VariantTuple0(),
+            fn(reply Option<sinty.Variant>, err String) void capture($done) {
+                match reply {
+                    Some(_): { done("") }
+                    None: { done(err) }
+                }
+            }
+        )
+    }
+}
+
+// Creates a detached NmConnection not backed by a saved NetworkManager path.
+fn NewDetachedConnection(settings sinty.Variant) NmConnection {
+    NmConnection {
+        Path = ""
+        Settings = settings.Copy()
+        clientState = nmNullPtr()
+    }
+}
+
+fn nmLookupU32(dict sinty.Variant, key String, fallback u32) u32 {
+    match dict.Lookup(key) {
+        Some(v): {
+            if v.Is("u") return v.Uint32()
+            fallback
+        }
+        None: { fallback }
+    }
+}
