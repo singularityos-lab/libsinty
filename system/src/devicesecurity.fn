@@ -1,0 +1,355 @@
+package sinty.system
+
+import sit.glib
+import std.fs
+import std.text
+import texts
+
+// Names whether Secure Boot guards the start of the system.
+enum SecureBootState {
+    // Not known.
+    Unknown
+    // On.
+    Enabled
+    // Off.
+    Disabled
+    // The firmware waits for keys to be enrolled.
+    SetupMode
+    // The computer does not start through UEFI.
+    Unsupported
+}
+
+// Names whether the disk holding the system or home is encrypted.
+enum EncryptionState {
+    // Not known.
+    Unknown
+    // Encrypted.
+    Encrypted
+    // Not encrypted.
+    NotEncrypted
+}
+
+fn efiGlobal() String {
+    "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+}
+
+fn fsGetFlags() u64 {
+    2148034049
+}
+
+fn fsEncryptFlag() i64 {
+    2048
+}
+
+struct mountTable {
+    points texts.List
+    devices texts.List
+    fstypes texts.List
+    sources texts.List
+
+    fn Len(self) i32 {
+        self.points.Len()
+    }
+}
+
+// Holds what the computer offers to protect itself: the TPM, Secure Boot
+// and disk encryption.
+struct DeviceSecurity {
+    // Holds a directory standing for /, empty for the real system.
+    Root String
+    // Tells whether a TPM is present.
+    TpmPresent bool
+    // Holds the TPM version, 2.0 or 1.2, or an empty text.
+    TpmVersion String
+    // Holds the Secure Boot state.
+    SecureBoot SecureBootState
+    // Holds the encryption state.
+    Encryption EncryptionState
+    // Names the encryption, such as LUKS or fscrypt.
+    EncryptionMethod String
+    // Tells what is encrypted: system, home or an empty text.
+    EncryptionScope String
+
+    fn path(self, relative String) String {
+        self.Root + relative
+    }
+
+    fn readText(self, relative String) Option<String> {
+        const contents = fs.ReadTextSync(self.path(relative), 1048576) else {
+            return .None
+        }
+        .Some(texts.Trim(contents))
+    }
+
+    fn exists(self, relative String) bool {
+        const found = fs.Exists(self.path(relative)) else {
+            return false
+        }
+        found
+    }
+
+    fn isDirectory(self, relative String) bool {
+        const found = fs.IsDirectory(self.path(relative)) else {
+            return false
+        }
+        found
+    }
+
+    // Reads the TPM, Secure Boot and encryption; home is the home
+    // directory of the user.
+    fn ReadAll(&self, home String) void {
+        self.ReadTpm()
+        self.ReadSecureBoot()
+        self.ReadEncryption(home)
+    }
+
+    // Reads whether a TPM is present and its version.
+    fn ReadTpm(&self) void {
+        self.TpmPresent = self.exists("/sys/class/tpm/tpm0")
+        self.TpmVersion = ""
+        if !self.TpmPresent return
+        const majorPath = "/sys/class/tpm/tpm0/tpm_version_major"
+        const major = match self.readText(majorPath) {
+            Some(value): value
+            None: ""
+        }
+        if major == "2" {
+            self.TpmVersion = "2.0"
+            return
+        }
+        if major == "1" {
+            self.TpmVersion = "1.2"
+            return
+        }
+        const resource = self.exists("/dev/tpmrm0") ||
+            self.exists("/sys/class/tpmrm/tpmrm0")
+        if resource {
+            self.TpmVersion = "2.0"
+        }
+    }
+
+    fn efiFlag(self, variable String) i32 {
+        const name = "/sys/firmware/efi/efivars/" + variable + "-" + efiGlobal()
+        const data = fs.ReadBytesSync(self.path(name), 4096) else {
+            return -1
+        }
+        const length = data.Len() else {
+            return -1
+        }
+        if length < 5 return -1
+        const value = data.At(4) else {
+            return -1
+        }
+        const flag = i32.From(value) else {
+            return -1
+        }
+        flag
+    }
+
+    // Reads the Secure Boot state from the UEFI variables.
+    fn ReadSecureBoot(&self) void {
+        if !self.isDirectory("/sys/firmware/efi") {
+            self.SecureBoot = .Unsupported
+            return
+        }
+        const enabled = self.efiFlag("SecureBoot")
+        const setup = self.efiFlag("SetupMode")
+        self.SecureBoot = .Unknown
+        if enabled == 1 {
+            self.SecureBoot = .Enabled
+            return
+        }
+        if setup == 1 {
+            self.SecureBoot = .SetupMode
+            return
+        }
+        if enabled == 0 {
+            self.SecureBoot = .Disabled
+        }
+    }
+
+    // Reads whether the system or the home directory is encrypted.
+    fn ReadEncryption(&self, home String) void {
+        self.Encryption = .Unknown
+        self.EncryptionMethod = ""
+        self.EncryptionScope = ""
+        const mounts = self.readMounts()
+        if mounts.Len() == 0 return
+        const rootMethod = self.methodFor(mounts, "/")
+        const homeMount = mountPointFor(mounts, home)
+        var homeMethod = rootMethod + ""
+        if homeMount != "/" {
+            homeMethod = self.methodFor(mounts, homeMount)
+        }
+        if homeMethod == "" && self.homeHasFscrypt(home) {
+            homeMethod = "fscrypt"
+        }
+        if rootMethod != "" {
+            self.Encryption = .Encrypted
+            self.EncryptionMethod = rootMethod
+            self.EncryptionScope = "system"
+            return
+        }
+        if homeMethod != "" {
+            self.Encryption = .Encrypted
+            self.EncryptionMethod = homeMethod
+            self.EncryptionScope = "home"
+            return
+        }
+        self.Encryption = .NotEncrypted
+    }
+
+    fn readMounts(self) mountTable {
+        var table = mountTable {
+            points = texts.NewList()
+            devices = texts.NewList()
+            fstypes = texts.NewList()
+            sources = texts.NewList()
+        }
+        const content = match self.readText("/proc/self/mountinfo") {
+            Some(value): value
+            None: {
+                return table
+            }
+        }
+        const lines = texts.Lines(content)
+        var index = 0
+        while index < lines.Len() {
+            const halves = texts.Cut(lines.At(index), " - ")
+            index += 1
+            if !halves.Found continue
+            const left = texts.Split(halves.Before, 32)
+            const right = texts.Split(halves.After, 32)
+            if left.Len() < 5 || right.Len() < 2 continue
+            table.points.Append(texts.Replace(left.At(4), "\\040", " "))
+            table.devices.Append(left.At(2))
+            table.fstypes.Append(right.At(0))
+            table.sources.Append(right.At(1))
+        }
+        table
+    }
+
+    fn methodFor(self, mounts mountTable, point String) String {
+        var found = -1
+        var index = 0
+        while index < mounts.Len() {
+            if mounts.points.At(index) == point {
+                found = index
+            }
+            index += 1
+        }
+        if found < 0 return ""
+        const fstype = mounts.fstypes.At(found)
+        const source = mounts.sources.At(found)
+        if fstype == "ecryptfs" return "eCryptfs"
+        if fstype == "fuse.gocryptfs" return "gocryptfs"
+        const method = self.blockMethod(mounts.devices.At(found), 0)
+        if method != "" || !text.StartsWith(source, "/dev/") return method
+        const device = self.deviceForSource(source)
+        if device == "" return ""
+        self.blockMethod(device, 0)
+    }
+
+    fn deviceForSource(self, source String) String {
+        const parts = texts.Split(source, 47)
+        const name = parts.At(parts.Len() - 1)
+        match self.readText("/sys/class/block/" + name + "/dev") {
+            Some(direct): {
+                return direct
+            }
+            None: {}
+        }
+        const entries = DirectoryNames(self.path("/sys/class/block"))
+        var index = 0
+        while index < entries.Len() {
+            const entry = entries.At(index)
+            index += 1
+            const mappedPath = "/sys/class/block/" + entry + "/dm/name"
+            const mapped = match self.readText(mappedPath) {
+                Some(value): value
+                None: ""
+            }
+            if mapped != name continue
+            return match self.readText("/sys/class/block/" + entry + "/dev") {
+                Some(value): value
+                None: ""
+            }
+        }
+        ""
+    }
+
+    fn blockMethod(self, majorMinor String, depth i32) String {
+        if depth > 8 return ""
+        const base = "/sys/dev/block/" + majorMinor
+        const uuid = match self.readText(base + "/dm/uuid") {
+            Some(value): value
+            None: ""
+        }
+        if text.StartsWith(uuid, "CRYPT-") {
+            if text.StartsWith(uuid, "CRYPT-LUKS") return "LUKS"
+            if text.StartsWith(uuid, "CRYPT-BITLK") return "BitLocker"
+            return "dm-crypt"
+        }
+        const slaves = DirectoryNames(self.path(base + "/slaves"))
+        var index = 0
+        while index < slaves.Len() {
+            const entry = slaves.At(index)
+            index += 1
+            const devicePath = base + "/slaves/" + entry + "/dev"
+            const device = match self.readText(devicePath) {
+                Some(value): value
+                None: {
+                    continue
+                }
+            }
+            const method = self.blockMethod(device, depth + 1)
+            if method != "" return method
+        }
+        ""
+    }
+
+    fn homeHasFscrypt(self, home String) bool {
+        if self.Root != "" return false
+        const name = glib.NewCText(home)
+        var flags i64 = 0
+        // SAFETY: the path is terminated; the descriptor is closed once.
+        unsafe {
+            const descriptor = openFile(name.Pointer(), 0)
+            if descriptor < 0 return false
+            const status = control(descriptor, fsGetFlags(), addressOf(flags))
+            discard closeFile(descriptor)
+            return status == 0 && (flags & fsEncryptFlag()) != 0
+        }
+    }
+}
+
+fn mountPointFor(mounts mountTable, target String) String {
+    var best = "/"
+    var index = 0
+    while index < mounts.Len() {
+        const point = mounts.points.At(index)
+        index += 1
+        if point == "/" continue
+        const inside = target == point || text.StartsWith(target, point + "/")
+        if inside && text.ByteLen(point) > text.ByteLen(best) {
+            best = point + ""
+        }
+    }
+    best
+}
+
+// Returns the security of the computer, as seen from root, an empty text
+// for the real system; home is the home directory of the user.
+fn ReadDeviceSecurity(root String, home String) DeviceSecurity {
+    var security = DeviceSecurity {
+        Root = root + ""
+        TpmPresent = false
+        TpmVersion = ""
+        SecureBoot = .Unknown
+        Encryption = .Unknown
+        EncryptionMethod = ""
+        EncryptionScope = ""
+    }
+    security.ReadAll(home)
+    security
+}
