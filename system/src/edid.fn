@@ -1,0 +1,164 @@
+package sinty.system
+
+import reals
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+extern c fn edidPow(base f64, power f64) f64 as pow
+
+// Holds what a display's EDID tells about it.
+struct EdidFacts {
+    // Holds a stable id of the panel, empty when the EDID is too short.
+    Id String
+    // Tells whether the panel makes its own light, such as OLED.
+    Emissive bool
+}
+
+fn edidByte(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else {
+        return 0
+    }
+    value
+}
+
+fn edidLength(data bytes.Bytes) u64 {
+    const length = data.Len() else {
+        return 0
+    }
+    length
+}
+
+fn wrappingAdd(left u64, right u64) u64 {
+    const largest u64 = 18446744073709551615
+    const room = largest - right
+    if left > room return left - room - 1
+    left + right
+}
+
+fn wrappingMultiply(left u64, right u64) u64 {
+    const half u64 = 4294967296
+    const leftLow = left % half
+    const leftHigh = left / half
+    const rightLow = right % half
+    const rightHigh = right / half
+    const first = leftHigh * rightLow % half
+    const second = leftLow * rightHigh % half
+    const cross = (first + second) % half
+    wrappingAdd(leftLow * rightLow, cross * half)
+}
+
+fn hexDigits(value u64) String {
+    const digits = texts.FormatUnsigned(value, 16)
+    var padded = digits
+    while text.ByteLen(padded) < 16 {
+        padded = "0" + padded
+    }
+    padded
+}
+
+// Reads the facts out of an EDID block.
+fn ParseEdid(data bytes.Bytes) EdidFacts {
+    const length = edidLength(data)
+    if length < 18 return EdidFacts { Id = "" Emissive = false }
+    var hash u64 = 14695981039346656037
+    var index u64 = 8
+    while index < 18 {
+        hash = hash ^ edidByte(data, index)
+        hash = wrappingMultiply(hash, 1099511628211)
+        index += 1
+    }
+    EdidFacts {
+        Id = hexDigits(hash)
+        Emissive = nameSaysOled(data) || hdrBlackLevelIsEmissive(data)
+    }
+}
+
+// Reads the facts of the display on a DRM connector such as card1-eDP-1.
+fn EdidFactsForConnector(drmName String) EdidFacts {
+    const data = fs.ReadBytesSync(
+        "/sys/class/drm/" + drmName + "/edid",
+        1048576
+    ) else {
+        return EdidFacts { Id = "" Emissive = false }
+    }
+    ParseEdid(data)
+}
+
+fn nameSaysOled(data bytes.Bytes) bool {
+    if edidLength(data) < 128 return false
+    var descriptor u64 = 54
+    while descriptor + 18 <= 126 {
+        const at = descriptor
+        descriptor += 18
+        if edidByte(data, at) != 0 || edidByte(data, at + 1) != 0 continue
+        const kind = edidByte(data, at + 3)
+        if kind != 252 && kind != 254 continue
+        if text.Contains(descriptorText(data, at), "OLED") {
+            return true
+        }
+    }
+    false
+}
+
+fn descriptorText(data bytes.Bytes, at u64) String {
+    var out = ""
+    var index = at + 5
+    while index < at + 18 {
+        const value = edidByte(data, index)
+        if value == 10 return out
+        var upper = value
+        if value >= 97 && value <= 122 {
+            upper = value - 32
+        }
+        out += texts.FromCode(upper)
+        index += 1
+    }
+    out
+}
+
+fn hdrBlackLevelIsEmissive(data bytes.Bytes) bool {
+    const length = edidLength(data)
+    var block u64 = 128
+    while block + 128 <= length {
+        const start = block
+        block += 128
+        if edidByte(data, start) != 2 continue
+        const found = hdrBlock(data, start)
+        match found {
+            Some(emissive): {
+                return emissive
+            }
+            None: {}
+        }
+    }
+    false
+}
+
+fn hdrBlock(data bytes.Bytes, block u64) Option<bool> {
+    const end = block + edidByte(data, block + 2)
+    var at = block + 4
+    while at < end && at < block + 127 {
+        const header = edidByte(data, at)
+        const tag = header / 32
+        const size = header % 32
+        if tag == 7 && size >= 6 && edidByte(data, at + 1) == 6 {
+            const maxCode = edidByte(data, at + 4)
+            const minCode = edidByte(data, at + 6)
+            const maxLevel = reals.OfUnsigned(maxCode)
+            const minLevel = reals.OfUnsigned(minCode)
+            var maxNits = 0.0
+            var ratio = 0.0
+            // SAFETY: pow only reads its two numbers.
+            unsafe {
+                maxNits = 50.0 * edidPow(2.0, maxLevel / 32.0)
+                ratio = edidPow(minLevel / 255.0, 2.0)
+            }
+            const minNits = maxNits * ratio / 100.0
+            return .Some(maxCode != 0 && minNits < 0.01)
+        }
+        at += size + 1
+    }
+    .None
+}
