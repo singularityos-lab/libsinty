@@ -1,7 +1,110 @@
 package sinty
 
+import reals
+import sinty.iride.native as iride
 import sit
-import sit.gio
+import sit.display as display
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.bytes
+import std.text
+
+extern c fn iconMapFile(
+    filename *const u8,
+    writable i32,
+    error *void
+) *void as g_mapped_file_new
+
+extern c fn iconMapContents(file *void) *const u8 as g_mapped_file_get_contents
+
+extern c fn iconMapLength(file *void) usize as g_mapped_file_get_length
+
+extern c fn iconMapUnref(file *void) void as g_mapped_file_unref
+
+extern c fn iconPowerMonitorDup() *void as g_power_profile_monitor_dup_default
+
+extern c fn iconPowerSaverEnabled(
+    monitor *void
+) i32 as g_power_profile_monitor_get_power_saver_enabled
+
+extern c fn iconFrameSnapshot(
+    frame *void,
+    snapshot *void,
+    width f64,
+    height f64
+) void as sinty_icon_frame_snapshot {
+    const texture = ObjectPointer(frame, "texture")
+    if !isNull(texture) {
+        display.PaintableFrom(texture, false).Snapshot(
+            display.SnapshotBaseFrom(snapshot, false),
+            width,
+            height
+        )
+    }
+}
+
+extern c fn iconFrameSize(frame *void) i32 as sinty_icon_frame_size {
+    const size = i32.From(ObjectNumber(frame, "size", 0.0)) else {
+        return 0
+    }
+    size
+}
+
+extern c fn iconFrameInit(
+    table *void,
+    data *void
+) void as sinty_icon_frame_init {
+    discard data
+    // SAFETY: GObject supplies the SitPaintable interface vtable.
+    const snapshot extern c fn(*void, *void, f64, f64) void = iconFrameSnapshot
+    const size extern c fn(*void) i32 = iconFrameSize
+    gobject.SetSlot(table, 0, pointerAddress(snapshot))
+    gobject.SetSlot(table, 3, pointerAddress(size))
+    gobject.SetSlot(table, 4, pointerAddress(size))
+}
+
+fn iconFrameType() usize {
+    const name = "SintyIconFrame"
+    match gobject.TypeFromName(name) {
+        Some(found): { return found }
+        None: {}
+    }
+    const parent = objectType()
+    const query = gobject.QueryType(parent)
+    const classSize = u16.From(query.ClassSize) else { return 0 }
+    const instanceSize = u16.From(query.InstanceSize) else { return 0 }
+    var info = gobject.EmptyTypeInfo()
+    info.ClassSize = classSize
+    info.InstanceSize = instanceSize
+    const kind = gobject.RegisterType(parent, name, info, 0)
+    if kind != 0 {
+        const init extern c fn(*void, *void) void = iconFrameInit
+        gobject.ImplementInterface(
+            kind,
+            display.PaintableType(),
+            pointerAddress(init),
+            0
+        )
+    }
+    kind
+}
+
+fn newIconFrame(size i32) Option<display.Paintable> {
+    const kind = iconFrameType()
+    if kind == 0 return .None
+    // SAFETY: GObject construction runs on the UI thread.
+    unsafe {
+        const frame = newObject(kind, nullPointer())
+        SetObjectNumber(frame, "size", f64.From(size))
+        return .Some(display.PaintableFrom(frame, true))
+    }
+}
+
+fn showIconFrame(frame display.Paintable, texture display.Texture) void {
+    SetObjectReference(frame.Pointer(), "texture", texture.Pointer())
+    frame.InvalidateContents()
+}
 
 // The longest motion, in milliseconds, an icon plays in the dock.
 fn IconMotionDockLimit() u32 {
@@ -10,6 +113,18 @@ fn IconMotionDockLimit() u32 {
 
 fn iconMotionSourceKey() String {
     "singularity-icon-source"
+}
+
+fn iconMotionPlayingKey() String {
+    "singularity-icon-motion"
+}
+
+fn iconMotionFrameKey() String {
+    "singularity-icon-frame"
+}
+
+fn iconMotionLargest() u32 {
+    256
 }
 
 // Records the file an image was loaded from, for playing its motion.
@@ -24,35 +139,490 @@ fn IconMotionSetSource(image sit.Image, file Option<gio.File>) void {
     }
 }
 
+fn iconMotionImageSize(image sit.Image) i32 {
+    const px = image.GetPixelSize()
+    if px > 0 {
+        return px
+    }
+    const w = image.GetWidth()
+    const h = image.GetHeight()
+    if w < h { w } else { h }
+}
+
+fn iconMotionPowerSaver() bool {
+    // SAFETY: GLib returns an owned GPowerProfileMonitor or null.
+    unsafe {
+        const monitor = iconPowerMonitorDup()
+        if isNull(monitor) return false
+        const saved = iconPowerSaverEnabled(monitor) != 0
+        gobject.Unref(monitor)
+        return saved
+    }
+}
+
+fn iconMotionAllowed() bool {
+    if MotionReduced() return false
+    if !IconMotionEnabled() return false
+    !iconMotionPowerSaver()
+}
+
+fn iconMotionSiblingOf(image sit.Image, size i32, scale i32) String {
+    const theme = sit.IconThemeGetForDisplay(image.GetDisplay())
+    const dir = image.GetDirection()
+    var found Option<sit.IconPaintable> = .None
+    match image.GetStorageType() {
+        IconName: {
+            const name = image.GetIconName()
+            if name == "" return ""
+            found = .Some(theme.LookupIcon(name, [], size, scale, dir, 0))
+        }
+        Gicon: {
+            match image.GetGicon() {
+                Some(icon): {
+                    found = .Some(
+                        theme.LookupByGicon(icon, size, scale, dir, 0)
+                    )
+                }
+                None: { return "" }
+            }
+        }
+        Paintable: {
+            match image.GetPaintable() {
+                Some(p): {
+                    if gobject.IsA(p, sit.IconPaintableType()) {
+                        found = .Some(sit.IconPaintableFrom(p.Pointer(), false))
+                    }
+                }
+                None: {}
+            }
+        }
+        _: { return "" }
+    }
+    const filePath = match found {
+        Some(paintable): {
+            match paintable.GetFile() {
+                Some(file): file.GetPath()
+                None: ""
+            }
+        }
+        None: {
+            const refPtr = ObjectPointer(image.Pointer(), iconMotionSourceKey())
+            if isNull(refPtr) { "" } else {
+                gio.FileFrom(refPtr, false).GetPath()
+            }
+        }
+    }
+    if filePath == "" || !text.EndsWith(filePath, ".svg") ||
+        text.EndsWith(filePath, "-symbolic.svg") {
+        return ""
+    }
+    const stemLen = text.ByteLen(filePath) - 4
+    const sibling = text.Slice(filePath, 0, stemLen) else {
+        return ""
+    }
+    const candidate = sibling + ".iride"
+    if glib.FileTest(candidate, glib.FileTestIsRegular()) {
+        candidate
+    } else {
+        ""
+    }
+}
+
+fn iconMotionRead(path String) Option<own bytes.Bytes> {
+    const filename = glib.NewCText(path)
+    // SAFETY: the mapping stays alive until CopyFromRaw has copied it.
+    unsafe {
+        const file = iconMapFile(filename.Pointer(), 0, nullPointer())
+        if isNull(file) return .None
+        const size = iconMapLength(file)
+        if size == 0 {
+            iconMapUnref(file)
+            return .None
+        }
+        const data = bytes.CopyFromRaw(iconMapContents(file), u64.From(size))
+        iconMapUnref(file)
+        return match data {
+            Ok(value): .Some(value)
+            Err(error): {
+                discard error
+                .None
+            }
+        }
+    }
+}
+
+fn iconMotionReadAccent(image sit.Image, &darkOut bool) u32 {
+    darkOut = false
+    const gs = image.GetSettings()
+    const ptr = gs.Pointer()
+    if isNull(ptr) return iride.NoAccent()
+    if !sit.SettingsHasProperty("sit-icon-accent") return iride.NoAccent()
+    if sit.SettingsHasProperty("sit-icon-dark") {
+        darkOut = gobject.GetBoolProperty(ptr, "sit-icon-dark")
+    }
+    const hex = gobject.GetStringProperty(ptr, "sit-icon-accent")
+    if hex == "" return iride.NoAccent()
+    var rgba [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    const spec = glib.NewCText(hex)
+    // SAFETY: ParseRgba writes exactly four floats.
+    unsafe {
+        if !display.ParseRgba(addressOf(rgba[0]), spec.Pointer()) {
+            return iride.NoAccent()
+        }
+    }
+    const r = u32.From(reals.Rounded(f64.From(rgba[0]) * 255.0)) else {
+        return iride.NoAccent()
+    }
+    const g = u32.From(reals.Rounded(f64.From(rgba[1]) * 255.0)) else {
+        return iride.NoAccent()
+    }
+    const b = u32.From(reals.Rounded(f64.From(rgba[2]) * 255.0)) else {
+        return iride.NoAccent()
+    }
+    (r << 16) | (g << 8) | b
+}
+
+fn iconMotionTextureFromFrame(
+    pixels iride.FrameBuffer,
+    side u32
+) Option<display.Texture> {
+    const size = i32.From(side) else { return .None }
+    const data = glib.NewNativeBytes(pixels.CopyBytes()) else { return .None }
+    .Some(display.NewMemoryTexture(
+            size,
+            size,
+            .B8G8R8A8Premultiplied,
+            data,
+            u64.From(side) * 4
+        ))
+}
+
+struct iconMotionWhite {
+    HasWhite bool
+    Data own bytes.Bytes
+    Work iride.WorkBuffer
+    Pixels iride.FrameBuffer
+}
+
+fn iconMotionPrepareWhite(
+    $whiteOpt Option<own bytes.Bytes>,
+    wanted u32,
+    side u32
+) Option<iconMotionWhite> {
+    match whiteOpt {
+        Some(wd): {
+            const wm = match iride.Motion(wd, wanted) {
+                Some(m): m
+                None: { return .None }
+            }
+            if wm.Side != side return .None
+            var ww = iride.NewWorkBuffer(wm.WorkSize)
+            if !iride.Prepare(wd, wanted, &ww) return .None
+            .Some(iconMotionWhite {
+                HasWhite = true
+                Data = $wd
+                Work = ww
+                Pixels = iride.NewFrameBuffer(side)
+            })
+        }
+        None: .Some(iconMotionWhite {
+            HasWhite = false
+            Data = bytes.FromText("")
+            Work = iride.NewWorkBuffer(0)
+            Pixels = iride.NewFrameBuffer(0)
+        })
+    }
+}
+
+fn iconMotionSaveSource(image sit.Image, frame display.Paintable) void {
+    const ptr = frame.Pointer()
+    match image.GetStorageType() {
+        IconName: SetObjectText(ptr, "icon-name", image.GetIconName())
+        Gicon: {
+            match image.GetGicon() {
+                Some(icon): SetObjectReference(ptr, "gicon", icon.Pointer())
+                None: {}
+            }
+        }
+        _: {
+            match image.GetPaintable() {
+                Some(paintable): SetObjectReference(
+                    ptr,
+                    "paintable",
+                    paintable.Pointer()
+                )
+                None: {}
+            }
+        }
+    }
+}
+
+fn iconMotionCurrent(img sit.Image, frame display.Paintable) bool {
+    match img.GetPaintable() {
+        Some(paintable): paintable.Pointer() == frame.Pointer()
+        None: false
+    }
+}
+
+fn iconMotionRestore(img sit.Image, frame display.Paintable) void {
+    const ptr = frame.Pointer()
+    const iconName = ObjectText(ptr, "icon-name")
+    if iconName != "" {
+        img.SetFromIconName(iconName)
+        return
+    }
+    const gicon = ObjectPointer(ptr, "gicon")
+    if !isNull(gicon) {
+        img.SetFromGicon(gio.IconFrom(gicon, false))
+        return
+    }
+    const paintable = ObjectPointer(ptr, "paintable")
+    if isNull(paintable) {
+        img.Clear()
+    } else {
+        img.SetFromPaintable(display.PaintableFrom(paintable, false))
+    }
+}
+
+fn iconMotionDraw(
+    blackData bytes.Bytes,
+    work iride.WorkBuffer,
+    pixels iride.FrameBuffer,
+    hasWhite bool,
+    whiteData bytes.Bytes,
+    whiteWork iride.WorkBuffer,
+    whitePixels iride.FrameBuffer,
+    wanted u32,
+    side u32,
+    accent u32,
+    msec f64
+) Option<display.Texture> {
+    if !iride.Frame(blackData, wanted, msec, work, pixels) return .None
+    if hasWhite {
+        if !iride.Frame(whiteData, wanted, msec, whiteWork, whitePixels) {
+            return .None
+        }
+        if !iride.TintInPlace(pixels, whitePixels, accent) return .None
+    }
+    iconMotionTextureFromFrame(pixels, side)
+}
+
 // Plays the motion of an animated icon once; returns whether it plays.
-// Icons play only where the icon decoder is built in.
 fn IconMotionPlay(
     image sit.Image,
     limitMs u32,
     detail f64,
     delayMs u32
 ) bool {
-    discard image
-    discard limitMs
-    discard detail
-    discard delayMs
-    false
+    const imgPtr = image.Pointer()
+    if ObjectHas(imgPtr, iconMotionPlayingKey()) return true
+    if !image.GetMapped() || !iconMotionAllowed() return false
+    const size = iconMotionImageSize(image)
+    if size <= 0 return false
+    const scale = image.GetScaleFactor()
+    const device = match u32.From(size * scale) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            return false
+        }
+    }
+    if device > iconMotionLargest() return false
+    const path = iconMotionSiblingOf(image, size, scale)
+    if path == "" return false
+    const fileBytes = match iconMotionRead(path) {
+        Some(archive): archive
+        None: { return false }
+    }
+    var dark = false
+    const accent = iconMotionReadAccent(image, &dark)
+    const scheme = if dark { iride.Scheme.Dark } else { iride.Scheme.Light }
+    const look = match iride.Look(
+        fileBytes,
+        scheme,
+        accent != iride.NoAccent()
+    ) {
+        Some(l): l
+        None: { return false }
+    }
+    const iride.LookResult { Black as blackData White as whiteOpt } = look
+    const scaled = match u32.From(-reals.Floor(-(f64.From(device) * detail))) {
+        Ok(v): v
+        Err(err): {
+            discard err
+            device
+        }
+    }
+    const wanted = if scaled < iconMotionLargest() {
+        scaled
+    } else {
+        iconMotionLargest()
+    }
+    const motionInfo = match iride.Motion(blackData, wanted) {
+        Some(m): m
+        None: { return false }
+    }
+    var work = iride.NewWorkBuffer(motionInfo.WorkSize)
+    if !iride.Prepare(blackData, wanted, &work) return false
+    var pixels = iride.NewFrameBuffer(motionInfo.Side)
+    const white = match iconMotionPrepareWhite(
+        $whiteOpt,
+        wanted,
+        motionInfo.Side
+    ) {
+        Some(w): w
+        None: { return false }
+    }
+    const iconMotionWhite {
+        HasWhite as hasWhite
+        Data as whiteData
+        Work as whiteWork
+        Pixels as whitePixels
+    } = white
+
+    const speed = if limitMs > 0 && motionInfo.Duration > limitMs {
+        f64.From(motionInfo.Duration) / f64.From(limitMs)
+    } else {
+        1.0
+    }
+
+    const initialTex = match iconMotionDraw(
+        blackData,
+        work,
+        pixels,
+        hasWhite,
+        whiteData,
+        whiteWork,
+        whitePixels,
+        wanted,
+        motionInfo.Side,
+        accent,
+        0.0
+    ) {
+        Some(t): t
+        None: { return false }
+    }
+
+    const side = motionInfo.Side
+    const frame = match newIconFrame(size) {
+        Some(paintable): paintable
+        None: { return false }
+    }
+    iconMotionSaveSource(image, frame)
+    showIconFrame(frame, initialTex)
+    image.SetFromPaintable(frame)
+    const framePtr = frame.Pointer()
+    SetObjectReference(imgPtr, iconMotionFrameKey(), framePtr)
+
+    const anim = NewCustomAnimation(fn(elapsedMs f64) bool capture(
+            imgPtr,
+            framePtr,
+            $blackData,
+            $work,
+            $pixels,
+            hasWhite,
+            $whiteData,
+            $whiteWork,
+            $whitePixels,
+            wanted,
+            side,
+            accent,
+            speed
+        ) {
+            const img = sit.ImageFrom(imgPtr, false)
+            const visible = display.PaintableFrom(framePtr, false)
+            if !iconMotionCurrent(img, visible) return false
+            const tex = match iconMotionDraw(
+                blackData,
+                work,
+                pixels,
+                hasWhite,
+                whiteData,
+                whiteWork,
+                whitePixels,
+                wanted,
+                side,
+                accent,
+                elapsedMs * speed
+            ) {
+                Some(tx): tx
+                None: { return false }
+            }
+            showIconFrame(visible, tex)
+            true
+        })
+    anim.Drive(image)
+    anim.SetDelay(delayMs)
+    anim.OnDone(fn() void capture(imgPtr, framePtr) {
+        const img = sit.ImageFrom(imgPtr, false)
+        const visible = display.PaintableFrom(framePtr, false)
+        if iconMotionCurrent(img, visible) {
+            iconMotionRestore(img, visible)
+        }
+        ForgetObjectData(imgPtr, iconMotionFrameKey())
+        ForgetObjectData(imgPtr, iconMotionPlayingKey())
+    })
+    KeepAnimation(imgPtr, iconMotionPlayingKey(), anim)
+    anim.Play()
+    true
 }
 
 // Tells whether an image shows an icon with motion.
 fn IconMotionAnimated(image sit.Image) bool {
-    discard image
-    false
+    if !IconMotionEnabled() return false
+    const size = iconMotionImageSize(image)
+    size > 0 && iconMotionSiblingOf(image, size, image.GetScaleFactor()) != ""
 }
 
 // Stops the motion an image plays.
 fn IconMotionStop(image sit.Image) void {
-    discard image
+    match KeptAnimation(image.Pointer(), iconMotionPlayingKey()) {
+        Some(anim): anim.Skip()
+        None: {}
+    }
+}
+
+extern c fn iconMotionFirstTick(
+    ptr *void,
+    clock *void,
+    data *void
+) i32 as sinty_icon_motion_first_tick {
+    discard clock
+    discard data
+    const image = sit.ImageFrom(ptr, false)
+    if image.GetMapped() {
+        discard IconMotionPlay(image, 0, 1.0, 0)
+    }
+    0
+}
+
+extern c fn iconMotionTickDestroyed(
+    data *void
+) void as sinty_icon_motion_tick_destroyed {
+    discard data
+}
+
+fn scheduleIconMotion(ptr *void) void {
+    discard sit.AddTickCallback(
+        ptr,
+        iconMotionFirstTick,
+        nullPointer(),
+        iconMotionTickDestroyed
+    )
 }
 
 // Plays the motion of an image each time it is shown.
 fn IconMotionPlayWhenShown(image sit.Image) void {
-    discard image
+    const ptr = image.Pointer()
+    discard image.ConnectMap(fn() void capture(ptr) {
+        scheduleIconMotion(ptr)
+    })
+    discard image.ConnectUnmap(fn() void capture(ptr) {
+        IconMotionStop(sit.ImageFrom(ptr, false))
+    })
+    if image.GetMapped() {
+        scheduleIconMotion(ptr)
+    }
 }
 
 // Tells whether the user lets icons move; on when the setting is missing.
