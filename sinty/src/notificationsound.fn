@@ -1,0 +1,237 @@
+package sinty
+
+import keyfile
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import std.text as text
+import texts
+
+extern c fn soundLauncherNew(flags i32) *void as g_subprocess_launcher_new
+
+extern c fn soundSpawnv(
+    launcher *void,
+    argv **u8,
+    error **void
+) *void as g_subprocess_launcher_spawnv
+
+export c var notificationSoundLast i64 as sinty_notification_sound_last = 0
+
+fn soundPlayers() texts.List {
+    var players = texts.NewList()
+    players.Append("pw-play")
+    players.Append("paplay")
+    players.Append("canberra-gtk-play")
+    players
+}
+
+fn soundExtensions() texts.List {
+    var extensions = texts.NewList()
+    extensions.Append(".oga")
+    extensions.Append(".ogg")
+    extensions.Append(".wav")
+    extensions
+}
+
+// Returns the command used to play a sound: the configured one when it
+// names an installed program, otherwise the first player found.
+fn NotificationSoundPlayerCommand(configured String) Option<texts.List> {
+    const wanted = texts.Trim(configured)
+    if wanted != "" {
+        const parsed = ShellSplit(wanted)
+        if parsed.Len() > 0 {
+            const program = glib.FindProgramInPath(parsed.At(0))
+            if program != "" {
+                return .Some(parsed)
+            }
+        }
+        return .None
+    }
+    const players = soundPlayers()
+    var index = 0
+    while index < players.Len() {
+        const name = players.At(index)
+        const program = glib.FindProgramInPath(name)
+        if program != "" {
+            var command = texts.NewList()
+            command.Append($program)
+            if name == "canberra-gtk-play" {
+                command.Append("-f")
+            }
+            return .Some(command)
+        }
+        index += 1
+    }
+    .None
+}
+
+fn settingsIniFolders() texts.List {
+    var folders = texts.NewList()
+    folders.Append(glib.GetUserConfigDir())
+    folders.Append("/etc")
+    folders.Append("/etc/xdg")
+    const system = SystemDataDirs()
+    var index = 0
+    while index < system.Len() {
+        folders.Append(system.At(index))
+        index += 1
+    }
+    folders
+}
+
+// Returns the sound theme named by the GTK settings file; empty when
+// none is set.
+fn gtkSoundThemeName() String {
+    const folders = settingsIniFolders()
+    var index = 0
+    while index < folders.Len() {
+        const path = folders.At(index) + "/gtk-4.0/settings.ini"
+        index += 1
+        if !FileExists(path) continue
+        const file = keyfile.Open(path, keyfile.NoFlags()) else {
+            continue
+        }
+        const found = file.Value("Settings", "gtk-sound-theme-name") else {
+            continue
+        }
+        if found != "" return text.Copy(found)
+    }
+    ""
+}
+
+fn soundThemes() texts.List {
+    const configured = gtkSoundThemeName()
+    var themes = texts.NewList()
+    if configured != "" {
+        themes.Append($configured)
+    }
+    themes.Append("freedesktop")
+    themes
+}
+
+fn soundSearchFolders() texts.List {
+    var folders = texts.NewList()
+    folders.Append(glib.GetUserDataDir())
+    const system = SystemDataDirs()
+    var index = 0
+    while index < system.Len() {
+        folders.Append(system.At(index))
+        index += 1
+    }
+    folders
+}
+
+fn soundThemeFile(folders texts.List, theme String, name String) String {
+    const extensions = soundExtensions()
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        index += 1
+        var extension = 0
+        while extension < extensions.Len() {
+            const path = folder + "/sounds/" + theme + "/stereo/" + name +
+                extensions.At(extension)
+            if glib.FileTest(path, glib.FileTestIsRegular()) {
+                return text.Copy(path)
+            }
+            extension += 1
+        }
+    }
+    ""
+}
+
+// Finds a sound of the sound theme by name; empty when the file is not
+// installed.
+fn NotificationFindThemeSound(name String) String {
+    if name == "" return ""
+    const folders = soundSearchFolders()
+    const themes = soundThemes()
+    var theme = 0
+    while theme < themes.Len() {
+        const found = soundThemeFile(folders, themes.At(theme), name)
+        if found != "" return found
+        theme += 1
+    }
+    ""
+}
+
+fn soundFileFromHints(dict Variant, settings gio.Settings) String {
+    var file = ""
+    const given = dict.LookupText("sound-file", "")
+    if given != "" {
+        const path = if text.StartsWith(given, "file://") {
+            PathFromUri(given)
+        } else {
+            given
+        }
+        if path != "" && glib.FileTest(path, glib.FileTestIsRegular()) {
+            file = text.Copy(path)
+        }
+    }
+    if file == "" {
+        const named = dict.LookupText("sound-name", "")
+        if named != "" {
+            file = NotificationFindThemeSound(named)
+        }
+    }
+    if file == "" {
+        file = NotificationFindThemeSound(settings.GetString("sound-name"))
+    }
+    file
+}
+
+fn notificationSoundFile(hints Option<Variant>, settings gio.Settings) String {
+    match hints {
+        Some(dict): {
+            return soundFileFromHints(dict, settings)
+        }
+        None: {}
+    }
+    NotificationFindThemeSound(settings.GetString("sound-name"))
+}
+
+// Plays the sound of a notification, subject to the sounds setting and a
+// short repeat limit.
+fn PlayNotificationSound(hints Option<Variant>) void {
+    const settings = match NotificationSettings() {
+        Some(found): found
+        None: { return }
+    }
+    if !settings.GetBoolean("sounds-enabled") return
+    const now = glib.GetMonotonicTime()
+    // SAFETY: only the main thread reads and writes the repeat time.
+    unsafe {
+        if now - notificationSoundLast < 400000 return
+    }
+    const file = notificationSoundFile(hints, settings)
+    if file == "" return
+    const command = match NotificationSoundPlayerCommand(
+        settings.GetString("sound-command")
+    ) {
+        Some(found): found
+        None: { return }
+    }
+    var argv = texts.NewList()
+    var index = 0
+    while index < command.Len() {
+        argv.Append(command.At(index))
+        index += 1
+    }
+    argv.Append($file)
+    const vector = newtextVector(argv)
+    // SAFETY: launcher, vector and texts outlive the call; it is detached.
+    unsafe {
+        const launcher = soundLauncherNew(3)
+        if isNull(launcher) return
+        discard soundSpawnv(
+            launcher,
+            vector.Pointer(),
+            pointerCast<**void>(nullPointer())
+        )
+        gobject.Unref(launcher)
+    }
+    // SAFETY: only the main thread writes the repeat time.
+    unsafe {
+        notificationSoundLast = now
+    }
+}
