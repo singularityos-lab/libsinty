@@ -1,0 +1,211 @@
+package sinty.system
+
+import sit.glib
+import std.fs
+import std.parse
+import std.text
+import texts
+
+extern c fn sealedSend(
+    path *const u8,
+    component u32,
+    code u32,
+    count u32,
+    first u64,
+    second u64,
+    third u64
+) i32 as sinty_sealed_send
+
+// Returns the socket the sealed log daemon reads records from.
+fn SealedLogSocket() String {
+    "/run/sealedlog/socket"
+}
+
+// Returns the dictionary that maps component names to numbers.
+fn SealedLogDictionary() String {
+    "/usr/share/sealedlog/components"
+}
+
+// Writes the events of one component to the sealed log.
+struct SealedLogWriter {
+    // Holds the component name.
+    Component String
+    number u32
+    family String
+    socket String
+}
+
+// Opens the writer of a component, or nothing when the component is
+// neither built in nor listed in the dictionary.
+fn OpenSealedLog(component String) Option<SealedLogWriter> {
+    OpenSealedLogAt(component, SealedLogDictionary(), SealedLogSocket())
+}
+
+// Opens the writer of a component against a given dictionary and socket.
+fn OpenSealedLogAt(
+    component String,
+    dictionary String,
+    socket String
+) Option<SealedLogWriter> {
+    const builtin = builtinComponent(component)
+    if builtin.Number != 0 {
+        return .Some(sealedWriter(component, builtin, socket))
+    }
+    const listed = listedComponent(dictionary, component)
+    if listed.Number == 0 return .None
+    .Some(sealedWriter(component, listed, socket))
+}
+
+fn sealedWriter(
+    component String,
+    found sealedComponent,
+    socket String
+) SealedLogWriter {
+    SealedLogWriter {
+        Component = text.Copy(component)
+        number = found.Number
+        family = text.Copy(found.Family)
+        socket = text.Copy(socket)
+    }
+}
+
+methods SealedLogWriter {
+    // Sends one event with up to three numbers; false when the event is
+    // unknown to the component's family or the daemon cannot be reached.
+    fn Log(self, event String, numbers [u64]) bool {
+        const code = SealedEventCode(self.family, event)
+        if code < 0 return false
+        const count = sealedCount(numbers)
+        const wire = u32.From(code) else {
+            return false
+        }
+        const path = glib.NewCText(self.socket)
+        // SAFETY: the path text outlives the call, which only reads it.
+        unsafe {
+            const sent = sealedSend(
+                path.Pointer(),
+                self.number,
+                wire,
+                count,
+                sealedNumber(numbers, 0),
+                sealedNumber(numbers, 1),
+                sealedNumber(numbers, 2)
+            )
+            return sent == 0
+        }
+    }
+}
+
+fn sealedCount(numbers [u64]) u32 {
+    const count = len(numbers)
+    if count > 3 return 3
+    const narrow = u32.From(count) else {
+        return 0
+    }
+    narrow
+}
+
+fn sealedNumber(numbers [u64], index usize) u64 {
+    if index >= len(numbers) return 0
+    numbers[index]
+}
+
+// Returns the code of an event for a family, or -1 when it has none.
+fn SealedEventCode(family String, event String) i32 {
+    const shared = texts.Split(
+        "start ready stop fail crash restart timeout denied warn",
+        32
+    )
+    const position = positionOf(shared, event)
+    if position >= 0 return position + 1
+    const local = positionOf(familyEvents(family), event)
+    if local >= 0 return local + 32
+    - 1
+}
+
+fn positionOf(list texts.List, value String) i32 {
+    var index i32 = 0
+    while index < list.Len() {
+        if list.At(index) == value return index
+        index += 1
+    }
+    - 1
+}
+
+fn familyEvents(family String) texts.List {
+    texts.Split(familyWords(family), 32)
+}
+
+fn familyWords(family String) String {
+    if family == "loader" {
+        return "boot-start slot-chosen trial signature-bad rollback-refused " +
+            "slot-missing chainload chainload-fail fallback halted " +
+            "recovery chooser measured unlock-armed"
+    }
+    if family == "kernel" {
+        return "stage root-mounted init-started init-exit panic oops " +
+            "watchdog suspend resume thermal tpm-launch driver-fail"
+    }
+    if family == "init" return "target unit-fail unit-restart shutdown"
+    if family == "ota" {
+        return "staged promoted rollback healthy download-fail verify-fail " +
+            "reboot live-applied live-rollback"
+    }
+    if family == "session" {
+        return "login login-fail logout lock app-crash first-frame " +
+            "disk-error battery-critical"
+    }
+    if family == "boot" return "diagnosis data-check data-repair"
+    ""
+}
+
+struct sealedComponent {
+    Number u32
+    Family String
+}
+
+fn noComponent() sealedComponent {
+    sealedComponent { Number = 0 Family = "-" }
+}
+
+fn builtinComponent(component String) sealedComponent {
+    if component == "loader" return knownComponent(1, "loader")
+    if component == "kernel-linux" return knownComponent(2, "kernel")
+    if component == "kernel-early" return knownComponent(3, "kernel")
+    if component == "atom-init" return knownComponent(5, "boot")
+    if component == "atomd" return knownComponent(6, "ota")
+    if component == "updated" return knownComponent(7, "ota")
+    if component == "sealedlogd" return knownComponent(21, "-")
+    noComponent()
+}
+
+fn knownComponent(number u32, family String) sealedComponent {
+    sealedComponent { Number = number Family = text.Copy(family) }
+}
+
+fn listedComponent(dictionary String, component String) sealedComponent {
+    const contents = fs.ReadTextSync(dictionary, 1048576) else {
+        return noComponent()
+    }
+    const lines = texts.Split(contents, 10)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(texts.Trim(lines.At(index)))
+        index += 1
+        if fields.Len() < 3 continue
+        if text.StartsWith(fields.At(0), "#") continue
+        if fields.At(1) != component continue
+        const value = parse.U64(fields.At(0)) else {
+            return noComponent()
+        }
+        if value == 0 || value > 255 return noComponent()
+        const number = u32.From(value) else {
+            return noComponent()
+        }
+        return sealedComponent {
+            Number = number
+            Family = text.Copy(fields.At(2))
+        }
+    }
+    noComponent()
+}
