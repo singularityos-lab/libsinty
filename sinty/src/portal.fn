@@ -1,0 +1,195 @@
+package sinty
+
+import sit.gobject
+import std.format
+import std.text
+import texts
+
+export c var portalTokens usize as sinty_portal_tokens = 0
+
+fn portalDesktop() String {
+    "org.freedesktop.portal.Desktop"
+}
+
+fn portalRequestInterface() String {
+    "org.freedesktop.portal.Request"
+}
+
+fn nextPortalToken() String {
+    // SAFETY: main thread only; the counter lives for the process.
+    unsafe {
+        const count = u64.From(portalTokens)
+        portalTokens += 1
+        return "singularity_files_" + format.U64(count)
+    }
+}
+
+fn portalSender(unique String) String {
+    if text.StartsWith(unique, ":") {
+        const bare = texts.Slice(unique, 1, text.ByteLen(unique))
+        return texts.Replace(bare, ".", "_")
+    }
+    texts.Replace(unique, ".", "_")
+}
+
+// A request to the desktop portal that the user answers in a dialog,
+// such as choosing a file. Closing it dismisses the dialog.
+struct PortalRequest {
+    // Holds the state of the request.
+    State gobject.Object
+
+    fn pointer(self) *void {
+        self.State.Pointer()
+    }
+
+    // Tells whether the request still waits for an answer.
+    fn Pending(self) bool {
+        ObjectText(self.pointer(), "portal-pending") == "1"
+    }
+
+    // Dismisses the dialog; the request finishes with no answer.
+    fn Close(self) void {
+        const handle = ObjectText(self.pointer(), "portal-handle")
+        if handle != "" {
+            match SessionBus() {
+                Some(bus): {
+                    bus.Call(
+                        portalDesktop(),
+                        handle,
+                        portalRequestInterface(),
+                        "Close",
+                        VariantTuple0(),
+                        -1,
+                        fn(reply Option<Variant>, failure String) void {
+                            discard reply
+                            discard failure
+                        }
+                    )
+                }
+                None: {}
+            }
+        }
+        self.finish("")
+    }
+
+    fn finish(self, uri String) void {
+        if !self.Pending() return
+        SetObjectText(self.pointer(), "portal-pending", "")
+        const subscription =
+            ObjectNumber(self.pointer(), "portal-subscription", 0.0)
+        if subscription > 0.0 {
+            match SessionBus() {
+                Some(bus): {
+                    bus.Unsubscribe(RoundToUnsigned(subscription))
+                }
+                None: {}
+            }
+        }
+        SetObjectNumber(self.pointer(), "portal-subscription", 0.0)
+        EmitObjectText(self.pointer(), "portal-done", uri)
+    }
+
+    // Asks the portal to let the user open one file. Patterns are globs
+    // such as "*.ics" shown under the filter name; none means any file.
+    // Done gets the chosen URI, or "" when the user cancels or the portal
+    // fails.
+    fn OpenFile(
+        self,
+        title String,
+        filterName String,
+        patterns texts.List,
+        $done fn(String) void
+    ) void {
+        OnObjectText(self.pointer(), "portal-done", $done)
+        const bus = match SessionBus() {
+            Some(found): found
+            None: {
+                self.finish("")
+                return
+            }
+        }
+        SetObjectText(self.pointer(), "portal-pending", "1")
+        const token = nextPortalToken()
+        const handle = "/org/freedesktop/portal/desktop/request/" +
+            portalSender(bus.UniqueName()) + "/" + token
+        SetObjectText(self.pointer(), "portal-handle", handle)
+        const state = self.pointer()
+        const subscription = bus.Subscribe(
+            portalDesktop(),
+            portalRequestInterface(),
+            "Response",
+            handle,
+            "",
+            fn(from String, parameters Variant) void capture(state) {
+                discard from
+                PortalRequestFrom(state).finish(portalResponseUri(parameters))
+            }
+        )
+        const stored = FloatOfUnsigned(subscription)
+        SetObjectNumber(state, "portal-subscription", stored)
+        var options = NewVariantBuilder("a{sv}")
+        options.AddEntry("handle_token", VariantText(token))
+        options.AddEntry("modal", VariantBool(true))
+        if patterns.Len() > 0 {
+            options.AddEntry("filters", portalFilters(filterName, patterns))
+        }
+        bus.Call(
+            portalDesktop(),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser",
+            "OpenFile",
+            VariantTuple3(VariantText(""), VariantText(title), options.End()),
+            -1,
+            fn(reply Option<Variant>, failure String) void capture(state) {
+                match reply {
+                    Some(found): {
+                        discard found
+                    }
+                    None: {
+                        discard failure
+                        PortalRequestFrom(state).finish("")
+                    }
+                }
+            }
+        )
+    }
+}
+
+fn portalFilters(filterName String, patterns texts.List) Variant {
+    var globs = NewVariantBuilder("a(us)")
+    var index = 0
+    while index < patterns.Len() {
+        const pattern = VariantText(patterns.At(index))
+        globs.Add(VariantTuple2(VariantUint32(0), pattern))
+        index += 1
+    }
+    const name = if filterName == "" { "Files" } else { filterName + "" }
+    var filters = NewVariantBuilder("a(sa(us))")
+    filters.Add(VariantTuple2(VariantText(name), globs.End()))
+    filters.End()
+}
+
+fn portalResponseUri(parameters Variant) String {
+    if parameters.Len() < 2 return ""
+    if parameters.At(0).Uint32() != 0 return ""
+    const uris = match parameters.At(1).Lookup("uris") {
+        Some(found): found
+        None: {
+            return ""
+        }
+    }
+    if !uris.Is("as") || uris.Len() == 0 return ""
+    uris.At(0).Text()
+}
+
+// Starts a portal request that has not asked anything yet.
+fn NewPortalRequest() PortalRequest {
+    PortalRequest { State = NewStateObject() }
+}
+
+// Returns the portal request whose state object is at a pointer.
+//
+// SAFETY: the pointer must be the state of a live request.
+fn PortalRequestFrom(pointer *void) PortalRequest {
+    PortalRequest { State = gobject.ObjectFrom(pointer, false) }
+}
