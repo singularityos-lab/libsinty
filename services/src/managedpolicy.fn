@@ -1,0 +1,292 @@
+package sinty.services
+
+import sinty
+import sit.glib
+import std.fs
+import std.json
+import std.parse
+import std.text
+import texts
+
+export c var managedPolicyState usize as sinty_managed_policy = 0
+
+// Returns the policy file an organization installs on a managed device.
+fn ManagedPolicyDefaultPath() String {
+    "/var/lib/sinty-it/policy.json"
+}
+
+// Returns the variable that points the policy at another file.
+fn ManagedPolicyEnv() String {
+    "SINTY_POLICY_FILE"
+}
+
+// Returns the key with the longest screen lock delay allowed, in seconds.
+fn PolicyScreenLockAfter() String {
+    "screen.lock-after"
+}
+
+// Returns the key that allows or blocks USB storage.
+fn PolicyUsbStorage() String {
+    "usb.storage"
+}
+
+// Returns the key with the title of the sign-in notice.
+fn PolicySigninNoticeTitle() String {
+    "signin.notice-title"
+}
+
+// Returns the key with the text of the sign-in notice.
+fn PolicySigninNoticeText() String {
+    "signin.notice-text"
+}
+
+// Returns the key with the days updates are deferred.
+fn PolicyUpdatesDeferDays() String {
+    "updates.defer-days"
+}
+
+// Returns the key with the window updates are installed in.
+fn PolicyUpdatesWindow() String {
+    "updates.window"
+}
+
+// Returns the key with the app a kiosk runs.
+fn PolicyKioskApp() String {
+    "kiosk.app"
+}
+
+// Reads the policy an organization sets on a managed device: a JSON
+// object of text values, followed as the file changes.
+struct ManagedPolicy {
+    pointer *void
+
+    // Tells whether any policy is set.
+    fn Managed(self) bool {
+        sinty.ObjectText(self.pointer, "policy-keys") != ""
+    }
+
+    // Tells whether a key is set.
+    fn Has(self, key String) bool {
+        sinty.ObjectHas(self.pointer, policyKey(key))
+    }
+
+    // Returns the text of a key, or nothing when it is not set.
+    fn Text(self, key String) Option<String> {
+        if !self.Has(key) return .None
+        .Some(sinty.ObjectText(self.pointer, policyKey(key)))
+    }
+
+    // Returns a key as a 32-bit number, or the fallback when it is not set
+    // or not a number in range.
+    fn Int(self, key String, fallback i32) i32 {
+        const raw = match self.Text(key) {
+            Some(found): found
+            None: {
+                return fallback
+            }
+        }
+        const value = parse.I64(texts.Trim(raw)) else {
+            return fallback
+        }
+        const narrow = i32.From(value) else {
+            return fallback
+        }
+        narrow
+    }
+
+    // Calls a handler whenever the policy changes.
+    fn OnChanged(self, $handler fn() void) void {
+        sinty.OnObjectEvent(self.pointer, "policy-changed", $handler)
+    }
+
+    fn handle(self) ManagedPolicy {
+        ManagedPolicy { pointer = self.pointer }
+    }
+
+    fn path(self) String {
+        sinty.ObjectText(self.pointer, "policy-path")
+    }
+
+    fn reload(self) void {
+        const next = ReadManagedPolicy(self.path())
+        const digest = policyDigest(next)
+        if digest == sinty.ObjectText(self.pointer, "policy-digest") return
+        self.store(next)
+        sinty.EmitObjectEvent(self.pointer, "policy-changed")
+    }
+
+    fn store(self, values PolicyValues) void {
+        const kept = sinty.ObjectText(self.pointer, "policy-keys")
+        const old = texts.Split(kept, 10)
+        var index = 0
+        while index < old.Len() {
+            const key = old.At(index)
+            index += 1
+            if key == "" continue
+            sinty.ForgetObjectData(self.pointer, policyKey(key))
+        }
+        var at = 0
+        while at < values.Keys.Len() {
+            sinty.SetObjectText(
+                self.pointer,
+                policyKey(values.Keys.At(at)),
+                values.Values.At(at)
+            )
+            at += 1
+        }
+        sinty.SetObjectText(
+            self.pointer,
+            "policy-keys",
+            texts.Join(values.Keys, "\n")
+        )
+        sinty.SetObjectText(self.pointer, "policy-digest", policyDigest(values))
+    }
+
+    fn watch(self) void {
+        const path = self.path()
+        const folder = glib.PathGetDirname(path)
+        self.rewatchFolder()
+        const parent = glib.PathGetDirname(folder)
+        const folderName = glib.PathGetBasename(folder)
+        const policy = self.handle()
+        discard sinty.WatchPathOn(
+            self.pointer,
+            "policy-parent",
+            parent,
+            true,
+            fn(
+                changed String,
+                other String,
+                event sinty.FileEvent
+            ) void capture(
+                policy,
+                folderName
+            ) {
+                discard other
+                if changed != folderName return
+                if sinty.FileEventArrived(event) {
+                    policy.rewatchFolder()
+                }
+                policy.reload()
+            }
+        )
+    }
+
+    fn rewatchFolder(self) void {
+        const path = self.path()
+        const name = glib.PathGetBasename(path)
+        const policy = self.handle()
+        discard sinty.WatchPathOn(
+            self.pointer,
+            "policy-folder",
+            glib.PathGetDirname(path),
+            true,
+            fn(
+                changed String,
+                other String,
+                event sinty.FileEvent
+            ) void capture(
+                policy,
+                name
+            ) {
+                discard event
+                if changed == name || other == name {
+                    policy.reload()
+                }
+            }
+        )
+    }
+}
+
+fn policyKey(key String) String {
+    "policy." + key
+}
+
+// Holds the text values of a policy, key by key.
+struct PolicyValues {
+    // Holds the keys, in file order.
+    Keys texts.List
+    // Holds the value of each key.
+    Values texts.List
+}
+
+fn policyDigest(values PolicyValues) String {
+    var pairs = texts.NewList()
+    var index = 0
+    while index < values.Keys.Len() {
+        pairs.Append(values.Keys.At(index) + "\t" + values.Values.At(index))
+        index += 1
+    }
+    texts.Join(pairs.Sorted(), "\n")
+}
+
+// Reads the text values of a policy file; an unreadable or malformed file
+// gives no values.
+fn ReadManagedPolicy(path String) PolicyValues {
+    var values = PolicyValues {
+        Keys = texts.NewList()
+        Values = texts.NewList()
+    }
+    const contents = fs.ReadTextSync(path, 1048576) else {
+        return values
+    }
+    const root = json.Parse(contents) else {
+        glib.Warning("", "ManagedPolicy: " + path + ": invalid JSON")
+        return values
+    }
+    match root {
+        Object(found): {
+            var object = found
+            readPolicyObject(&object, &values)
+        }
+        _: {}
+    }
+    values
+}
+
+fn readPolicyObject(
+    &object json.Object,
+    &values PolicyValues
+) void {
+    while true {
+        const next = object.PopFront()
+        match next {
+            Some(entry): {
+                const json.ObjectEntry { Key as key Value as value } = entry
+                match value {
+                    Text(found): {
+                        values.Keys.Append($key)
+                        values.Values.Append($found)
+                    }
+                    _: {}
+                }
+            }
+            None: {
+                return
+            }
+        }
+    }
+}
+
+fn managedPolicyObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(managedPolicyState))
+    }
+}
+
+// Returns the policy of the device, read from the file the environment
+// names or the default one, and followed for good.
+fn ManagedPolicyDefault() ManagedPolicy {
+    const pointer = managedPolicyObject()
+    const policy = ManagedPolicy { pointer = pointer }
+    if sinty.ObjectHas(pointer, "policy-path") return policy
+    var path = glib.Getenv(ManagedPolicyEnv())
+    if path == "" {
+        path = ManagedPolicyDefaultPath()
+    }
+    sinty.SetObjectText(pointer, "policy-path", path)
+    policy.watch()
+    policy.store(ReadManagedPolicy(path))
+    policy
+}
