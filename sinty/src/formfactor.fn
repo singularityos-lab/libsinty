@@ -262,6 +262,15 @@ struct FormFactor {
 
     // Returns the form factor of the device.
     fn Kind(self) FormFactorKind {
+        if !storedFlag(self.pointer, "form-watching") &&
+            formFactorSettingsPointer() != noPointer() &&
+            self.Preference() == FormFactorAuto() && !self.Forced() {
+            return self.autoKind()
+        }
+        self.cachedKind()
+    }
+
+    fn cachedKind(self) FormFactorKind {
         formFactorOf(RoundToInt(ObjectNumber(self.pointer, formKeyKind(), 0.0)))
     }
 
@@ -293,6 +302,7 @@ struct FormFactor {
     // Calls a handler with the previous form factor whenever it changes;
     // returns the id to pass to DisconnectChanged.
     fn OnChanged(self, $handler fn(FormFactorKind) void) i32 {
+        self.retainMonitors()
         const index = ObjectHandlerCount(self.pointer, formKeyChanged())
         OnObjectNumber(
             self.pointer,
@@ -306,12 +316,13 @@ struct FormFactor {
 
     // Removes a handler added with OnChanged.
     fn DisconnectChanged(self, id i32) void {
-        RemoveObjectHandler(self.pointer, formKeyChanged(), id)
+        self.removeListener(formKeyChanged(), id)
     }
 
     // Calls a handler whenever outputs or their form factors change;
     // returns the id to pass to DisconnectOutputsChanged.
     fn OnOutputsChanged(self, $handler fn() void) i32 {
+        self.retainMonitors()
         const index = ObjectHandlerCount(self.pointer, formKeyOutputsChanged())
         OnObjectEvent(self.pointer, formKeyOutputsChanged(), $handler)
         index
@@ -319,7 +330,7 @@ struct FormFactor {
 
     // Removes a handler added with OnOutputsChanged.
     fn DisconnectOutputsChanged(self, id i32) void {
-        RemoveObjectHandler(self.pointer, formKeyOutputsChanged(), id)
+        self.removeListener(formKeyOutputsChanged(), id)
     }
 
     // Returns the form factor chosen for an output, or auto.
@@ -333,7 +344,9 @@ struct FormFactor {
     // choices first, the device form factor on the main monitor, then
     // the fold state and the screen size.
     fn ForMonitor(self, monitor Option<display.Monitor>) FormFactorKind {
-        self.watchMonitors()
+        if ObjectNumber(self.pointer, "form-listeners", 0.0) > 0.0 {
+            self.watchMonitors()
+        }
         const shown = match monitor {
             Some(found): monitorRef(found)
             None: {
@@ -460,6 +473,20 @@ struct FormFactor {
         }
     }
 
+    fn removeListener(self, key String, id i32) void {
+        if id < 0 || !ObjectHas(self.pointer, key + "#" + indexText(id)) return
+        RemoveObjectHandler(self.pointer, key, id)
+        const count = ObjectNumber(self.pointer, "form-listeners", 0.0) - 1.0
+        SetObjectNumber(self.pointer, "form-listeners", count)
+        if count == 0.0 { stopFormMonitors() }
+    }
+
+    fn retainMonitors(self) void {
+        const count = ObjectNumber(self.pointer, "form-listeners", 0.0)
+        SetObjectNumber(self.pointer, "form-listeners", count + 1.0)
+        self.watchMonitors()
+    }
+
     fn watchMonitors(self) void {
         if storedFlag(self.pointer, "form-watching") return
         const shown = match display.DisplayGetDefault() {
@@ -470,54 +497,65 @@ struct FormFactor {
         }
         storeFlag(self.pointer, "form-watching", true)
         const form = FormFactor { pointer = self.pointer }
-        discard display.ConnectMonitorsChanged(
+        const observer = gio.NewCancellable()
+        SetObjectReference(self.pointer, "form-display", observer.Pointer())
+        const id = display.ConnectMonitorsChanged(
             shown,
             fn(position u32, removed u32, added u32) void capture(form) {
+                discard position
                 discard removed
+                discard added
                 const source = match display.DisplayGetDefault() {
                     Some(found): found
-                    None: {
-                        return
-                    }
+                    None: { return }
                 }
-                var index = position
-                while index < position + added {
-                    match display.DisplayMonitorAt(source, index) {
-                        Some(monitor): form.trackMonitor(monitor)
-                        None: {}
-                    }
-                    index += 1
-                }
+                form.trackOutputs(source)
                 form.monitorsMoved()
             }
         )
-        var index u32 = 0
-        while index < display.DisplayMonitorCount(shown) {
-            match display.DisplayMonitorAt(shown, index) {
-                Some(monitor): self.trackMonitor(monitor)
-                None: {}
-            }
-            index += 1
-        }
-        FoldDefault().OnChanged(
+        self.trackOutputs(shown)
+        const posture = FoldDefault().OnChanged(
             fn(previous FoldPosture) void capture(form) {
                 discard previous
                 form.monitorsMoved()
             }
         )
+        OnObjectEvent(observer.Pointer(), "stop",
+            fn() void capture($shown, id, posture) {
+                display.DisconnectMonitorsChanged(shown, id)
+                FoldDefault().DisconnectChanged(posture)
+            })
         if formFactorSettingsPointer() != noPointer() && !self.Forced() {
             self.reload()
         }
     }
 
-    fn trackMonitor(self, monitor display.Monitor) void {
+    fn trackOutputs(self, shown display.Display) void {
+        stopFormObserver(self.pointer, "form-connectors")
+        const watch = gio.NewCancellable()
+        SetObjectReference(self.pointer, "form-connectors", watch.Pointer())
+        var index u32 = 0
+        while index < display.DisplayMonitorCount(shown) {
+            match display.DisplayMonitorAt(shown, index) {
+                Some(monitor): self.trackMonitor(watch.Pointer(), monitor)
+                None: {}
+            }
+            index += 1
+        }
+    }
+
+    fn trackMonitor(self, watch *void, monitor display.Monitor) void {
         const form = FormFactor { pointer = self.pointer }
-        discard display.ConnectMonitorConnector(
+        const id = display.ConnectMonitorConnector(
             monitor,
             fn() void capture(form) {
                 form.monitorsMoved()
             }
         )
+        const kept = monitorRef(monitor)
+        OnObjectEvent(watch, "stop", fn() void capture($kept, id) {
+            gobject.Disconnect(kept.Pointer(), id)
+        })
     }
 
     fn monitorsMoved(self) void {
@@ -581,7 +619,7 @@ struct FormFactor {
             Some(parsed): parsed
             None: self.autoKind()
         }
-        const previous = self.Kind()
+        const previous = self.cachedKind()
         if formFactorCode(next) == formFactorCode(previous) return
         self.setKind(next)
         self.emitChanged(previous)
@@ -589,7 +627,6 @@ struct FormFactor {
 
     fn autoKind(self) FormFactorKind {
         if ObjectText(self.pointer, "form-core") == "tv" return .Tv
-        self.watchMonitors()
         const main = match self.pickMainMonitor() {
             Some(found): found
             None: {
@@ -605,6 +642,21 @@ struct FormFactor {
             main.GetHeightMm()
         )
     }
+}
+
+fn stopFormObserver(instance *void, name String) void {
+    const observer = ObjectPointer(instance, name)
+    if isNull(observer) return
+    EmitObjectEvent(observer, "stop")
+    ForgetObjectData(instance, name)
+}
+
+fn stopFormMonitors() void {
+    const instance = formFactorEmitterPointer()
+    if isNull(instance) return
+    stopFormObserver(instance, "form-display")
+    stopFormObserver(instance, "form-connectors")
+    storeFlag(instance, "form-watching", false)
 }
 
 fn monitorRef(monitor display.Monitor) display.Monitor {

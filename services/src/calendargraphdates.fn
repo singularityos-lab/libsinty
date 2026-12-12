@@ -1,0 +1,165 @@
+package sinty.services
+
+import sit.glib
+import std.text
+import texts
+
+extern c fn graphDateParse(
+    value *const u8,
+    zone *void
+) *void as g_date_time_new_from_iso8601
+extern c fn graphDateUnix(date *void) i64 as g_date_time_to_unix
+extern c fn graphUtcDate(seconds i64) *void as g_date_time_new_from_unix_utc
+extern c fn graphNamedZone(name *const u8) *void as g_time_zone_new_identifier
+extern c fn graphLocalZone() *void as g_time_zone_new_local
+extern c fn graphUtcZone() *void as g_time_zone_new_utc
+extern c fn graphReleaseZone(zone *void) void as g_time_zone_unref
+extern c fn graphDateFormat(
+    date *void,
+    pattern *const u8
+) *u8 as g_date_time_format
+
+fn graphStamp(value String, zone String, local bool) Option<i64> {
+    var iso = texts.Trim(value)
+    if iso == "" return .None
+    if text.ByteLen(iso) == 10 { iso += "T00:00:00" }
+    match text.Find(iso, ".") {
+        Some(dot): {
+            var end = dot + 1
+            while end < text.ByteLen(iso) {
+                const code = texts.ByteAt(iso, end)
+                if code < 48 || code > 57 break
+                end += 1
+            }
+            iso = texts.Slice(iso, 0, dot) +
+                texts.Slice(iso, end, text.ByteLen(iso))
+        }
+        None: {}
+    }
+    const label = if text.StartsWith(zone, "/") { texts.Slice(zone, 1,
+            text.ByteLen(zone)) } else { text.Copy(zone) }
+    const name = glib.NewCText(label)
+    const stamp = glib.NewCText(iso)
+    // SAFETY: the parser borrows the zone and transfers the resulting date.
+    unsafe {
+        var clock = null<*void>()
+        if label != "" { clock = graphNamedZone(name.Pointer()) }
+        if isNull(clock) {
+            clock = if local { graphLocalZone() } else { graphUtcZone() }
+        }
+        const parsed = graphDateParse(stamp.Pointer(), clock)
+        graphReleaseZone(clock)
+        match glib.DateTimeFromFull(parsed) {
+            Some(date): { return .Some(graphDateUnix(date.Pointer())) }
+            None: { return .None }
+        }
+    }
+}
+
+fn graphFormat(seconds i64, pattern String) String {
+    const spec = glib.NewCText(pattern)
+    // SAFETY: DateTimeFromFull takes ownership of the date.
+    unsafe {
+        match glib.DateTimeFromFull(graphUtcDate(seconds)) {
+            Some(
+                date): { return glib.TextFromFull(
+                    graphDateFormat(date.Pointer(), spec.Pointer())) }
+            None: { return "" }
+        }
+    }
+}
+
+fn graphProperty(line String) String {
+    const colon = match text.Find(line, ":") {
+        Some(found): found
+        None: { return "" }
+    }
+    const head = texts.Slice(line, 0, colon)
+    texts.Lower(texts.Split(head, 59).At(0))
+}
+
+fn graphSeparator(line String) u64 {
+    var quoted = false
+    var i u64 = 0
+    while i < text.ByteLen(line) {
+        const c = texts.ByteAt(line, i)
+        if c == 34 { quoted = !quoted }
+        if c == 58 && !quoted return i
+        i += 1
+    }
+    text.ByteLen(line)
+}
+
+fn graphValue(line String) String {
+    const index = graphSeparator(line)
+    if index == text.ByteLen(line) return ""
+    texts.Slice(line, index + 1, text.ByteLen(line))
+}
+
+fn graphParameter(line String, key String) String {
+    const fields = texts.Split(texts.Slice(line, 0, graphSeparator(line)), 59)
+    var i = 0
+    while i < fields.Len() {
+        const field = fields.At(i)
+        i += 1
+        const split = match text.Find(field, "=") {
+            Some(found): found
+            None: { continue }
+        }
+        if texts.Lower(texts.Slice(field, 0, split)) != key continue
+        const raw = texts.Slice(field, split + 1, text.ByteLen(field))
+        if text.ByteLen(raw) >= 2 && text.StartsWith(raw, "\"") &&
+            text.EndsWith(raw, "\"") {
+            return texts.Slice(raw, 1, text.ByteLen(raw) - 1)
+        }
+        return raw
+    }
+    ""
+}
+
+fn graphDateOnly(line String) bool {
+    const data = graphValue(line)
+    text.ByteLen(data) < 15 || texts.ByteAt(data, 8) != 84 ||
+        texts.Lower(graphParameter(line, "value")) == "date"
+}
+
+fn graphIcsStamp(line String) Option<i64> {
+    const data = texts.Trim(graphValue(line))
+    if text.ByteLen(data) < 8 return .None
+    var iso = texts.Slice(data, 0, 4) + "-" + texts.Slice(data, 4, 6) + "-" +
+        texts.Slice(data, 6, 8)
+    if graphDateOnly(line) return graphStamp(iso, "UTC", false)
+    iso += "T" + texts.Slice(data, 9, 11) + ":" + texts.Slice(data, 11, 13) +
+        ":" + texts.Slice(data, 13, 15)
+    if text.EndsWith(data, "Z") return graphStamp(iso, "UTC", false)
+    graphStamp(iso, graphParameter(line, "tzid"), true)
+}
+
+fn graphDurationUnit(code u64) i64 {
+    if code == 87 return 604800
+    if code == 68 return 86400
+    if code == 72 return 3600
+    if code == 77 return 60
+    if code == 83 return 1
+    0
+}
+
+fn graphDuration(value String) i64 {
+    var duration i64 = 0
+    var amount i64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const code = texts.ByteAt(value, index)
+        index += 1
+        if code >= 48 && code <= 57 {
+            if amount > 100000000 return 0
+            const digit = i64.From(code - 48) else { return 0 }
+            amount = amount * 10 + digit
+            continue
+        }
+        duration += amount * graphDurationUnit(code)
+        amount = 0
+    }
+    if text.StartsWith(value, "-") return -duration
+    duration
+}

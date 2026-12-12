@@ -1,0 +1,482 @@
+package sinty.services
+
+import sinty
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.format
+import std.text
+import texts
+
+extern c fn calSession() *void as soup_session_new
+extern c fn calTimeout(
+    session *void,
+    seconds u32
+) void as soup_session_set_timeout
+extern c fn calAgent(
+    session *void,
+    name *const u8
+) void as soup_session_set_user_agent
+extern c fn calMessage(
+    method *const u8,
+    uri *const u8
+) *void as soup_message_new
+extern c fn calAddFlags(message *void, flags u32) void as soup_message_add_flags
+extern c fn calFeature(
+    session *void,
+    kind usize
+) void as soup_session_add_feature_by_type
+extern c fn calNtlm() usize as soup_auth_ntlm_get_type
+extern c fn calAuthenticate(
+    auth *void,
+    user *const u8,
+    password *const u8
+) void as soup_auth_authenticate
+extern c fn calHeaders(message *void) *void as soup_message_get_request_headers
+extern c fn calReplyHeaders(
+    message *void
+) *void as soup_message_get_response_headers
+extern c fn calSet(
+    headers *void,
+    name *const u8,
+    value *const u8
+) void as soup_message_headers_replace
+extern c fn calGet(
+    headers *void,
+    name *const u8
+) *const u8 as soup_message_headers_get_one
+extern c fn calBody(
+    message *void,
+    mime *const u8,
+    block *void
+) void as soup_message_set_request_body_from_bytes
+extern c fn calSend(
+    session *void,
+    message *void,
+    stop *void,
+    error **void
+) *void as soup_session_send_and_read
+extern c fn calStatus(message *void) u32 as soup_message_get_status
+extern c fn calBytes(block *void, size *usize) *const u8 as g_bytes_get_data
+extern c fn calBase64(value *const u8, size usize) *u8 as g_base64_encode
+extern c fn calUnbase64(value *const u8, size *usize) *u8 as g_base64_decode
+extern c fn calFree(value *void) void as g_free
+extern c fn calResolve(
+    base *const u8,
+    relative *const u8,
+    flags u32,
+    error **void
+) *u8 as g_uri_resolve_relative
+extern c fn calDecodeUri(
+    value *const u8,
+    illegal *const u8
+) *u8 as g_uri_unescape_string
+
+struct calendarResponse {
+    status u32
+    data String
+    etag String
+    location String
+}
+
+fn calendarError(message String) CalendarSyncError {
+    CalendarSyncError { Offline = false Conflict = false Message = text.Copy(
+            message) }
+}
+
+fn calendarStatusError(status u32) CalendarSyncError {
+    CalendarSyncError {
+        Offline = status == 0
+        Conflict = status == 409 || status == 412
+        Message = if status == 0 { "The calendar server is unavailable" }
+        else { "Calendar request failed (HTTP " + format.U32(status) + ")" }
+    }
+}
+
+fn calendarEncode(value String) String {
+    const data = glib.NewCText(value)
+    const size = usize.From(text.ByteLen(value))
+    // SAFETY: data spans size bytes and GLib returns an owned string.
+    unsafe { return glib.TextFromFull(calBase64(data.Pointer(), size)) }
+}
+
+fn calendarRaw(data *const u8, size usize) String {
+    if isNull(data) || size == 0 return ""
+    // SAFETY: the caller keeps the native buffer alive during the copy.
+    unsafe {
+        const raw = bytes.CopyFromRaw(data, u64.From(size)) else { return "" }
+        const decoded = raw.Text() else { return "" }
+        return text.Copy(decoded)
+    }
+}
+
+fn calendarDecode(value String) String {
+    const data = glib.NewCText(value)
+    var size usize = 0
+    // SAFETY: the decoder returns an owned buffer with its exact byte count.
+    unsafe {
+        const raw = calUnbase64(data.Pointer(), addressOf(size))
+        const result = calendarRaw(raw, size)
+        calFree(pointerCast<*void>(raw))
+        return result
+    }
+}
+
+fn calendarUnescape(value String) String {
+    const data = glib.NewCText(value)
+    // SAFETY: a null illegal character list permits all valid URI escapes.
+    unsafe {
+        return glib.TextFromFull(calDecodeUri(data.Pointer(),
+                null<*const u8>()))
+    }
+}
+
+fn calendarResolve(base String, relative String) String {
+    const origin = glib.NewCText(base)
+    const link = glib.NewCText(relative)
+    // SAFETY: GLib owns neither input and returns a newly allocated URI.
+    unsafe {
+        return glib.TextFromFull(calResolve(origin.Pointer(), link.Pointer(),
+                glib.UriFlagsEncoded(), null<**void>()))
+    }
+}
+
+fn calendarOrigin(url String) String {
+    if text.Contains(url, "#") || text.Contains(url, "\\") return ""
+    const uri = glib.UriParse(url, glib.UriFlagsEncoded()) else { return "" }
+    const scheme = uri.Scheme()
+    if (scheme != "https" && scheme != "http") || uri.Host() == "" ||
+        uri.Userinfo() != "" {
+        return ""
+    }
+    var port = uri.Port()
+    if port < 0 { port = if scheme == "https" { 443 } else { 80 } }
+    scheme + "://" + texts.Lower(uri.Host()) + ":" + format.I32(port)
+}
+
+fn calendarEndpoint(account sinty.Variant, key String, fallback String) String {
+    match account.Lookup("endpoints") {
+        Some(found): {
+            const value = found.LookupText(key, fallback)
+            if value == "" return text.Copy(fallback)
+            value
+        }
+        None: text.Copy(fallback)
+    }
+}
+
+fn calendarApi(account sinty.Variant) String {
+    const api = calendarEndpoint(account, "calendar-api", "")
+    if api == "" && calendarEndpoint(account, "caldav", "") != "" {
+        return "caldav"
+    }
+    api
+}
+
+fn calendarBase(account sinty.Variant) String {
+    const api = calendarApi(account)
+    if api == "graph" {
+        const base = calendarEndpoint(account, api,
+            "https://graph.microsoft.com/v1.0/")
+        if !text.EndsWith(base, "/") return base + "/"
+        return base
+    }
+    if api == "ews" || api == "caldav" return calendarEndpoint(account, api, "")
+    ""
+}
+
+fn calendarAccountCall(
+    method String,
+    args sinty.Variant
+) Result<sinty.Variant, CalendarSyncError> {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return .Err(calendarError("Online Accounts is unavailable")) }
+    }
+    const reply = bus.CallSync("dev.sinty.Accounts", "/dev/sinty/Accounts",
+        "dev.sinty.Accounts", method, args, 120000)
+    gobject.Unref(bus.Pointer())
+    match reply {
+        Ok(value): .Ok($value)
+        Err(problem): {
+            discard problem
+            return .Err(
+                calendarError(
+                    "Online Accounts could not authorize calendar access"))
+        }
+    }
+}
+
+fn calendarAccountAuth(
+    account sinty.Variant,
+    refresh bool
+) Result<sinty.Variant, CalendarSyncError> {
+    const id = sinty.VariantText(account.LookupText("id", ""))
+    const capability = sinty.VariantText("calendar")
+    if account.LookupText("auth", "") == "oauth2" {
+        return calendarAccountCall("GetAccessToken",
+            sinty.VariantTuple3(id, capability, sinty.VariantBool(refresh)))
+    }
+    calendarAccountCall("GetCredentials", sinty.VariantTuple2(id, capability))
+}
+
+fn calendarProfileMatches(
+    account sinty.Variant,
+    rows sinty.Variant
+) bool {
+    if !rows.Is("aa{sv}") return false
+    var i = 0
+    while i < rows.Len() {
+        const row = rows.At(i)
+        i += 1
+        if row.LookupText("id", "") != account.LookupText("id", "") continue
+        if !calendarEnabled(row) return false
+        for key in ["auth", "provider", "identity"] {
+            if row.LookupText(key, "") != account.LookupText(key, "") {
+                return false
+            }
+        }
+        return calendarApi(row) == calendarApi(account) &&
+            calendarBase(row) == calendarBase(account)
+    }
+    false
+}
+
+fn calendarAuth(
+    account sinty.Variant,
+    refresh bool
+) Result<sinty.Variant, CalendarSyncError> {
+    if !calendarEnabled(account) {
+        return .Err(calendarError("Calendar access is disabled"))
+    }
+    const auth = calendarAccountAuth(account, refresh) else problem {
+        return .Err($problem)
+    }
+    // Sign-in can finish after the account was removed or reconfigured.
+    const current = calendarAccountCall("ListAccounts",
+        sinty.VariantTuple0()) else problem { return .Err($problem) }
+    if !current.Is("(aa{sv})") || !calendarProfileMatches(account,
+        current.At(0)) {
+        return .Err(calendarError("Calendar account changed"))
+    }
+    .Ok($auth)
+}
+
+fn calendarHeader(message *void, name String, value String) void {
+    if value == "" || text.Contains(value, "\r") || text.Contains(value, "\n") {
+        return
+    }
+    const field = glib.NewCText(name)
+    const data = glib.NewCText(value)
+    // SAFETY: Soup copies both strings to the live message.
+    unsafe { calSet(calHeaders(message), field.Pointer(), data.Pointer()) }
+}
+
+fn calendarReplyHeader(message *void, name String) String {
+    const field = glib.NewCText(name)
+    // SAFETY: the message owns the response headers until released.
+    unsafe {
+        return glib.TextFromPointer(calGet(calReplyHeaders(message),
+                field.Pointer()))
+    }
+}
+
+fn calendarAuthorize(message *void, auth sinty.Variant) bool {
+    if auth.Is("(si)") {
+        calendarHeader(message, "Authorization", "Bearer " + auth.At(0).Text())
+        return true
+    }
+    if !auth.Is("(sss)") return false
+    const user = auth.At(0).Text()
+    const secret = auth.At(1).Text()
+    const kind = auth.At(2).Text()
+    if kind == "ntlm" {
+        const callback = cCallback<extern c fn(*void, *void, i32, *void) i32>(
+            fn(sender *void, challenge *void, retry i32) i32 capture($user,
+                $secret) {
+                discard sender
+                if retry != 0 return 0
+                const login = glib.NewCText(user)
+                const pass = glib.NewCText(secret)
+                // SAFETY: the signal borrows the challenge.
+                unsafe {
+                    calAuthenticate(challenge, login.Pointer(), pass.Pointer())
+                }
+                1
+            }, userData = 4)
+        const native = $callback.IntoNative()
+        discard gobject.Connect(message, "authenticate",
+            pointerAddress(native.Function),
+            native.Data, pointerAddress(native.Destroy))
+    } else {
+        if kind == "oauth2" {
+            calendarHeader(message, "Authorization", "Bearer " + secret)
+        }
+        else {
+            calendarHeader(message, "Authorization", "Basic " +
+                calendarEncode(user + ":" + secret))
+        }
+    }
+    true
+}
+
+fn calendarRequest(
+    session *void,
+    auth sinty.Variant,
+    route calendarRoute,
+    mime String,
+    data String,
+    depth String,
+    tag String
+) Result<calendarResponse, CalendarSyncError> {
+    const verb = glib.NewCText(route.method)
+    const target = glib.NewCText(route.url)
+    // SAFETY: the SoupMessage and reply each transfer a reference.
+    unsafe {
+        const pointer = calMessage(verb.Pointer(), target.Pointer())
+        if isNull(pointer) {
+            return .Err(calendarError("Invalid calendar address"))
+        }
+        const request = gobject.ObjectFrom(pointer, true)
+        const message = request.Pointer()
+        calAddFlags(message, 2)
+        if route.Authorized() && !calendarAuthorize(message, auth) {
+            return .Err(calendarError("Invalid calendar authorization"))
+        }
+        calendarHeader(message, "Depth", depth)
+        if mime == "application/json" {
+            calendarHeader(message, "Prefer", "outlook.timezone=\"UTC\"")
+        }
+        if tag == "*" { calendarHeader(message, "If-None-Match", "*") }
+        else { calendarHeader(message, "If-Match", tag) }
+        if text.StartsWith(mime, "text/xml") {
+            calendarHeader(message, "Accept", "text/xml")
+        }
+        if data != "" {
+            const native = glib.NewNativeBytes(bytes.FromText(data)) else {
+                return .Err(calendarError("Invalid calendar request"))
+            }
+            const kind = glib.NewCText(mime)
+            calBody(message, kind.Pointer(), native.Pointer())
+        }
+        const result = calSend(session, message, null<*void>(), null<**void>())
+        if isNull(result) return .Err(calendarStatusError(0))
+        const block = glib.NativeBytesFromFull(result)
+        var size usize = 0
+        const raw = calBytes(block.Pointer(), addressOf(size))
+        return .Ok(calendarResponse {
+            status = calStatus(message)
+            data = calendarRaw(raw, size)
+            etag = calendarReplyHeader(message, "ETag")
+            location = calendarReplyHeader(message, "Location")
+        })
+    }
+}
+
+fn calendarHttp(
+    account sinty.Variant,
+    method String,
+    url String,
+    mime String,
+    data String,
+    depth String,
+    tag String
+) Result<calendarResponse, CalendarSyncError> {
+    const origin = calendarOrigin(calendarBase(account))
+    if origin == "" || origin != calendarOrigin(url) {
+        return .Err(
+            calendarError(
+                "The calendar address is outside the account's server"))
+    }
+    if text.Contains(tag, "\n") || text.Contains(tag, "\r") {
+        return .Err(calendarError("Invalid calendar item tag"))
+    }
+    const session = calendarSession()
+    calendarSend(account, session.Pointer(), method, url, mime,
+        data, depth, tag)
+}
+
+fn calendarSession() gobject.Object {
+    const name = glib.NewCText("Singularity/1.0")
+    var pointer = calendarNull()
+    // SAFETY: this worker owns the SoupSession until the request is complete.
+    unsafe {
+        pointer = calSession()
+        calAgent(pointer, name.Pointer())
+        calTimeout(pointer, 60)
+        calFeature(pointer, calNtlm())
+    }
+    gobject.ObjectFrom(pointer, true)
+}
+
+fn calendarSend(
+    account sinty.Variant,
+    session *void,
+    method String,
+    url String,
+    mime String,
+    data String,
+    depth String,
+    tag String
+) Result<calendarResponse, CalendarSyncError> {
+    const firstAuth = calendarAuth(account, false) else problem {
+        return .Err($problem)
+    }
+    var auth = $firstAuth
+    var refresh = false
+    var route = calendarRouteFor(method, url)
+    while true {
+        const response = calendarHop(session, auth, route, mime, data, depth,
+            tag) else problem { return .Err($problem) }
+        const status = response.status
+        if status == 401 && route.Authorized() {
+            if !refresh && auth.Is("(si)") {
+                refresh = true
+                const renewed = calendarAuth(account, true) else problem {
+                    return .Err($problem)
+                }
+                auth = $renewed
+                route = calendarRouteFor(method, url)
+                continue
+            }
+            // A failed report cannot change the sign-in error.
+            discard calendarAccountCall("ReportProblem", sinty.VariantTuple3(
+                    sinty.VariantText(account.LookupText("id", "")),
+                    sinty.VariantText("calendar"),
+                    sinty.VariantText("reauth")))
+            return .Err(calendarError("Sign in again in Online Accounts"))
+        }
+        if !calendarRedirect(status) { return .Ok($response) }
+        if !route.Follow(status, response.location) break
+    }
+    .Err(calendarError("Invalid calendar redirect"))
+}
+
+fn calendarHop(
+    session *void,
+    auth sinty.Variant,
+    route calendarRoute,
+    mime String,
+    data String,
+    depth String,
+    tag String
+) Result<calendarResponse, CalendarSyncError> {
+    if !route.Authorized() {
+        // Keep the account session's authentication cache on its own origin.
+        const guest = calendarSession()
+        if route.method == "GET" {
+            return calendarRequest(guest.Pointer(), auth, route, "", "", "", "")
+        }
+        return calendarRequest(guest.Pointer(), auth, route, mime, data,
+            depth, "")
+    }
+    if route.method == "GET" {
+        return calendarRequest(session, auth, route, mime, "", "", "")
+    }
+    calendarRequest(session, auth, route, mime, data, depth, tag)
+}
+
+fn calendarNull() *void {
+    // SAFETY: this is a null sentinel for optional native arguments.
+    unsafe { return null<*void>() }
+}

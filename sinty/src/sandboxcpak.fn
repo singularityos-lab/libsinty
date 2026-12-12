@@ -1,0 +1,547 @@
+package sinty
+
+import keyfile
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sit.glib
+import std.fs
+import std.json as tree
+import std.path
+import std.text
+import texts
+
+fn sandboxCpakCommand(config sandboxConfig, args texts.List) Result<String,
+String> {
+    var words = ShellSplit(config.command)
+    if words.Len() == 0 { words.Append("cpak") }
+    if glib.FindProgramInPath(words.At(0)) == "" {
+        return .Err("cpak is unavailable")
+    }
+    var i = 0
+    while i < args.Len() {
+        words.Append(args.At(i))
+        i += 1
+    }
+    const result = RunCommand(words, CommandFlagsCapture()) else problem {
+        return .Err(problem)
+    }
+    if !result.Succeeded return .Err(text.Copy(result.ErrorOutput))
+    .Ok(text.Copy(result.Output))
+}
+
+fn sandboxCpakOrigin(entry keyfile.KeyFile) String {
+    const origin = sandboxSetting(entry, "Desktop Entry", "X-cpak-Origin", "")
+    if origin != "" return origin
+    const args = ShellSplit(sandboxSetting(entry, "Desktop Entry", "Exec", ""))
+    var i = 0
+    while i + 1 < args.Len() {
+        if args.At(i) == "--desktop-launch" return args.At(i + 1)
+        i += 1
+    }
+    ""
+}
+
+fn sandboxJsonArray(data String) own tree.Array {
+    const parsed = tree.Parse(data) else { return tree.NewArray() }
+    match parsed { Array(items): $items _: tree.NewArray() }
+}
+
+fn sandboxJsonObject(data String) own tree.Object {
+    const parsed = tree.Parse(data) else { return tree.NewObject() }
+    match parsed { Object(fields): $fields _: tree.NewObject() }
+}
+
+fn sandboxArray(&fields tree.Object, key String) own tree.Array {
+    match sjson.TakeArray(&fields, key) {
+        Some(items): $items
+        None: tree.NewArray()
+    }
+}
+
+fn sandboxStrings(&fields tree.Object, key String) texts.List {
+    var items = sandboxArray(&fields, key)
+    var names = texts.NewList()
+    while true {
+        const node = match items.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match node { Text(value): { names.Append($value) } _: {} }
+    }
+    names
+}
+
+fn sandboxCpakApps(
+    config sandboxConfig,
+    &apps col.Vec<SandboxApp>,
+    target String,
+    fallback String
+) void {
+    const output = sandboxCpakCommand(config, texts.Split("list --json",
+            32)) else {
+        return
+    }
+    var items = sandboxJsonArray(output)
+    while true {
+        const node = match items.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        var fields = match node { Object(found): $found _: { continue } }
+        const origin = sjson.TakeText(&fields, "origin", "")
+        if origin == "" || text.StartsWith(origin, "-") continue
+        if target != "" && texts.Lower(origin) != texts.Lower(target) continue
+        const version = sjson.TakeText(&fields, "version", "")
+        const title = sjson.TakeText(&fields, "name", origin)
+        const id = sjson.TakeText(&fields, "cpak_id", "")
+        const entries = sandboxStrings(&fields, "parsed_desktop_entries")
+        if entries.Len() == 0 && fallback == "" continue
+        const name = if title == "" {
+            text.Copy(origin)
+        } else {
+            text.Copy(title)
+        }
+        const desktop = if entries.Len() == 0 { text.Copy(fallback) } else {
+            "cpak-" + glib.ComputeChecksumForString(.Sha256, id) + "-" +
+                glib.PathGetBasename(entries.At(0))
+        }
+        const metadata = sandboxDesktop(desktop)
+        const declared = match sjson.TakeObject(&fields, "parsed_override") {
+            Some(info): {
+                const data = tree.Stringify(.Object($info)) else { continue }
+                data
+            }
+            None: "{}"
+        }
+        apps.Push(SandboxApp {
+            Backend = "cpak"
+            Id = text.Copy(origin)
+            Name = sandboxSetting(metadata, "Desktop Entry", "Name", name)
+            DesktopId = text.Copy(desktop)
+            PortalId = sandboxBare(desktop)
+            IconName = sandboxSetting(metadata, "Desktop Entry", "Icon",
+                "application-x-executable")
+            Version = version
+            declared = declared
+        })
+    }
+}
+
+fn sandboxCpakEffective(app SandboxApp) String {
+    if !sandboxComponent(app.Version) || text.StartsWith(app.Id, "/") {
+        return text.Copy(app.declared)
+    }
+    const components = texts.Split(app.Id, 47)
+    var i = 0
+    while i < components.Len() {
+        if !sandboxComponent(components.At(i)) return text.Copy(app.declared)
+        i += 1
+    }
+    const root = path.Join(glib.GetHomeDir(), ".config/cpak/overrides")
+    const file = path.Join(path.Join(path.Join(root, app.Id), app.Version),
+        "cpak.json")
+    const data = fs.ReadTextSync(file, 8388608) else {
+        return text.Copy(app.declared)
+    }
+    const parsed = tree.Parse(data) else { return text.Copy(app.declared) }
+    match parsed {
+        Object(fields): { discard fields data }
+        _: text.Copy(app.declared)
+    }
+}
+
+// Returns the file picker grants for an app as a cacheable snapshot.
+fn SandboxGrantList(app SandboxApp) String {
+    if app.Backend != "cpak" || app.declared == "" return ""
+    if app.Id == "" || text.StartsWith(app.Id, "-") return ""
+    var args = texts.Split("grant list", 32)
+    args.Append(text.Copy(app.Id))
+    args.Append("--json")
+    const data = sandboxCpakCommand(sandboxConfigLoad(), args) else {
+        return ""
+    }
+    data
+}
+
+fn sandboxCpakGrants(data String, &rows col.Vec<SandboxPermission>) void {
+    var items = sandboxJsonArray(data)
+    while true {
+        const node = match items.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        var fields = match node { Object(found): $found _: { continue } }
+        const id = sjson.TakeText(&fields, "id", "")
+        if id == "" || sjson.TakeText(&fields, "lifetime", "") == "session" {
+            continue
+        }
+        const selection = sjson.TakeText(&fields, "selection", "")
+        const name = glib.PathGetBasename(selection)
+        var row = sandboxToggle("files", "grant:" + id, "grant", "", false)
+        row.Kind = "filesystem"
+        row.Enabled = true
+        row.DefaultEnabled = true
+        row.Editable = false
+        row.Revocable = true
+        row.Value = sjson.TakeText(&fields, "access", "")
+        row.Label = if row.Value == "read-only" {
+            i18n.Fill1(i18n.Tr("%s, read only"), name)
+        } else {
+            text.Copy(name)
+        }
+        row.Detail = i18n.Fill1(i18n.Tr("%s, chosen in the file picker"),
+            selection)
+        rows.Push($row)
+    }
+}
+
+struct sandboxCpakValues {
+    files sandboxValues
+    bus sandboxValues
+    environment sandboxValues
+    talkNames texts.List
+    talkRules texts.List
+    owners texts.List
+}
+
+fn sandboxCpakValuesOf(data String) sandboxCpakValues {
+    var root = sandboxJsonObject(data)
+    var files = sandboxEmptyValues()
+    var bus = sandboxEmptyValues()
+    var environment = sandboxEmptyValues()
+    var directories = sandboxArray(&root, "filesystem")
+    while true {
+        const node = match directories.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        var fields = match node { Object(found): $found _: { continue } }
+        const name = sjson.TakeText(&fields, "path", "")
+        const access = sjson.TakeText(&fields, "access", "")
+        if name != "" {
+            files.put(name, if access == "" { "read-write"
+            } else {
+                text.Copy(access) })
+        }
+    }
+    var session = match sjson.TakeObject(&root, "sessionBus") {
+        Some(found): $found
+        None: tree.NewObject()
+    }
+    var talk = sandboxArray(&session, "talk")
+    var names = texts.NewList()
+    var rules = texts.NewList()
+    while true {
+        const node = match talk.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        const rule = tree.Stringify($node) else { continue }
+        var fields = sandboxJsonObject(rule)
+        const name = sjson.TakeText(&fields, "name", "")
+        if name == "" continue
+        bus.put(name, "talk")
+        names.Append($name)
+        rules.Append($rule)
+    }
+    const owners = sandboxStrings(&session, "own")
+    var i = 0
+    while i < owners.Len() {
+        bus.put(owners.At(i), "own")
+        i += 1
+    }
+    const entries = sandboxStrings(&root, "env")
+    i = 0
+    while i < entries.Len() {
+        const pair = texts.Cut(entries.At(i), "=")
+        i += 1
+        if pair.Before != "" && pair.Found {
+            environment.put(pair.Before, pair.After)
+        }
+    }
+    sandboxCpakValues {
+        files = files
+        bus = bus
+        environment = environment
+        talkNames = names
+        talkRules = rules
+        owners = owners
+    }
+}
+
+fn sandboxCpakPermissions(app SandboxApp, grants String)
+col.Vec<SandboxPermission> {
+    var rows = col.NewVec<SandboxPermission>()
+    if app.declared == "" return rows
+    const effective = sandboxCpakEffective(app)
+    var before = sandboxJsonObject(app.declared)
+    var now = sandboxJsonObject(effective)
+    const toggles = sandboxCpakToggles()
+    var i = 0
+    while i < toggles.Len() {
+        var row = col.At(toggles, i)
+        i += 1
+        row.DefaultEnabled = sjson.TakeBool(&before, row.NativeKey, false)
+        row.Enabled = sjson.TakeBool(&now, row.NativeKey, false)
+        if row.legacy && !row.Enabled && !row.DefaultEnabled continue
+        row.Overridden = row.Enabled != row.DefaultEnabled
+        row.Label = sandboxCpakLabel(row.Key)
+        rows.Push($row)
+    }
+    const declared = sandboxCpakValuesOf(app.declared)
+    const values = sandboxCpakValuesOf(effective)
+    var paths = sandboxStandardPaths()
+    sandboxExtend(&paths, declared.files.keys)
+    sandboxExtend(&paths, values.files.keys)
+    i = 0
+    while i < paths.Len() {
+        const name = paths.At(i)
+        i += 1
+        var row = sandboxToggle("files", name, "filesystem", "", false)
+        row.Kind = "filesystem"
+        row.DefaultEnabled = declared.files.keys.Contains(name)
+        row.Enabled = values.files.keys.Contains(name)
+        row.DefaultValue = declared.files.get(name, "")
+        row.Value = values.files.get(name, "")
+        row.Overridden = row.Enabled != row.DefaultEnabled ||
+            row.Value != row.DefaultValue
+        row.Label = SandboxFilesystemLabel(if row.Value == "read-only" {
+            name + ":ro"
+        } else {
+            text.Copy(name)
+        })
+        row.Detail = text.Copy(name)
+        rows.Push($row)
+    }
+    if grants != "" { sandboxCpakGrants(grants, &rows) }
+    var services = texts.NewList()
+    sandboxExtend(&services, declared.bus.keys)
+    sandboxExtend(&services, values.bus.keys)
+    i = 0
+    while i < services.Len() {
+        const name = services.At(i)
+        i += 1
+        var row = sandboxToggle("session-bus", name, "sessionBus", "", false)
+        row.Kind = "bus"
+        row.DefaultEnabled = declared.bus.keys.Contains(name)
+        row.Enabled = values.bus.keys.Contains(name)
+        row.DefaultValue = declared.bus.get(name, "none")
+        row.Value = values.bus.get(name, "none")
+        row.Overridden = row.Enabled != row.DefaultEnabled
+        row.Label = text.Copy(name)
+        row.Detail = text.Copy(row.Value)
+        rows.Push($row)
+    }
+    i = 0
+    while i < values.environment.keys.Len() {
+        const name = values.environment.keys.At(i)
+        i += 1
+        var row = sandboxToggle("environment", name, "env", "", false)
+        row.Kind = "value"
+        row.Editable = false
+        row.DefaultEnabled = declared.environment.keys.Contains(name)
+        row.Enabled = true
+        row.DefaultValue = declared.environment.get(name, "")
+        row.Value = values.environment.get(name, "")
+        row.Overridden = row.Value != row.DefaultValue
+        row.Label = text.Copy(name)
+        row.Detail = text.Copy(row.Value)
+        rows.Push($row)
+    }
+    rows
+}
+
+fn sandboxExtend(&list texts.List, values texts.List) void {
+    var i = 0
+    while i < values.Len() {
+        sandboxUnique(&list, values.At(i))
+        i += 1
+    }
+}
+
+fn sandboxCpakFile(&writer sjson.Writer, name String, mode String) void {
+    writer.BeginObject()
+    writer.SetMemberName("path")
+    writer.AddStringValue(name)
+    writer.SetMemberName("access")
+    writer.AddStringValue(mode)
+    writer.EndObject()
+}
+
+fn sandboxCpakFiles(app SandboxApp, key String, enabled bool) String {
+    const current = sandboxCpakValuesOf(sandboxCpakEffective(app))
+    const defaults = sandboxCpakValuesOf(app.declared)
+    var writer = sjson.NewWriter(false)
+    writer.BeginArray()
+    var i = 0
+    while i < current.files.keys.Len() {
+        const name = current.files.keys.At(i)
+        if name != key {
+            sandboxCpakFile(&writer, name, current.files.values.At(i))
+        }
+        i += 1
+    }
+    if enabled {
+        sandboxCpakFile(&writer, key, defaults.files.get(key,
+                current.files.get(key, "read-write")))
+    }
+    writer.EndArray()
+    writer.Text()
+}
+
+fn sandboxCpakBus(app SandboxApp, key String, enabled bool) String {
+    const current = sandboxCpakValuesOf(sandboxCpakEffective(app))
+    const defaults = sandboxCpakValuesOf(app.declared)
+    var talk = texts.NewList()
+    var owners = current.owners.Without(key)
+    var i = 0
+    while i < current.talkNames.Len() {
+        if current.talkNames.At(i) != key {
+            talk.Append(current.talkRules.At(i))
+        }
+        i += 1
+    }
+    if enabled {
+        i = 0
+        while i < defaults.talkNames.Len() {
+            if defaults.talkNames.At(i) == key {
+                talk.Append(defaults.talkRules.At(i))
+            }
+            i += 1
+        }
+        if defaults.owners.Contains(key) { owners.Append(text.Copy(key)) }
+        if !defaults.bus.keys.Contains(key) {
+            var rule = sjson.NewWriter(false)
+            rule.BeginObject()
+            rule.SetMemberName("name")
+            rule.AddStringValue(key)
+            rule.EndObject()
+            talk.Append(rule.Text())
+        }
+    }
+    sandboxBusPolicy(talk, owners)
+}
+
+fn sandboxBusPolicy(talk texts.List, owners texts.List) String {
+    var i = 0
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    if talk.Len() > 0 {
+        writer.SetMemberName("talk")
+        writer.BeginArray()
+        i = 0
+        while i < talk.Len() {
+            writer.AddRawValue(talk.At(i))
+            i += 1
+        }
+        writer.EndArray()
+    }
+    if owners.Len() > 0 {
+        writer.SetMemberName("own")
+        writer.BeginArray()
+        i = 0
+        while i < owners.Len() {
+            writer.AddStringValue(owners.At(i))
+            i += 1
+        }
+        writer.EndArray()
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn sandboxCpakOverride(app SandboxApp, key String, value String) bool {
+    if app.Id == "" || text.StartsWith(app.Id, "-") return false
+    var args = texts.NewList()
+    args.Append("override")
+    args.Append(text.Copy(app.Id))
+    args.Append("-k")
+    args.Append(text.Copy(key))
+    args.Append("-v")
+    args.Append(text.Copy(value))
+    const output = sandboxCpakCommand(sandboxConfigLoad(), args) else {
+        return false
+    }
+    discard output
+    true
+}
+
+fn sandboxCpakWrite(
+    app SandboxApp,
+    permission SandboxPermission,
+    enabled bool
+) bool {
+    if permission.Revocable && text.StartsWith(permission.Key, "grant:") {
+        const grant = texts.Slice(permission.Key, 6,
+            text.ByteLen(permission.Key))
+        if grant == "" || text.StartsWith(grant, "-") return false
+        var args = texts.Split("grant revoke", 32)
+        args.Append(text.Copy(app.Id))
+        args.Append($grant)
+        const output = sandboxCpakCommand(sandboxConfigLoad(), args) else {
+            return false
+        }
+        discard output
+        return true
+    }
+    if !permission.Editable || permission.NativeKey == "" return false
+    var value = if enabled { "true" } else { "false" }
+    if permission.NativeKey == "filesystem" {
+        value = sandboxCpakFiles(app, permission.Key, enabled)
+    }
+    if permission.NativeKey == "sessionBus" {
+        value = sandboxCpakBus(app, permission.Key, enabled)
+    }
+    sandboxCpakOverride(app, permission.NativeKey, value)
+}
+
+// Returns the domain allow list for a cpak application.
+fn SandboxDomains(app SandboxApp) texts.List {
+    if app.Backend != "cpak" return texts.NewList()
+    var root = sandboxJsonObject(sandboxCpakEffective(app))
+    sandboxStrings(&root, "networkDomains")
+}
+
+// Checks each DNS label before it is added to a sandbox allow list.
+fn ValidSandboxDomain(domain String) bool {
+    if domain == "" || text.ByteLen(domain) > 253 ||
+        !text.Contains(domain, ".") {
+        return false
+    }
+    const labels = texts.Split(domain, 46)
+    var i = 0
+    while i < labels.Len() {
+        const label = labels.At(i)
+        if label == "" || text.ByteLen(label) > 63 ||
+            text.StartsWith(label, "-") || text.EndsWith(label, "-") {
+            return false
+        }
+        var at u64 = 0
+        while at < text.ByteLen(label) {
+            const c = texts.ByteAt(label, at)
+            if c != 45 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) &&
+                !(c >= 97 && c <= 122) { return false }
+            at += 1
+        }
+        i += 1
+    }
+    true
+}
+
+// Replaces the cpak network allow list. An empty list allows all domains.
+fn SetSandboxDomains(app SandboxApp, domains texts.List) bool {
+    if app.Backend != "cpak" return false
+    var writer = sjson.NewWriter(false)
+    writer.BeginArray()
+    var i = 0
+    while i < domains.Len() {
+        const domain = texts.Lower(texts.Trim(domains.At(i)))
+        i += 1
+        if domain == "" continue
+        if !ValidSandboxDomain(domain) return false
+        writer.AddStringValue(domain)
+    }
+    writer.EndArray()
+    sandboxCpakOverride(app, "networkDomains", writer.Text())
+}

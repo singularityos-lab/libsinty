@@ -239,6 +239,23 @@ struct Invocation {
         }
     }
 
+    // Returns a one-shot failure callback for the owning main context.
+    // Send exactly one reply or failure for this invocation.
+    fn DeferFailure(self) fn(String, String) void {
+        var pending = self.pointer
+        fn(name String, message String) void capture(var $pending) {
+            if isNull(pending) return
+            const invocation = pending
+            pending = nullPointer()
+            const kind = glib.NewCText(name)
+            const reason = glib.NewCText(message)
+            // SAFETY: the pending invocation is consumed by this failure.
+            unsafe {
+                invocationError(invocation, kind.Pointer(), reason.Pointer())
+            }
+        }
+    }
+
     // Takes responsibility for a pending reply on the owning main context.
     // Send a results tuple or a message for org.freedesktop.DBus.Error.Failed.
     fn DeferReply(self) fn(Result<Variant, String>) void {
@@ -895,4 +912,86 @@ fn ActivateRemoteAction(
             }
         }
     )
+}
+
+extern c fn outputOpen(path *const u8, flags i32, mode i32) i32 as g_open
+extern c fn outputClose(fd i32, error *void) i32 as g_close
+extern c fn outputFiles() *void as g_unix_fd_list_new
+extern c fn outputAppend(
+    list *void,
+    fd i32,
+    error **void
+) i32 as g_unix_fd_list_append
+
+fn outputFileList(file String) Result<*void, String> {
+    const path = glib.NewCText(file)
+    const writeCreateTruncate = 1 | 64 | 512
+    const closeOnExec = 524288
+    // SAFETY: append duplicates the descriptor, leaving us the original.
+    unsafe {
+        const fd = outputOpen(path.Pointer(),
+            writeCreateTruncate | closeOnExec, 384)
+        if fd < 0 return .Err("cannot open " + file)
+        const list = outputFiles()
+        const slot = errorSlot()
+        const index = outputAppend(list, fd, slot)
+        discard outputClose(fd, nullPointer())
+        const message = takeError(slot)
+        if index < 0 {
+            fileListUnref(list)
+            return .Err(message)
+        }
+        return .Ok(list)
+    }
+}
+
+methods Bus {
+    // Sends a writable file as handle zero and returns the method reply.
+    fn CallWritingFile(
+        self,
+        name String,
+        path String,
+        iface String,
+        method String,
+        parameters Variant,
+        file String,
+        flags u32,
+        limit i32,
+        $done fn(Option<Variant>, String) void
+    ) void {
+        const list = outputFileList(file) else problem {
+            done(.None, problem)
+            return
+        }
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(source *void, result *void) void capture($done) {
+                const slot = errorSlot()
+                // SAFETY: the reply is owned and no return files are needed.
+                unsafe {
+                    const reply = busCallFilesFinish(source,
+                        null<**void>(), result, slot)
+                    const message = takeError(slot)
+                    if isNull(reply) {
+                        done(.None, message)
+                        return
+                    }
+                    done(.Some(Variant { pointer = reply }), "")
+                }
+            },
+            userData = 3
+        )
+        const native = $callback.IntoNativeOnce()
+        const target = cTextOrNull(name)
+        const object = cTextOrNull(path)
+        const named = cTextOrNull(iface)
+        const call = cTextOrNull(method)
+        // SAFETY: GIO retains the list and calls the completion once.
+        unsafe {
+            busCallFiles(self.pointer, target.Pointer(), object.Pointer(),
+                named.Pointer(), call.Pointer(), parameters.Pointer(),
+                nullPointer(), flags, limit, list, nullPointer(),
+                native.Function, native.Data)
+            fileListUnref(list)
+        }
+    }
 }

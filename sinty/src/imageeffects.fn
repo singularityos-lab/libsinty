@@ -1,0 +1,321 @@
+package sinty
+
+import reals
+import sit.display
+import sit.glib
+import std.bytes
+import std.text
+
+fn saturatedComponent(luma f64, channel u64, factor f64) u64 {
+    const value = luma + factor * (reals.OfUnsigned(channel) - luma)
+    if value <= 0.0 return 0
+    if value >= 255.0 return 255
+    const rounded = u64.From(reals.Whole(value + 0.5)) else { return 0 }
+    rounded
+}
+
+fn copyChannels(
+    &target bytes.Builder,
+    data bytes.Bytes,
+    offset u64,
+    count u64
+) bool {
+    var c u64 = 0
+    while c < count {
+        const value = data.At(offset + c) else { return false }
+        target.WriteByte(value) else { return false }
+        c += 1
+    }
+    true
+}
+
+fn writeSaturatedPixel(
+    &target bytes.Builder,
+    data bytes.Bytes,
+    offset u64,
+    channels u64,
+    factor f64
+) bool {
+    const red = data.At(offset) else { return false }
+    const green = data.At(offset + 1) else { return false }
+    const blue = data.At(offset + 2) else { return false }
+    const luma = 0.2126 * reals.OfUnsigned(red) +
+        0.7152 * reals.OfUnsigned(green) +
+        0.0722 * reals.OfUnsigned(blue)
+    for channel in [red, green, blue] {
+        const value = saturatedComponent(luma, channel, factor)
+        target.WriteByte(value) else { return false }
+    }
+    if channels == 4 { return copyChannels(&target, data, offset + 3, 1) }
+    true
+}
+
+fn saturatedPixels(
+    data bytes.Bytes,
+    width u64,
+    height u64,
+    stride u64,
+    channels u64,
+    factor f64
+) Option<own bytes.Bytes> {
+    const created = bytes.NewBuilder(
+        width * height * channels) else { return .None }
+    var target = $created
+    var y u64 = 0
+    while y < height {
+        var x u64 = 0
+        while x < width {
+            const offset = y * stride + x * channels
+            if !writeSaturatedPixel(&target, data, offset, channels, factor) {
+                return .None
+            }
+            x += 1
+        }
+        y += 1
+    }
+    const result = target.Finish() else { return .None }
+    .Some($result)
+}
+
+struct pixelSums {
+    values [4]u64 = [0, 0, 0, 0]
+
+    fn adjust(
+        &self,
+        data bytes.Bytes,
+        offset u64,
+        channels u64,
+        add bool
+    ) bool {
+        var c u64 = 0
+        while c < channels {
+            const value = data.At(offset + c) else { return false }
+            const index = usize.From(c)
+            if add {
+                self.values[index] += value
+            } else {
+                self.values[index] -= value
+            }
+            c += 1
+        }
+        true
+    }
+
+    fn writeMean(self, &target bytes.Builder, channels u64, count u64) bool {
+        var c u64 = 0
+        while c < channels {
+            const mean = self.values[usize.From(c)] / count
+            target.WriteByte(mean) else { return false }
+            c += 1
+        }
+        true
+    }
+}
+
+fn blurColumn(
+    &target bytes.Builder,
+    data bytes.Bytes,
+    offset u64,
+    height u64,
+    stride u64,
+    channels u64,
+    radius u64
+) bool {
+    var sums = pixelSums {}
+    var start u64 = 0
+    var end u64 = 0
+    var y u64 = 0
+    while y < height {
+        if y > radius {
+            if !sums.adjust(data, start * stride + offset, channels, false) {
+                return false
+            }
+            start += 1
+        }
+        while end < height && end <= y + radius {
+            if !sums.adjust(data, end * stride + offset, channels, true) {
+                return false
+            }
+            end += 1
+        }
+        if !sums.writeMean(&target, channels, end - start) return false
+        y += 1
+    }
+    true
+}
+
+// Writes the filtered columns as rows so the next pass can use the same
+// sliding sum. At the edges only pixels inside the image enter the mean.
+fn blurColumns(
+    data bytes.Bytes,
+    width u64,
+    height u64,
+    stride u64,
+    channels u64,
+    radius u64
+) Option<own bytes.Bytes> {
+    const created = bytes.NewBuilder(
+        width * height * channels) else { return .None }
+    var target = $created
+    var x u64 = 0
+    while x < width {
+        if !blurColumn(&target, data, x * channels, height, stride,
+            channels, radius) {
+            return .None
+        }
+        x += 1
+    }
+    const result = target.Finish() else { return .None }
+    .Some($result)
+}
+
+fn transposePixels(
+    data bytes.Bytes,
+    width u64,
+    height u64,
+    stride u64,
+    channels u64
+) Option<own bytes.Bytes> {
+    const created = bytes.NewBuilder(
+        width * height * channels) else { return .None }
+    var target = $created
+    var x u64 = 0
+    while x < width {
+        var y u64 = 0
+        while y < height {
+            const offset = y * stride + x * channels
+            if !copyChannels(&target, data, offset, channels) { return .None }
+            y += 1
+        }
+        x += 1
+    }
+    const result = target.Finish() else { return .None }
+    .Some($result)
+}
+
+fn boxBlurPixels(
+    data bytes.Bytes,
+    width u64,
+    height u64,
+    stride u64,
+    channels u64,
+    radius u64
+) Option<own bytes.Bytes> {
+    // Match horizontal-first integer rounding on every pass.
+    const rotated = match transposePixels(data, width, height, stride,
+        channels) {
+        Some(itemValue): $itemValue
+        None: { return .None }
+    }
+    var current = $rotated
+    var pass = 0
+    while pass < 3 {
+        const first = match blurColumns(current, height, width,
+            height * channels,
+            channels, radius) {
+            Some(itemValue): $itemValue
+            None: { return .None }
+        }
+        const second = match blurColumns(first, width, height, width * channels,
+            channels, radius) {
+            Some(itemValue): $itemValue
+            None: { return .None }
+        }
+        current = $second
+        pass += 1
+    }
+    transposePixels(current, height, width, height * channels, channels)
+}
+
+fn filteredPixels(
+    image ScaledImage,
+    effect String,
+    radius i32
+) Option<ScaledImage> {
+    const width = u64.From(image.Width) else { return .None }
+    const height = u64.From(image.Height) else { return .None }
+    const channels u64 = if image.HasAlpha { 4 } else { 3 }
+    const stride = image.Pixels.Stride
+    const length = image.Pixels.Data.Len() else { return .None }
+    if width == 0 || height == 0 || stride < width * channels ||
+        height > length / stride {
+        return .None
+    }
+    const r = u64.From(radius) else { return .None }
+    const pixels = if effect == "grayscale" { saturatedPixels(image.Pixels.Data,
+        width, height, stride, channels, 0.0) }
+    else { boxBlurPixels(image.Pixels.Data, width, height, stride, channels,
+        r) }
+    const result = match pixels {
+        Some(foundValue): $foundValue
+        None: { return .None }
+    }
+    .Some(ScaledImage {
+        Width = image.Width
+        Height = image.Height
+        HasAlpha = image.HasAlpha
+        Pixels = display.DownloadedPixels { Data = $result
+            Stride = width * channels }
+    })
+}
+
+// Caches grayscale or three box blur passes by pixel content.
+fn ApplyImageEffect(
+    $image ScaledImage,
+    effect String,
+    blurRadius i32
+) Option<ScaledImage> {
+    if effect != "grayscale" && effect != "blur" return .Some($image)
+    const hash = glib.ComputeChecksum(.Sha256,
+        image.Pixels.Data) else { return .None }
+    const alpha = if image.HasAlpha { "1" } else { "0" }
+    const id = hash + "\n" + magnitudeText(image.Width) + "x" +
+        magnitudeText(image.Height) + "\n" +
+        unsignedText(image.Pixels.Stride) + "\n" + alpha + "\n" + effect +
+            "\n" + magnitudeText(blurRadius)
+    var radius = blurRadius
+    if radius < 1 { radius = 1 }
+    if radius > 64 { radius = 64 }
+    const mode = text.Copy(effect)
+    const packed = SharedCompute().Call(7, ComputeKey("wallpaper-effect",
+        bytes.FromText(id)),
+        fn() own bytes.Bytes capture($image, $mode, radius) {
+            const result = match filteredPixels(image, mode,
+                radius) {
+                Some(itemValue): $itemValue
+                None: { return bytes.FromText("") }
+            }
+            packScaledImage(result)
+        })
+    unpackScaledImage(packed)
+}
+
+// Scales the blur to the output width before applying the color gain.
+fn MediaBackdrop(
+    path String,
+    width i32,
+    blur i32,
+    gain f64
+) Option<display.Texture> {
+    if width <= 0 || blur < 0 || blur > 256 return .None
+    const small = LoadScaledImage(path, 256, 256, true) else { return .None }
+    const radius = (blur * small.Width + width / 2) / width
+    var image = match ApplyImageEffect($small, "blur", radius) {
+        Some(found): $found
+        None: { return .None }
+    }
+    const w = u64.From(image.Width) else { return .None }
+    const h = u64.From(image.Height) else { return .None }
+    const channels u64 = if image.HasAlpha { 4 } else { 3 }
+    const data = match saturatedPixels(image.Pixels.Data, w, h,
+        image.Pixels.Stride, channels, gain) {
+        Some(pixels): $pixels
+        None: { return .None }
+    }
+    image.Pixels = display.DownloadedPixels {
+        Data = $data
+        Stride = w * channels
+    }
+    const texture = scaledTexture(image) else { return .None }
+    .Some($texture)
+}

@@ -1,0 +1,299 @@
+package sinty
+
+import keyfile
+import sinty.collections as col
+import sit.glib
+import std.fs
+import std.path
+import std.text
+import texts
+
+struct sandboxValues {
+    keys texts.List
+    values texts.List
+
+    fn put(&self, key String, value String) void {
+        const index = self.keys.Find(key)
+        if index < 0 {
+            self.keys.Append(text.Copy(key))
+            self.values.Append(text.Copy(value))
+        } else {
+            self.values.Set(index, text.Copy(value))
+        }
+    }
+
+    fn get(self, key String, fallback String) String {
+        const index = self.keys.Find(key)
+        if index < 0 return text.Copy(fallback)
+        self.values.At(index)
+    }
+
+    fn names(self, context String, &names texts.List) void {
+        const prefix = context + "/"
+        var i = 0
+        while i < self.keys.Len() {
+            const key = self.keys.At(i)
+            i += 1
+            if text.StartsWith(key, prefix) {
+                sandboxUnique(&names, texts.Slice(key, text.ByteLen(prefix),
+                        text.ByteLen(key)))
+            }
+        }
+    }
+}
+
+fn sandboxEmptyValues() sandboxValues {
+    sandboxValues { keys = texts.NewList() values = texts.NewList() }
+}
+
+fn sandboxFlatpakOverride(config sandboxConfig, id String) String {
+    path.Join(path.Join(config.userDir, "overrides"), id)
+}
+
+fn sandboxFlatpakMetadata(config sandboxConfig, id String) String {
+    if !sandboxComponent(id) return ""
+    for root in [text.Copy(config.userDir), text.Copy(config.systemDir)] {
+        const file = path.Join(path.Join(path.Join(root, "app"), id),
+            "current/active/metadata")
+        if glib.FileTest(file, glib.FileTestIsRegular()) return file
+    }
+    ""
+}
+
+fn sandboxFlatpakApps(config sandboxConfig, &apps col.Vec<SandboxApp>) void {
+    var seen = texts.NewList()
+    for root in [text.Copy(config.userDir), text.Copy(config.systemDir)] {
+        const names = FolderNames(path.Join(root, "app"))
+        var i = 0
+        while i < names.Len() {
+            const id = names.At(i)
+            i += 1
+            if seen.Contains(id) || sandboxFlatpakMetadata(config, id) == "" {
+                continue
+            }
+            seen.Append(text.Copy(id))
+            const desktop = id + ".desktop"
+            const entry = sandboxDesktop(desktop)
+            apps.Push(SandboxApp {
+                Backend = "flatpak"
+                Id = text.Copy(id)
+                Name = sandboxSetting(entry, "Desktop Entry", "Name", id)
+                DesktopId = desktop
+                PortalId = text.Copy(id)
+                IconName = sandboxSetting(entry, "Desktop Entry", "Icon", id)
+                Version = ""
+                declared = ""
+            })
+        }
+    }
+}
+
+fn sandboxFlatpakSection(context String) String {
+    if context == "session-bus" return "Session Bus Policy"
+    if context == "system-bus" return "System Bus Policy"
+    if context == "environment" return "Environment"
+    "Context"
+}
+
+fn sandboxFlatpakGroup(context String) String {
+    if context == "shared" return "network"
+    if context == "filesystems" return "files"
+    text.Copy(context)
+}
+
+fn sandboxFlatpakMerge(&values sandboxValues, fileName String) void {
+    const file = sandboxRead(fileName)
+    for context in ["shared", "sockets", "devices", "features", "filesystems"] {
+        const tokens = texts.Split(sandboxSetting(file, "Context", context,
+                ""), 59)
+        var i = 0
+        while i < tokens.Len() {
+            const token = texts.Trim(tokens.At(i))
+            i += 1
+            if token == "" continue
+            values.put(context + "/" + sandboxFileName(token),
+                if text.StartsWith(token, "!") {
+                "!"
+            } else {
+                text.Copy(token)
+            })
+        }
+    }
+    for context in ["session-bus", "system-bus", "environment"] {
+        const section = sandboxFlatpakSection(context)
+        const keys = file.Keys(section) else { continue }
+        var i = 0
+        while i < keys.Len() {
+            const key = keys.At(i)
+            i += 1
+            values.put(context + "/" +
+                key, sandboxSetting(file, section, key, ""))
+        }
+    }
+}
+
+fn sandboxFlatpakRow(
+    context String,
+    key String,
+    defaults sandboxValues,
+    overrides sandboxValues
+) SandboxPermission {
+    const group = sandboxFlatpakGroup(context)
+    const token = context + "/" + key
+    var row = sandboxToggle(group, key, context, "", false)
+    const bus = context == "session-bus" || context == "system-bus"
+    const before = defaults.get(token, if bus { "none" } else { "" })
+    const value = overrides.get(token, before)
+    row.Overridden = overrides.keys.Contains(token)
+    row.DefaultEnabled = before != "" && before != "!"
+    row.Enabled = value != "" && value != "!"
+    if context == "devices" && key == "all" { row.Category = "camera" }
+    if context == "filesystems" {
+        row.Kind = "filesystem"
+        if row.DefaultEnabled { row.DefaultValue = text.Copy(before) }
+        if row.Enabled { row.Value = text.Copy(value) }
+        row.Label = SandboxFilesystemLabel(if row.Enabled {
+            text.Copy(value)
+        } else {
+            text.Copy(key)
+        })
+        row.Detail = text.Copy(key)
+    }
+    if bus || context == "environment" {
+        row.Label = text.Copy(key)
+        row.Detail = text.Copy(value)
+        row.Value = text.Copy(value)
+        row.DefaultValue = text.Copy(before)
+        row.Editable = bus
+        row.Kind = if bus { "bus" } else { "value" }
+        row.DefaultEnabled = if bus { before != "none" } else { before != "" }
+        row.Enabled = if bus { value != "none" } else { value != "" }
+    }
+    row
+}
+
+fn sandboxFlatpakPermissions(app SandboxApp) col.Vec<SandboxPermission> {
+    const config = sandboxConfigLoad()
+    var rows = col.NewVec<SandboxPermission>()
+    const metadata = sandboxFlatpakMetadata(config, app.Id)
+    if metadata == "" return rows
+    var defaults = sandboxEmptyValues()
+    var overrides = sandboxEmptyValues()
+    sandboxFlatpakMerge(&defaults, metadata)
+    const system = path.Join(config.systemDir, "overrides")
+    sandboxFlatpakMerge(&defaults, path.Join(system, "global"))
+    sandboxFlatpakMerge(&defaults, path.Join(system, app.Id))
+    sandboxFlatpakMerge(&defaults, sandboxFlatpakOverride(config, "global"))
+    sandboxFlatpakMerge(&overrides, sandboxFlatpakOverride(config, app.Id))
+    for context in ["shared", "devices", "features", "sockets", "filesystems",
+        "session-bus", "system-bus", "environment"] {
+        var names = sandboxFlatpakKeys(context)
+        if context == "filesystems" { names = sandboxStandardPaths() }
+        defaults.names(context, &names)
+        overrides.names(context, &names)
+        var i = 0
+        while i < names.Len() {
+            rows.Push(sandboxFlatpakRow(context, names.At(i), defaults,
+                    overrides))
+            i += 1
+        }
+    }
+    rows
+}
+
+fn sandboxFlatpakTokens(
+    file keyfile.KeyFile,
+    section String,
+    row SandboxPermission,
+    enabled bool,
+    remove bool
+) String {
+    const tokens = texts.Split(sandboxSetting(file, section, row.NativeKey,
+            ""), 59)
+    var next = texts.NewList()
+    var i = 0
+    while i < tokens.Len() {
+        const item = texts.Trim(tokens.At(i))
+        i += 1
+        if item != "" && sandboxFileName(item) != row.Key { next.Append($item) }
+    }
+    if !remove {
+        var value = text.Copy(row.Key)
+        if row.Kind == "filesystem" && row.DefaultValue != "" {
+            value = text.Copy(row.DefaultValue)
+        }
+        if !enabled { value = "!" + row.Key }
+        next.Append($value)
+    }
+    if next.Len() == 0 return ""
+    texts.Join(next, ";") + ";"
+}
+
+fn sandboxFlatpakUpdate(
+    &file keyfile.KeyFile,
+    row SandboxPermission,
+    enabled bool,
+    clear bool
+) bool {
+    const remove = clear || enabled == row.DefaultEnabled
+    const section = sandboxFlatpakSection(row.NativeKey)
+    var key = text.Copy(row.Key)
+    var value = ""
+    if row.Kind == "toggle" || row.Kind == "filesystem" {
+        key = text.Copy(row.NativeKey)
+        value = sandboxFlatpakTokens(file, section, row, enabled, remove)
+    } else {
+        if row.Kind == "value" && !clear return false
+        if !remove {
+            value = if enabled { "talk" } else { "none" }
+            if enabled && row.DefaultEnabled {
+                value = text.Copy(row.DefaultValue)
+            }
+        }
+    }
+    sandboxFlatpakSet(&file, section, key, value)
+}
+
+fn sandboxFlatpakSet(
+    &file keyfile.KeyFile,
+    section String,
+    key String,
+    value String
+) bool {
+    if value != "" {
+        file.SetString(section, key, value) else { return false }
+    } else {
+        if !file.HasKey(section, key) return true
+        file.RemoveKey(section, key) else { return false }
+    }
+    true
+}
+
+fn sandboxFlatpakWrite(
+    app SandboxApp,
+    row SandboxPermission,
+    enabled bool,
+    clear bool
+) bool {
+    const config = sandboxConfigLoad()
+    if sandboxFlatpakMetadata(config, app.Id) == "" || app.Id == "global" {
+        return false
+    }
+    const target = sandboxFlatpakOverride(config, app.Id)
+    var file = keyfile.New()
+    if glib.FileTest(target, glib.FileTestExists()) {
+        const data = fs.ReadTextSync(target, 8388608) else { return false }
+        const flags = keyfile.Flags {
+            KeepComments = true
+            KeepTranslations = true
+        }
+        const previous = keyfile.Parse(data, flags) else { return false }
+        file = $previous
+    }
+    if !sandboxFlatpakUpdate(&file, row, enabled, clear) return false
+    if glib.MkdirWithParents(path.Join(config.userDir, "overrides"), 493) != 0 {
+        return false
+    }
+    fs.WriteTextAtomic(target, file.Text(), 8388608) else { return false }
+    true
+}

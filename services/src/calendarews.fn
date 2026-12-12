@@ -1,0 +1,181 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.xml as xml
+import sit.glib
+import std.text
+import texts
+
+fn ewsCall(
+    account sinty.Variant,
+    url String,
+    body String
+) Result<xml.Tree, CalendarSyncError> {
+    const envelope = "<soap:Envelope xmlns:soap=\"" +
+        "http://schemas.xmlsoap.org/soap/envelope/\"" +
+        " xmlns:t=\"" +
+        "http://schemas.microsoft.com/exchange/services/2006/types\"" +
+        " xmlns:m=\"" +
+        "http://schemas.microsoft.com/exchange/services/2006/messages\">" +
+        "<soap:Header><t:RequestServerVersion" +
+        " Version=\"Exchange2013\"/></soap:Header>" +
+        "<soap:Body>" + body + "</soap:Body></soap:Envelope>"
+    const reply = calendarHttp(account, "POST", url, "text/xml; charset=utf-8",
+        envelope, "", "") else problem { return .Err($problem) }
+    if reply.status != 200 && reply.status != 500 {
+        return .Err(calendarStatusError(reply.status))
+    }
+    const doc = match xml.ParseStrict(reply.data) {
+        Some(found): found
+        None: { return .Err(calendarError("Invalid Exchange response")) }
+    }
+    if doc.Local(doc.Root) != "Envelope" ||
+        doc.Find(doc.Root, "ResponseCode") < 0 {
+        return .Err(calendarError("Missing Exchange response code"))
+    }
+    var i = 0
+    while i < doc.Count() {
+        const node = i
+        i += 1
+        if doc.Local(node) != "ResponseCode" continue
+        const code = texts.Trim(doc.Text(node))
+        if code == "NoError" continue
+        if code == "ErrorItemNotFound" &&
+            (text.StartsWith(body, "<m:DeleteItem") ||
+            text.StartsWith(body, "<m:GetItem")) { continue }
+        if code == "ErrorIrresolvableConflict" ||
+            code == "ErrorInvalidChangeKey" ||
+            code == "ErrorChangeKeyRequired" {
+            return .Err(CalendarSyncError {
+                Offline = false
+                Conflict = true
+                Message = "The event changed on the Exchange server"
+            })
+        }
+        return .Err(
+            calendarError("The Exchange server refused the calendar request: " +
+                code))
+    }
+    .Ok($doc)
+}
+
+fn ewsItemId(id String, etag String) String {
+    const attr = if etag == "" { "" } else { " ChangeKey=\"" +
+            glib.MarkupEscapeText(etag, -1) + "\"" }
+    "<t:ItemId Id=\"" + glib.MarkupEscapeText(id, -1) + "\"" + attr + "/>"
+}
+
+fn ewsRead(
+    account sinty.Variant,
+    url String,
+    ids texts.List
+) Result<col.Vec<CalendarItem>, CalendarSyncError> {
+    var items = col.NewVec<CalendarItem>()
+    var index = 0
+    while index < ids.Len() {
+        var request = "<m:GetItem><m:ItemShape>" +
+            "<t:BaseShape>IdOnly</t:BaseShape>" +
+            "<t:IncludeMimeContent>true" +
+            "</t:IncludeMimeContent></m:ItemShape><m:ItemIds>"
+        const limit = index + 50
+        while index < limit && index < ids.Len() {
+            request += ewsItemId(ids.At(index), "")
+            index += 1
+        }
+        const doc = ewsCall(account, url, request +
+            "</m:ItemIds></m:GetItem>") else problem {
+            return .Err($problem)
+        }
+        var i = 0
+        while i < doc.Count() {
+            const node = i
+            i += 1
+            if doc.Local(node) != "CalendarItem" continue
+            const identity = doc.Child(node, "ItemId")
+            const mime = doc.Child(node, "MimeContent")
+            if identity < 0 || mime < 0 {
+                return .Err(calendarError("Incomplete Exchange calendar item"))
+            }
+            const id = doc.Attr(identity, "Id")
+            const data = calendarDecode(doc.Text(mime))
+            if data == "" || id == "" {
+                return .Err(calendarError("Invalid Exchange calendar item"))
+            }
+            items.Push(calendarReceived(id, doc.Attr(identity, "ChangeKey"),
+                    data))
+        }
+    }
+    .Ok($items)
+}
+
+fn ewsFetch(
+    account sinty.Variant,
+    remote CalendarRemote
+) Result<col.Vec<CalendarItem>, CalendarSyncError> {
+    const body = "<m:FindItem Traversal=\"Shallow\">" +
+        "<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>" +
+        "</m:ItemShape><m:ParentFolderIds>" +
+        "<t:DistinguishedFolderId Id=\"calendar\"/>" +
+        "</m:ParentFolderIds></m:FindItem>"
+    const doc = ewsCall(account, remote.Url, body) else problem {
+        return .Err($problem)
+    }
+    if doc.Find(doc.Root, "RootFolder") < 0 {
+        return .Err(calendarError("Missing Exchange calendar listing"))
+    }
+    var ids = texts.NewList()
+    var i = 0
+    while i < doc.Count() {
+        const node = i
+        i += 1
+        if doc.Local(node) == "ItemId" {
+            const id = doc.Attr(node, "Id")
+            if id != "" { ids.Append($id) }
+        }
+        if doc.Local(node) == "RootFolder" &&
+            doc.Attr(node, "IncludesLastItemInRange") == "false" {
+            return .Err(calendarError("Incomplete Exchange calendar listing"))
+        }
+    }
+    ewsRead(account, remote.Url, ids)
+}
+
+fn ewsPush(
+    account sinty.Variant,
+    remote CalendarRemote,
+    item CalendarItem
+) Result<CalendarItem, CalendarSyncError> {
+    if item.State != "new" && item.Href != "" {
+        const remove = "<m:DeleteItem DeleteType=\"MoveToDeletedItems\"" +
+            " SendMeetingCancellations=\"SendToNone\">" +
+            "<m:ItemIds>" + ewsItemId(item.Href, item.Etag) +
+            "</m:ItemIds></m:DeleteItem>"
+        const deleted = ewsCall(account, remote.Url, remove) else problem {
+            return .Err($problem)
+        }
+        discard deleted
+        if item.State == "deleted" return .Ok(item.Clone())
+    }
+    const create = "<m:CreateItem" +
+        " SendMeetingInvitations=\"SendToNone\"><m:SavedItemFolderId>" +
+        "<t:DistinguishedFolderId Id=\"calendar\"/>" +
+        "</m:SavedItemFolderId><m:Items><t:CalendarItem>" +
+        "<t:MimeContent CharacterSet=\"UTF-8\">" + calendarEncode(item.Data) +
+        "</t:MimeContent></t:CalendarItem></m:Items></m:CreateItem>"
+    const doc = ewsCall(account, remote.Url, create) else problem {
+        return .Err($problem)
+    }
+    const node = doc.Find(doc.Root, "ItemId")
+    if node < 0 || doc.Attr(node, "Id") == "" {
+        return .Err(calendarError("Exchange returned no event ID"))
+    }
+    const id = doc.Attr(node, "Id")
+    var ids = texts.NewList()
+    ids.Append(text.Copy(id))
+    const saved = ewsRead(account, remote.Url, ids) else problem {
+        return .Err($problem)
+    }
+    if saved.Len() > 0 return .Ok(col.At(saved, 0).Clone())
+    .Ok(calendarReceived(id, doc.Attr(node, "ChangeKey"), item.Data))
+}

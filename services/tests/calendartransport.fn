@@ -1,0 +1,230 @@
+package sinty.services
+
+import sinty
+import std.text
+
+test "CalDAV keeps event paths inside their own collection" {
+    const home = "https://calendar.example.org/dav/work/"
+    const key = "/dav/work/Meeting 1.ics"
+    expect(davItemPath(home, "Meeting%201.ics") == key)
+    expect(davItemUrl(home, key) == home + "Meeting%201.ics")
+    expect(davItemPath(home, "../other/event.ics") == "")
+    expect(davItemPath(home, "%2E%2E%2Fother.ics") == "")
+    expect(davItemPath(home, "//elsewhere.example.org/dav/work/a.ics") == "")
+    expect(davItemPath(home, "/dav/work/child/event.ics") == "")
+    expect(davItemUrl(home, "/dav/work2/meeting.ics") == "")
+}
+
+test "Graph paging accepts only the same collection and origin" {
+    const url = "https://graph.example.org/me/calendars"
+    expect(graphSamePath(url, url + "?page=2"))
+    expect(graphSamePath(url, "https://graph.example.org:443/me/calendars"))
+    expect(!graphSamePath(url, "http://graph.example.org/me/calendars"))
+    expect(!graphSamePath(url, "https://graph.example.org:444/me/calendars"))
+    expect(!graphSamePath(url, "https://elsewhere.example.org/me/calendars"))
+    expect(!graphSamePath(url, url + "/extra"))
+    expect(!graphSamePath(url, url + "#fragment"))
+    expect(!graphSamePath(url, "https://user@graph.example.org/me/calendars"))
+}
+
+test "Graph preserves event timing, recurrence, attendees and alarms" {
+    const data = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n" +
+        "DTSTART:20260104T090000Z\r\nDURATION:PT1H30M\r\n" +
+        "SUMMARY:Coffee\\, tea\r\nLOCATION:Room 4\r\n" +
+        "RRULE:FREQ=WEEKLY;BYDAY=SU,MO;COUNT=4\r\n" +
+        "ATTENDEE;CN=\"Sam\";ROLE=OPT-PARTICIPANT:mailto:sam@example.org\r\n" +
+        "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n" +
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    match graphFromIcs(data) {
+        Ok(body): {
+            var row = UpdatedObject(body)
+            const saved = graphToIcs(&row, "coffee")
+            expect(text.Contains(saved, "UID:coffee\r\n"))
+            expect(text.Contains(saved, "DTSTART:20260104T090000Z\r\n"))
+            expect(text.Contains(saved, "DTEND:20260104T103000Z\r\n"))
+            expect(text.Contains(saved, "SUMMARY:Coffee\\, tea\r\n"))
+            expect(text.Contains(saved, "LOCATION:Room 4\r\n"))
+            expect(text.Contains(saved, "FREQ=WEEKLY;BYDAY=SU,MO;COUNT=4"))
+            expect(text.Contains(saved, "ROLE=OPT-PARTICIPANT"))
+            expect(text.Contains(saved, "sam@example.org"))
+            expect(text.Contains(saved, "TRIGGER:-PT15M\r\n"))
+        }
+        Err(problem): { discard problem expect(false) }
+    }
+}
+
+test "Graph all-day events default to one calendar day" {
+    const data = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260228\r\n" +
+        "SUMMARY:All day\r\nEND:VEVENT\r\n"
+    match graphFromIcs(data) {
+        Ok(body): {
+            var row = UpdatedObject(body)
+            const saved = graphToIcs(&row, "whole")
+            expect(text.Contains(saved, "DTSTART;VALUE=DATE:20260228\r\n"))
+            expect(text.Contains(saved, "DTEND;VALUE=DATE:20260301\r\n"))
+        }
+        Err(problem): { discard problem expect(false) }
+    }
+}
+
+test "Graph refuses a missing start date" {
+    match graphFromIcs("BEGIN:VEVENT\r\nSUMMARY:Broken\r\nEND:VEVENT\r\n") {
+        Ok(body): { discard body expect(false) }
+        Err(problem): { expect(!problem.Offline && !problem.Conflict) }
+    }
+}
+
+test "Exchange MIME and folded calendar identities round trip" {
+    const data = "BEGIN:VEVENT\r\nUID:long-\r\n key\r\nEND:VEVENT\r\n"
+    expect(calendarDecode(calendarEncode(data)) == data)
+    const saved = calendarReceived("event", "two", data)
+    expect(saved.Uid == "long-key")
+    expect(saved.Href == "event" && saved.Etag == "two")
+    expect(saved.Data == data && saved.State == "clean")
+}
+
+test "Offline and conflict states never overlap" {
+    expect(calendarStatusError(0).Offline)
+    expect(!calendarStatusError(0).Conflict)
+    expect(!calendarStatusError(401).Offline)
+    expect(!calendarStatusError(403).Conflict)
+    expect(calendarStatusError(409).Conflict)
+    expect(calendarStatusError(412).Conflict)
+    expect(!calendarStatusError(412).Offline)
+}
+
+fn calendarTestRows(host String, enabled String) sinty.Variant {
+    const data = "[{'id': <'work'>, 'auth': <'oauth2'>," +
+        "'capabilities': <['calendar']>, 'enabled': <['" + enabled + "']>," +
+        "'endpoints': <{'caldav': 'https://" + host + "/dav/'}>}]"
+    match sinty.ParseVariant("aa{sv}", data) {
+        Some(rows): rows
+        None: sinty.VariantTuple0()
+    }
+}
+
+test "Calendar requests reject changed or disabled account endpoints" {
+    const rows = calendarTestRows("work.example.org", "calendar")
+    expect(rows.Is("aa{sv}"))
+    if rows.Is("aa{sv}") {
+        const account = rows.At(0)
+        expect(calendarApi(account) == "caldav")
+        expect(calendarBase(account) == "https://work.example.org/dav/")
+        expect(calendarProfileMatches(account, rows))
+        const disabled = calendarTestRows("work.example.org", "mail")
+        const moved = calendarTestRows("other.example.org", "calendar")
+        expect(!calendarProfileMatches(account, disabled))
+        expect(!calendarProfileMatches(account, moved))
+        expect(!calendarProfileMatches(account, sinty.VariantTuple0()))
+    }
+}
+
+test "CalDAV discovery does not grant access to another origin" {
+    const rows = calendarTestRows("work.example.org", "calendar")
+    expect(rows.Is("aa{sv}"))
+    if rows.Is("aa{sv}") {
+        const account = rows.At(0)
+        var remote = CalendarRemote {
+            AccountId = "work"
+            Kind = "dav"
+            Url = "https://work.example.org/dav/primary/"
+            RemoteId = ""
+            Name = "Primary"
+            Color = ""
+            ReadOnly = false
+        }
+        expect(calendarMatches(account, remote))
+        remote.Url = calendarResolve(remote.Url, "//other.example.org/dav/")
+        expect(!calendarMatches(account, remote))
+        remote.Url = "http://work.example.org/dav/"
+        expect(!calendarMatches(account, remote))
+        remote.Url = "https://work.example.org:445/dav/"
+        expect(!calendarMatches(account, remote))
+    }
+}
+
+test "CalDAV only uses successful property responses" {
+    const body = "<d:multistatus xmlns:d='DAV:' " +
+        "xmlns:c='urn:ietf:params:xml:ns:caldav'><d:response>" +
+        "<d:href>/dav/home/</d:href><d:propstat><d:prop>" +
+        "<d:displayname>Wrong</d:displayname></d:prop>" +
+        "<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>" +
+        "<d:propstat><d:prop><d:displayname>Home</d:displayname>" +
+        "<d:resourcetype><c:calendar/></d:resourcetype>" +
+        "<c:supported-calendar-component-set><c:comp name='VEVENT'/>" +
+        "</c:supported-calendar-component-set>" +
+        "<d:current-user-privilege-set><d:privilege><d:read/>" +
+        "</d:privilege></d:current-user-privilege-set>" +
+        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>" +
+        "</d:response></d:multistatus>"
+    const reply = calendarResponse {
+        status = 207 data = $body etag = "" location = ""
+    }
+    match davDocument(reply) {
+        Ok(doc): {
+            const row = doc.First(doc.Root)
+            expect(davValue(doc, row, "displayname") == "Home")
+            expect(davHref(doc, row) == "/dav/home/")
+            expect(davIsCalendar(doc, row) && davHasEvents(doc, row))
+            expect(davReadOnly(doc, row))
+        }
+        Err(problem): { discard problem expect(false) }
+    }
+}
+
+test "CalDAV redirects keep the DAV method and isolate each origin" {
+    const home = "https://work.example.org/dav/"
+    for code in [301, 302, 307, 308] {
+        const status = u32.From(code) else { continue }
+        expect(calendarRedirect(status))
+        var request = calendarRouteFor("PROPFIND", home)
+        expect(request.Authorized())
+        expect(request.Follow(status, "../principal/"))
+        expect(request.url == "https://work.example.org/principal/")
+        expect(request.Authorized())
+        expect(request.Follow(status, "//dav.example.org/home/"))
+        expect(request.method == "PROPFIND")
+        expect(!request.Authorized())
+        expect(request.Follow(status, "https://work.example.org:443/dav/home/"))
+        expect(request.Authorized())
+    }
+    expect(!calendarRedirect(304))
+}
+
+test "Calendar redirect 303 follows the resource with GET" {
+    var request = calendarRouteFor("POST", "https://work.example.org/submit")
+    expect(calendarRedirect(303))
+    expect(request.Follow(303, "/submit"))
+    expect(request.method == "GET")
+    expect(request.Follow(307, "https://result.example.org/event"))
+    expect(!request.Authorized())
+    expect(request.method == "GET")
+}
+
+test "Calendar redirects refuse downgrade, user information and unsafe writes" {
+    const home = "https://work.example.org/dav/"
+    var request = calendarRouteFor("GET", home)
+    expect(!request.Follow(301, "http://work.example.org/dav/"))
+    expect(!request.Follow(301, "https://someone@work.example.org/"))
+    expect(!request.Follow(301, "file:///calendar"))
+    expect(!request.Follow(302, ""))
+    expect(request.Follow(307, "https://work.example.org:8443/path"))
+    expect(!request.Authorized())
+    for method in ["PUT", "DELETE", "PATCH", "POST", "REPORT"] {
+        var write = calendarRouteFor(method, home)
+        expect(!write.Follow(308, "https://other.example.org/path"))
+        expect(write.Follow(307, "/other/"))
+        expect(write.method == method)
+    }
+}
+
+test "Calendar redirects stop at cycles and six attempts" {
+    var request = calendarRouteFor("GET", "https://work.example.org/a")
+    expect(request.Follow(301, "/b"))
+    expect(!request.Follow(302, "/a"))
+    expect(request.Follow(301, "/c"))
+    expect(request.Follow(301, "/d"))
+    expect(request.Follow(301, "/e"))
+    expect(request.Follow(301, "/f"))
+    expect(!request.Follow(301, "/g"))
+}

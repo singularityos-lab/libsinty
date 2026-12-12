@@ -2,6 +2,7 @@ package sinty
 
 import sit.glib as glib
 import sit.gobject as gobject
+import std.text
 import texts
 
 extern c fn subprocessNewv(
@@ -32,11 +33,11 @@ extern c fn subprocessSucceeded(
 ) i32 as g_subprocess_get_successful
 
 fn commandSilence() u32 {
-    3
+    8 | 32
 }
 
 fn commandCapture() u32 {
-    12
+    4 | 16
 }
 
 // Runs a program and gives back its exit code and output.
@@ -75,7 +76,7 @@ fn RunCommand(argv texts.List, flags u32) Result<CommandResult, String> {
             addressOf(error)
         )
         if isNull(process) {
-            return .Err(takeError(addressOf(error)))
+            return .Err(commandError(error))
         }
         var outText = null<*u8>()
         var errText = null<*u8>()
@@ -88,7 +89,7 @@ fn RunCommand(argv texts.List, flags u32) Result<CommandResult, String> {
             addressOf(error)
         )
         if finished == 0 {
-            const message = takeError(addressOf(error))
+            const message = commandError(error)
             gobject.Unref(process)
             return .Err(message)
         }
@@ -108,4 +109,165 @@ fn RunCommand(argv texts.List, flags u32) Result<CommandResult, String> {
             ErrorOutput = failure
         })
     }
+}
+
+extern c fn commandSetEnvironment(
+    launcher *void,
+    values **u8
+) void as g_subprocess_launcher_set_environ
+
+// Feeds a command on a worker thread without collecting its output.
+// An empty environment inherits the caller's environment.
+fn RunCommandWithInput(
+    argv texts.List,
+    input String,
+    environment texts.List
+) Result<CommandResult, String> {
+    if argv.Len() == 0 return .Err("The command is empty")
+    const vector = newtextVector(argv)
+    const variables = newtextVector(environment)
+    const content = glib.NewCText(input)
+    // SAFETY: the launcher copies both vectors before they go out of scope.
+    unsafe {
+        var error = null<*void>()
+        const launcher = subprocessLauncherNew(1 | 8 | 32)
+        if environment.Len() != 0 {
+            commandSetEnvironment(launcher, variables.Pointer())
+        }
+        const process = subprocessLauncherSpawnv(
+            launcher, vector.Pointer(), addressOf(error)
+        )
+        gobject.Unref(launcher)
+        if isNull(process) return .Err(commandError(error))
+        const finished = subprocessCommunicateUtf8(
+            process,
+            content.Pointer(),
+            null<*void>(),
+            null<**u8>(),
+            null<**u8>(),
+            addressOf(error)
+        )
+        if finished == 0 {
+            gobject.Unref(process)
+            return .Err(commandError(error))
+        }
+        var code = -1
+        if subprocessIfExited(process) != 0 {
+            code = subprocessExitStatus(process)
+        }
+        const success = subprocessSucceeded(process) != 0
+        gobject.Unref(process)
+        return .Ok(CommandResult {
+            Succeeded = success
+            ExitCode = code
+            Output = ""
+            ErrorOutput = ""
+        })
+    }
+}
+
+fn capturedResult(process *void, reply *void) Result<CommandResult, String> {
+    // SAFETY: the completion owns the response and both returned strings.
+    unsafe {
+        var error = null<*void>()
+        var output = null<*u8>()
+        var failure = null<*u8>()
+        const ok = subprocessCommunicateUtf8Finish(
+            process,
+            reply,
+            addressOf(output),
+            addressOf(failure),
+            addressOf(error)
+        )
+        if ok == 0 return .Err(commandError(error))
+        var status = -1
+        if subprocessIfExited(process) != 0 {
+            status = subprocessExitStatus(process)
+        }
+        return .Ok(CommandResult {
+            Succeeded = subprocessSucceeded(process) != 0
+            ExitCode = status
+            Output = glib.TextFromFull(output)
+            ErrorOutput = glib.TextFromFull(failure)
+        })
+    }
+}
+
+// Cancels the pending capture on an object without delivering stale output.
+//
+// SAFETY: owner must be a live GObject.
+fn CancelCapturedCommand(owner *void) void {
+    const process = ObjectPointer(owner, "captured-command")
+    if isNull(process) return
+    // SAFETY: the object owns this subprocess until its reference is cleared.
+    unsafe { subprocessForceExit(process) }
+    ForgetObjectData(owner, "captured-command")
+}
+
+// Runs one command per owner and delivers its output on the main context.
+//
+// SAFETY: owner must be a live GObject. It is retained until completion.
+fn StartCapturedCommand(
+    owner *void,
+    argv texts.List,
+    environment texts.List,
+    $done fn(Result<CommandResult, String>) void
+) void {
+    CancelCapturedCommand(owner)
+    if argv.Len() == 0 {
+        done(.Err("The command is empty"))
+        return
+    }
+    const vector = newtextVector(argv)
+    const variables = newtextVector(environment)
+    var error = nullPointer()
+    var process = nullPointer()
+    // SAFETY: the launcher copies the argument and environment vectors.
+    unsafe {
+        const launcher = subprocessLauncherNew(4 | 16)
+        if environment.Len() != 0 {
+            commandSetEnvironment(launcher, variables.Pointer())
+        }
+        process = subprocessLauncherSpawnv(
+            launcher,
+            vector.Pointer(),
+            addressOf(error)
+        )
+        gobject.Unref(launcher)
+    }
+    if isNull(process) {
+        done(.Err(commandError(error)))
+        return
+    }
+    SetObjectReference(owner, "captured-command", process)
+    const held = gobject.ObjectFrom(owner, false)
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(child *void, reply *void) void capture($held, $done) {
+            const target = held.Pointer()
+            if child != ObjectPointer(target, "captured-command") {
+                // Cancellation still requires finishing the GIO request.
+                discard capturedResult(child, reply)
+                return
+            }
+            ForgetObjectData(target, "captured-command")
+            done(capturedResult(child, reply))
+        }, userData = 3)
+    const native = $callback.IntoNativeOnce()
+    // SAFETY: GIO retains the process and calls the completion once.
+    unsafe {
+        subprocessCommunicateUtf8Async(
+            process,
+            null<*const u8>(),
+            nullPointer(),
+            native.Function,
+            native.Data
+        )
+        gobject.Unref(process)
+    }
+}
+
+fn commandError(error *void) String {
+    if isNull(error) return ""
+    const problem = glib.ErrorFrom(error)
+    text.Copy(problem.Message)
 }

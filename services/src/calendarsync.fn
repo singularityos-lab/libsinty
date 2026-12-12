@@ -1,0 +1,199 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.glib
+import std.text
+
+// Re-read under the data lock so edits made during the request survive.
+fn calendarEditMirror(
+    remote CalendarRemote,
+    $change fn(&calendarMirror) void
+) bool {
+    const target = remote.Clone()
+    sinty.WithFileLock(remote.MirrorPath() + ".lock",
+        fn() bool capture($target, $change) {
+            var current = match calendarMirrorRead(target) {
+                Some(found): found
+                None: { return false }
+            }
+            change(&current)
+            calendarMirrorSave(target, current)
+        })
+}
+
+// Transforms the current iCalendar data under the shared lock. None removes
+// the item, an empty payload rejects the change.
+fn ChangeCalendarItem(
+    remote CalendarRemote,
+    uid String,
+    create bool,
+    $change fn(String) Option<String>
+) bool {
+    if remote.ReadOnly || uid == "" || remote.MirrorPath() == "" return false
+    const target = remote.Clone()
+    const key = text.Copy(uid)
+    sinty.WithFileLock(remote.MirrorPath() + ".lock",
+        fn() bool capture($target, $key, create, $change) {
+            var mirror = match calendarMirrorRead(target) {
+                Some(found): found
+                None: { return false }
+            }
+            if !calendarChangeItem(&mirror, key, create, change) return false
+            calendarMirrorSave(target, mirror)
+        })
+}
+
+fn calendarLocalFailure(message String) CalendarSyncError {
+    CalendarSyncError {
+        Offline = false
+        Conflict = false
+        Message = text.Copy(message)
+    }
+}
+
+fn calendarWriteFailure() CalendarSyncError {
+    calendarLocalFailure(i18n.Tr("Could not save the calendar."))
+}
+
+fn calendarSendEdit(
+    account sinty.Variant,
+    remote CalendarRemote,
+    item CalendarItem
+) Result<i32, CalendarSyncError> {
+    if remote.ReadOnly {
+        const sent = item.Clone()
+        const saved = calendarEditMirror(remote,
+            fn(&mirror calendarMirror) void capture($sent) {
+                if sent.Href == "" {
+                    discard mirror.items.Remove(sent.Uid)
+                } else {
+                    calendarSettle(&mirror, sent, sent, true)
+                }
+            })
+        if !saved return .Err(calendarWriteFailure())
+        return .Ok(0)
+    }
+    const sent = item.Clone()
+    const reply = PushCalendarItem(account, remote, item) else problem {
+        if !problem.Conflict return .Err(problem)
+        const rejected = item.Clone()
+        const saved = calendarEditMirror(remote,
+            fn(&mirror calendarMirror) void capture($rejected) {
+                calendarSettle(&mirror, rejected, rejected, true)
+            })
+        if !saved return .Err(calendarWriteFailure())
+        return .Ok(1)
+    }
+    const saved = calendarEditMirror(remote,
+        fn(&mirror calendarMirror) void capture($sent, $reply) {
+            calendarSettle(&mirror, sent, reply, false)
+        })
+    if !saved return .Err(calendarWriteFailure())
+    .Ok(0)
+}
+
+fn validCalendarSnapshot(items col.Vec<CalendarItem>) bool {
+    var seen = col.NewMap<bool>()
+    var i = 0
+    while i < items.Len() {
+        const item = col.At(items, i)
+        i += 1
+        if item.Href == "" || item.Data == "" || seen.Has(item.Href) {
+            return false
+        }
+        seen.Set(item.Href, true)
+    }
+    true
+}
+
+fn calendarExchange(
+    account sinty.Variant,
+    remote CalendarRemote
+) Result<i32, CalendarSyncError> {
+    const mirror = match calendarMirrorRead(remote) {
+        Some(found): found
+        None: { return .Err(calendarLocalFailure(i18n.Tr(
+                        "Could not read the calendar."))) }
+    }
+    var conflicts = 0
+    var refresh = false
+    var i = 0
+    while i < mirror.items.Len() {
+        const key = mirror.items.KeyAt(i)
+        i += 1
+        const item = match col.Get(mirror.items,
+            key) { Some(found): found None: { continue } }
+        if item.State == "clean" {
+            if item.Etag == "" { refresh = true }
+            continue
+        }
+        refresh = true
+        const dropped = calendarSendEdit(account, remote,
+            item) else problem { return .Err(problem) }
+        conflicts += dropped
+    }
+    const tag = CalendarRemoteTag(account,
+        remote) else problem { return .Err(problem) }
+    if !refresh && tag != "" && tag == mirror.tag {
+        const advanced = calendarEditMirror(remote,
+            fn(&current calendarMirror) void {
+                current.lastSync = glib.GetRealTime() / 1000000
+            })
+        if !advanced return .Err(calendarWriteFailure())
+        return .Ok(conflicts)
+    }
+    const fetched = FetchCalendar(account,
+        remote) else problem { return .Err(problem) }
+    if !validCalendarSnapshot(fetched) {
+        const message = i18n.Tr("The calendar server returned an invalid item.")
+        return .Err(calendarLocalFailure(message))
+    }
+    const saved = calendarEditMirror(remote,
+        fn(&current calendarMirror) void capture($fetched, $tag) {
+            calendarMerge(&current, fetched)
+            current.tag = text.Copy(tag)
+        })
+    if !saved return .Err(calendarWriteFailure())
+    .Ok(conflicts)
+}
+
+// The sync lock is shared with other processes. The data lock only spans
+// a local edit, so the calendar remains writable while a request runs.
+fn calendarSyncCollection(
+    account sinty.Variant,
+    remote CalendarRemote
+) Result<i32, CalendarSyncError> {
+    const file = remote.MirrorPath()
+    if file == "" || remote.AccountId != account.LookupText("id", "") {
+        return .Err(calendarWriteFailure())
+    }
+    const owner = account.Copy()
+    const target = remote.Clone()
+    var conflicts = 0
+    var failure Option<CalendarSyncError> = .None
+    const locked = sinty.WithFileLock(file + ".sync",
+        fn() bool capture($owner, $target, &conflicts, &failure) {
+            match calendarExchange(owner, target) {
+                Ok(count): { conflicts = count }
+                Err(problem): { failure = .Some(problem) }
+            }
+            true
+        })
+    if !locked return .Err(calendarWriteFailure())
+    match failure {
+        Some(problem): .Err(problem)
+        None: .Ok(conflicts)
+    }
+}
+
+fn calendarDiscoverAccount(
+    account sinty.Variant
+) Result<col.Vec<CalendarRemote>, CalendarSyncError> {
+    const id = account.LookupText("id", "")
+    if AccountCalendarDirectory(id) == "" return .Err(calendarWriteFailure())
+    const remotes = DiscoverCalendars(account) else error { return .Err(error) }
+    if !calendarWriteIndex(id, remotes) return .Err(calendarWriteFailure())
+    .Ok(remotes)
+}

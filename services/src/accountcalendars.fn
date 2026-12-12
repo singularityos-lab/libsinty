@@ -1,0 +1,232 @@
+package sinty.services
+
+import sinty.collections as col
+import sinty.json as sjson
+import sit.glib
+import std.collections
+import std.fs
+import std.json as json
+import std.path
+import std.text
+import texts
+
+extern c fn calendarStringHash(value *const u8) u32 as g_str_hash
+
+// A server calendar and the account that owns it.
+struct CalendarRemote implements col.Cloner<CalendarRemote> {
+    // Online account that owns this collection.
+    AccountId String
+    // Server protocol stored in the account index.
+    Kind String
+    // Collection URL or Graph API base.
+    Url String
+    // Graph calendar identifier, empty for DAV and Exchange.
+    RemoteId String
+    // Calendar name reported by the provider.
+    Name String
+    // Server color, empty to derive one from the identifier.
+    Color String
+    // Whether the server forbids calendar edits.
+    ReadOnly bool
+
+    // Returns a separate copy of the calendar descriptor.
+    fn Clone(self) CalendarRemote {
+        CalendarRemote {
+            AccountId = text.Copy(self.AccountId)
+            Kind = text.Copy(self.Kind)
+            Url = text.Copy(self.Url)
+            RemoteId = text.Copy(self.RemoteId)
+            Name = text.Copy(self.Name)
+            Color = text.Copy(self.Color)
+            ReadOnly = self.ReadOnly
+        }
+    }
+
+    // Returns the stable remote collection identifier.
+    fn Id(self) String {
+        if self.Kind == "graph-events" return self.Kind + ":" + self.RemoteId
+        text.Copy(self.Url)
+    }
+
+    // Returns the identifier used in calendar preferences.
+    fn ProviderId(self) String {
+        const hash = glib.ComputeChecksumForString(.Sha1, self.Id())
+        "account-" + self.AccountId + "-" + texts.Slice(hash, 0, 12)
+    }
+
+    // Returns the local file shared by calendar clients.
+    fn MirrorPath(self) String {
+        const directory = AccountCalendarDirectory(self.AccountId)
+        if directory == "" return ""
+        path.Join(directory, glib.ComputeChecksumForString(.Sha1,
+                self.Id()) + ".json")
+    }
+
+    // Uses the server color or derives one from the collection id.
+    fn DisplayColor(self) String {
+        if self.Color != "" return text.Copy(self.Color)
+        const seed = glib.NewCText(self.Id())
+        var hash u32 = 0
+        // SAFETY: the string stays alive until GLib returns the hash.
+        unsafe { hash = calendarStringHash(seed.Pointer()) }
+        "#" + calendarChannel(hash / 65536) + calendarChannel(hash / 256) +
+            calendarChannel(hash)
+    }
+
+    // Writes the descriptor used by the account index and mirror.
+    fn WriteDescriptor(self, &writer sjson.Writer) void {
+        writer.BeginObject()
+        calendarMember(&writer, "type", self.Kind)
+        if self.Kind == "graph-events" {
+            calendarMember(&writer, "base", self.Url)
+            calendarMember(&writer, "remote-id", self.RemoteId)
+        } else {
+            calendarMember(&writer, "url", self.Url)
+        }
+        calendarMember(&writer, "name", self.Name)
+        if self.Kind != "ews" {
+            calendarMember(&writer, "color", self.Color)
+            writer.SetMemberName("read-only")
+            writer.AddBooleanValue(self.ReadOnly)
+        }
+        writer.EndObject()
+    }
+}
+
+fn calendarChannel(value u32) String {
+    const digits = "0123456789abcdef"
+    const byte = u64.From((value % 256) % 156 + 50)
+    const high = byte / 16
+    const low = byte % 16
+    texts.Slice(digits, high, high + 1) + texts.Slice(digits, low, low + 1)
+}
+
+fn calendarMember(&writer sjson.Writer, key String, value String) void {
+    writer.SetMemberName(key)
+    writer.AddStringValue(value)
+}
+
+// A local iCalendar item with its remote revision.
+struct CalendarItem implements col.Cloner<CalendarItem> {
+    // Unique identifier of the event in the mirror.
+    Uid String
+    // Server address or item id, empty until creation completes.
+    Href String
+    // Revision used to detect conflicting edits.
+    Etag String
+    // iCalendar text of the event.
+    Data String
+    // Local state, either clean, new, modified or deleted.
+    State String
+
+    // Returns a separate copy of the calendar item.
+    fn Clone(self) CalendarItem {
+        CalendarItem {
+            Uid = text.Copy(self.Uid)
+            Href = text.Copy(self.Href)
+            Etag = text.Copy(self.Etag)
+            Data = text.Copy(self.Data)
+            State = text.Copy(self.State)
+        }
+    }
+}
+
+// Only transport failures mark a collection offline.
+struct CalendarSyncError implements col.Cloner<CalendarSyncError> {
+    // Whether the latest request failed to reach the server.
+    Offline bool
+    // Whether the server revision changed since the last read.
+    Conflict bool
+    // Description of the failed operation.
+    Message String
+
+    // Returns a separate copy of the sync error.
+    fn Clone(self) CalendarSyncError {
+        CalendarSyncError {
+            Offline = self.Offline
+            Conflict = self.Conflict
+            Message = text.Copy(self.Message)
+        }
+    }
+}
+
+// Returns the event mirror directory for a valid account id.
+fn AccountCalendarDirectory(id String) String {
+    if id == "" || id == "." || id == ".." || id != glib.PathGetBasename(id) ||
+        text.Contains(id, "\n") || text.Contains(id, "\r") { return "" }
+    const root = path.Join(glib.GetUserDataDir(), "singularity/accounts")
+    path.Join(path.Join(root, id), "events")
+}
+
+fn calendarDescriptor(account String, &row json.Object) Option<CalendarRemote> {
+    const kind = sjson.TakeText(&row, "type", "")
+    if kind != "dav" && kind != "ews" && kind != "graph-events" return .None
+    const graph = kind == "graph-events"
+    var url = sjson.TakeText(&row, if graph { "base" } else { "url" }, "")
+    const remote = sjson.TakeText(&row, "remote-id", "")
+    if url == "" || (graph && remote == "") return .None
+    if kind != "ews" && !text.EndsWith(url, "/") { url += "/" }
+    .Some(CalendarRemote {
+        AccountId = text.Copy(account)
+        Kind = text.Copy(kind)
+        Url = url
+        RemoteId = remote
+        Name = sjson.TakeText(&row, "name", "")
+        Color = if kind == "ews" { "" } else { sjson.TakeText(&row, "color",
+                "") }
+        ReadOnly = kind != "ews" && sjson.TakeBool(&row, "read-only", false)
+    })
+}
+
+fn calendarDescriptors(account String, data String) col.Vec<CalendarRemote> {
+    var result = col.NewVec<CalendarRemote>()
+    const parsed = json.Parse(data) else { return result }
+    var entries = match parsed {
+        Array(values): values
+        _: { return result }
+    }
+    var known = texts.NewList()
+    while true {
+        const item = match entries.PopFront() { Some(
+                found): found None: { break } }
+        var row = match $item { Object(fields): fields _: { continue } }
+        const remote = match calendarDescriptor(account, &row) {
+            Some(found): found
+            None: { continue }
+        }
+        const id = remote.Id()
+        if known.Contains(id) continue
+        known.Append($id)
+        result.Push($remote)
+    }
+    result
+}
+
+// Restores the collection list without contacting the account service.
+fn AccountCalendars(account String) col.Vec<CalendarRemote> {
+    const directory = AccountCalendarDirectory(account)
+    if directory == "" return col.NewVec<CalendarRemote>()
+    const data = fs.ReadTextSync(path.Join(directory, "collections.json"),
+        2097152)
+    else { return col.NewVec<CalendarRemote>() }
+    calendarDescriptors(account, data)
+}
+
+fn calendarProviderAccount(provider String) String {
+    const size = text.ByteLen(provider)
+    if !text.StartsWith(provider, "account-") || size <= 21 return ""
+    if texts.Slice(provider, size - 13, size - 12) != "-" return ""
+    texts.Slice(provider, 8, size - 13)
+}
+
+// Looks up an online calendar by its provider id.
+fn AccountCalendarById(provider String) Option<CalendarRemote> {
+    const calendars = AccountCalendars(calendarProviderAccount(provider))
+    var i = 0
+    while i < calendars.Len() {
+        const remote = col.At(calendars, i)
+        if remote.ProviderId() == provider return .Some(remote)
+        i += 1
+    }
+    .None
+}

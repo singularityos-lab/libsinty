@@ -1,0 +1,273 @@
+package sinty.services
+
+import sinty.collections as col
+import sinty.json as sjson
+import sit.glib
+import std.bytes
+import std.collections
+import std.fs
+import std.json as json
+import std.path
+import std.text
+
+struct calendarMirror {
+    items col.Map<CalendarItem>
+    tag String
+    lastSync i64
+}
+
+fn calendarMirrorRead(remote CalendarRemote) Option<calendarMirror> {
+    const file = remote.MirrorPath()
+    if file == "" return .None
+    if !glib.FileTest(file, glib.FileTestExists()) {
+        return .Some(calendarMirror {
+            items = col.NewMap<CalendarItem>()
+            tag = ""
+            lastSync = 0
+        })
+    }
+    const data = fs.ReadTextSync(file, 8388608) else { return .None }
+    const parsed = json.Parse(data) else { return .None }
+    var object = match parsed { Object(fields): fields _: { return .None } }
+    var fields = match sjson.TakeObject(&object, "descriptor") {
+        Some(found): found
+        None: { return .None }
+    }
+    const descriptor = match calendarDescriptor(remote.AccountId, &fields) {
+        Some(found): found
+        None: { return .None }
+    }
+    if descriptor.Id() != remote.Id() return .None
+    var rows = match sjson.TakeArray(&object, "items") {
+        Some(found): found
+        None: { return .None }
+    }
+    var items = col.NewMap<CalendarItem>()
+    while true {
+        const value = match rows.PopFront() { Some(
+                found): found None: { break } }
+        var row = match $value { Object(entry): entry _: { return .None } }
+        const uid = sjson.TakeText(&row, "uid", "")
+        const state = sjson.TakeText(&row, "state", "")
+        if uid == "" || items.Has(uid) return .None
+        if state != "clean" && state != "new" && state != "modified" &&
+            state != "deleted" {
+            return .None
+        }
+        items.Set(uid, CalendarItem {
+            Uid = text.Copy(uid)
+            Href = sjson.TakeText(&row, "href", "")
+            Etag = sjson.TakeText(&row, "etag", "")
+            Data = sjson.TakeText(&row, "data", "")
+            State = state
+        })
+    }
+    .Some(calendarMirror {
+        items = items
+        tag = sjson.TakeText(&object, "tag", "")
+        lastSync = sjson.TakeInt(&object, "last-sync", 0)
+    })
+}
+
+fn calendarWriteFile(file String, data String, limit u64) bool {
+    if text.ByteLen(data) > limit return false
+    const saved = fs.ReadTextSync(file, limit)
+    match saved {
+        Ok(previous): { if previous == data return true }
+        Err(problem): { discard problem }
+    }
+    glib.FileSetContents(file, bytes.FromText(data),
+        glib.FileSetContentsFlagsConsistent(), 384)
+    else { return false }
+    true
+}
+
+fn calendarIndexData(account String, remotes col.Vec<CalendarRemote>) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginArray()
+    var i = 0
+    while i < remotes.Len() {
+        const remote = col.At(remotes, i)
+        if remote.AccountId != account || remote.Id() == "" return ""
+        remote.WriteDescriptor(&writer)
+        i += 1
+    }
+    writer.EndArray()
+    writer.Text()
+}
+
+fn calendarWriteIndex(account String, remotes col.Vec<CalendarRemote>) bool {
+    const directory = AccountCalendarDirectory(account)
+    if directory == "" || glib.MkdirWithParents(directory, 448) != 0 {
+        return false
+    }
+    const data = calendarIndexData(account, remotes)
+    if data == "" return false
+    calendarWriteFile(path.Join(directory, "collections.json"), data, 2097152)
+}
+
+fn calendarMirrorSave(remote CalendarRemote, mirror calendarMirror) bool {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("descriptor")
+    remote.WriteDescriptor(&writer)
+    calendarMember(&writer, "tag", mirror.tag)
+    writer.SetMemberName("last-sync")
+    writer.AddIntValue(mirror.lastSync)
+    writer.SetMemberName("items")
+    writer.BeginArray()
+    mirror.items.Each(fn(key String, item CalendarItem) void capture(&writer) {
+        discard key
+        writer.BeginObject()
+        calendarMember(&writer, "uid", item.Uid)
+        calendarMember(&writer, "href", item.Href)
+        calendarMember(&writer, "etag", item.Etag)
+        calendarMember(&writer, "data", item.Data)
+        calendarMember(&writer, "state", item.State)
+        writer.EndObject()
+    })
+    writer.EndArray()
+    writer.EndObject()
+    calendarWriteFile(remote.MirrorPath(), writer.Text(), 8388608)
+}
+
+fn calendarAdoptReply(
+    &item CalendarItem,
+    sent CalendarItem,
+    reply CalendarItem
+) void {
+    if reply.Href != "" { item.Href = text.Copy(reply.Href) }
+    item.Etag = text.Copy(reply.Etag)
+    if item.State != "deleted" {
+        item.State = if item.Data == sent.Data {
+            "clean"
+        } else {
+            "modified"
+        }
+        if item.State == "clean" && reply.Data != "" {
+            item.Data = text.Copy(reply.Data)
+        }
+    }
+    if reply.Uid != "" { item.Uid = text.Copy(reply.Uid) }
+}
+
+fn calendarSettle(
+    &mirror calendarMirror,
+    sent CalendarItem,
+    reply CalendarItem,
+    conflict bool
+) void {
+    var item = match mirror.items.Remove(sent.Uid) {
+        Some(current): current
+        None: {
+            if sent.State != "new" || conflict || reply.Href == "" return
+            var removed = sent.Clone()
+            removed.Href = text.Copy(reply.Href)
+            removed.Etag = text.Copy(reply.Etag)
+            removed.State = "deleted"
+            mirror.items.Set(sent.Uid, $removed)
+            return
+        }
+    }
+    if conflict {
+        if item.Data == sent.Data && item.State == sent.State {
+            item.State = "clean"
+            item.Etag = ""
+        }
+    } else {
+        if sent.State == "deleted" {
+            if item.State == "deleted" return
+            item.State = "new"
+            item.Href = ""
+            item.Etag = ""
+        } else {
+            calendarAdoptReply(&item, sent, reply)
+        }
+    }
+    const key = text.Copy(item.Uid)
+    mirror.items.Set(key, $item)
+}
+
+fn calendarMerge(&mirror calendarMirror, fetched col.Vec<CalendarItem>) void {
+    var merged = col.NewMap<CalendarItem>()
+    var pending = col.NewMap<bool>()
+    mirror.items.Each(fn(key String, item CalendarItem) void capture(&merged,
+            &pending) {
+            if item.State == "clean" return
+            merged.Set(key, item.Clone())
+            if item.Href != "" { pending.Set(item.Href, true) }
+        })
+    var i = 0
+    while i < fetched.Len() {
+        var item = col.At(fetched, i)
+        i += 1
+        if pending.Has(item.Href) continue
+        if item.Uid == "" { item.Uid = text.Copy(item.Href) }
+        match col.Get(merged, item.Uid) {
+            Some(other): {
+                if other.State != "clean" continue
+                if other.Href != item.Href { item.Uid = text.Copy(item.Href) }
+            }
+            None: {}
+        }
+        const key = text.Copy(item.Uid)
+        item.State = "clean"
+        merged.Set(key, $item)
+    }
+    mirror.items = $merged
+    mirror.lastSync = glib.GetRealTime() / 1000000
+    mirror.tag = ""
+}
+
+// Returns the events visible in the local mirror, including pending edits.
+fn AccountCalendarItems(remote CalendarRemote) col.Vec<CalendarItem> {
+    var events = col.NewVec<CalendarItem>()
+    const mirror = match calendarMirrorRead(remote) {
+        Some(found): found
+        None: { return events }
+    }
+    mirror.items.Each(fn(key String, item CalendarItem) void capture(&events) {
+        discard key
+        if item.State != "deleted" { events.Push(item.Clone()) }
+    })
+    events
+}
+
+fn calendarChangeItem(
+    &mirror calendarMirror,
+    uid String,
+    create bool,
+    change fn(String) Option<String>
+) bool {
+    if create == mirror.items.Has(uid) return false
+    var item = match col.Get(mirror.items, uid) {
+        Some(previous): previous
+        None: CalendarItem {
+            Uid = text.Copy(uid)
+            Href = ""
+            Etag = ""
+            Data = ""
+            State = "new"
+        }
+    }
+    if item.State == "deleted" return false
+    const replacement = change(item.Data)
+    const data = match replacement {
+        Some(value): value
+        None: {
+            if create return false
+            if item.Href == "" {
+                discard mirror.items.Remove(uid)
+            } else {
+                item.State = "deleted"
+                mirror.items.Set(uid, $item)
+            }
+            return true
+        }
+    }
+    if data == "" return false
+    item.Data = data
+    item.State = if item.Href == "" { "new" } else { "modified" }
+    mirror.items.Set(uid, $item)
+    true
+}

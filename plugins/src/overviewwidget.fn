@@ -1,0 +1,161 @@
+package sinty.plugins
+
+import sit.glib
+import sit.gobject
+
+extern c fn widgetModuleOpen(path *const u8, flags i32) *void as g_module_open
+extern c fn widgetModuleSymbol(
+    handle *void,
+    name *const u8,
+    address *usize
+) i32 as g_module_symbol
+extern c fn widgetModuleResident(handle *void) void as g_module_make_resident
+extern c fn widgetModuleClose(handle *void) i32 as g_module_close
+
+fn widgetProviderSlot(provider *void, slot u32) usize {
+    if isNull(provider) return 0
+    match gobject.InstanceInterface(provider, OverviewWidgetProviderType()) {
+        Some(table): gobject.Slot(table, slot)
+        None: 0
+    }
+}
+
+// Visits each supported grid size in provider order.
+//
+// SAFETY: Keep the provider and its size array alive throughout the
+// visit. The callback receives a copy and must not invalidate the array.
+fn VisitWidgetSizes(provider *void, visit fn(WidgetSize) void) void {
+    const address = widgetProviderSlot(provider, 7)
+    if address == 0 return
+    var length i32 = 0
+    // SAFETY: supported_sizes borrows an array of signed 32-bit pairs.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void, *i32) *i32>(address)
+        const data = get(provider, addressOf(length))
+        if isNull(data) return
+        var index i32 = 0
+        while index < length {
+            const offset = u32.From(index) else { break }
+            const start = pointerAddress(data) + usize.From(offset) * 8
+            const w = *pointerFromAddress<*i32>(start)
+            const h = *pointerFromAddress<*i32>(start + 4)
+            if w > 0 && h > 0 { visit(WidgetSize { W = w H = h }) }
+            index += 1
+        }
+    }
+}
+
+// Checks or opens configuration for the named widget.
+//
+// SAFETY: Keep the provider alive through the capability check and
+// configuration call. Both hooks borrow the instance ID.
+fn ConfigureWidget(provider *void, id String, apply bool) bool {
+    const name = glib.NewCText(id)
+    const check = widgetProviderSlot(provider, 2)
+    if check == 0 return false
+    // SAFETY: provider and instance ID outlive both calls.
+    unsafe {
+        const can = pointerFromAddress<extern c fn(*void, *const u8) i32>(check)
+        if can(provider, name.Pointer()) == 0 return false
+        if !apply return true
+        const address = widgetProviderSlot(provider, 1)
+        if address == 0 return false
+        const configure = pointerFromAddress<extern c fn(*void,
+            *const u8) void>(address)
+        configure(provider, name.Pointer())
+        return true
+    }
+}
+
+// Creates an instance with the requested size and settings.
+//
+// SAFETY: Keep the provider and any non-null GVariant config alive
+// through creation. The returned object adopts the widget reference.
+fn CreateWidget(
+    provider *void,
+    id String,
+    width i32,
+    height i32,
+    config *void
+) Option<gobject.Object> {
+    const address = widgetProviderSlot(provider, 0)
+    if address == 0 return .None
+    const name = glib.NewCText(id)
+    var size [2]i32 = [width, height]
+    // SAFETY: the widget is owned and both arguments are borrowed.
+    unsafe {
+        const create = pointerFromAddress<
+            extern c fn(*void, *const u8, *i32, *void) *void
+        >(address)
+        const widget = create(provider, name.Pointer(), addressOf(size[0]),
+            config)
+        return gobject.ObjectFromOptional(widget, true)
+    }
+}
+
+fn overviewWidgetText(provider *void, slot u32) String {
+    if isNull(provider) return ""
+    const table = match gobject.InstanceInterface(provider,
+        OverviewWidgetProviderType()) {
+        Some(found): found
+        None: { return "" }
+    }
+    const address = gobject.Slot(table, slot)
+    if address == 0 return ""
+    // SAFETY: slots 3 to 6 return strings owned by the live provider.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void) *const u8>(address)
+        return glib.TextFromPointer(get(provider))
+    }
+}
+
+// Returns the stable provider ID.
+//
+// SAFETY: Keep the widget provider alive until its ID has been copied.
+fn WidgetId(provider *void) String { overviewWidgetText(provider, 3) }
+
+// Returns the provider host.
+//
+// SAFETY: Keep the widget provider alive while copying its owner ID.
+fn WidgetHost(provider *void) String { overviewWidgetText(provider, 4) }
+
+// Returns the display name.
+//
+// SAFETY: Keep the provider alive while copying its display name.
+fn WidgetName(provider *void) String { overviewWidgetText(provider, 5) }
+
+// Returns the icon name.
+//
+// SAFETY: Keep the provider alive while copying its icon name.
+fn WidgetIcon(provider *void) String { overviewWidgetText(provider, 6) }
+
+// Loads the widget factory and retains its registered type code.
+fn LoadWidgetModule(path String, symbol String) Result<gobject.Object, String> {
+    const file = glib.NewCText(path)
+    const name = glib.NewCText(symbol)
+    var address usize = 0
+    // SAFETY: strings outlive lookup and registered code stays loaded.
+    unsafe {
+        const module = widgetModuleOpen(file.Pointer(), 1)
+        if isNull(module) {
+            return .Err("Cannot open widget module " + path)
+        }
+        if widgetModuleSymbol(module,
+            name.Pointer(), addressOf(address)) == 0 ||
+            address == 0 {
+            discard widgetModuleClose(module)
+            return .Err("Widget module " + path + " has no " + symbol)
+        }
+        widgetModuleResident(module)
+        const factory = pointerFromAddress<extern c fn() *void>(address)
+        const provider = factory()
+        discard widgetModuleClose(module)
+        if isNull(provider) return .Err("Invalid widget provider from " + path)
+        const object = gobject.ObjectFrom(provider, true)
+        if !gobject.InstanceIsA(provider, OverviewWidgetProviderType()) {
+            return .Err("Invalid widget provider from " + path)
+        }
+        return .Ok($object)
+    }
+}
+

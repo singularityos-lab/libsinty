@@ -1,0 +1,141 @@
+package sinty.wayland
+
+import sinty
+import sit.gio
+import sit.glib
+import std.text
+
+extern c fn watchSelection(
+    owner *void,
+    inspect extern c fn(*void) void,
+    callback extern c fn(*const u8, *void, *void) void,
+    data *void
+) i32 as singularity_clipboard_watch_start
+extern c fn stopSelection(owner *void) void as singularity_clipboard_watch_stop
+extern c fn selectionHas(offer *void, mime *const u8) i32
+as singularity_clipboard_has_mime
+extern c fn selectionRead(offer *void, mime *const u8, limit u32) void
+as singularity_clipboard_receive
+extern c fn selectionOffer(source *void, mime *const u8) void
+as singularity_clipboard_offer
+extern c fn setSelection(
+    mime *const u8,
+    data *void,
+    advertise extern c fn(*void, *const u8) void
+) i32 as singularity_clipboard_set
+extern c fn sendPaste() i32 as singularity_clipboard_send_paste
+extern c fn clipboardRef(data *void) *void as g_bytes_ref
+extern c fn clipboardUnref(data *void) void as g_bytes_unref
+
+fn offered(offer *void, mime String) bool {
+    const name = glib.NewCText(mime)
+    // SAFETY: the incoming offer remains valid until inspection returns.
+    unsafe { return selectionHas(offer, name.Pointer()) != 0 }
+}
+
+fn preferredMime(offer *void) String {
+    if offered(offer, "x-kde-passwordManagerHint") return ""
+    var image = ""
+    for mime in ["image/png", "image/jpeg", "image/bmp"] {
+        if offered(offer, mime) {
+            image = text.Copy(mime)
+            break
+        }
+    }
+    if image != "" && !offered(offer, "text/uri-list") return image
+    for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
+    "STRING", "TEXT"] {
+        if offered(offer, mime) return text.Copy(mime)
+    }
+    image
+}
+
+extern c fn inspectSelection(
+    offer *void
+) void as sinty_wayland_selection_inspect {
+    const mime = preferredMime(offer)
+    if mime == "" return
+    const name = glib.NewCText(mime)
+    var limit u32 = 4194304
+    if text.StartsWith(mime, "image/") { limit = 25165824 }
+    // SAFETY: receive copies the name before the offer is released.
+    unsafe { selectionRead(offer, name.Pointer(), limit) }
+}
+
+extern c fn advertiseSelection(source *void, mime *const u8) void
+as sinty_wayland_selection_advertise {
+    if text.StartsWith(glib.TextFromPointer(mime), "image/") {
+        // SAFETY: the source and mime are live until this callback returns.
+        unsafe { selectionOffer(source, mime) }
+        return
+    }
+    for kind in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING",
+    "STRING", "TEXT"] {
+        const name = glib.NewCText(kind)
+        // SAFETY: the compositor copies the format into the request.
+        unsafe { selectionOffer(source, name.Pointer()) }
+    }
+}
+
+// Keeps a clipboard payload alive until its event has been consumed.
+fn AttachClipboardBytes(event gio.Cancellable, value glib.NativeBytes) void {
+    const key = glib.NewCText("singularity-shell-clipboard-bytes")
+    // SAFETY: the event releases its copy of the immutable data reference.
+    unsafe {
+        retainPreview(event.Pointer(), key.Pointer(),
+            clipboardRef(value.Pointer()),
+            clipboardUnref)
+    }
+}
+
+// Watches non-sensitive clipboard selections on the default seat.
+fn WatchClipboard(
+    session gio.Cancellable,
+    $handler fn(String, glib.NativeBytes) void
+) bool {
+    const registration = gio.NewCancellable()
+    const callback = cCallback<extern c fn(*const u8, *void, *void) void>(
+        fn(mime *const u8, data *void) void capture($handler) {
+            if isNull(mime) || isNull(data) return
+            // SAFETY: the callback borrows the payload until it returns.
+            unsafe {
+                const value = glib.NativeBytesFromFull(clipboardRef(data))
+                handler(glib.TextFromPointer(mime), value)
+            }
+        }, userData = 3)
+    const native = $callback.IntoNative()
+    const key = glib.NewCText("wayland-selection-handler")
+    // SAFETY: delivery holds the registration through the callback.
+    unsafe {
+        retainPreview(registration.Pointer(), key.Pointer(), native.Data,
+            native.Destroy)
+        if watchSelection(registration.Pointer(), inspectSelection,
+            native.Function, native.Data) == 0 { return false }
+    }
+    sinty.SetObjectReference(session.Pointer(), "seat-clipboard",
+        registration.Pointer())
+    true
+}
+
+// Discards pending transfers and stops watching the selection.
+fn StopClipboard(session gio.Cancellable) void {
+    const current = sinty.ObjectPointer(session.Pointer(), "seat-clipboard")
+    if isNull(current) return
+    // SAFETY: the session still owns this registration.
+    unsafe { stopSelection(current) }
+    sinty.ForgetObjectData(session.Pointer(), "seat-clipboard")
+}
+
+// Makes an immutable payload available as the current selection.
+fn SetClipboard(mime String, value glib.NativeBytes) bool {
+    const name = glib.NewCText(mime)
+    // SAFETY: the selection source retains its own reference to the bytes.
+    unsafe { return setSelection(name.Pointer(), value.Pointer(),
+        advertiseSelection) != 0 }
+}
+
+// Requests the standard paste shortcut through the virtual keyboard.
+fn PasteClipboard() bool {
+    // SAFETY: this runs on the display thread.
+    unsafe { return sendPaste() != 0 }
+}

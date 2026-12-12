@@ -1,0 +1,313 @@
+package sinty.services
+
+import sinty
+import sinty.i18n
+import sit.gobject
+import std.text
+
+fn voiceBus() String { "org.freedesktop.ModemManager1" }
+fn voiceRoot() String { "/org/freedesktop/ModemManager1" }
+fn voiceInterface() String { voiceBus() + ".Modem.Voice" }
+fn voiceCall() String { voiceBus() + ".Call" }
+fn voiceMute() String { "dev.sinty.Modem1.Call" }
+fn voiceManager() String { "org.freedesktop.DBus.ObjectManager" }
+
+fn voiceSubscription(
+    bus sinty.Bus,
+    state *void,
+    iface String,
+    member String,
+    path String
+) u32 {
+    const held = gobject.ObjectFrom(state, false)
+    bus.Subscribe(voiceBus(), iface, member, path, "",
+        fn(sender String, args sinty.Variant) void capture($held) {
+            discard sender
+            discard args
+            sinty.EmitObjectEvent(held.Pointer(), "changed")
+        })
+}
+
+// Reports changes to modems, calls and call states on the system bus.
+fn WatchVoice(bus sinty.Bus, $changed fn() void) [3]u32 {
+    const state = sinty.NewStateObject()
+    sinty.OnObjectEvent(state.Pointer(), "changed", $changed)
+    [
+        voiceSubscription(bus, state.Pointer(), voiceManager(), "",
+            voiceRoot()),
+        voiceSubscription(bus, state.Pointer(), voiceInterface(), "", ""),
+        voiceSubscription(bus, state.Pointer(), voiceCall(), "StateChanged", "")
+    ]
+}
+
+// Holds the selected voice modem and the call shown on the phone screen.
+struct VoiceState {
+    // Voice modem object path or an empty string when unavailable.
+    Modem String
+    // Current call object path or an empty string when idle.
+    Path String
+    // Remote telephone number.
+    Number String
+    // Incoming direction reported by the modem.
+    Incoming bool
+    // ModemManager call state, zero when idle.
+    State i32
+    // Indicates whether the modem supports microphone mute.
+    CanMute bool
+    // Current microphone mute state.
+    Muted bool
+}
+
+fn emptyVoice() VoiceState {
+    VoiceState {
+        Modem = "" Path = "" Number = "" Incoming = false
+        State = 0 CanMute = false Muted = false
+    }
+}
+
+fn selectVoiceCall(&voice VoiceState, path String, props sinty.Variant) void {
+    const state = Int32Of(props, "State", 0)
+    if state < 1 || state > 6 return
+    if voice.Path != "" && state != 3 && state != 6 return
+    voice.Path = text.Copy(path)
+    voice.Number = TextOf(props, "Number", "")
+    voice.Incoming = Int32Of(props, "Direction", 0) == 1
+    voice.State = state
+}
+
+fn voiceInterfaces(
+    &voice VoiceState,
+    path String,
+    interfaces sinty.Variant
+) void {
+    var j = 0
+    while j < interfaces.Len() {
+        const item = interfaces.At(j)
+        const iface = item.At(0).Text()
+        if iface == voiceInterface() {
+            if voice.Modem == "" || text.Compare(path, voice.Modem) < 0 {
+                voice.Modem = text.Copy(path)
+            }
+        }
+        if iface == voiceCall() {
+            selectVoiceCall(&voice, path, item.At(1))
+        }
+        j += 1
+    }
+}
+
+// Chooses the first modem by object path and gives incoming calls priority.
+fn VoiceOf(objects sinty.Variant) VoiceState {
+    var voice = emptyVoice()
+    if !objects.Is("a{oa{sa{sv}}}") return $voice
+    var i = 0
+    while i < objects.Len() {
+        const entry = objects.At(i)
+        const path = entry.At(0).Text()
+        const interfaces = entry.At(1)
+        voiceInterfaces(&voice, path, interfaces)
+        i += 1
+    }
+    $voice
+}
+
+fn voiceSnapshot(voice VoiceState) VoiceState {
+    VoiceState {
+        Modem = text.Copy(voice.Modem) Path = text.Copy(voice.Path)
+        Number = text.Copy(voice.Number) Incoming = voice.Incoming
+        State = voice.State CanMute = false Muted = false
+    }
+}
+
+fn readVoiceMute(
+    bus sinty.Bus,
+    $voice VoiceState,
+    $done fn(VoiceState) void
+) void {
+    if voice.Path == "" {
+        done(voice)
+        return
+    }
+    const remote = NewRemote(voiceBus(), voice.Path, voiceMute())
+    GetProperty(bus, remote, "Muted", fn(value Option<sinty.Variant>) void
+        capture($voice, $done) {
+        var state = voiceSnapshot(voice)
+        match value {
+            Some(mute): {
+                if mute.Is("b") {
+                    state.CanMute = true
+                    state.Muted = mute.Bool()
+                }
+            }
+            None: {}
+        }
+        done(state)
+    })
+}
+
+fn readVoicePath(
+    bus sinty.Bus,
+    $voice VoiceState,
+    paths sinty.Variant,
+    index i32,
+    $done fn(VoiceState) void
+) void {
+    if index >= paths.Len() {
+        readVoiceMute(bus, $voice, $done)
+        return
+    }
+    const connection = sinty.BorrowBus(bus.Pointer())
+    const calls = paths.Copy()
+    const path = paths.At(index).Text()
+    const remote = NewRemote(voiceBus(), path, voiceCall())
+    GetAllProperties(bus, remote, fn(props Option<sinty.Variant>) void
+        capture($connection, $voice, $calls, $path, index, $done) {
+        var next = voiceSnapshot(voice)
+        match props {
+            Some(data): selectVoiceCall(&next, path, data)
+            None: {}
+        }
+        readVoicePath(connection, $next, calls, index + 1,
+            fn(value VoiceState) void capture(done) { done(value) })
+    })
+}
+
+fn readVoiceCalls(
+    bus sinty.Bus,
+    $voice VoiceState,
+    $done fn(VoiceState) void
+) void {
+    if voice.Modem == "" || voice.Path != "" {
+        readVoiceMute(bus, $voice, $done)
+        return
+    }
+    const connection = sinty.BorrowBus(bus.Pointer())
+    const remote = NewRemote(voiceBus(), voice.Modem, voiceInterface())
+    GetProperty(bus, remote, "Calls", fn(value Option<sinty.Variant>) void
+        capture($connection, $voice, $done) {
+        match value {
+            Some(paths): {
+                if paths.Is("ao") {
+                    readVoicePath(connection, $voiceSnapshot(voice), paths, 0,
+                        fn(state VoiceState) void capture(done) {
+                            done(state)
+                        })
+                    return
+                }
+            }
+            None: {}
+        }
+        done(voice)
+    })
+}
+
+// Reads the modem, current call and optional microphone state.
+fn ReadVoice(bus sinty.Bus, $done fn(VoiceState) void) void {
+    const connection = sinty.BorrowBus(bus.Pointer())
+    bus.Call(voiceBus(), voiceRoot(), voiceManager(), "GetManagedObjects",
+        sinty.VariantTuple0(), 5000,
+        fn(reply Option<sinty.Variant>, error String) void
+            capture($connection, $done) {
+            discard error
+            match reply {
+                Some(result): {
+                    if result.Is("(a{oa{sa{sv}}})") {
+                        readVoiceCalls(connection, $VoiceOf(result.At(0)),
+                            fn(value VoiceState) void capture(done) {
+                                done(value)
+                            })
+                        return
+                    }
+                }
+                None: {}
+            }
+            done(emptyVoice())
+        })
+}
+
+fn invokeVoice(
+    bus sinty.Bus,
+    path String,
+    iface String,
+    method String,
+    args sinty.Variant,
+    $done fn(String) void
+) void {
+    bus.Call(voiceBus(), path, iface, method, args, 60000,
+        fn(reply Option<sinty.Variant>, error String) void capture($done) {
+            discard reply
+            done(error)
+        })
+}
+
+// Creates and starts a voice call, reporting any failure to the dialer.
+fn DialVoice(
+    bus sinty.Bus,
+    modem String,
+    number String,
+    $done fn(String) void
+) void {
+    if modem == "" {
+        done(i18n.Tr("There is no modem with voice calls on this device"))
+        return
+    }
+    var props = sinty.NewVariantBuilder("a{sv}")
+    props.AddEntry("number", sinty.VariantText(number))
+    const connection = sinty.BorrowBus(bus.Pointer())
+    bus.Call(voiceBus(), modem, voiceInterface(), "CreateCall",
+        sinty.VariantTuple1(props.End()), 60000,
+        fn(reply Option<sinty.Variant>, error String) void
+            capture($connection, $done) {
+            match reply {
+                Some(result): {
+                    if result.Is("(o)") {
+                        invokeVoice(connection, result.At(0).Text(),
+                            voiceCall(),
+                            "Start", sinty.VariantTuple0(),
+                            fn(message String) void capture(done) {
+                                done(message)
+                            })
+                        return
+                    }
+                }
+                None: {}
+            }
+            if error != "" {
+                done(error)
+                return
+            }
+            done(i18n.Tr("The call could not be started"))
+        })
+}
+
+// Answers an incoming call.
+fn AcceptVoice(bus sinty.Bus, path String, $done fn(String) void) void {
+    invokeVoice(bus, path, voiceCall(), "Accept", sinty.VariantTuple0(), $done)
+}
+
+// Ends the selected call.
+fn HangUpVoice(bus sinty.Bus, path String, $done fn(String) void) void {
+    invokeVoice(bus, path, voiceCall(), "Hangup", sinty.VariantTuple0(), $done)
+}
+
+// Changes microphone mute on supported calls.
+fn MuteVoice(
+    bus sinty.Bus,
+    path String,
+    muted bool,
+    $done fn(String) void
+) void {
+    invokeVoice(bus, path, voiceMute(), "SetMute",
+        sinty.VariantTuple1(sinty.VariantBool(muted)), $done)
+}
+
+// Sends a DTMF tone over an active call.
+fn VoiceTone(
+    bus sinty.Bus,
+    path String,
+    tone String,
+    $done fn(String) void
+) void {
+    invokeVoice(bus, path, voiceCall(), "SendDtmf",
+        sinty.VariantTuple1(sinty.VariantText(tone)), $done)
+}

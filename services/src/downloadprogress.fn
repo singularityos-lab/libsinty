@@ -1,0 +1,88 @@
+package sinty.services
+
+import sinty
+import sit.gio
+import sit.glib
+import sit.gobject
+
+extern c fn downloadAllocate(size usize) *void as g_malloc
+extern c fn downloadOwn(
+    container *void,
+    key *const u8,
+    data *void,
+    destroy extern c fn(*void) void
+) void as g_object_set_data_full
+extern c fn downloadSet(slot *void, percent i32) void as g_atomic_int_set
+extern c fn downloadGet(slot *void) i32 as g_atomic_int_get
+
+// Shares one atomic progress value between the worker and the UI.
+struct DownloadProgress {
+    owner gobject.Object
+
+    // Returns a handle to the same counter.
+    fn Clone(self) DownloadProgress {
+        DownloadProgress {
+            owner = gobject.ObjectFrom(self.owner.Pointer(), false)
+        }
+    }
+
+    fn slot(self) *void {
+        sinty.ObjectPointer(self.owner.Pointer(), "download-percent")
+    }
+
+    // Records the percentage, or -1 for an unknown total.
+    fn Set(self, percent i32) void {
+        // SAFETY: the owner holds the aligned counter through this call.
+        unsafe { downloadSet(self.slot(), percent) }
+    }
+
+    // Returns the last percentage reported by the worker.
+    fn Get(self) i32 {
+        // SAFETY: the owner holds the aligned counter through this call.
+        unsafe { return downloadGet(self.slot()) }
+    }
+}
+
+// Creates a counter with an unknown total.
+fn NewDownloadProgress() DownloadProgress {
+    const owner = sinty.NewStateObject()
+    const key = glib.NewCText("singularity-download-percent")
+    // SAFETY: the owner takes the counter and frees it on final release.
+    unsafe {
+        const slot = downloadAllocate(4)
+        downloadSet(slot, -1)
+        downloadOwn(owner.Pointer(), key.Pointer(), slot, calFree)
+    }
+    DownloadProgress { owner = owner }
+}
+
+// Runs one transfer per cancellation handle, reporting back on the UI.
+fn RunDownload<T>(
+    stop gio.Cancellable,
+    counter DownloadProgress,
+    $work transferable fn(gio.Cancellable, DownloadProgress) T,
+    $done fn(T) void
+) bool {
+    const key = "download-progress"
+    if sinty.ObjectHas(stop.Pointer(), key) return false
+    sinty.SetObjectReference(stop.Pointer(), key, counter.owner.Pointer())
+    const request = gio.CancellableFrom(stop.Pointer(), false)
+    const queued = sinty.RunCancellable<T>(
+        stop,
+        fn(token gio.Cancellable) T capture($work) {
+            const source = sinty.ObjectPointer(
+                token.Pointer(), "download-progress"
+            )
+            const progress = DownloadProgress {
+                owner = gobject.ObjectFrom(source, false)
+            }
+            work(token, progress)
+        },
+        fn(value T) void capture($request, $done) {
+            sinty.ForgetObjectData(request.Pointer(), "download-progress")
+            done(value)
+        }
+    )
+    if !queued { sinty.ForgetObjectData(stop.Pointer(), key) }
+    queued
+}

@@ -1,0 +1,145 @@
+package sinty.plugins
+
+import sit.glib as glib
+import sit.gobject as gobject
+import std.text
+
+extern c fn vpnDeleteLink(list *void, link *void) *void as g_list_delete_link
+
+// An installed VPN connection held alive by its settings row.
+struct VpnConnection {
+    item gobject.Object
+    table *void
+
+    // Keeps a separate reference while the caller owns the connection.
+    fn Clone(self) VpnConnection {
+        VpnConnection {
+            item = gobject.ObjectFrom(self.item.Pointer(), false)
+            table = self.table
+        }
+    }
+
+    fn name(self, index u32) String {
+        const address = gobject.Slot(self.table, index)
+        if address == 0 return ""
+        // SAFETY: the string getters return text borrowed from the connection.
+        unsafe {
+            const getter = pointerFromAddress<extern c fn(*void) *const u8>(
+                address)
+            return glib.TextFromPointer(getter(self.item.Pointer()))
+        }
+    }
+
+    fn number(self, index u32) i32 {
+        const address = gobject.Slot(self.table, index)
+        if address == 0 return 0
+        // SAFETY: VpnState and gboolean use the same integer ABI.
+        unsafe {
+            const getter = pointerFromAddress<extern c fn(*void) i32>(address)
+            return getter(self.item.Pointer())
+        }
+    }
+
+    // Returns the identifier assigned by the provider.
+    fn Id(self) String { self.name(6) }
+
+    // Returns the connection name to show in settings.
+    fn DisplayName(self) String { self.name(7) }
+
+    // Returns the current link state.
+    fn State(self) VpnState {
+        const value = self.number(8)
+        if value == 1 return .Connecting
+        if value == 2 return .Connected
+        .Disconnected
+    }
+
+    // Returns the symbolic icon for this connection.
+    fn IconName(self) String { self.name(9) }
+
+    // Reports whether this connection can be deleted.
+    fn CanRemove(self) bool { self.number(10) != 0 }
+
+    // Brings the connection up.
+    fn Activate(self, $done fn(bool, String) void) void {
+        self.run(0, $done)
+    }
+
+    // Brings the connection down.
+    fn Deactivate(self, $done fn(bool, String) void) void {
+        self.run(2, $done)
+    }
+
+    // Removes a connection when the provider allows it.
+    fn Remove(self, $done fn(bool, String) void) void {
+        if !self.CanRemove() { done(false, "") return }
+        self.run(4, $done)
+    }
+
+    fn run(self, index u32, $done fn(bool, String) void) void {
+        const start = gobject.Slot(self.table, index)
+        const finish = gobject.Slot(self.table, index + 1)
+        if start == 0 || finish == 0 { done(false, "") return }
+        const held = self.Clone()
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(sender *void, result *void) void capture($held, finish, $done) {
+                discard sender
+                var ok = false
+                var error = searchNullPointer()
+                // SAFETY: every async slot is followed by its finish function.
+                unsafe {
+                    const complete = pointerFromAddress<
+                        extern c fn(*void, *void, **void) i32
+                    >(finish)
+                    ok = complete(held.item.Pointer(), result,
+                        addressOf(error)) != 0
+                }
+                if !isNull(error) {
+                    const problem = glib.ErrorFrom(error)
+                    done(false, text.Copy(problem.Message))
+                    return
+                }
+                done(ok, "")
+            }, userData = 3)
+        const native = $callback.IntoNativeOnce()
+        // SAFETY: activate, deactivate and remove share this async signature.
+        unsafe {
+            const begin = pointerFromAddress<
+                extern c fn(*void, extern c fn(*void, *void, *void) void,
+                    *void) void
+            >(start)
+            begin(self.item.Pointer(), native.Function, native.Data)
+        }
+    }
+}
+
+// Visits one provider's connection snapshot. Clone items retained by a row.
+fn VisitVpnConnections(
+    provider gobject.Object,
+    visit fn(VpnConnection) void
+) void {
+    const table = match gobject.InstanceInterface(provider.Pointer(),
+        VpnProviderType()) {
+        Some(found): found
+        None: { return }
+    }
+    const address = gobject.Slot(table, 0)
+    if address == 0 return
+    // SAFETY: get_connections returns a full GList of owned references.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void) *void>(address)
+        var list = get(provider.Pointer())
+        while !isNull(list) {
+            const item = *pointerCast<**void>(list)
+            list = vpnDeleteLink(list, list)
+            if isNull(item) continue
+            const object = gobject.ObjectFrom(item, true)
+            match gobject.InstanceInterface(item, VpnConnectionType()) {
+                Some(connection): {
+                    visit(VpnConnection { item = object table = connection })
+                }
+                None: {}
+            }
+        }
+    }
+}

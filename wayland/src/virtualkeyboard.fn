@@ -1,0 +1,221 @@
+package sinty.wayland
+
+import sinty
+import sit.display
+import sit.glib
+import std.bytes
+import std.format
+import std.text
+import texts
+
+extern c fn setTypingLayout(layout *const u8, variant *const u8) i32
+as singularity_typing_set_layout
+extern c fn typingReady() i32 as singularity_typing_ready
+extern c fn typingHasKey(code u32) i32 as singularity_typing_has_key
+extern c fn typingUpload(custom *const u8) i32 as singularity_typing_upload
+extern c fn typingPressLayout(code u32) void as singularity_typing_press_layout
+extern c fn typingPressCode(code u32) void as singularity_typing_press_code
+extern c fn typingFlush() void as singularity_typing_flush
+
+// Prefer the user layout for shortcuts and modifiers.
+fn SetTypingLayout(layout String, variant String) void {
+    const name = keymapLayout(layout)
+    const option = glib.NewCTextOrNull(variant)
+    // SAFETY: XKB finishes reading the two names before returning.
+    unsafe { if setTypingLayout(name.Pointer(), option.Pointer()) == 0 return }
+    const screen = match display.DisplayGetDefault() {
+        Some(itemValue): $itemValue
+        None: { return }
+    }
+    sinty.ForgetObjectData(screen.Pointer(), "typing-layout")
+}
+
+fn typingSymbol(code u64) String {
+    if code == 10 || code == 13 return "Return"
+    if code == 9 return "Tab"
+    var hex = glib.AsciiStrup(texts.FormatUnsigned(code, 16), -1)
+    while text.ByteLen(hex) < 4 { hex = "0" + hex }
+    "U" + hex
+}
+
+fn typingMap(keys texts.List) String {
+    var map = "xkb_keymap {\nxkb_keycodes " +
+        "\"(unnamed)\" { minimum = 8; maximum = 255;\n"
+    var index = 0
+    while index < keys.Len() {
+        map += "<K" + format.I32(index) + "> = " + format.I32(index + 9) + ";\n"
+        index += 1
+    }
+    map += "};\nxkb_types \"(unnamed)\" { type " +
+        "\"ONE_LEVEL\" { modifiers = none; " +
+            "level_name[Level1] = \"Any\"; }; };\n"
+    map += "xkb_compatibility \"(unnamed)\" { };\nxkb_symbols \"(unnamed)\" {\n"
+    index = 0
+    while index < keys.Len() {
+        const symbol = typingSymbol(texts.RuneAt(keys.At(index), 0).Code)
+        map += "key <K" + format.I32(index) + "> { [ " + symbol + " ] };\n"
+        index += 1
+    }
+    map + "};\n};\n"
+}
+
+fn typingScalar(code u64) u32 {
+    if code == 13 return 10
+    const scalar = u32.From(code) else { return 0 }
+    scalar
+}
+
+fn mappedScalar(code u64) bool {
+    // SAFETY: XKB receives a scalar and returns a presence flag.
+    unsafe { return typingHasKey(typingScalar(code)) != 0 }
+}
+
+struct typingPlan {
+    layout bool
+    start u64
+    end u64
+    keys texts.List
+}
+
+fn includeTypingKey(&keys texts.List, code u64) bool {
+    const letter = texts.FromCode(code)
+    if keys.Contains(letter) return true
+    if keys.Len() == 240 return false
+    keys.Append($letter)
+    true
+}
+
+fn planTyping(value String, start u64) typingPlan {
+    const layout = mappedScalar(texts.RuneAt(value, start).Code)
+    var keys = texts.NewList()
+    var end = start
+    while end < text.ByteLen(value) {
+        const rune = texts.RuneAt(value, end)
+        if mappedScalar(rune.Code) != layout break
+        if !layout && !includeTypingKey(&keys, rune.Code) break
+        end += rune.Width
+    }
+    typingPlan { layout = layout start = start end = end keys = $keys }
+}
+
+fn pressCustomScalar(keys texts.List, code u64) void {
+    const letter = texts.FromCode(code)
+    var index = 0
+    while index < keys.Len() {
+        if keys.At(index) == letter {
+            const key = u32.From(index + 1) else { return }
+            // SAFETY: the uploaded map assigns evdev codes starting at one.
+            unsafe { typingPressCode(key) }
+            return
+        }
+        index += 1
+    }
+}
+
+fn typingLater(screen display.Display, value String, start u64) void {
+    const held = display.DisplayFrom(screen.Pointer(), false)
+    const phrase = text.Copy(value)
+    discard glib.TimeoutAddFull(0, 10, fn() bool capture($held, $phrase,
+        start) {
+        typingRun(held, phrase, start)
+        false
+    })
+}
+
+fn typingSend(screen display.Display, value String, plan typingPlan) void {
+    if plan.layout && !sinty.ObjectHas(screen.Pointer(), "typing-layout") {
+        typingLater(screen, value, plan.start)
+        return
+    }
+    var at = plan.start
+    while at < plan.end {
+        const rune = texts.RuneAt(value, at)
+        if plan.layout {
+            // SAFETY: the keymap resolves the code and modifiers.
+            unsafe { typingPressLayout(typingScalar(rune.Code)) }
+        } else {
+            pressCustomScalar(plan.keys, rune.Code)
+        }
+        at += rune.Width
+    }
+    // SAFETY: this runs on the display's main loop.
+    unsafe { typingFlush() }
+    if at < text.ByteLen(value) {
+        typingLater(screen, value, at)
+    } else {
+        typingNext(screen, false)
+    }
+}
+
+fn typingRun(screen display.Display, value String, start u64) void {
+    const owner = screen.Pointer()
+    const plan = planTyping(value, start)
+    if plan.layout && sinty.ObjectHas(owner, "typing-layout") {
+        typingSend(screen, value, plan)
+        return
+    }
+    const custom = glib.NewCTextOrNull(if plan.layout { "" } else { typingMap(
+        plan.keys) })
+    // SAFETY: the native call copies the keymap into a file descriptor.
+    unsafe {
+        if typingUpload(custom.Pointer()) == 0 {
+            typingNext(screen, false)
+            return
+        }
+    }
+    if plan.layout {
+        sinty.SetObjectText(owner, "typing-layout", "1")
+    } else {
+        sinty.ForgetObjectData(owner, "typing-layout")
+    }
+    const held = display.DisplayFrom(owner, false)
+    const phrase = text.Copy(value)
+    discard glib.TimeoutAddFull(0, 40, fn() bool capture($held, $phrase,
+        $plan) {
+        typingSend(held, phrase, plan)
+        false
+    })
+}
+
+fn typingNext(screen display.Display, immediate bool) void {
+    const owner = screen.Pointer()
+    const jobs = sinty.ObjectByteQueue(owner, "typing-jobs")
+    while true {
+        const block = match jobs.Pop() {
+            Some(itemValue): $itemValue
+            None: { break }
+        }
+        const data = match sinty.CopyNativeBytes(block, 0) {
+            Some(itemValue): $itemValue
+            None: { continue }
+        }
+        const phrase = data.Text() else { continue }
+        if immediate {
+            typingRun(screen, phrase, 0)
+        } else {
+            typingLater(screen, phrase, 0)
+        }
+        return
+    }
+    sinty.ForgetObjectData(owner, "typing-running")
+    sinty.ForgetObjectData(owner, "typing-jobs")
+}
+
+// Queues Unicode text for the default seat on the display's main loop.
+fn TypeText(value String) void {
+    if text.ByteLen(value) == 0 return
+    const screen = match display.DisplayGetDefault() {
+        Some(itemValue): $itemValue
+        None: { return }
+    }
+    // SAFETY: the display remains alive throughout keyboard setup.
+    unsafe { if typingReady() == 0 return }
+    const owner = screen.Pointer()
+    const jobs = sinty.ObjectByteQueue(owner, "typing-jobs")
+    if !jobs.Push(bytes.FromText(value)) || sinty.ObjectHas(owner,
+        "typing-running") {
+        return
+    }
+    sinty.SetObjectText(owner, "typing-running", "1")
+    typingNext(screen, true)
+}

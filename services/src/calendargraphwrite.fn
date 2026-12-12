@@ -1,0 +1,268 @@
+package sinty.services
+
+import sinty.json as sjson
+import std.parse
+import std.text
+import texts
+
+fn graphUnescape(raw String) String {
+    var value = ""
+    var i u64 = 0
+    while i < text.ByteLen(raw) {
+        const first = i
+        const rune = texts.RuneAt(raw, i)
+        i += rune.Width
+        if rune.Code == 92 && i < text.ByteLen(raw) {
+            const next = texts.RuneAt(raw, i)
+            if next.Code == 110 || next.Code == 78 { value += "\n" }
+            else { value += texts.Slice(raw, i, i + next.Width) }
+            i += next.Width
+        } else { value += texts.Slice(raw, first, i) }
+    }
+    value
+}
+
+fn graphNumber(value String, fallback i64) i64 {
+    const number = parse.I64(value) else { return fallback }
+    number
+}
+
+fn graphDateField(
+    &writer sjson.Writer,
+    name String,
+    stamp i64,
+    allDay bool
+) void {
+    writer.SetMemberName(name)
+    writer.BeginObject()
+    const pattern = if allDay { "%Y-%m-%dT00:00:00.0000000" }
+    else { "%Y-%m-%dT%H:%M:%S.0000000" }
+    calendarMember(&writer, "dateTime", graphFormat(stamp, pattern))
+    calendarMember(&writer, "timeZone", "UTC")
+    writer.EndObject()
+}
+
+fn graphWeekday(day String) String {
+    const names = graphDays()
+    const codes = graphShortDays()
+    var i = 0
+    while i < names.Len() {
+        if text.EndsWith(day, texts.Lower(codes.At(i))) return names.At(i)
+        i += 1
+    }
+    "monday"
+}
+
+fn graphRuleDays(&writer sjson.Writer, spec String, stamp i64) void {
+    writer.SetMemberName("daysOfWeek")
+    writer.BeginArray()
+    const names = graphDays()
+    if spec == "" {
+        const index = parse.I32(graphFormat(stamp,
+                "%w")) else { writer.EndArray() return }
+        writer.AddStringValue(names.At(index))
+    } else {
+        const listed = texts.Split(spec, 44)
+        var i = 0
+        while i < listed.Len() {
+            const day = texts.Lower(listed.At(i))
+            writer.AddStringValue(graphWeekday(day))
+            i += 1
+        }
+    }
+    writer.EndArray()
+}
+
+fn graphRecurrenceKind(freq String) String {
+    if freq == "DAILY" return "daily"
+    if freq == "WEEKLY" return "weekly"
+    if freq == "MONTHLY" return "absoluteMonthly"
+    if freq == "YEARLY" return "absoluteYearly"
+    ""
+}
+
+fn graphRuleRange(&writer sjson.Writer, rule String, stamp i64) void {
+    writer.SetMemberName("range")
+    writer.BeginObject()
+    calendarMember(&writer, "startDate", graphFormat(stamp, "%Y-%m-%d"))
+    const count = graphParameter(rule, "count")
+    const until = graphParameter(rule, "until")
+    if count != "" {
+        calendarMember(&writer, "type", "numbered")
+        writer.SetMemberName("numberOfOccurrences")
+        writer.AddIntValue(graphNumber(count, 0))
+    } else {
+        if until != "" {
+            const end = match graphIcsStamp("UNTIL:" + until) {
+                Some(found): found
+                None: stamp
+            }
+            calendarMember(&writer, "type", "endDate")
+            calendarMember(&writer, "endDate", graphFormat(end, "%Y-%m-%d"))
+        } else { calendarMember(&writer, "type", "noEnd") }
+    }
+    writer.EndObject()
+}
+
+fn graphRecurrence(&writer sjson.Writer, rule String, stamp i64) void {
+    if rule == "" {
+        writer.SetMemberName("recurrence")
+        writer.AddNullValue()
+        return
+    }
+    const freq = graphParameter(rule, "freq")
+    const kind = graphRecurrenceKind(freq)
+    if kind == "" return
+    writer.SetMemberName("recurrence")
+    writer.BeginObject()
+    writer.SetMemberName("pattern")
+    writer.BeginObject()
+    const interval = graphNumber(graphParameter(rule, "interval"), 1)
+    writer.SetMemberName("interval")
+    writer.AddIntValue(if interval > 0 { interval } else { 1 })
+    calendarMember(&writer, "type", kind)
+    if freq == "WEEKLY" {
+        graphRuleDays(&writer, graphParameter(rule, "byday"), stamp)
+    }
+    if freq == "MONTHLY" || freq == "YEARLY" {
+        writer.SetMemberName("dayOfMonth")
+        writer.AddIntValue(graphNumber(graphFormat(stamp, "%d"), 1))
+    }
+    if freq == "YEARLY" {
+        writer.SetMemberName("month")
+        writer.AddIntValue(graphNumber(graphFormat(stamp, "%m"), 1))
+    }
+    writer.EndObject()
+    graphRuleRange(&writer, rule, stamp)
+    writer.EndObject()
+}
+
+fn graphWritePerson(&writer sjson.Writer, line String) void {
+    var mail = graphValue(line)
+    if text.StartsWith(texts.Lower(mail), "mailto:") {
+        mail = texts.Slice(mail, 7, text.ByteLen(mail))
+    }
+    writer.BeginObject()
+    writer.SetMemberName("emailAddress")
+    writer.BeginObject()
+    calendarMember(&writer, "address", mail)
+    calendarMember(&writer, "name", graphParameter(line, "cn"))
+    writer.EndObject()
+    const role = if graphParameter(line,
+        "role") == "OPT-PARTICIPANT" { "optional" } else { "required" }
+    calendarMember(&writer, "type", role)
+    writer.EndObject()
+}
+
+struct graphEvent {
+    startLine String
+    endLine String
+    duration String
+    subject String
+    description String
+    location String
+    rule String
+    reminder i64
+    attendees texts.List
+}
+
+fn graphEventText(&event graphEvent, field String, line String) void {
+    if field == "summary" { event.subject = graphUnescape(graphValue(line)) }
+    if field == "description" {
+        event.description = graphUnescape(graphValue(line))
+    }
+    if field == "location" { event.location = graphUnescape(graphValue(line)) }
+}
+
+fn graphEventField(&event graphEvent, field String, line String) void {
+    if field == "dtstart" { event.startLine = text.Copy(line) }
+    if field == "dtend" { event.endLine = text.Copy(line) }
+    if field == "duration" { event.duration = graphValue(line) }
+    graphEventText(&event, field, line)
+    if field == "rrule" { event.rule = graphValue(line) }
+    if field == "attendee" { event.attendees.Append(text.Copy(line)) }
+}
+
+fn graphReminder(&event graphEvent, line String) void {
+    if graphProperty(line) != "trigger" return
+    if texts.Lower(graphParameter(line, "value")) == "date-time" return
+    const offset = graphDuration(graphValue(line))
+    const minutes = -offset / 60
+    if offset <= 0 && minutes > event.reminder { event.reminder = minutes }
+}
+
+fn graphFromIcs(data String) Result<String, CalendarSyncError> {
+    const lines = calendarDataLines(data)
+    var event = graphEvent {
+        startLine = "" endLine = "" duration = "" subject = ""
+        description = "" location = "" rule = "" reminder = -1
+        attendees = texts.NewList()
+    }
+    var inside = false
+    var alarm = false
+    var i = 0
+    while i < lines.Len() {
+        const line = lines.At(i)
+        i += 1
+        const lowered = texts.Lower(line)
+        if !inside {
+            inside = lowered == "begin:vevent"
+            continue
+        }
+        if lowered == "end:vevent" break
+        if lowered == "begin:valarm" { alarm = true continue }
+        if lowered == "end:valarm" { alarm = false continue }
+        const field = graphProperty(line)
+        if alarm { graphReminder(&event, line) continue }
+        graphEventField(&event, field, line)
+    }
+    if !inside return .Err(calendarError("The event has no VEVENT"))
+    graphEventJson(event)
+}
+
+fn graphEventJson(event graphEvent) Result<String, CalendarSyncError> {
+    const start = match graphIcsStamp(event.startLine) {
+        Some(found): found
+        None: { return .Err(calendarError("The event has no start")) }
+    }
+    const allDay = graphDateOnly(event.startLine)
+    const span = if event.duration != "" { graphDuration(event.duration) }
+    else { if allDay { 86400 } else { 3600 } }
+    const end = match graphIcsStamp(event.endLine) {
+        Some(found): found
+        None: start + span
+    }
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    calendarMember(&writer, "subject", event.subject)
+    writer.SetMemberName("body")
+    writer.BeginObject()
+    calendarMember(&writer, "contentType", "text")
+    calendarMember(&writer, "content", event.description)
+    writer.EndObject()
+    writer.SetMemberName("location")
+    writer.BeginObject()
+    calendarMember(&writer, "displayName", event.location)
+    writer.EndObject()
+    writer.SetMemberName("isAllDay")
+    writer.AddBooleanValue(allDay)
+    graphDateField(&writer, "start", start, allDay)
+    graphDateField(&writer, "end", end, allDay)
+    graphRecurrence(&writer, event.rule, start)
+    writer.SetMemberName("attendees")
+    writer.BeginArray()
+    var i = 0
+    while i < event.attendees.Len() {
+        graphWritePerson(&writer, event.attendees.At(i))
+        i += 1
+    }
+    writer.EndArray()
+    writer.SetMemberName("isReminderOn")
+    writer.AddBooleanValue(event.reminder >= 0)
+    if event.reminder >= 0 {
+        writer.SetMemberName("reminderMinutesBeforeStart")
+        writer.AddIntValue(event.reminder)
+    }
+    writer.EndObject()
+    .Ok(writer.Text())
+}

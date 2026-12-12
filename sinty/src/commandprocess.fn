@@ -1,0 +1,179 @@
+package sinty
+
+import sit.glib as glib
+import sit.gobject as gobject
+import std.collections
+
+extern c fn commandReader(output *void) *void as g_data_input_stream_new
+extern c fn commandNextLine(
+    stream *void,
+    priority i32,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    data *void
+) void as g_data_input_stream_read_line_async
+extern c fn commandLineFinish(
+    stream *void,
+    reply *void,
+    size *usize,
+    problem **void
+) *u8 as g_data_input_stream_read_line_finish_utf8
+extern c fn commandCommunicate(
+    process *void,
+    input *void,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    data *void
+) void as g_subprocess_communicate_async
+extern c fn commandCommunicateFinish(
+    process *void,
+    reply *void,
+    output **void,
+    diagnostic **void,
+    problem **void
+) i32 as g_subprocess_communicate_finish
+
+// A child with a stdout pipe and optional stdin pipe.
+struct CommandProcess {
+    child gobject.Object
+
+    // Returns a borrowed reference for object storage.
+    //
+    // SAFETY: the child remains borrowed until this process is dropped.
+    fn Pointer(self) *void { self.child.Pointer() }
+
+    // Requests an orderly shutdown.
+    fn Terminate(self) void {
+        // SAFETY: this wrapper owns the subprocess through the signal.
+        unsafe { subprocessSendSignal(self.Pointer(), 15) }
+    }
+
+    // Terminates the child immediately.
+    fn ForceExit(self) void {
+        // SAFETY: this wrapper owns the subprocess through the call.
+        unsafe { subprocessForceExit(self.Pointer()) }
+    }
+
+    // Waits asynchronously for the process to exit with status zero.
+    fn Wait(self, $done fn(bool) void) void {
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(process *void, reply *void) void capture($done) {
+                // SAFETY: GIO retains the process through the callback.
+                unsafe {
+                    done(subprocessWaitFinish(process, reply,
+                        null<**void>()) != 0 &&
+                        subprocessGetIfExited(process) != 0 &&
+                        subprocessGetSuccessful(process) != 0)
+                }
+            }, userData = 3)
+        const native = $callback.IntoNativeOnce()
+        // SAFETY: GIO takes the one-shot callback and refs the process.
+        unsafe {
+            subprocessWaitAsync(self.Pointer(), null<*void>(),
+                native.Function, native.Data)
+        }
+    }
+
+    // Reads a UTF-8 line or returns None at the end of the stream.
+    fn ReadLine(self, $done fn(Option<String>) void) void {
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(stream *void, reply *void) void capture($done) {
+                // SAFETY: GIO transfers ownership of the line to this callback.
+                unsafe {
+                    const line = commandLineFinish(stream, reply,
+                        null<*usize>(), null<**void>())
+                    if isNull(line) { done(.None) return }
+                    done(.Some(glib.TextFromFull(line)))
+                }
+            }, userData = 3)
+        const native = $callback.IntoNativeOnce()
+        const key = "command-stdout-reader"
+        var reader = ObjectPointer(self.Pointer(), key)
+        // SAFETY: the subprocess holds one reader for its stdout pipe.
+        unsafe {
+            if isNull(reader) {
+                reader = commandReader(subprocessStdout(self.Pointer()))
+                SetObjectReference(self.Pointer(), key, reader)
+                gobject.Unref(reader)
+            }
+            commandNextLine(reader, 0, null<*void>(), native.Function,
+                native.Data)
+        }
+    }
+
+    // Sends optional binary input and returns the child's text output.
+    fn Collect(
+        self,
+        input Option<glib.NativeBytes>,
+        limit u64,
+        $done fn(bool, String) void
+    ) void {
+        const callback = cCallback<extern c fn(*void, *void, *void) void>(
+            fn(process *void, reply *void) void capture(limit, $done) {
+                commandCollected(process, reply, limit, done)
+            }, userData = 3)
+        const native = $callback.IntoNativeOnce()
+        // SAFETY: GIO refs the input and process for the asynchronous call.
+        unsafe {
+            match input {
+                Some(data): {
+                    commandCommunicate(self.Pointer(), data.Pointer(),
+                        null<*void>(), native.Function, native.Data)
+                }
+                None: {
+                    commandCommunicate(self.Pointer(), null<*void>(),
+                        null<*void>(), native.Function, native.Data)
+                }
+            }
+        }
+    }
+}
+
+fn commandCollected(
+    process *void,
+    reply *void,
+    limit u64,
+    done fn(bool, String) void
+) void {
+    var output = nullPointer()
+    var ok = false
+    // SAFETY: finish consumes the result and transfers a GBytes reference.
+    unsafe {
+        ok = commandCommunicateFinish(process, reply, addressOf(output),
+            null<**void>(), null<**void>()) != 0 &&
+            subprocessGetIfExited(process) != 0 &&
+            subprocessGetSuccessful(process) != 0
+    }
+    var transcript = ""
+    if !isNull(output) {
+        const native = glib.NativeBytesFromFull(output)
+        if ok {
+            match CopyNativeBytes(native, limit) {
+                Some(data): {
+                    match data.Text() {
+                        Ok(value): { transcript = value }
+                        Err(problem): { discard problem ok = false }
+                    }
+                }
+                None: { ok = false }
+            }
+        }
+    }
+    done(ok, transcript)
+}
+
+// Starts a child with stderr silenced. Supply input when the caller will write
+// to the process or send a block with Collect.
+fn StartPipeCommand(
+    $args own collections.List<String>,
+    input bool
+) Result<CommandProcess, String> {
+    if input { return LaunchCommand($args, .Pipe) }
+    LaunchCommand($args, .Capture)
+}
+
+// Holds an extra reference to an existing pipe command.
+// SAFETY: pointer must be a live process returned by StartPipeCommand.
+fn CommandProcessFrom(pointer *void) CommandProcess {
+    CommandProcess { child = gobject.ObjectFrom(pointer, false) }
+}

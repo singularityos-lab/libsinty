@@ -1,0 +1,226 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.glib
+import std.json as json
+import std.text
+import texts
+
+fn graphField(&row json.Object, key String, required bool) Option<String> {
+    const value = match row.Take(key) {
+        Some(found): found
+        None: {
+            if required return .None
+            return .Some("")
+        }
+    }
+    const result = match sjson.TextOf(value) {
+        Some(found): found
+        None: { return .None }
+    }
+    if required && (result == "" || texts.Trim(result) != result) return .None
+    .Some($result)
+}
+
+fn graphSamePath(url String, link String) bool {
+    const origin = calendarOrigin(url)
+    if origin == "" || origin != calendarOrigin(link) return false
+    const base = glib.UriParse(url, glib.UriFlagsEncoded()) else {
+        return false
+    }
+    const next = glib.UriParse(link, glib.UriFlagsEncoded()) else {
+        return false
+    }
+    base.Path() == next.Path()
+}
+
+fn graphPages(
+    account sinty.Variant,
+    url String,
+    read fn(&json.Object, String) bool
+) Result<i32, CalendarSyncError> {
+    var next = text.Copy(url)
+    var pages = texts.NewList()
+    var ids = col.NewMap<bool>()
+    while next != "" {
+        if pages.Contains(next) || pages.Len() >= 200 {
+            return .Err(
+                calendarError(
+                    "The calendar returned too many or repeated pages"))
+        }
+        pages.Append(text.Copy(next))
+        const response = calendarHttp(account, "GET", next, "application/json",
+            "", "", "") else problem {
+            return .Err($problem)
+        }
+        if response.status != 200 {
+            return .Err(calendarStatusError(response.status))
+        }
+        var root = UpdatedObject(response.data)
+        var rows = match sjson.TakeArray(&root, "value") {
+            Some(found): found
+            None: { return .Err(calendarError("Invalid calendar listing")) }
+        }
+        while true {
+            const item = match rows.PopFront() {
+                Some(found): found
+                None: { break }
+            }
+            var fields = match $item {
+                Object(values): values
+                _: { return .Err(calendarError("Invalid calendar item")) }
+            }
+            const id = match graphField(&fields, "id", true) {
+                Some(found): found
+                None: { return .Err(calendarError("Missing calendar item ID")) }
+            }
+            if ids.Has(id) || id == "." || id == ".." || !read(&fields, id) {
+                return .Err(calendarError("Invalid or repeated calendar item"))
+            }
+            ids.Set(id, true)
+        }
+        const link = match graphField(&root, "@odata.nextLink", false) {
+            Some(found): found
+            None: {
+                return .Err(calendarError("Invalid calendar page address"))
+            }
+        }
+        if link != "" && !graphSamePath(url, link) {
+            return .Err(
+                calendarError(
+                    "The next page is outside the account's calendar address"))
+        }
+        next = $link
+    }
+    .Ok(ids.Len())
+}
+
+fn graphDiscover(
+    account sinty.Variant,
+    base String
+) Result<col.Vec<CalendarRemote>, CalendarSyncError> {
+    var result = col.NewVec<CalendarRemote>()
+    const owner = account.LookupText("id", "")
+    const origin = text.Copy(base)
+    const count = graphPages(account, base + "me/calendars",
+        fn(&row json.Object, id String) bool capture(&result, $origin, $owner) {
+            const name = match graphField(&row, "name", true) {
+                Some(found): found
+                None: { return false }
+            }
+            const color = match graphField(&row, "hexColor", false) {
+                Some(found): found
+                None: { return false }
+            }
+            const writable = match row.Take("canEdit") {
+                Some(
+                    value): match value { Bool(flag): flag _: { return false } }
+                None: true
+            }
+            result.Push(CalendarRemote {
+                AccountId = text.Copy(
+                    owner) Kind = "graph-events" Url = text.Copy(origin)
+                RemoteId = text.Copy(
+                    id) Name = $name Color = $color ReadOnly = !writable
+            })
+            true
+        }) else problem { return .Err($problem) }
+    discard count
+    .Ok($result)
+}
+
+fn graphEventsUrl(remote CalendarRemote) String {
+    remote.Url + "me/calendars/" +
+        glib.UriEscapeString(remote.RemoteId, "", false) + "/events"
+}
+
+fn graphEventItem(&row json.Object, id String) CalendarItem {
+    var tag = sjson.TakeText(&row, "@odata.etag", "")
+    if tag == "" { tag = sjson.TakeText(&row, "changeKey", "") }
+    CalendarItem {
+        Uid = text.Copy(id) Href = text.Copy(id) Etag = $tag
+        Data = graphToIcs(&row, id) State = "clean"
+    }
+}
+
+fn graphFetch(
+    account sinty.Variant,
+    remote CalendarRemote
+) Result<col.Vec<CalendarItem>, CalendarSyncError> {
+    var items = col.NewVec<CalendarItem>()
+    const count = graphPages(account, graphEventsUrl(remote) + "?$top=100",
+        fn(&row json.Object, id String) bool capture(&items) {
+            items.Push(graphEventItem(&row, id))
+            true
+        }) else problem { return .Err($problem) }
+    discard count
+    .Ok($items)
+}
+
+fn graphWrite(
+    account sinty.Variant,
+    remote CalendarRemote,
+    item CalendarItem,
+    data String,
+    create bool
+) Result<calendarResponse, CalendarSyncError> {
+    const remove = item.State == "deleted"
+    const url = if create { graphEventsUrl(remote) }
+    else {
+        remote.Url + "me/events/" +
+            glib.UriEscapeString(item.Href, "", false)
+    }
+    const method = if remove { "DELETE" }
+    else { if create { "POST" } else { "PATCH" } }
+    const tag = if create { "" } else { text.Copy(item.Etag) }
+    calendarHttp(account, method, url, "application/json",
+        data, "", tag)
+}
+
+fn graphSaved(
+    item CalendarItem,
+    reply calendarResponse,
+    create bool
+) Result<CalendarItem, CalendarSyncError> {
+    var row = UpdatedObject(reply.data)
+    const id = sjson.TakeText(&row, "id",
+        if create { "" } else { text.Copy(item.Href) })
+    if id == "" return .Err(calendarError("Graph returned no event ID"))
+    return .Ok(graphEventItem(&row, id))
+}
+
+fn graphWriteBody(item CalendarItem) Result<String, CalendarSyncError> {
+    if item.State == "deleted" return .Ok("")
+    graphFromIcs(item.Data)
+}
+
+fn graphPush(
+    account sinty.Variant,
+    remote CalendarRemote,
+    item CalendarItem
+) Result<CalendarItem, CalendarSyncError> {
+    var create = item.State == "new" || item.Href == ""
+    const remove = item.State == "deleted"
+    if item.Href == "." || item.Href == ".." {
+        return .Err(calendarError("Invalid calendar item ID"))
+    }
+    const data = graphWriteBody(item) else problem { return .Err($problem) }
+    var attempt = 0
+    while attempt < 2 {
+        attempt += 1
+        const reply = graphWrite(account, remote, item, data,
+            create) else problem { return .Err($problem) }
+        if reply.status == 404 || reply.status == 410 {
+            if remove return .Ok(item.Clone())
+            if !create { create = true continue }
+        }
+        if reply.status < 200 || reply.status >= 300 {
+            return .Err(calendarStatusError(reply.status))
+        }
+        if remove return .Ok(item.Clone())
+        return graphSaved(item, reply, create)
+    }
+    .Err(calendarError("Graph could not save the event"))
+}

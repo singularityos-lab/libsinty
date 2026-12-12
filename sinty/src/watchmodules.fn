@@ -1,0 +1,237 @@
+package sinty
+
+import sinty.collections as col
+import sit
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+extern c fn watchModuleOpen(name *const u8, flags i32) *void as g_module_open
+extern c fn watchModuleResident(module *void) void as g_module_make_resident
+extern c fn watchModuleClose(module *void) i32 as g_module_close
+
+fn watchSymbol(name String) usize {
+    glib.ProgramSymbol("singularity_watch_face_" + name)
+}
+
+fn watchHasManifest(path String) bool {
+    if !IsFolder(path) return false
+    const names = FolderNames(path)
+    var index = 0
+    while index < names.Len() {
+        if text.EndsWith(names.At(index), ".watchface") return true
+        index += 1
+    }
+    false
+}
+
+fn watchLoadModule() bool {
+    if watchSymbol("registry_get_default") != 0 return true
+    const dirs = SystemDataDirs()
+    const suffix = "/singularity/watchfaces"
+    var needed = watchHasManifest(glib.GetUserDataDir() + suffix) ||
+        watchHasManifest("/opt/local/share" + suffix)
+    var i = 0
+    while !needed && i < dirs.Len() {
+        needed = watchHasManifest(dirs.At(i) + suffix)
+        i += 1
+    }
+    if !needed return false
+    const name = glib.NewCText("libsingularity.so.0")
+    // SAFETY: provider types remain registered after the registry is released.
+    unsafe {
+        const module = watchModuleOpen(name.Pointer(), 1)
+        if isNull(module) return false
+        watchModuleResident(module)
+        discard watchModuleClose(module)
+    }
+    watchSymbol("registry_get_default") != 0
+}
+
+fn watchInstance(name String) Option<gobject.Object> {
+    const address = watchSymbol(name)
+    if address == 0 return .None
+    // SAFETY: the registry and store getters return owned singleton references.
+    unsafe {
+        const get = pointerFromAddress<extern c fn() *void>(address)
+        return .Some(gobject.ObjectFrom(get(), true))
+    }
+}
+
+fn watchString(object *void, name String) String {
+    const address = watchSymbol(name)
+    if address == 0 return ""
+    // SAFETY: these getters borrow strings from a live provider or option.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void) *const u8>(address)
+        return glib.TextFromPointer(get(object))
+    }
+}
+
+fn watchChoices(option *void, name String) texts.List {
+    const address = watchSymbol(name)
+    var result = texts.NewList()
+    if address == 0 return result
+    // SAFETY: Vala returns count owned strings and an owned array.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void, *i32) **u8>(address)
+        var count = 0
+        const strings = get(option, addressOf(count))
+        if isNull(pointerCast<*void>(strings)) return result
+        var i = 0
+        while i < count {
+            const offset = usize.From(i) else { break }
+            result.Append(glib.TextFromFull(*(strings + offset)))
+            i += 1
+        }
+        releaseMemory(pointerCast<*void>(strings))
+    }
+    result
+}
+
+fn watchOptionKind(option *void) String {
+    const address = watchSymbol("option_get_kind")
+    if address == 0 return "choice"
+    // SAFETY: option_get_kind returns the provider's gint enum.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void) i32>(address)
+        const kind = get(option)
+        if kind == 2 return "toggle"
+        if kind == 1 return "color"
+    }
+    "choice"
+}
+
+fn watchEachObject(
+    object *void,
+    name String,
+    visit fn(*void) void
+) void {
+    const address = watchSymbol(name)
+    if address == 0 return
+    // SAFETY: the visitor borrows each owned GObject before its release.
+    unsafe {
+        const get = pointerFromAddress<extern c fn(*void, *i32) **void>(address)
+        var count = 0
+        const entries = get(object, addressOf(count))
+        if isNull(pointerCast<*void>(entries)) return
+        var i = 0
+        while i < count {
+            const offset = usize.From(i) else { break }
+            const entry = *(entries + offset)
+            if !isNull(entry) {
+                visit(entry)
+                gobject.Unref(entry)
+            }
+            i += 1
+        }
+        releaseMemory(pointerCast<*void>(entries))
+    }
+}
+
+fn watchExternalOptions(provider *void) col.Vec<WatchFaceOption> {
+    var options = col.NewVec<WatchFaceOption>()
+    watchEachObject(provider, "provider_get_options",
+        fn(option *void) void capture(&options) {
+            options.Push($WatchFaceOption {
+                Key = watchString(option, "option_get_key")
+                Label = watchString(option, "option_get_label")
+                Kind = watchOptionKind(option)
+                DefaultValue = watchString(option, "option_get_default_value")
+                Values = watchChoices(option, "option_get_values")
+                Labels = watchChoices(option, "option_get_labels")
+            })
+        })
+    $options
+}
+
+fn watchExternalFaces(&faces col.Vec<WatchFaceProvider>) void {
+    if !watchLoadModule() return
+    const registry = match watchInstance("registry_get_default") {
+        Some(found): found
+        None: { return }
+    }
+    const address = watchSymbol("registry_load_manifests")
+    if address == 0 || watchSymbol("view_new") == 0 return
+    // SAFETY: the registry owns modules loaded from the watch face paths.
+    unsafe {
+        const load = pointerFromAddress<extern c fn(*void) void>(address)
+        load(registry.Pointer())
+    }
+    watchEachObject(registry.Pointer(), "registry_list",
+        fn(provider *void) void capture(&faces) {
+            const id = watchString(provider, "provider_get_id")
+            if id == "" return
+            var i = 0
+            while i < faces.Len() {
+                if col.At(faces, i).Id == id return
+                i += 1
+            }
+            faces.Push($WatchFaceProvider {
+                Id = id Name = watchString(provider, "provider_get_name")
+                Options = watchExternalOptions(provider) External = true
+            })
+        })
+}
+
+fn watchNativeSelect(id String) bool {
+    const store = match watchInstance("store_get_default") {
+        Some(found): found
+        None: { return false }
+    }
+    const address = watchSymbol("store_set_current")
+    if address == 0 return false
+    const face = glib.NewCText(id)
+    // SAFETY: the store copies the selected face id before returning.
+    unsafe {
+        const setCurrent = pointerFromAddress<
+            extern c fn(*void, *const u8) void
+        >(address)
+        setCurrent(store.Pointer(), face.Pointer())
+    }
+    true
+}
+
+fn watchNativeOption(id String, key String, value String) bool {
+    const registry = match watchInstance("registry_get_default") {
+        Some(found): found
+        None: { return false }
+    }
+    const store = match watchInstance("store_get_default") {
+        Some(found): found
+        None: { return false }
+    }
+    const findAddress = watchSymbol("registry_find")
+    const address = watchSymbol("store_set_value")
+    if findAddress == 0 || address == 0 return false
+    const face = glib.NewCText(id)
+    const option = glib.NewCText(key)
+    const choice = glib.NewCText(value)
+    // SAFETY: the store copies both strings before provider unref.
+    unsafe {
+        const find = pointerFromAddress<
+            extern c fn(*void, *const u8) *void
+        >(findAddress)
+        const provider = find(registry.Pointer(), face.Pointer())
+        if isNull(provider) return false
+        const write = pointerFromAddress<
+            extern c fn(*void, *void, *const u8, *const u8) void
+        >(address)
+        write(store.Pointer(), provider, option.Pointer(), choice.Pointer())
+        gobject.Unref(provider)
+    }
+    true
+}
+
+// Constructs a view owned by a provider from a watch face manifest.
+fn ExternalWatchFace(id String) Option<sit.Widget> {
+    const address = watchSymbol("view_new")
+    if address == 0 return .None
+    const name = glib.NewCText(id)
+    // SAFETY: the Vala constructor returns a new floating Sit widget.
+    unsafe {
+        const create = pointerFromAddress<extern c fn(*const u8) *void>(address)
+        return sit.WidgetFromOptional(create(name.Pointer()), true)
+    }
+}

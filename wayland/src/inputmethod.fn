@@ -1,0 +1,202 @@
+package sinty.wayland
+
+import sit.cairo
+import sit.gio
+import sit.glib
+
+extern c fn startInput(
+    owner *void,
+    key extern c fn(u32, u32, *const u8, i32, u32, *void) void,
+    keyData *void,
+    releaseKey extern c fn(*void) void,
+    context extern c fn(i32, *const u8, u32, u32, u32, *void) void,
+    contextData *void,
+    releaseContext extern c fn(*void) void,
+    click extern c fn(f64, f64, *void) void,
+    clickData *void,
+    releaseClick extern c fn(*void) void
+) i32 as singularity_ime_start
+extern c fn ownsInput(owner *void) i32 as singularity_ime_owns
+extern c fn stopInput(owner *void) void as singularity_ime_stop
+extern c fn grabInput(want i32) void as singularity_ime_set_grab
+extern c fn sendInputKey(
+    code u32,
+    pressed i32
+) void as singularity_ime_forward_key
+extern c fn inputKeySent(code u32) i32 as singularity_ime_key_forwarded
+extern c fn inputSymbol(symbol u32) u32 as singularity_keysym_to_unicode
+extern c fn inputPreedit(value *const u8, first i32, last i32) void
+as singularity_ime_preedit
+extern c fn inputReplace(left u32, right u32, value *const u8) void
+as singularity_ime_replace
+extern c fn showInputPopup(
+    pixels *const u8,
+    width i32,
+    height i32,
+    stride i32,
+    scale i32
+) void as singularity_ime_popup_show
+extern c fn hideInputPopup() void as singularity_ime_popup_hide
+
+// A physical key resolved against the compositor's current XKB state.
+struct InputKey {
+    // Evdev key code.
+    Code u32
+    // XKB keysym for the current layout.
+    Symbol u32
+    // Text produced by the key, if any.
+    Text String
+    // True on press and false on release.
+    Pressed bool
+    // Active Shift, Control, Alt and Super bits.
+    Modifiers u32
+}
+
+// The state committed by a text input client.
+struct InputContext {
+    // Whether a text input is focused.
+    Active bool
+    // Text around the insertion point.
+    Surrounding String
+    // Byte offset in Surrounding.
+    Cursor u32
+    // Content purpose requested by the client.
+    Purpose u32
+    // Content hint flags requested by the client.
+    Hints u32
+}
+
+// Returns whether this session owns the input method.
+//
+// SAFETY: pass the session identity on the display thread. The check
+// compares addresses without dereferencing or retaining the pointer.
+fn OwnsInputMethod(owner *void) bool {
+    // SAFETY: this compares an identity without dereferencing it.
+    unsafe { return ownsInput(owner) != 0 }
+}
+
+// Starts the input method and retains its callbacks until it is stopped.
+fn StartInputMethod(
+    session gio.Cancellable,
+    $key fn(InputKey) bool,
+    $context fn(InputContext) void,
+    $click fn(f64, f64) void
+) bool {
+    const keep = gio.CancellableFrom(session.Pointer(), false)
+    const keys = cCallback<
+        extern c fn(u32, u32, *const u8, i32, u32, *void) void
+    >(fn(code u32, symbol u32, value *const u8, down i32, mods u32) void
+        capture($key, $keep) {
+            const pressed = down != 0
+            const handled = key(InputKey {
+                Code = code
+                Symbol = symbol
+                Text = glib.TextFromPointer(value)
+                Pressed = pressed
+                Modifiers = mods
+            })
+            if OwnsInputMethod(keep.Pointer()) {
+                ForwardInputKey(code, pressed, handled)
+            }
+        }, userData = 6)
+    const states = cCallback<
+        extern c fn(i32, *const u8, u32, u32, u32, *void) void
+    >(fn(active i32, value *const u8, cursor u32, purpose u32, hints u32) void
+        capture($context) {
+            context(InputContext {
+                Active = active != 0
+                Surrounding = glib.TextFromPointer(value)
+                Cursor = cursor
+                Purpose = purpose
+                Hints = hints
+            })
+        }, userData = 6)
+    const clicks = cCallback<extern c fn(f64, f64, *void) void>(
+        fn(x f64, y f64) void capture($click) { click(x, y) }, userData = 3)
+    const k = $keys.IntoNative()
+    const c = $states.IntoNative()
+    const p = $clicks.IntoNative()
+    // SAFETY: ownership of all three closures transfers together on success.
+    unsafe {
+        if startInput(session.Pointer(), k.Function, k.Data, k.Destroy,
+            c.Function, c.Data, c.Destroy, p.Function, p.Data, p.Destroy) != 0 {
+            return true
+        }
+        const releaseKeys = k.Destroy
+        const releaseStates = c.Destroy
+        const releaseClicks = p.Destroy
+        releaseKeys(k.Data)
+        releaseStates(c.Data)
+        releaseClicks(p.Data)
+    }
+    false
+}
+
+// Releases the grab, popup, and callbacks for this session.
+fn StopInputMethod(session gio.Cancellable) void {
+    // SAFETY: the session is retained until its callbacks are released.
+    unsafe { stopInput(session.Pointer()) }
+}
+
+// Requests the keyboard grab while this text input is active.
+fn GrabInputMethod(want bool) void {
+    // SAFETY: the native request is serialized with the current key event.
+    unsafe { grabInput(if want { 1 } else { 0 }) }
+}
+
+// Forwards unhandled presses and matches releases to forwarded presses.
+fn ForwardInputKey(code u32, pressed bool, handled bool) void {
+    // SAFETY: the grab tracks releases for the first 1024 evdev codes.
+    unsafe {
+        if pressed || code >= 1024 {
+            if !handled { sendInputKey(code, if pressed { 1 } else { 0 }) }
+        } else {
+            if inputKeySent(code) != 0 { sendInputKey(code, 0) }
+        }
+    }
+}
+
+// Forwards a complete keystroke to the active client.
+fn TapInputKey(code u32) void {
+    // SAFETY: the grab is held until both events have been sent.
+    unsafe {
+        sendInputKey(code, 1)
+        sendInputKey(code, 0)
+    }
+}
+
+// Converts an XKB symbol to a Unicode scalar, or zero when it has none.
+fn InputSymbolUnicode(symbol u32) u32 {
+    // SAFETY: xkbcommon only reads the symbol.
+    unsafe { return inputSymbol(symbol) }
+}
+
+// Updates the composition preview in the focused field.
+fn SetPreedit(value String, first i32, last i32) void {
+    const native = glib.NewCText(value)
+    // SAFETY: Wayland copies text synchronously.
+    unsafe { inputPreedit(native.Pointer(), first, last) }
+}
+
+// Replaces the given byte range around the caret.
+fn ReplaceInputText(left u32, right u32, value String) void {
+    const native = glib.NewCTextOrNull(value)
+    // SAFETY: Wayland copies text synchronously.
+    unsafe { inputReplace(left, right, native.Pointer()) }
+}
+
+// Copies the rendered candidate list into a Wayland popup.
+fn ShowInputPopup(surface cairo.Surface, scale i32) void {
+    surface.Flush()
+    // SAFETY: the image owns the pixels until the native copy completes.
+    unsafe {
+        showInputPopup(surface.Data(), surface.Width(), surface.Height(),
+            surface.Stride(), scale)
+    }
+}
+
+// Hides the input method's candidate list.
+fn HideInputPopup() void {
+    // SAFETY: this clears the current popup surface if it exists.
+    unsafe { hideInputPopup() }
+}
