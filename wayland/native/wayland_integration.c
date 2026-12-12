@@ -140,36 +140,43 @@ static void remove_head_from_list(struct HeadData *hd) {
     }
 }
 static void head_handle_name(void *data, struct zwlr_output_head_v1 *head, const char *name) {
+    (void)head;
     struct HeadData *hd = data;
     if (hd->name) free(hd->name);
     hd->name = strdup(name);
 }
 static void head_handle_description(void *data, struct zwlr_output_head_v1 *head, const char *description) {
+    (void)head;
     struct HeadData *hd = data;
     if (hd->description) free(hd->description);
     hd->description = strdup(description);
 }
 static void head_handle_physical_size(void *data, struct zwlr_output_head_v1 *head, int32_t width, int32_t height) {
+    (void)head;
     struct HeadData *hd = data;
     hd->phys_width = width;
     hd->phys_height = height;
 }
 static void head_handle_mode(void *data, struct zwlr_output_head_v1 *head, struct zwlr_output_mode_v1 *mode);
 static void head_handle_enabled(void *data, struct zwlr_output_head_v1 *head, int32_t enabled) {
+    (void)head;
     struct HeadData *hd = data;
     hd->enabled = enabled;
 }
 static void head_handle_current_mode(void *data, struct zwlr_output_head_v1 *head, struct zwlr_output_mode_v1 *mode);
 static void head_handle_position(void *data, struct zwlr_output_head_v1 *head, int32_t x, int32_t y) {
+    (void)head;
     struct HeadData *hd = data;
     hd->x = x;
     hd->y = y;
 }
 static void head_handle_transform(void *data, struct zwlr_output_head_v1 *head, int32_t transform) {
+    (void)head;
     struct HeadData *hd = data;
     hd->transform = transform;
 }
 static void head_handle_scale(void *data, struct zwlr_output_head_v1 *head, wl_fixed_t scale) {
+    (void)head;
     struct HeadData *hd = data;
     hd->scale = wl_fixed_to_double(scale);
 }
@@ -193,21 +200,25 @@ static void head_handle_finished(void *data, struct zwlr_output_head_v1 *head) {
     free(hd);
 }
 static void head_handle_make(void *data, struct zwlr_output_head_v1 *head, const char *make) {
+    (void)head;
     struct HeadData *hd = data;
     if (hd->make) free(hd->make);
     hd->make = strdup(make);
 }
 static void head_handle_model(void *data, struct zwlr_output_head_v1 *head, const char *model) {
+    (void)head;
     struct HeadData *hd = data;
     if (hd->model) free(hd->model);
     hd->model = strdup(model);
 }
 static void head_handle_serial_number(void *data, struct zwlr_output_head_v1 *head, const char *serial_number) {
+    (void)head;
     struct HeadData *hd = data;
     if (hd->serial_number) free(hd->serial_number);
     hd->serial_number = strdup(serial_number);
 }
 static void head_handle_adaptive_sync(void *data, struct zwlr_output_head_v1 *head, uint32_t state) {
+    (void)head;
     struct HeadData *hd = data;
     hd->adaptive_sync_state = (int)state;
     singularity_display_manager_update_adaptive_sync(hd, state);
@@ -262,10 +273,12 @@ static void mode_handle_refresh(void *data, struct zwlr_output_mode_v1 *mode, in
     }
 }
 static void mode_handle_preferred(void *data, struct zwlr_output_mode_v1 *mode) {
+    (void)mode;
     struct ModeData *md = data;
     md->preferred = 1;
 }
 static void mode_handle_finished(void *data, struct zwlr_output_mode_v1 *mode) {
+    (void)mode;
     struct ModeData *md = data;
     free(md);
 }
@@ -288,10 +301,13 @@ static void head_handle_mode(void *data, struct zwlr_output_head_v1 *head, struc
     zwlr_output_mode_v1_add_listener(mode, &mode_listener, md);
 }
 static void head_handle_current_mode(void *data, struct zwlr_output_head_v1 *head, struct zwlr_output_mode_v1 *mode) {
+    (void)head;
     struct HeadData *hd = data;
     hd->current_mode_ptr = mode;
 }
 static void output_manager_head(void *data, struct zwlr_output_manager_v1 *manager, struct zwlr_output_head_v1 *head) {
+    (void)data;
+    (void)manager;
     struct HeadData *hd = calloc(1, sizeof(*hd));
     hd->head = head;
     zwlr_output_head_v1_add_listener(head, &head_listener, hd);
@@ -299,6 +315,8 @@ static void output_manager_head(void *data, struct zwlr_output_manager_v1 *manag
     singularity_display_manager_add_head(head);
 }
 static void output_manager_done(void *data, struct zwlr_output_manager_v1 *manager, uint32_t serial) {
+    (void)data;
+    (void)manager;
     singularity_display_manager_set_serial(serial);
     struct HeadNode *curr = heads_list;
     while (curr) {
@@ -345,6 +363,7 @@ static void output_manager_done(void *data, struct zwlr_output_manager_v1 *manag
     }
 }
 static void output_manager_finished(void *data, struct zwlr_output_manager_v1 *manager) {
+    (void)data;
     zwlr_output_manager_v1_destroy(manager);
     ctx.output_manager = NULL;
 }
@@ -587,7 +606,11 @@ static void frame_handle_buffer(void *data, struct zsingularity_preview_frame_v1
     zsingularity_preview_frame_v1_copy(frame, req->buffer);
     wl_display_flush(ctx.display);
 }
-static void frame_handle_flags(void *data, struct zsingularity_preview_frame_v1 *frame, uint32_t flags) {}
+static void frame_handle_flags(void *data, struct zsingularity_preview_frame_v1 *frame, uint32_t flags) {
+    (void)data;
+    (void)frame;
+    (void)flags;
+}
 static void frame_handle_ready(void *data, struct zsingularity_preview_frame_v1 *frame) {
     (void)frame;
     finish_preview(data, true);
@@ -659,17 +682,20 @@ void singularity_wayland_cancel_capture(void *token) {
     free(req);
 }
 static void toplevel_handle_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *title) {
+    (void)data;
     if (ctx.title_cb) {
         ctx.title_cb(handle, title, ctx.user_data);
     }
 }
 static void toplevel_handle_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *app_id) {
-    if (wl_debug()) g_message("[Wayland] Toplevel App ID: %s (handle: %p)", app_id, handle);
+    (void)data;
+    if (wl_debug()) g_message("[Wayland] Toplevel App ID: %s (handle: %p)", app_id, (void *)handle);
     if (ctx.opened_cb) {
         ctx.opened_cb(handle, app_id, ctx.user_data);
     }
 }
 static void toplevel_handle_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output) {
+    (void)data;
     if (!toplevel_output_map)
         toplevel_output_map = g_hash_table_new(NULL, NULL);
     g_hash_table_insert(toplevel_output_map, handle, output);
@@ -677,12 +703,14 @@ static void toplevel_handle_output_enter(void *data, struct zwlr_foreign_topleve
         window_output_changed_cb(handle, window_output_changed_user_data);
 }
 static void toplevel_handle_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output) {
+    (void)data;
     if (toplevel_output_map && g_hash_table_lookup(toplevel_output_map, handle) == output)
         g_hash_table_remove(toplevel_output_map, handle);
     if (window_output_changed_cb)
         window_output_changed_cb(handle, window_output_changed_user_data);
 }
 static void toplevel_handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_array *state) {
+    (void)data;
     uint32_t *entry;
     int is_maximized = 0;
     int is_fullscreen = 0;
@@ -707,8 +735,12 @@ static void toplevel_handle_state(void *data, struct zwlr_foreign_toplevel_handl
         ctx.state_cb(handle, is_maximized, is_fullscreen, is_minimized, ctx.user_data);
     }
 }
-static void toplevel_handle_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle) {}
+static void toplevel_handle_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle) {
+    (void)data;
+    (void)handle;
+}
 static void toplevel_handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle) {
+    (void)data;
     if (toplevel_output_map)
         g_hash_table_remove(toplevel_output_map, handle);
     if (geometry_map)
@@ -725,6 +757,8 @@ static void toplevel_handle_closed(void *data, struct zwlr_foreign_toplevel_hand
     zwlr_foreign_toplevel_handle_v1_destroy(handle);
 }
 static void toplevel_handle_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct zwlr_foreign_toplevel_handle_v1 *parent) {
+    (void)data;
+    (void)parent;
     invalidate_toplevel_tileable(handle);
 }
 static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_handle_listener = {
@@ -738,12 +772,15 @@ static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_handle_lis
     .parent = toplevel_handle_parent,
 };
 static void toplevel_manager_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager, struct zwlr_foreign_toplevel_handle_v1 *toplevel) {
-    if (wl_debug()) g_message("[Wayland] New Toplevel Handle: %p", toplevel);
+    (void)data;
+    (void)manager;
+    if (wl_debug()) g_message("[Wayland] New Toplevel Handle: %p", (void *)toplevel);
     if (ctx.valid_handles)
         g_hash_table_add(ctx.valid_handles, toplevel);
     zwlr_foreign_toplevel_handle_v1_add_listener(toplevel, &toplevel_handle_listener, NULL);
 }
 static void toplevel_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager) {
+    (void)data;
     zwlr_foreign_toplevel_manager_v1_destroy(manager);
     ctx.toplevel_manager = NULL;
 }
@@ -751,20 +788,35 @@ static const struct zwlr_foreign_toplevel_manager_v1_listener toplevel_manager_l
     .toplevel = toplevel_manager_toplevel,
     .finished = toplevel_manager_finished,
 };
-static void workspace_handle_id(void *data, struct ext_workspace_handle_v1 *handle, const char *id) {}
+static void workspace_handle_id(void *data, struct ext_workspace_handle_v1 *handle, const char *id) {
+    (void)data;
+    (void)handle;
+    (void)id;
+}
 static void workspace_handle_name(void *data, struct ext_workspace_handle_v1 *handle, const char *name) {
+    (void)data;
     if (ctx.ws_created_cb) {
         ctx.ws_created_cb(handle, name, ctx.user_data);
     }
 }
-static void workspace_handle_coordinates(void *data, struct ext_workspace_handle_v1 *handle, struct wl_array *coordinates) {}
+static void workspace_handle_coordinates(void *data, struct ext_workspace_handle_v1 *handle, struct wl_array *coordinates) {
+    (void)data;
+    (void)handle;
+    (void)coordinates;
+}
 static void workspace_handle_state(void *data, struct ext_workspace_handle_v1 *handle, uint32_t state) {
+    (void)data;
     if (ctx.ws_state_cb) {
         ctx.ws_state_cb(handle, state, ctx.user_data);
     }
 }
-static void workspace_handle_capabilities(void *data, struct ext_workspace_handle_v1 *handle, uint32_t capabilities) {}
+static void workspace_handle_capabilities(void *data, struct ext_workspace_handle_v1 *handle, uint32_t capabilities) {
+    (void)data;
+    (void)handle;
+    (void)capabilities;
+}
 static void workspace_handle_removed(void *data, struct ext_workspace_handle_v1 *handle) {
+    (void)data;
     if (ctx.ws_destroyed_cb) {
         ctx.ws_destroyed_cb(handle, ctx.user_data);
     }
@@ -781,7 +833,11 @@ static const struct ext_workspace_handle_v1_listener workspace_handle_listener =
     .capabilities = workspace_handle_capabilities,
     .removed = workspace_handle_removed,
 };
-static void workspace_group_capabilities(void *data, struct ext_workspace_group_handle_v1 *group, uint32_t capabilities) {}
+static void workspace_group_capabilities(void *data, struct ext_workspace_group_handle_v1 *group, uint32_t capabilities) {
+    (void)data;
+    (void)group;
+    (void)capabilities;
+}
 static GPtrArray *group_outputs(struct ext_workspace_group_handle_v1 *group) {
     if (!group_outputs_map) {
         group_outputs_map = g_hash_table_new_full(NULL, NULL, NULL,
@@ -795,26 +851,31 @@ static GPtrArray *group_outputs(struct ext_workspace_group_handle_v1 *group) {
     return outputs;
 }
 static void workspace_group_output_enter(void *data, struct ext_workspace_group_handle_v1 *group, struct wl_output *output) {
+    (void)data;
     GPtrArray *outputs = group_outputs(group);
     if (!g_ptr_array_find(outputs, output, NULL)) {
         g_ptr_array_add(outputs, output);
     }
 }
 static void workspace_group_output_leave(void *data, struct ext_workspace_group_handle_v1 *group, struct wl_output *output) {
+    (void)data;
     g_ptr_array_remove(group_outputs(group), output);
 }
 static void workspace_group_workspace_enter(void *data, struct ext_workspace_group_handle_v1 *group, struct ext_workspace_handle_v1 *workspace) {
+    (void)data;
     if (!workspace_group_map) {
         workspace_group_map = g_hash_table_new(NULL, NULL);
     }
     g_hash_table_insert(workspace_group_map, workspace, group);
 }
 static void workspace_group_workspace_leave(void *data, struct ext_workspace_group_handle_v1 *group, struct ext_workspace_handle_v1 *workspace) {
+    (void)data;
     if (workspace_group_map && g_hash_table_lookup(workspace_group_map, workspace) == group) {
         g_hash_table_remove(workspace_group_map, workspace);
     }
 }
 static void workspace_group_removed(void *data, struct ext_workspace_group_handle_v1 *group) {
+    (void)data;
     if (ctx.workspace_group == group) {
         ctx.workspace_group = NULL;
     }
@@ -832,16 +893,24 @@ static const struct ext_workspace_group_handle_v1_listener workspace_group_liste
     .removed = workspace_group_removed,
 };
 static void workspace_manager_workspace_group(void *data, struct ext_workspace_manager_v1 *manager, struct ext_workspace_group_handle_v1 *group) {
+    (void)data;
+    (void)manager;
     if (!ctx.workspace_group) {
         ctx.workspace_group = group;
     }
     ext_workspace_group_handle_v1_add_listener(group, &workspace_group_listener, NULL);
 }
 static void workspace_manager_workspace(void *data, struct ext_workspace_manager_v1 *manager, struct ext_workspace_handle_v1 *workspace) {
+    (void)data;
+    (void)manager;
     ext_workspace_handle_v1_add_listener(workspace, &workspace_handle_listener, NULL);
 }
-static void workspace_manager_done(void *data, struct ext_workspace_manager_v1 *manager) {}
+static void workspace_manager_done(void *data, struct ext_workspace_manager_v1 *manager) {
+    (void)data;
+    (void)manager;
+}
 static void workspace_manager_finished(void *data, struct ext_workspace_manager_v1 *manager) {
+    (void)data;
     ext_workspace_manager_v1_destroy(manager);
     ctx.workspace_manager = NULL;
 }
@@ -854,17 +923,47 @@ static const struct ext_workspace_manager_v1_listener workspace_manager_listener
 /* ---- wl_output listener to capture connector names ---- */
 static void wl_output_handle_geometry(void *data, struct wl_output *output,
     int32_t x, int32_t y, int32_t phys_w, int32_t phys_h,
-    int32_t subpixel, const char *make, const char *model, int32_t transform) {}
+    int32_t subpixel, const char *make, const char *model, int32_t transform) {
+    (void)data;
+    (void)output;
+    (void)x;
+    (void)y;
+    (void)phys_w;
+    (void)phys_h;
+    (void)subpixel;
+    (void)make;
+    (void)model;
+    (void)transform;
+}
 static void wl_output_handle_mode(void *data, struct wl_output *output,
-    uint32_t flags, int32_t w, int32_t h, int32_t refresh) {}
-static void wl_output_handle_done(void *data, struct wl_output *output) {}
-static void wl_output_handle_scale(void *data, struct wl_output *output, int32_t factor) {}
+    uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
+    (void)data;
+    (void)output;
+    (void)flags;
+    (void)w;
+    (void)h;
+    (void)refresh;
+}
+static void wl_output_handle_done(void *data, struct wl_output *output) {
+    (void)data;
+    (void)output;
+}
+static void wl_output_handle_scale(void *data, struct wl_output *output, int32_t factor) {
+    (void)data;
+    (void)output;
+    (void)factor;
+}
 static void wl_output_handle_name(void *data, struct wl_output *output, const char *name) {
+    (void)data;
     if (!output_connector_map)
         output_connector_map = g_hash_table_new_full(NULL, NULL, NULL, g_free);
     g_hash_table_insert(output_connector_map, output, g_strdup(name));
 }
-static void wl_output_handle_description(void *data, struct wl_output *output, const char *desc) {}
+static void wl_output_handle_description(void *data, struct wl_output *output, const char *desc) {
+    (void)data;
+    (void)output;
+    (void)desc;
+}
 static const struct wl_output_listener wl_output_connector_listener = {
     .geometry    = wl_output_handle_geometry,
     .mode        = wl_output_handle_mode,
@@ -904,6 +1003,7 @@ static void apply_temp_to_output(struct GammaOutput *go, int temp_k) {
 static void gamma_control_gamma_size(void *data,
                                      struct zwlr_gamma_control_v1 *ctrl,
                                      uint32_t size) {
+    (void)ctrl;
     struct GammaOutput *go = (struct GammaOutput *)data;
     go->ramp_size = size;
     if (pending_night_light_temp > 0) {
@@ -914,6 +1014,7 @@ static void gamma_control_gamma_size(void *data,
 
 static void gamma_control_failed(void *data,
                                   struct zwlr_gamma_control_v1 *ctrl) {
+    (void)ctrl;
     struct GammaOutput *go = (struct GammaOutput *)data;
     zwlr_gamma_control_v1_destroy(go->gamma_control);
     go->gamma_control = NULL;
@@ -982,6 +1083,7 @@ static void invalidate_toplevel_tileable(void *handle) {
     if (e) e->tileable_got = 0;
 }
 static gboolean notify_geometry_changed(gpointer unused) {
+    (void)unused;
     geometry_notify_id = 0;
     if (!geometry_dirty) return G_SOURCE_REMOVE;
     GHashTable *dirty = geometry_dirty;
@@ -1011,6 +1113,8 @@ static void tiling_handle_geometry(void *data,
         struct zwlr_foreign_toplevel_handle_v1 *toplevel,
         int32_t x, int32_t y, int32_t width, int32_t height,
         uint32_t maximized, uint32_t fullscreen, const char *output) {
+    (void)data;
+    (void)mgr;
     if (!geometry_map) geometry_map = g_hash_table_new_full(NULL, NULL, NULL, free);
     struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
     if (!e) { e = calloc(1, sizeof(*e)); g_hash_table_insert(geometry_map, toplevel, e); }
@@ -1029,6 +1133,8 @@ static void tiling_handle_workarea(void *data,
         struct zsingularity_tiling_manager_v1 *mgr,
         struct zwlr_foreign_toplevel_handle_v1 *toplevel,
         int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)data;
+    (void)mgr;
     if (!geometry_map) return;
     struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
     if (!e) {
@@ -1046,6 +1152,8 @@ static void tiling_handle_tileable(void *data,
         struct zsingularity_tiling_manager_v1 *mgr,
         struct zwlr_foreign_toplevel_handle_v1 *toplevel,
         uint32_t tileable) {
+    (void)data;
+    (void)mgr;
     if (!geometry_map) return;
     struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
     if (!e) {
@@ -1059,6 +1167,8 @@ static void tiling_handle_tileable(void *data,
 static void tiling_handle_layout_workarea(void *data,
         struct zsingularity_tiling_manager_v1 *mgr,
         int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)data;
+    (void)mgr;
     layout_workarea.x = x;
     layout_workarea.y = y;
     layout_workarea.w = width;
@@ -1069,6 +1179,8 @@ static void tiling_handle_layout_workarea(void *data,
 static void tiling_handle_layout_output_workarea(void *data,
         struct zsingularity_tiling_manager_v1 *mgr,
         int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)data;
+    (void)mgr;
     if (layout_output_workarea_count >= 32) return;
     int index = layout_output_workarea_count++;
     layout_output_workareas[index].x = x;
@@ -1079,6 +1191,8 @@ static void tiling_handle_layout_output_workarea(void *data,
 
 static void tiling_handle_layout_workarea_done(void *data,
         struct zsingularity_tiling_manager_v1 *mgr) {
+    (void)data;
+    (void)mgr;
     layout_workarea.done = 1;
 }
 
@@ -1191,6 +1305,7 @@ static const struct zsingularity_pip_manager_v1_listener pip_listener = {
 };
 
 static void registry_handle_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
+    (void)data;
     if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
         if (wl_debug()) g_message("[Wayland] Found Toplevel Manager");
         ctx.toplevel_manager = wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 3);
@@ -1264,7 +1379,11 @@ void singularity_wayland_set_cursor_position_callback(
     cursor_position_cb = cb;
     cursor_position_user_data = user_data;
 }
-static void registry_handle_global_remove(void *data, struct wl_registry *registry, uint32_t name) {}
+static void registry_handle_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+    (void)data;
+    (void)registry;
+    (void)name;
+}
 static const struct wl_registry_listener registry_listener = {
     .global = registry_handle_global,
     .global_remove = registry_handle_global_remove,
@@ -1287,6 +1406,7 @@ static void log_wayland_dispatch_error(struct wl_display *display,
 }
 
 static gboolean wayland_event_source_cb(GIOChannel *source, GIOCondition condition, gpointer data) {
+    (void)source;
     struct wl_display *display = (struct wl_display *)data;
     if (condition & (G_IO_HUP | G_IO_ERR)) {
         log_wayland_dispatch_error(display, "Wayland connection lost");
@@ -1299,8 +1419,8 @@ static gboolean wayland_event_source_cb(GIOChannel *source, GIOCondition conditi
     return TRUE;
 }
 void singularity_wayland_init(
-    AppOpenedCallback opened_cb, 
-    AppClosedCallback closed_cb, 
+    AppOpenedCallback opened_cb,
+    AppClosedCallback closed_cb,
     AppFocusedCallback focused_cb,
     AppTitleChangedCallback title_cb,
     AppStateChangedCallback state_cb,
@@ -1330,7 +1450,7 @@ void singularity_wayland_init(
         fprintf(stderr, "[Wayland] Failed to get registry\n");
         return;
     }
-    if (wl_debug()) fprintf(stderr, "[Wayland] Registry: %p\n", ctx.registry);
+    if (wl_debug()) fprintf(stderr, "[Wayland] Registry: %p\n", (void *)ctx.registry);
     wl_registry_add_listener(ctx.registry, &registry_listener, NULL);
     int ret = wl_display_roundtrip(ctx.display);
     if (wl_debug()) fprintf(stderr, "[Wayland] Roundtrip 1: %d\n", ret);
@@ -1474,16 +1594,19 @@ void singularity_wayland_close_window(void* handle) {
 }
 static struct zwlr_output_configuration_v1 *current_config = NULL;
 static void config_handle_succeeded(void *data, struct zwlr_output_configuration_v1 *config) {
+    (void)data;
     if (wl_debug()) g_message("Output config: SUCCEEDED");
     zwlr_output_configuration_v1_destroy(config);
     if (current_config == config) current_config = NULL;
 }
 static void config_handle_failed(void *data, struct zwlr_output_configuration_v1 *config) {
+    (void)data;
     g_warning("Output config: FAILED");
     zwlr_output_configuration_v1_destroy(config);
     if (current_config == config) current_config = NULL;
 }
 static void config_handle_cancelled(void *data, struct zwlr_output_configuration_v1 *config) {
+    (void)data;
     g_warning("Output config: CANCELLED");
     zwlr_output_configuration_v1_destroy(config);
     if (current_config == config) current_config = NULL;
@@ -1596,7 +1719,7 @@ void singularity_wayland_config_head_v2(void *head_handle, int enabled, int x, i
         zwlr_output_configuration_v1_disable_head(current_config, head);
     }
 }
-void singularity_wayland_finish_output_config() {
+void singularity_wayland_finish_output_config(void) {
     if (!current_config) return;
     zwlr_output_configuration_v1_apply(current_config);
     wl_display_flush(ctx.display);

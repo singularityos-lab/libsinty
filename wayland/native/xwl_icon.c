@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * xwl_icon.c - Read a window icon from an XWayland (X11) client.
  *

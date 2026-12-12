@@ -21,6 +21,7 @@ static void
 registry_global(void *data, struct wl_registry *registry, uint32_t name,
 		const char *interface, uint32_t version)
 {
+    (void)version;
 	struct zsingularity_projection_manager_v1 **out = data;
 	if (strcmp(interface, zsingularity_projection_manager_v1_interface.name) != 0)
 		return;

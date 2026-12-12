@@ -25,8 +25,8 @@ typedef void (*TilingInteractionCallback)(void *handle, uint32_t phase,
 typedef void (*CursorPositionCallback)(int32_t x, int32_t y, void *data);
 
 void singularity_wayland_init(
-    AppOpenedCallback opened_cb, 
-    AppClosedCallback closed_cb, 
+    AppOpenedCallback opened_cb,
+    AppClosedCallback closed_cb,
     AppFocusedCallback focused_cb,
     AppTitleChangedCallback title_cb,
     AppStateChangedCallback state_cb,
@@ -71,7 +71,7 @@ void  singularity_wayland_preview_pool_trim(void);
 void singularity_wayland_begin_output_config(uint32_t serial);
 void singularity_wayland_config_head(void *head_handle, int enabled, int x, int y, double scale, int transform, int mode_width, int mode_height, int mode_refresh);
 void singularity_wayland_config_head_v2(void *head_handle, int enabled, int x, int y, double scale, int transform, int mode_width, int mode_height, int mode_refresh, int adaptive_sync);
-void singularity_wayland_finish_output_config();
+void singularity_wayland_finish_output_config(void);
 
 /* Called by Vala to receive adaptive sync state updates from the compositor. */
 void singularity_display_manager_update_adaptive_sync(void* head_handle, uint32_t state);
@@ -103,7 +103,7 @@ void singularity_wayland_move_to_workspace(void* toplevel_handle, uint32_t works
  * Calling set reapplies the ramp to every known output.
  * Calling reset destroys all gamma control objects, restoring compositor defaults. */
 void singularity_wayland_set_night_light(int temperature);
-void singularity_wayland_reset_night_light();
+void singularity_wayland_reset_night_light(void);
 
 void *singularity_wayland_window_output(void *handle);
 const char *singularity_wayland_output_connector(void *output);
