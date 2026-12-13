@@ -1,0 +1,150 @@
+package sinty.remote
+
+import linux
+import sinty
+import std.bytes
+import std.format
+
+fn appList(owner *void, count u64) Result<own bytes.Bytes, String> {
+    const fd = descriptor(owner, "app-fd")
+    const size = natural(owner, "app-size")
+    if size == 0 || size > 268435456 || count > 1024 {
+        return .Ok(bytes.FromText(""))
+    }
+    const available = linux.DescriptorSize(fd) else error {
+        return .Err(linux.Describe(error))
+    }
+    if available < size return .Err("the list of apps is truncated")
+    const data = linux.Map(fd, 0, size, .Read) else {
+        return .Err("the list of apps could not be mapped")
+    }
+    const initial = bytes.NewBuilder(size) else { return .Err("no space") }
+    var out = initial
+    var offset u64 = 0
+    while offset < size {
+        var length = size - offset
+        if length > linux.MaxRange() { length = linux.MaxRange() }
+        const block = data.Read(offset, length) else error {
+            return .Err(linux.Describe(error))
+        }
+        out.Write(block) else { return .Err("no space") }
+        offset += length
+    }
+    const made = out.Finish() else { return .Err("no space") }
+    .Ok($made)
+}
+
+fn receiveApps(owner *void, record packet) void {
+    const fd = takeDescriptor(owner)
+    if number(owner, "ready") == 0 {
+        setNumber(owner, "ready", 1)
+        sinty.EmitObjectEvent(owner, "ready-changed")
+    }
+    if fd < 0 return
+    setNumber(owner, "app-fd", fd)
+    setNatural(owner, "app-count", record.word(2))
+    var size = record.word(3)
+    if record.word(4) != 0 { size = 0 }
+    setNatural(owner, "app-size", size)
+    sinty.EmitObjectEvent(owner, "apps")
+    closeFd(owner, "app-fd")
+}
+
+fn readable(owner *void, socket i32) Result<void, String> {
+    const message = linux.ReadWithDescriptors(socket, 4096) else error {
+        match error {
+            Other(code): {
+                if code == 11 || code == 4 return .Ok
+            }
+            _: {}
+        }
+        return .Err(linux.Describe(error))
+    }
+    var received = message
+    appendDescriptors(owner, &received)
+    const size = received.Data.Len() else { return .Err("invalid data") }
+    if size == 0 return .Err("")
+    const data = pending(owner, received.Data) else reason {
+        return .Err(reason)
+    }
+    consume(owner, data)
+}
+
+fn consume(owner *void, data bytes.Bytes) Result<void, String> {
+    const size = data.Len() else { return .Err("invalid guest message") }
+    var offset u64 = 0
+    while offset + 32 <= size && descriptor(owner, "socket") >= 0 {
+        const record = header(data, offset)
+        const length = record.extent() else reason { return .Err(reason) }
+        if length > size - offset break
+        receive(owner, record, data, offset + 32)
+        offset += length
+    }
+    if offset == size {
+        sinty.ForgetObjectData(owner, "pending")
+        return .Ok
+    }
+    const tail = data.Slice(offset, size) else { return .Err("no space") }
+    if !sinty.SetObjectBytes(owner, "pending", tail) return .Err("no space")
+    .Ok
+}
+
+fn receive(owner *void, record packet, data bytes.Bytes, at u64) void {
+    const kind = record.word(0)
+    if kind == 8 {
+        receiveApps(owner, record)
+        return
+    }
+    if kind == 11 {
+        const on = record.word(2) == 1
+        const wanted = 1.0 if on else 0.0
+        sinty.EmitObjectNumber(owner, "microphone", wanted)
+        return
+    }
+    if kind == 10 {
+        const ok = record.word(2) == 1
+        setNumber(owner, "success", 1 if ok else 0)
+        sinty.EmitObjectText(owner, "installed",
+            content(data, at, record.word(3)))
+        return
+    }
+    receiveHead(owner, record, data, at)
+}
+
+fn receiveHead(owner *void, record packet, data bytes.Bytes, at u64) void {
+    const kind = record.word(0)
+    const head = record.word(1)
+    if kind == 1 {
+        openSession(owner, record)
+        return
+    }
+    if kind == 3 {
+        closeSession(owner, head)
+        return
+    }
+    const headState = sinty.ObjectPointer(owner, "head" + format.U64(head))
+    const id = record.word(2)
+    if kind == 5 {
+        addBuffer(headState, id, takeDescriptor(owner))
+        return
+    }
+    if isNull(headState) {
+        if kind == 7 { send(owner, [unsigned(20), head, id], "") }
+        return
+    }
+    receiveFrame(headState, record, data, at)
+}
+
+fn receiveFrame(
+    headState *void,
+    record packet,
+    data bytes.Bytes,
+    at u64
+) void {
+    const kind = record.word(0)
+    const id = record.word(2)
+    if kind == 2 { showFrame(headState, record) }
+    if kind == 4 { title(headState, content(data, at, id)) }
+    if kind == 6 { forgetBuffer(headState, id) }
+    if kind == 7 { showScene(headState, record, data, at) }
+}

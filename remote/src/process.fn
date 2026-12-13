@@ -1,0 +1,202 @@
+package sinty.remote
+
+import linux
+import sinty
+import sit.glib
+import sit.gobject
+import std.collections
+import texts
+
+extern c fn spawnChild(
+    args **u8,
+    flags u32,
+    error **void
+) *void as g_subprocess_newv
+extern c fn childOutput(child *void) *void as g_subprocess_get_stdout_pipe
+extern c fn childSignal(child *void) i32 as g_subprocess_get_term_sig
+extern c fn readOutput(
+    stream *void,
+    size usize,
+    cancel *void,
+    error **void
+) *void as g_input_stream_read_bytes
+
+fn startChild(args texts.List, flags u32) Result<sinty.CommandProcess, String> {
+    var values = collections.NewList<String>()
+    var i = args.Len()
+    while i > 0 {
+        i -= 1
+        values.PushFront(args.At(i))
+    }
+    const argv = glib.NewCTextListOf($values)
+    // SAFETY: GIO copies argv and returns an owned process or error.
+    unsafe {
+        var problem = null<*void>()
+        const raw = spawnChild(argv.Pointer(), flags, addressOf(problem))
+        if isNull(raw) return .Err(glib.ErrorFrom(problem).Message + "")
+        const child = sinty.CommandProcessFrom(raw)
+        gobject.Unref(raw)
+        return .Ok(child)
+    }
+}
+
+fn openLog(path String) i32 {
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.TruncateFlag() | linux.NoFollowFlag()
+    const fd = linux.OpenFile(path, flags, 420) else { return -1 }
+    fd
+}
+
+fn startLog(path String) void {
+    match linux.Status(path) {
+        Ok(info): {
+            if info.Size > 2097152 {
+                discard glib.Unlink(path)
+            } else {
+                discard glib.Rename(path, path + ".old")
+            }
+        }
+        Err(_): {}
+    }
+    discard glib.Unlink(path + ".1")
+}
+
+fn readLog(child sinty.CommandProcess) Option<glib.NativeBytes> {
+    // SAFETY: the process owns its output pipe and read returns full bytes.
+    unsafe {
+        const stream = childOutput(child.Pointer())
+        const raw = readOutput(stream, 65536, null<*void>(), null<**void>())
+        if isNull(raw) return .None
+        return .Some(glib.NativeBytesFromFull(raw))
+    }
+}
+
+fn record(child sinty.CommandProcess, path String) void {
+    var fd = openLog(path)
+    var written u64 = 0
+    while true {
+        const block = match readLog(child) {
+            Some(data): data
+            None: { break }
+        }
+        const data = match sinty.CopyNativeBytes(block, 65536) {
+            Some(bytes): bytes
+            None: { break }
+        }
+        const length = data.Len() else { break }
+        if length == 0 break
+        if fd < 0 continue
+        // Keep draining the child even when its log cannot be written.
+        discard linux.WriteAll(fd, data)
+        written += length
+        if written < 2097152 continue
+        linux.CloseDescriptor(fd)
+        discard glib.Rename(path, path + ".1")
+        fd = openLog(path)
+        written = 0
+    }
+    if fd >= 0 { linux.CloseDescriptor(fd) }
+}
+
+// A running Android machine, including its private disk and serial log.
+struct GuestMachine {
+    child sinty.CommandProcess
+
+    // Returns a process reference for object storage.
+    // SAFETY: the receiver keeps this borrowed object alive.
+    fn Pointer(self) *void { self.child.Pointer() }
+
+    // Returns whether the machine process is still alive.
+    fn Running(self) bool { number(self.Pointer(), "running") != 0 }
+
+    // Receives the process exit code or a negative signal.
+    fn OnStopped(self, $stopped fn(i32) void) void {
+        sinty.OnObjectNumber(self.Pointer(), "machine-stopped",
+            fn(value f64) void capture($stopped) {
+                stopped(sinty.TruncateToInt(value))
+            })
+    }
+
+    // Waits for the socket and reports an error if it never appears.
+    fn WaitForHeads(self, $done fn(String) void) void {
+        const machine = GuestMachineFrom(self.Pointer())
+        discard glib.TimeoutAddFull(0, 100,
+            fn() bool capture($machine, $done) {
+                if !machine.Running() {
+                    done("the android machine stopped while starting")
+                    return false
+                }
+                if glib.FileTest(HeadsPath(), glib.FileTestExists()) {
+                    done("")
+                    return false
+                }
+                change(machine.Pointer(), "attempts", 1)
+                if number(machine.Pointer(), "attempts") < 300 return true
+                machine.Stop()
+                done("the android machine did not start")
+                false
+            })
+    }
+
+    // Stops the process immediately.
+    fn Stop(self) void {
+        if self.Running() { self.child.ForceExit() }
+    }
+
+    // Asks Android to stop before terminating this same process.
+    fn ShutDown(self, link GuestLink, grace u32) void {
+        if !self.Running() return
+        const machine = GuestMachineFrom(self.Pointer())
+        link.PowerOff()
+        discard glib.TimeoutAddSecondsFull(0, grace,
+            fn() bool capture($machine) {
+                machine.Stop()
+                false
+            })
+    }
+}
+
+// Recovers a machine from a retained process reference.
+// SAFETY: pointer must be a retained machine process.
+fn GuestMachineFrom(pointer *void) GuestMachine {
+    GuestMachine { child = sinty.CommandProcessFrom(pointer) }
+}
+
+// Returns the socket serving Android heads for the current user.
+fn HeadsPath() String {
+    glib.GetUserRuntimeDir() + "/sinty-virtualization-android.sock"
+}
+
+fn machineExited(owner *void, status i32, reason String) void {
+    var code = status
+    if status < 0 && reason == "" {
+        // SAFETY: this is a waited process known to have exited by signal.
+        unsafe { code = -childSignal(owner) }
+    }
+    setNumber(owner, "running", 0)
+    sinty.EmitObjectNumber(owner, "machine-stopped", f64.From(code))
+}
+
+// Launches the machine and starts draining the combined serial output.
+fn StartAndroid(path String) Result<GuestMachine, String> {
+    const args = AndroidArguments(path) else reason { return .Err(reason) }
+    const state = glib.GetUserDataDir() + "/sinty-virtualization/android"
+    discard glib.MkdirWithParents(state + "/control", 448)
+    discard glib.Unlink(HeadsPath())
+    const log = state + "/serial.log"
+    startLog(log)
+    const child = startChild(args, 4 | 64) else reason { return .Err(reason) }
+    const owner = child.Pointer()
+    setNumber(owner, "running", 1)
+    const reader = sinty.CommandProcessFrom(owner)
+    if !sinty.RunInThread(fn() void capture($reader, log) {
+        record(reader, log)
+    }, fn() void {}) {
+        child.ForceExit()
+        return .Err("could not start the machine log")
+    }
+    child.WaitStatus(fn(status i32, reason String) void capture(owner) {
+        machineExited(owner, status, reason)
+    })
+    .Ok(GuestMachine { child = child })
+}

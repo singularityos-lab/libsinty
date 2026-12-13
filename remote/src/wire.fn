@@ -1,0 +1,152 @@
+package sinty.remote
+
+import linux
+import sinty
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn header(data bytes.Bytes, at u64) packet {
+    packet { words = [
+            recordLength(data, at), recordLength(data, at + 4),
+            recordLength(data, at + 8), recordLength(data, at + 12),
+            recordLength(data, at + 16), recordLength(data, at + 20),
+            recordLength(data, at + 24), recordLength(data, at + 28)
+        ] }
+}
+
+fn content(data bytes.Bytes, first u64, length u64) String {
+    const value = data.Slice(first, first + length) else { return "" }
+    texts.MadeValid(value)
+}
+
+struct packet {
+    words [8]u64
+
+    fn word(self, n usize) u64 {
+        self.words[n]
+    }
+
+    fn extent(self) Result<u64, String> {
+        const kind = self.word(0)
+        if kind == 7 {
+            const count = self.word(3)
+            if count > 64 {
+                return .Err("a scene of " + format.U64(count) + " planes")
+            }
+            return .Ok(32 * (1 + count))
+        }
+        var length u64 = 0
+        if kind == 4 { length = self.word(2) }
+        if kind == 10 { length = self.word(3) }
+        if length > 2147483612 return .Err("invalid guest message length")
+        .Ok(32 + (length + 3) / 4 * 4)
+    }
+}
+
+fn writeHeader(&buffer bytes.Builder, fields [u64]) Result<void, String> {
+    var i u64 = 0
+    for value in fields {
+        var shift u64 = 0
+        while shift < 32 {
+            buffer.WriteByte((value >> shift) & 255) else {
+                return .Err("invalid guest message")
+            }
+            shift += 8
+            i += 1
+        }
+    }
+    while i < 32 {
+        buffer.WriteByte(0) else { return .Err("invalid guest message") }
+        i += 1
+    }
+    .Ok
+}
+
+fn encode(fields [u64], extra String) Result<own bytes.Bytes, String> {
+    const size = text.ByteLen(extra)
+    const limit u64 = 32 + (size + 3) / 4 * 4
+    const initial = bytes.NewBuilder(limit) else { return .Err("no space") }
+    var buffer = initial
+    writeHeader(&buffer, fields) else reason { return .Err(reason) }
+    var i u64 = 32
+    buffer.Write(bytes.FromText(extra)) else { return .Err("no space") }
+    i += size
+    while i < limit {
+        buffer.WriteByte(0) else { return .Err("no space") }
+        i += 1
+    }
+    const data = buffer.Finish() else { return .Err("no space") }
+    .Ok($data)
+}
+
+fn sendPacket(
+    owner *void,
+    data bytes.Bytes,
+    passed i32
+) Result<void, String> {
+    const fd = descriptor(owner, "socket")
+    if fd < 0 return .Err("the guest is not running")
+    const size = data.Len() else { return .Err("invalid record") }
+    var offset u64 = 0
+    if passed >= 0 {
+        const sent = linux.WriteWithDescriptor(fd, data, passed) else error {
+            return .Err(linux.Describe(error))
+        }
+        if sent == 0 return .Err("the guest disconnected")
+        offset = sent
+    }
+    if offset == size return .Ok
+    const rest = data.Slice(offset, size) else { return .Err("short write") }
+    linux.WriteAll(fd, rest) else error { return .Err(linux.Describe(error)) }
+    .Ok
+}
+
+fn send(owner *void, fields [u64], extra String) void {
+    if descriptor(owner, "socket") < 0 return
+    const data = encode(fields, extra) else reason {
+        finish(owner, reason)
+        return
+    }
+    sendPacket(owner, data, -1) else reason { finish(owner, reason) return }
+}
+
+fn appendDescriptors(owner *void, &message linux.Carried) void {
+    while !message.Descriptors.IsEmpty() {
+        const fd = match message.Descriptors.Dequeue() {
+            Some(value): value
+            None: { break }
+        }
+        const index = natural(owner, "next-fd")
+        setNumber(owner, "fd" + format.U64(index), fd)
+        setNatural(owner, "next-fd", index + 1)
+    }
+}
+
+fn takeDescriptor(owner *void) i32 {
+    const index = natural(owner, "first-fd")
+    if index == natural(owner, "next-fd") return -1
+    const key = "fd" + format.U64(index)
+    const fd = descriptor(owner, key)
+    sinty.ForgetObjectData(owner, key)
+    setNatural(owner, "first-fd", index + 1)
+    fd
+}
+
+fn pending(owner *void, data bytes.Bytes) Result<own bytes.Bytes, String> {
+    const prior = match sinty.ObjectBytes(owner, "pending") {
+        Some(block): block
+        None: bytes.FromText("")
+    }
+    const first = prior.Len() else { return .Err("missing guest data") }
+    const last = data.Len() else { return .Err("missing guest data") }
+    const initial = bytes.NewBuilder(first + last) else {
+        return .Err("no space")
+    }
+    var out = initial
+    out.Write(prior) else { return .Err("no space") }
+    out.Write(data) else { return .Err("no space") }
+    const made = out.Finish() else { return .Err("no space") }
+    .Ok($made)
+}

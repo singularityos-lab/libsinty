@@ -1,0 +1,190 @@
+package sinty.remote
+
+import linux
+import sinty
+import sit.gobject
+import sit.glib
+import std.collections
+import std.text
+
+extern c fn addUnixSource(
+    priority i32,
+    fd i32,
+    events u32,
+    callback extern c fn(i32, u32, *void) i32,
+    data *void,
+    destroy extern c fn(*void) void
+) u32 as g_unix_fd_add_full
+
+// A guest connection shared by all of its heads.
+struct GuestLink {
+    state gobject.Object
+
+    // Returns the instance used to retain the connection.
+    // SAFETY: the receiver keeps this borrowed object alive.
+    fn Pointer(self) *void { self.state.Pointer() }
+
+    // Returns the local socket name.
+    fn Path(self) String { sinty.ObjectText(self.Pointer(), "path") }
+
+    // Reports whether the guest has advertised its apps.
+    fn Ready(self) bool { number(self.Pointer(), "ready") != 0 }
+
+    // Receives newly opened heads on the main context.
+    fn OnHead(self, $opened fn(GuestSession) void) void {
+        sinty.OnObjectPointer(self.Pointer(), "head-opened",
+            fn(raw *void) void capture($opened) {
+                opened(sessionFrom(raw))
+            })
+    }
+
+    // Reports the first app list.
+    fn OnReady(self, $ready fn() void) void {
+        sinty.OnObjectEvent(self.Pointer(), "ready-changed", $ready)
+    }
+
+    // Receives a replacement launcher list.
+    fn OnApps(
+        self,
+        $changed fn(&collections.Queue<own GuestApp>) void
+    ) void {
+        const owner = self.Pointer()
+        sinty.OnObjectEvent(owner, "apps",
+            fn() void capture(owner, $changed) {
+                const count = natural(owner, "app-count")
+                const data = appList(owner, count) else reason {
+                    glib.Warning("sinty.remote", reason)
+                    return
+                }
+                var apps = GuestApps(data, count)
+                changed(&apps)
+            })
+    }
+
+    // Receives an installation result.
+    fn OnInstalled(self, $done fn(bool, String) void) void {
+        const owner = self.Pointer()
+        sinty.OnObjectText(owner, "installed",
+            fn(reason String) void capture(owner, $done) {
+                done(number(owner, "success") != 0, reason)
+            })
+    }
+
+    // Reports whether the guest wants the microphone.
+    fn OnMicrophone(self, $changed fn(bool) void) void {
+        sinty.OnObjectNumber(self.Pointer(), "microphone",
+            fn(flag f64) void capture($changed) { changed(flag != 0.0) })
+    }
+
+    // Reports disconnection. An empty reason denotes an orderly stop.
+    fn OnClosed(self, $closed fn(String) void) void {
+        sinty.OnObjectText(self.Pointer(), "closed", $closed)
+    }
+
+    // Connects and receives guest messages until Stop or disconnection.
+    fn Start(self) Result<void, String> {
+        const owner = self.Pointer()
+        if descriptor(owner, "socket") >= 0 return .Ok
+        const fd = linux.ConnectLocal(self.Path(), 0) else error {
+            return .Err(linux.Describe(error))
+        }
+        linux.DoNotWait(fd) else error {
+            linux.CloseDescriptor(fd)
+            return .Err(linux.Describe(error))
+        }
+        setNumber(owner, "socket", fd)
+        setNatural(owner, "reader", u64.From(watchSocket(fd, owner)))
+        .Ok
+    }
+
+    // Ends sessions and closes all received descriptors.
+    fn Stop(self) void { finish(self.Pointer(), "") }
+
+    // Starts an app by package name.
+    fn Launch(self, name String) void {
+        if !ValidPackage(name) return
+        send(self.Pointer(), [unsigned(21), 0, text.ByteLen(name)], name)
+    }
+
+    // Passes an open APK to the guest. The caller retains its descriptor.
+    fn Install(self, fd i32) Result<void, String> {
+        if fd < 0 return .Err("invalid package descriptor")
+        const packetData = encode([unsigned(22)], "") else reason {
+            return .Err(reason)
+        }
+        sendPacket(self.Pointer(), packetData, fd)
+    }
+
+    // Requests an orderly shutdown.
+    fn PowerOff(self) void { send(self.Pointer(), [unsigned(26)], "") }
+
+    // Changes the microphone grant for an active recording.
+    fn AllowMicrophone(self, allowed bool) void {
+        var flag u64 = 0
+        if allowed { flag = 1 }
+        send(self.Pointer(), [unsigned(24), 0, flag], "")
+    }
+
+    // Sends the RGB accent and current appearance.
+    fn Theme(self, rgb u32, dark bool) void {
+        var flag u64 = 0
+        if dark { flag = 1 }
+        const color = u64.From(rgb) & 16777215
+        send(self.Pointer(), [unsigned(25), 0, color, flag], "")
+    }
+}
+
+// Creates a connection without starting it.
+fn NewGuestLink(path String) GuestLink {
+    const owner = sinty.NewStateObject()
+    sinty.SetObjectText(owner.Pointer(), "path", path)
+    GuestLink { state = owner }
+}
+
+// Retains a guest connection previously obtained through Pointer.
+// SAFETY: owner must be a live GuestLink instance.
+fn GuestLinkFrom(owner *void) GuestLink {
+    GuestLink { state = gobject.ObjectFrom(owner, false) }
+}
+
+fn watchSocket(fd i32, owner *void) u32 {
+    const link = GuestLinkFrom(owner)
+    const callback = cCallback<extern c fn(i32, u32, *void) i32>(
+        fn(socket i32, events u32) i32 capture($link) {
+            discard events
+            const current = GuestLinkFrom(link.Pointer())
+            const state = current.Pointer()
+            readable(state, socket) else reason {
+                finish(state, reason)
+                return 0
+            }
+            if descriptor(state, "socket") < 0 return 0
+            1
+        },
+        userData = 3
+    )
+    const native = $callback.IntoNative()
+    // SAFETY: the source owns the closure and the connection it retains.
+    unsafe {
+        return addUnixSource(0, fd, 25, native.Function, native.Data,
+            native.Destroy)
+    }
+}
+
+fn finish(owner *void, reason String) void {
+    if descriptor(owner, "socket") < 0 return
+    const keep = GuestLinkFrom(owner)
+    closeFd(owner, "socket")
+    cancelSource(owner, "reader")
+    setNumber(owner, "ready", 0)
+    sinty.ForgetObjectData(owner, "pending")
+    while true {
+        const fd = takeDescriptor(owner)
+        if fd < 0 break
+        linux.CloseDescriptor(fd)
+    }
+    ids(owner, "heads", fn(head u64) void capture(owner) {
+        closeSession(owner, head)
+    })
+    sinty.EmitObjectText(keep.Pointer(), "closed", reason)
+}

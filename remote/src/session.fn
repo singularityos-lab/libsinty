@@ -1,0 +1,161 @@
+package sinty.remote
+
+import linux
+import sinty
+import sit.gobject
+import std.format
+import texts
+
+// A head stays alive for the lifetime of its guest window.
+struct GuestSession {
+    state gobject.Object
+
+    // Returns the instance used by the display widget.
+    // SAFETY: the receiver keeps this borrowed object alive.
+    fn Pointer(self) *void { self.state.Pointer() }
+
+    // Returns the guest width in pixels.
+    fn Width(self) i32 { number(self.Pointer(), "width") }
+
+    // Returns the guest height in pixels.
+    fn Height(self) i32 { number(self.Pointer(), "height") }
+
+    // Returns the title sent by the guest.
+    fn Title(self) String { sinty.ObjectText(self.Pointer(), "title") }
+
+    // Returns the desktop identity for the Wayland toplevel.
+    fn AppId(self) String { sinty.ObjectText(self.Pointer(), "app-id") }
+
+    // Receives changes to the title and desktop identity.
+    fn OnTitle(self, $changed fn() void) void {
+        sinty.OnObjectEvent(self.Pointer(), "renamed", $changed)
+    }
+
+    // Receives the RGB colour of the top edge, or an empty string.
+    fn OnColor(self, $changed fn(String) void) void {
+        sinty.OnObjectText(self.Pointer(), "edge-changed", $changed)
+    }
+
+    // Receives the end of the session.
+    fn OnClosed(self, $closed fn() void) void {
+        sinty.OnObjectEvent(self.Pointer(), "ended", $closed)
+    }
+
+    // Requests closure, leaving the window open until the guest agrees.
+    fn RequestClose(self) void {
+        const headState = self.Pointer()
+        transmit(headState, [unsigned(19), natural(headState, "head")])
+    }
+
+    // Sends a hardware key, or looks up its down code on release.
+    fn SendKey(self, keyval u32, keycode u32, down bool) void {
+        keyboard(self.Pointer(), u64.From(keyval), u64.From(keycode), down)
+    }
+
+    // Changes the guest screen size in device pixels.
+    fn RequestSize(self, width i32, height i32) void {
+        if width <= 0 || height <= 0 return
+        if width == self.Width() && height == self.Height() return
+        const headState = self.Pointer()
+        transmit(headState, [unsigned(23), natural(headState, "head"),
+                unsigned(width),
+                unsigned(height)])
+    }
+}
+
+fn sessionFrom(headState *void) GuestSession {
+    GuestSession { state = gobject.ObjectFrom(headState, false) }
+}
+
+fn transmit(headState *void, fields [u64]) void {
+    if number(headState, "active") == 0 return
+    send(sinty.ObjectPointer(headState, "link"), fields, "")
+}
+
+fn title(headState *void, value String) void {
+    const parts = texts.Cut(value, "\n")
+    sinty.SetObjectText(headState, "app-id", parts.Before)
+    if parts.Found {
+        sinty.SetObjectText(headState, "title", parts.After)
+    } else {
+        sinty.SetObjectText(headState, "title", parts.Before)
+    }
+    sinty.EmitObjectEvent(headState, "renamed")
+}
+
+fn openSession(owner *void, record packet) void {
+    const head = record.word(1)
+    const key = "head" + format.U64(head)
+    const attached = (record.word(5) & 1) != 0
+    var fd = -1
+    if attached { fd = takeDescriptor(owner) }
+    const width = integer(record.word(2))
+    const height = integer(record.word(3))
+    const stride = integer(record.word(4))
+    if !validScreen(width, height, stride, fd, attached) {
+        if fd >= 0 { linux.CloseDescriptor(fd) }
+        return
+    }
+    const fresh = !sinty.ObjectHas(owner, key)
+    if fresh {
+        const state = sinty.NewStateObject()
+        sinty.SetObjectReference(owner, key, state.Pointer())
+        remember(owner, "heads", head)
+    }
+    const headState = sinty.ObjectPointer(owner, key)
+    closeFd(headState, "frames")
+    clearPixels(headState)
+    sinty.SetObjectPointer(headState, "link", owner)
+    setNatural(headState, "head", head)
+    setNumber(headState, "width", width)
+    setNumber(headState, "height", height)
+    setNumber(headState, "stride", stride)
+    setNumber(headState, "frames", fd)
+    setNumber(headState, "active", 1)
+    if fresh { sinty.EmitObjectPointer(owner, "head-opened", headState) }
+}
+
+fn validScreen(w i32, h i32, pitch i32, fd i32, attached bool) bool {
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 return false
+    if !attached return true
+    if fd < 0 || pitch < w * 4 return false
+    const available = linux.DescriptorSize(fd) else { return false }
+    available >= unsigned(pitch) * unsigned(h) * 2
+}
+
+fn closeSession(owner *void, head u64) void {
+    const key = "head" + format.U64(head)
+    const headState = sinty.ObjectPointer(owner, key)
+    if isNull(headState) return
+    setNumber(headState, "active", 0)
+    cancelSource(headState, "resize")
+    cancelSource(headState, "edge-source")
+    closeFd(headState, "edge-fd")
+    closeFd(headState, "frames")
+    ids(headState, "buffers", fn(id u64) void capture(headState) {
+        forgetBuffer(headState, id)
+    })
+    clearLayers(headState)
+    clearPixels(headState)
+    sinty.EmitObjectEvent(headState, "ended")
+    sinty.ForgetObjectData(owner, key)
+    forget(owner, "heads", head)
+}
+
+fn bufferKey(id u64) String { "buffer" + format.U64(id) }
+
+fn addBuffer(headState *void, id u64, fd i32) void {
+    if fd < 0 return
+    if isNull(headState) {
+        linux.CloseDescriptor(fd)
+        return
+    }
+    closeFd(headState, bufferKey(id))
+    setNumber(headState, bufferKey(id), fd)
+    remember(headState, "buffers", id)
+}
+
+fn forgetBuffer(headState *void, id u64) void {
+    closeFd(headState, bufferKey(id))
+    forget(headState, "buffers", id)
+}
