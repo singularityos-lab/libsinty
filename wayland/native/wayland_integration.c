@@ -381,30 +381,28 @@ static void randname(char *buf) {
         r >>= 5;
     }
 }
-static int create_shm_file(off_t size) {
+static int create_shm_file(void) {
     char name[] = "/wl_shm-XXXXXX";
     int retries = 100;
     do {
         randname(name + strlen(name) - 6);
         --retries;
         #ifdef __NR_memfd_create
-        int fd = syscall(__NR_memfd_create, "wl_shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-        if (fd >= 0) {
-            ftruncate(fd, size);
-            return fd;
+        int memfd = syscall(__NR_memfd_create, "wl_shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (memfd >= 0) {
+            return memfd;
         }
         #endif
         int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd >= 0) {
             shm_unlink(name);
-            ftruncate(fd, size);
             return fd;
         }
     } while (retries > 0 && errno == EEXIST);
     return -1;
 }
 static int allocate_shm_file(size_t size) {
-    int fd = create_shm_file(size);
+    int fd = create_shm_file();
     if (fd < 0) return -1;
     int ret;
     do {
@@ -989,7 +987,7 @@ extern void sinty_wayland_fill_gamma(uint16_t *table, uint32_t size, int kelvin)
 static void apply_temp_to_output(struct GammaOutput *go, int temp_k) {
     if (!go->gamma_control || !go->ramp_size || temp_k <= 0) return;
     size_t sz = (size_t)go->ramp_size * 3 * sizeof(uint16_t);
-    int fd = create_shm_file((off_t)sz);
+    int fd = allocate_shm_file(sz);
     if (fd < 0) return;
     uint16_t *table = mmap(NULL, sz, PROT_WRITE, MAP_SHARED, fd, 0);
     if (table != MAP_FAILED) {
