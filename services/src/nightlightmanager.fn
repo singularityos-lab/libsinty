@@ -1,0 +1,394 @@
+package sinty.services
+
+import reals
+import sinty
+import sinty.system as system
+import sit.gio
+import sit.glib
+import std.text
+
+export c var nightLightManagerState usize as sinty_night_light_manager = 0
+
+// Keeps night light for the whole process: reads the settings and the
+// schedule, follows the sun when asked, and pushes the colour temperature
+// to a backend, easing between on and off.
+struct NightLightManager {
+    pointer *void
+
+    // Tells whether night light shows now.
+    fn Enabled(self) bool { sinty.ObjectNumber(self.pointer, "enabled", 0.0) != 0.0 }
+
+    // Returns the temperature the backend shows now.
+    fn ShownTemperature(self) i32 { self.whole("shown-temperature", f64.From(system.NightLightTemperatureMax())) }
+
+    // Names where the sun schedule takes the position from: location,
+    // timezone or an empty text.
+    fn SunSource(self) String { sinty.ObjectText(self.pointer, "sun-source") }
+
+    // Tells whether a position for the sun schedule is known.
+    fn HasLocation(self) bool { sinty.ObjectNumber(self.pointer, "has-location", 0.0) != 0.0 }
+
+    // Returns the latitude of the sun schedule.
+    fn Latitude(self) f64 { sinty.ObjectNumber(self.pointer, "latitude", 0.0) }
+
+    // Returns the longitude of the sun schedule.
+    fn Longitude(self) f64 { sinty.ObjectNumber(self.pointer, "longitude", 0.0) }
+
+    // Returns how long switching on or off eases, in milliseconds.
+    fn TransitionMs(self) u32 {
+        match u32.From(reals.Whole(sinty.ObjectNumber(self.pointer, "transition-ms", 0.0))) {
+            Ok(found): found
+            Err(_): 0
+        }
+    }
+
+    // Sets how long switching on or off eases, in milliseconds.
+    fn SetTransitionMs(self, milliseconds u32) void {
+        sinty.SetObjectNumber(self.pointer, "transition-ms", f64.From(milliseconds))
+    }
+
+    // Eases transitions along a motion curve instead of linearly.
+    fn SetEase(self, curve sinty.Curve) void {
+        sinty.SetObjectNumber(self.pointer, "ease", f64.From(nightLightCurveCode(curve)))
+    }
+
+    // Hands the temperatures to a backend; it gets the maximum to reset.
+    // Setting one applies the current state to it.
+    fn SetBackend(self, $push fn(i32) void) void {
+        sinty.OnObjectNumber(self.pointer, "backend", fn(value f64) void capture($push) {
+            match i32.From(reals.Whole(value)) {
+                Ok(found): push(found)
+                Err(_): {}
+            }
+        })
+        sinty.SetObjectNumber(self.pointer, "has-backend", 1.0)
+        sinty.SetObjectNumber(self.pointer, "applied", 0.0)
+        self.Refresh()
+    }
+
+    // Calls handler whenever night light turns on or off or changes
+    // temperature.
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.pointer, "changed", $handler)
+    }
+
+    // Removes a handler added with ConnectChanged.
+    fn DisconnectChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.pointer, "changed", id)
+    }
+
+    // Names the setting that holds the start of the night.
+    fn FromKey(self) String { NightLightFromKey() }
+
+    // Names the setting that holds the end of the night.
+    fn ToKey(self) String { NightLightToKey() }
+
+    // Flips the saved switch, as the quick setting does.
+    fn Toggle(self) void { ToggleNightLight() }
+
+    // Sets the night colour temperature, kept inside the range.
+    fn SetTemperature(self, kelvin i32) void { SetNightLightTemperature(kelvin) }
+
+    // Turns the schedule on or off.
+    fn SetAdaptive(self, adaptive bool) void { nightLightWriteBool("night-light-adaptive", adaptive) }
+
+    // Sets the start of the night, as HH:MM.
+    fn SetScheduleFrom(self, clock String) void { writeSetting("night-light-adaptive-from", clock) }
+
+    // Sets the end of the night, as HH:MM.
+    fn SetScheduleTo(self, clock String) void { writeSetting("night-light-adaptive-to", clock) }
+
+    // Uses a position for the sun schedule.
+    fn SetLocation(self, latitude f64, longitude f64, source String) void {
+        sinty.SetObjectNumber(self.pointer, "latitude", latitude)
+        sinty.SetObjectNumber(self.pointer, "longitude", longitude)
+        sinty.SetObjectNumber(self.pointer, "has-location", 1.0)
+        sinty.SetObjectText(self.pointer, "sun-source", source)
+        self.Refresh()
+    }
+
+    // Reads the settings and the schedule again and applies them.
+    fn Refresh(self) void {
+        if NightLightNeedsSun() { self.updateSunTimes() }
+        const plan = ReadNightLightPlan()
+        const active = plan.Active
+        const temperature = plan.NightTemperature
+        const lastActive = sinty.ObjectNumber(self.pointer, "last-active", 0.0) != 0.0
+        const lastTemperature = self.whole("last-temperature", 0.0)
+        const changed = active != lastActive || temperature != lastTemperature
+        const applied = sinty.ObjectNumber(self.pointer, "applied", 0.0) != 0.0
+        if self.hasBackend() && (!applied || changed) {
+            const animate = applied && active != lastActive && self.TransitionMs() > 0
+            var target = system.NightLightTemperatureMax()
+            if active { target = temperature }
+            self.apply(target, animate)
+            sinty.SetObjectNumber(self.pointer, "applied", 1.0)
+        }
+        if changed {
+            sinty.SetObjectNumber(self.pointer, "last-active", nightLightNumber(active))
+            sinty.SetObjectNumber(self.pointer, "last-temperature", f64.From(temperature))
+            sinty.SetObjectNumber(self.pointer, "enabled", nightLightNumber(active))
+            sinty.EmitObjectEvent(self.pointer, "changed")
+        }
+        self.reschedule(plan.RecheckSeconds)
+    }
+
+    fn whole(self, key String, fallback f64) i32 {
+        match i32.From(reals.Whole(sinty.ObjectNumber(self.pointer, key, fallback))) {
+            Ok(found): found
+            Err(_): 0
+        }
+    }
+
+    fn hasBackend(self) bool { sinty.ObjectNumber(self.pointer, "has-backend", 0.0) != 0.0 }
+
+    fn apply(self, target i32, animate bool) void {
+        self.stopAnimation()
+        const start = self.ShownTemperature()
+        if !animate || start == target {
+            self.push(target)
+            return
+        }
+        const pointer = self.pointer
+        const begin = glib.GetMonotonicTime()
+        const duration = f64.From(self.TransitionMs()) * 1000.0
+        const curve = self.whole("ease", -1.0)
+        const source = glib.TimeoutAddFull(0, 16, fn() bool capture(pointer, begin, duration, start, target, curve) {
+            const manager = NightLightManager { pointer = pointer }
+            const elapsed = match f64.From(glib.GetMonotonicTime() - begin) {
+                Ok(found): found
+                Err(_): duration
+            }
+            const progress = reals.Clamped(elapsed / duration, 0.0, 1.0)
+            if progress >= 1.0 {
+                sinty.SetObjectNumber(pointer, "animation", 0.0)
+                manager.push(target)
+                return false
+            }
+            const eased = nightLightEase(curve, progress)
+            const shown = f64.From(start) + f64.From(target - start) * eased
+            match i32.From(reals.Whole(reals.Rounded(shown))) {
+                Ok(found): manager.push(found)
+                Err(_): {}
+            }
+            true
+        })
+        sinty.SetObjectNumber(self.pointer, "animation", f64.From(source))
+    }
+
+    fn stopAnimation(self) void {
+        const source = sinty.ObjectNumber(self.pointer, "animation", 0.0)
+        if source == 0.0 return
+        sinty.SetObjectNumber(self.pointer, "animation", 0.0)
+        match u32.From(reals.Whole(source)) {
+            Ok(found): { discard glib.SourceRemove(found) }
+            Err(_): {}
+        }
+    }
+
+    fn push(self, temperature i32) void {
+        sinty.SetObjectNumber(self.pointer, "shown-temperature", f64.From(temperature))
+        if !self.hasBackend() return
+        var value = temperature
+        if value >= system.NightLightTemperatureMax() { value = system.NightLightTemperatureMax() }
+        sinty.EmitObjectNumber(self.pointer, "backend", f64.From(value))
+    }
+
+    fn updateSunTimes(self) void {
+        if !self.HasLocation() {
+            const place = TimezonePlace()
+            if place.Known {
+                sinty.SetObjectNumber(self.pointer, "latitude", place.Latitude)
+                sinty.SetObjectNumber(self.pointer, "longitude", place.Longitude)
+                sinty.SetObjectNumber(self.pointer, "has-location", 1.0)
+                sinty.SetObjectText(self.pointer, "sun-source", place.Source)
+            }
+        }
+        const tried = sinty.ObjectNumber(self.pointer, "geoclue-tried", 0.0) != 0.0
+        const locating = sinty.ObjectHas(self.pointer, "locating")
+        if self.SunSource() != "location" && !tried && !locating && LocationAllowed() {
+            sinty.SetObjectNumber(self.pointer, "geoclue-tried", 1.0)
+            self.locate()
+        }
+        UpdateSunSchedule(SunPlace {
+            Known = self.HasLocation()
+            Latitude = self.Latitude()
+            Longitude = self.Longitude()
+            Source = self.SunSource()
+        })
+    }
+
+    fn locate(self) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { return }
+        }
+        const pointer = self.pointer
+        sinty.SetObjectText(pointer, "locating", "1")
+        bus.Call("org.freedesktop.GeoClue2", "/org/freedesktop/GeoClue2/Manager", "org.freedesktop.GeoClue2.Manager",
+            "GetClient", sinty.VariantTuple0(), 10000, fn(reply Option<sinty.Variant>, failure String) void capture(pointer, bus) {
+                const found = match reply {
+                    Some(value): value.Copy()
+                    None: {
+                        nightLightLocateFailed(pointer, failure)
+                        return
+                    }
+                }
+                const client = found.At(0).Text()
+                const remote = geoClient(client)
+                SetProperty(bus, remote, "DesktopId", sinty.VariantText(desktopSchema()), fn(problem String) void { discard problem })
+                SetProperty(bus, geoClient(client), "RequestedAccuracyLevel", sinty.VariantUint32(4),
+                    fn(problem String) void { discard problem })
+                const updatedClient = text.Copy(client)
+                const subscription = WatchSignal(bus, geoClient(client), "LocationUpdated",
+                    fn(parameters sinty.Variant) void capture(pointer, bus, $updatedClient) {
+                        nightLightLocated(pointer, bus, updatedClient, parameters.At(1).Text())
+                    })
+                sinty.SetObjectNumber(pointer, "geoclue-subscription", f64.From(subscription))
+                const timedClient = text.Copy(client)
+                const locateTimer = glib.TimeoutAddSecondsFull(0, 30, fn() bool capture(pointer, bus, $timedClient) {
+                    sinty.SetObjectNumber(pointer, "geoclue-timeout", 0.0)
+                    nightLightLocated(pointer, bus, timedClient, "")
+                    false
+                })
+                sinty.SetObjectNumber(pointer, "geoclue-timeout", f64.From(locateTimer))
+                const startClient = text.Copy(client)
+                bus.Call("org.freedesktop.GeoClue2", client, "org.freedesktop.GeoClue2.Client", "Start",
+                    sinty.VariantTuple0(), 10000, fn(started Option<sinty.Variant>, problem String) void capture(pointer, bus, $startClient) {
+                        if sinty.IsPresent(started) return
+                        nightLightLocated(pointer, bus, startClient, "")
+                        nightLightLocateFailed(pointer, problem)
+                    })
+            })
+    }
+
+    fn reschedule(self, seconds i32) void {
+        const timer = sinty.ObjectNumber(self.pointer, "timer", 0.0)
+        if timer != 0.0 {
+            sinty.SetObjectNumber(self.pointer, "timer", 0.0)
+            match u32.From(reals.Whole(timer)) {
+                Ok(found): { discard glib.SourceRemove(found) }
+                Err(_): {}
+            }
+        }
+        if seconds <= 0 return
+        const wait = match u32.From(seconds) {
+            Ok(found): found
+            Err(_): { return }
+        }
+        const pointer = self.pointer
+        const source = glib.TimeoutAddSecondsFull(0, wait, fn() bool capture(pointer) {
+            sinty.SetObjectNumber(pointer, "timer", 0.0)
+            const subject = NightLightManager { pointer = pointer }
+            subject.Refresh()
+            false
+        })
+        sinty.SetObjectNumber(self.pointer, "timer", f64.From(source))
+    }
+
+    fn start(self) void {
+        const settings = gio.NewSettings(desktopSchema())
+        const pointer = self.pointer
+        discard sinty.OnSettingsChanged(settings, fn(key String) void capture(pointer) {
+            const manager = NightLightManager { pointer = pointer }
+            if key == "privacy-location-enabled" {
+                sinty.SetObjectNumber(pointer, "geoclue-tried", 0.0)
+                if manager.SunSource() == "location" {
+                    sinty.SetObjectNumber(pointer, "has-location", 0.0)
+                    sinty.SetObjectText(pointer, "sun-source", "")
+                }
+            }
+            if text.StartsWith(key, "night-light") || key == "privacy-location-enabled" { manager.Refresh() }
+        })
+        sinty.SetObjectReference(self.pointer, "settings", settings.Pointer())
+        self.Refresh()
+    }
+}
+
+fn nightLightLocateFailed(pointer *void, problem String) void {
+    sinty.ForgetObjectData(pointer, "locating")
+    glib.Log("", glib.LogLevelFlagsLevelMessage(), "NightLight: GeoClue unavailable, using the timezone: " + problem)
+}
+
+fn nightLightLocated(pointer *void, bus sinty.Bus, client String, location String) void {
+    if !sinty.ObjectHas(pointer, "locating") return
+    sinty.ForgetObjectData(pointer, "locating")
+    const subscription = sinty.ObjectNumber(pointer, "geoclue-subscription", 0.0)
+    sinty.SetObjectNumber(pointer, "geoclue-subscription", 0.0)
+    match u32.From(reals.Whole(subscription)) {
+        Ok(found): { if found != 0 { bus.Unsubscribe(found) } }
+        Err(_): {}
+    }
+    const locateTimer = sinty.ObjectNumber(pointer, "geoclue-timeout", 0.0)
+    sinty.SetObjectNumber(pointer, "geoclue-timeout", 0.0)
+    match u32.From(reals.Whole(locateTimer)) {
+        Ok(found): { if found != 0 { discard glib.SourceRemove(found) } }
+        Err(_): {}
+    }
+    stopClient(bus, geoClient(client))
+    if location == "" return
+    GetAllProperties(bus, NewRemote("org.freedesktop.GeoClue2", location, "org.freedesktop.GeoClue2.Location"),
+        fn(values Option<sinty.Variant>) void capture(pointer) {
+            const found = match values {
+                Some(value): value.Copy()
+                None: { return }
+            }
+            const north = match found.Lookup("Latitude") {
+                Some(value): value
+                None: { return }
+            }
+            const east = match found.Lookup("Longitude") {
+                Some(value): value
+                None: { return }
+            }
+            if !LocationAllowed() return
+            glib.Log("", glib.LogLevelFlagsLevelMessage(), "NightLight: location from GeoClue")
+            const subject = NightLightManager { pointer = pointer }
+            subject.SetLocation(north.Unboxed().Double(), east.Unboxed().Double(), "location")
+        })
+}
+
+fn nightLightWriteBool(key String, value bool) void {
+    if !gio.SchemaHasKey(desktopSchema(), key) return
+    discard gio.NewSettings(desktopSchema()).SetBoolean(key, value)
+}
+
+fn nightLightNumber(value bool) f64 {
+    if value return 1.0
+    0.0
+}
+
+fn nightLightCurveCode(curve sinty.Curve) i32 {
+    match curve {
+        Linear: -1
+        Standard: 0
+        Enter: 1
+        Exit: 2
+        Emphasized: 3
+    }
+}
+
+fn nightLightEase(code i32, progress f64) f64 {
+    if code == 0 return sinty.CurveEase(.Standard, progress)
+    if code == 1 return sinty.CurveEase(.Enter, progress)
+    if code == 2 return sinty.CurveEase(.Exit, progress)
+    if code == 3 return sinty.CurveEase(.Emphasized, progress)
+    progress
+}
+
+fn nightLightManagerObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(nightLightManagerState))
+    }
+}
+
+// Returns the night light manager of the process.
+fn NightLightManagerDefault() NightLightManager {
+    const pointer = nightLightManagerObject()
+    const manager = NightLightManager { pointer = pointer }
+    if sinty.ObjectHas(pointer, "started") return manager
+    sinty.SetObjectText(pointer, "started", "1")
+    manager.start()
+    manager
+}

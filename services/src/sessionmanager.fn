@@ -6,36 +6,36 @@ import sit.glib
 import std.collections
 import std.text
 
-export c var sessionLockscreen u32 as sinty_session_lockscreen = 0
+export c var sessionManagerState usize as sinty_session_manager = 0
 
 export c var sessionLockscreenPid i32 as sinty_session_lockscreen_pid = 0
 
-fn lockscreenRunning() bool {
-    // SAFETY: a process-wide variable, read on the main thread.
-    unsafe {
-        return sessionLockscreen != 0
-    }
-}
-
-fn setLockscreen(running bool, pid i32) void {
-    // SAFETY: a process-wide variable, written on the main thread.
-    unsafe {
-        sessionLockscreen = 1 if running else 0
-        sessionLockscreenPid = pid
-    }
-}
-
 // Locks, ends and powers off the session of the user.
-//
-// A plain value callbacks can capture: the lock screen it starts belongs to
-// the process, so every copy sees it.
-struct Session {
-    session sinty.Bus
-    system sinty.Bus
+struct SessionManager {
+    pointer *void
 
     // Tells whether the Singularity lock screen this process started runs.
-    fn Locked(self) bool {
-        lockscreenRunning()
+    fn Locked(self) bool { sinty.ObjectHas(self.pointer, "locked") }
+
+    // Calls handler right before the session ends, so listeners can save
+    // what they need; handlers run synchronously.
+    fn ConnectSessionEnding(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.pointer, "session-ending", $handler)
+    }
+
+    // Removes a handler added with ConnectSessionEnding.
+    fn DisconnectSessionEnding(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.pointer, "session-ending", id)
+    }
+
+    // Calls handler whenever the lock screen starts or ends.
+    fn ConnectLockedChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.pointer, "notify::locked", $handler)
+    }
+
+    // Removes a handler added with ConnectLockedChanged.
+    fn DisconnectLockedChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.pointer, "notify::locked", id)
     }
 
     // Returns the process id of the running lock screen, or 0.
@@ -48,126 +48,143 @@ struct Session {
 
     // Drops the quick unlock and locks the screen, so only the password
     // opens it again.
-    fn Lockdown(self) bool {
-        const disarmed = system.QuickUnlockLockdown()
+    fn Lockdown(self) void {
+        if !system.QuickUnlockLockdown() { sessionWarning("SessionManager: quick unlock was not disarmed") }
         self.LockScreen()
-        disarmed
     }
 
     // Locks the screen with the Singularity lock screen, else the login
-    // manager, the screen saver or a known external locker; tells whether
-    // one of them took it.
-    fn LockScreen(self) bool {
-        if self.Locked() return true
-        const lockscreen = system.FindSingularityProgram(
-            "singularity-lockscreen"
-        )
+    // manager, the screen saver or a known external locker.
+    fn LockScreen(self) void {
+        if self.LockscreenPid() != 0 return
+        const lockscreen = system.FindSingularityProgram("singularity-lockscreen")
         if lockscreen != "" {
             var command = collections.NewQueue<String>()
             command.Enqueue(text.Copy(lockscreen))
-            const started = glib.SpawnWatched(
-                $command,
-                fn(status i32) void {
-                    discard status
-                    setLockscreen(false, 0)
-                }
-            )
+            const pointer = self.pointer
+            const started = glib.SpawnWatched($command, fn(status i32) void capture(pointer) {
+                discard status
+                const manager = SessionManager { pointer = pointer }
+                manager.setLockscreen(0)
+            })
             match started {
                 Ok(pid): {
-                    setLockscreen(true, pid)
-                    return true
+                    self.setLockscreen(pid)
+                    return
                 }
-                Err(problem): {}
+                Err(problem): sessionWarning("singularity-lockscreen failed: " + problem)
             }
         }
-        const locked = self.system.CallSync(
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
-            "Lock",
-            sinty.VariantTuple0(),
-            5000
-        )
-        match locked {
-            Ok(reply): {
-                return true
+        match sinty.SystemBus() {
+            Some(bus): {
+                match bus.CallSync("org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+                    "org.freedesktop.login1.Session", "Lock", sinty.VariantTuple0(), 5000) {
+                    Ok(reply): { return }
+                    Err(problem): sessionDebug("SessionManager: login1 Session.Lock unavailable: " + problem)
+                }
             }
-            Err(problem): {}
+            None: {}
         }
-        const saver = self.session.CallSync(
-            "org.freedesktop.ScreenSaver",
-            "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver",
-            "Lock",
-            sinty.VariantTuple0(),
-            5000
-        )
-        match saver {
-            Ok(reply): {
-                return true
+        match sinty.SessionBus() {
+            Some(bus): {
+                match bus.CallSync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
+                    "org.freedesktop.ScreenSaver", "Lock", sinty.VariantTuple0(), 5000) {
+                    Ok(reply): { return }
+                    Err(problem): sessionDebug("SessionManager: ScreenSaver.Lock unavailable, falling back to an external locker: " + problem)
+                }
             }
-            Err(problem): {}
+            None: {}
         }
-        externalLocker()
+        if externalLocker() return
+        sessionWarning("lock_screen: no working lock mechanism found")
     }
 
     // Ends the session through the login manager.
-    fn Logout(self) String {
-        const ended = self.system.CallSync(
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/self",
-            "org.freedesktop.login1.Session",
-            "Terminate",
-            sinty.VariantTuple0(),
-            5000
-        )
-        match ended {
-            Ok(reply): ""
-            Err(problem): problem
+    fn Logout(self) void {
+        sinty.EmitObjectEvent(self.pointer, "session-ending")
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { return }
+        }
+        match bus.CallSync("org.freedesktop.login1", "/org/freedesktop/login1/session/self",
+            "org.freedesktop.login1.Session", "Terminate", sinty.VariantTuple0(), 5000) {
+            Ok(reply): {}
+            Err(problem): sessionWarning("Failed to logout: " + problem)
         }
     }
 
     // Powers the machine off: through the session broker on Sinty OS,
-    // else the login manager. Returns an empty text or the error.
-    fn Shutdown(self) String {
-        self.power("PowerOff")
+    // else the login manager.
+    fn Shutdown(self) void {
+        sinty.EmitObjectEvent(self.pointer, "session-ending")
+        if system.IsSintyOs() {
+            requestSintyPower(false)
+            return
+        }
+        loginPower("PowerOff", "Failed to shutdown: ")
     }
 
     // Restarts the machine, as Shutdown does.
-    fn Reboot(self) String {
-        self.power("Reboot")
+    fn Reboot(self) void {
+        sinty.EmitObjectEvent(self.pointer, "session-ending")
+        if system.IsSintyOs() {
+            requestSintyPower(true)
+            return
+        }
+        loginPower("Reboot", "Failed to reboot: ")
     }
 
-    fn power(self, method String) String {
-        if system.IsSintyOs() {
-            const broker = self.session.CallSync(
-                "dev.sinty.ush.Broker",
-                "/dev/sinty/ush/Broker",
-                "dev.sinty.ush.Broker1",
-                method,
-                sinty.VariantTuple0(),
-                5000
-            )
-            match broker {
-                Ok(reply): {
-                    return ""
-                }
-                Err(problem): {
-                    return problem
-                }
-            }
+    // Suspends the machine through the login manager.
+    fn Suspend(self) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { return }
         }
-        const done = self.system.CallSync(
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            method,
-            sinty.VariantTuple1(sinty.VariantBool(true)),
-            5000
-        )
-        match done {
-            Ok(reply): ""
-            Err(problem): problem
+        Suspend(bus, fn(problem String) void {
+            if problem != "" { sessionWarning("Failed to suspend: " + problem) }
+        })
+    }
+
+    fn setLockscreen(self, pid i32) void {
+        // SAFETY: a process-wide variable, written on the main thread.
+        unsafe {
+            sessionLockscreenPid = pid
+        }
+        const locked = pid != 0
+        if locked == self.Locked() return
+        if locked {
+            sinty.SetObjectText(self.pointer, "locked", "1")
+        } else {
+            sinty.ForgetObjectData(self.pointer, "locked")
+        }
+        sinty.EmitObjectEvent(self.pointer, "notify::locked")
+    }
+}
+
+fn loginPower(method String, failure String) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return }
+    }
+    match bus.CallSync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        method, sinty.VariantTuple1(sinty.VariantBool(true)), 5000) {
+        Ok(reply): {}
+        Err(problem): sessionWarning(failure + problem)
+    }
+}
+
+fn requestSintyPower(rebooting bool) void {
+    const bus = match sinty.SessionBus() {
+        Some(found): found
+        None: { return }
+    }
+    const method = if rebooting { "Reboot" } else { "PowerOff" }
+    match bus.CallSync("dev.sinty.ush.Broker", "/dev/sinty/ush/Broker", "dev.sinty.ush.Broker1", method,
+        sinty.VariantTuple0(), 5000) {
+        Ok(reply): {}
+        Err(problem): {
+            const verb = if rebooting { "reboot" } else { "shutdown" }
+            sessionWarning("Failed to " + verb + ": " + problem)
         }
     }
 }
@@ -179,26 +196,27 @@ fn externalLocker() bool {
         if found == "" continue
         var command = collections.NewQueue<String>()
         command.Enqueue(text.Copy(found))
-        const started = glib.SpawnWatched(
-            $command,
-            fn(status i32) void {
-                discard status
-            }
-        )
+        const started = glib.SpawnWatched($command, fn(status i32) void { discard status })
         match started {
-            Ok(pid): {
-                return true
-            }
-            Err(problem): {}
+            Ok(pid): { return true }
+            Err(problem): sessionWarning(found + " failed: " + problem)
         }
     }
     false
 }
 
-// Returns the session of the user over its session and system buses.
-fn NewSession(
-    session sinty.Bus,
-    systemBus sinty.Bus
-) Session {
-    Session { session = session system = systemBus }
+fn sessionWarning(message String) void { glib.Log("", glib.LogLevelFlagsLevelWarning(), message) }
+
+fn sessionDebug(message String) void { glib.Log("", glib.LogLevelFlagsLevelDebug(), message) }
+
+fn sessionManagerObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(sessionManagerState))
+    }
+}
+
+// Returns the session manager of the process.
+fn SessionManagerDefault() SessionManager {
+    SessionManager { pointer = sessionManagerObject() }
 }

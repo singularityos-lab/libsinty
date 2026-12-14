@@ -1,0 +1,195 @@
+package sinty.services
+
+import reals
+import sinty
+import sinty.system as system
+import sit.glib
+
+export c var kbdBrightnessManagerState usize as sinty_kbd_brightness_manager = 0
+
+// Follows the keyboard backlight for the whole process and sets its level
+// through logind.
+struct KbdBrightnessManager {
+    pointer *void
+
+    // Returns the brightness in percent.
+    fn Brightness(self) f64 { sinty.ObjectNumber(self.pointer, "brightness", 0.0) }
+
+    // Tells whether the machine has a keyboard backlight.
+    fn Available(self) bool { sinty.ObjectNumber(self.pointer, "available", 0.0) != 0.0 }
+
+    // Counts the steps, off included.
+    fn Levels(self) i32 {
+        match self.light() {
+            Some(found): found.Levels()
+            None: 3
+        }
+    }
+
+    // Calls handler whenever the level changes.
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.pointer, "changed", $handler)
+    }
+
+    // Removes a handler added with ConnectChanged.
+    fn DisconnectChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.pointer, "changed", id)
+    }
+
+    // Calls handler when the firmware changes the level by itself.
+    fn ConnectHardwareChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.pointer, "hardware-changed", $handler)
+    }
+
+    // Removes a handler added with ConnectHardwareChanged.
+    fn DisconnectHardwareChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.pointer, "hardware-changed", id)
+    }
+
+    // Sets the level in percent, rounded down to a hardware step.
+    fn SetLevel(self, percent f64) void {
+        const light = match self.light() {
+            Some(found): found
+            None: { return }
+        }
+        const raw = light.RawFor(reals.Clamped(percent, 0.0, 100.0))
+        const level = match u32.From(raw) {
+            Ok(found): found
+            Err(_): 0
+        }
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: { return }
+        }
+        const pointer = self.pointer
+        const top = f64.From(light.MaxBrightness)
+        SetSessionBrightness(bus, "leds", light.Name, level, fn(problem String) void capture(pointer, raw, top) {
+            if problem != "" {
+                glib.Log("", glib.LogLevelFlagsLevelWarning(), "KbdBrightnessManager: SetBrightness failed: " + problem)
+                return
+            }
+            sinty.SetObjectNumber(pointer, "raw-level", f64.From(raw))
+            sinty.SetObjectNumber(pointer, "brightness", f64.From(raw) * 100.0 / top)
+            sinty.EmitObjectEvent(pointer, "changed")
+        })
+    }
+
+    // Raises the level by one step.
+    fn StepUp(self) void {
+        discard self.readCurrent()
+        match self.light() {
+            Some(found): self.SetLevel(found.Step(true))
+            None: {}
+        }
+    }
+
+    // Lowers the level by one step.
+    fn StepDown(self) void {
+        discard self.readCurrent()
+        match self.light() {
+            Some(found): self.SetLevel(found.Step(false))
+            None: {}
+        }
+    }
+
+    // Turns the light fully on when off, off otherwise.
+    fn Toggle(self) void {
+        discard self.readCurrent()
+        if self.Brightness() > 0.0 {
+            self.SetLevel(0.0)
+            return
+        }
+        self.SetLevel(100.0)
+    }
+
+    // Handles the keyboard light key: when the firmware already moved the
+    // level, reports it; otherwise steps to the next level.
+    fn LightKey(self) void {
+        if !self.Available() return
+        discard self.readCurrent()
+        const before = self.rawLevel()
+        const pointer = self.pointer
+        discard glib.TimeoutAddFull(0, kbdFirmwareSettleMs(), fn() bool capture(pointer, before) {
+            const manager = KbdBrightnessManager { pointer = pointer }
+            discard manager.readCurrent()
+            if manager.rawLevel() != before {
+                sinty.EmitObjectEvent(pointer, "changed")
+                return false
+            }
+            match manager.light() {
+                Some(found): manager.SetLevel(found.NextLevel())
+                None: {}
+            }
+            false
+        })
+    }
+
+    fn rawLevel(self) i32 {
+        match i32.From(reals.Whole(sinty.ObjectNumber(self.pointer, "raw-level", 0.0))) {
+            Ok(found): found
+            Err(_): 0
+        }
+    }
+
+    fn light(self) Option<system.KeyboardBacklight> {
+        if !self.Available() return .None
+        match system.FindKeyboardBacklight("/sys/class/leds") {
+            Some(found): {
+                var light = found
+                light.RawLevel = self.rawLevel()
+                .Some(light)
+            }
+            None: .None
+        }
+    }
+
+    fn readCurrent(self) bool {
+        var light = match self.light() {
+            Some(found): found
+            None: { return false }
+        }
+        const moved = light.Read()
+        sinty.SetObjectNumber(self.pointer, "raw-level", f64.From(light.RawLevel))
+        sinty.SetObjectNumber(self.pointer, "brightness", light.Percent())
+        moved
+    }
+
+    fn start(self) void {
+        const light = match system.FindKeyboardBacklight("/sys/class/leds") {
+            Some(found): found
+            None: { return }
+        }
+        sinty.SetObjectNumber(self.pointer, "available", 1.0)
+        sinty.SetObjectNumber(self.pointer, "raw-level", f64.From(light.RawLevel))
+        sinty.SetObjectNumber(self.pointer, "brightness", light.Percent())
+        const pointer = self.pointer
+        const watch = sinty.WatchAttribute(light.HardwareChangePath(), fn() bool capture(pointer) {
+            const manager = KbdBrightnessManager { pointer = pointer }
+            if manager.readCurrent() {
+                sinty.EmitObjectEvent(pointer, "changed")
+                sinty.EmitObjectEvent(pointer, "hardware-changed")
+            }
+            true
+        })
+        sinty.SetObjectNumber(self.pointer, "hardware-watch", f64.From(watch))
+    }
+}
+
+fn kbdFirmwareSettleMs() u32 { 150 }
+
+fn kbdBrightnessManagerObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(kbdBrightnessManagerState))
+    }
+}
+
+// Returns the keyboard backlight manager of the process.
+fn KbdBrightnessManagerDefault() KbdBrightnessManager {
+    const pointer = kbdBrightnessManagerObject()
+    const manager = KbdBrightnessManager { pointer = pointer }
+    if sinty.ObjectHas(pointer, "started") return manager
+    sinty.SetObjectText(pointer, "started", "1")
+    manager.start()
+    manager
+}
