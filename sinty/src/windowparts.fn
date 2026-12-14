@@ -1,0 +1,914 @@
+package sinty
+
+import sinty.i18n
+import sinty.numeric as numeric
+import sit
+import sit.display
+import sit.gio
+import sit.gobject
+import std.text
+import texts
+
+extern c fn nativeSnapAvailable(widget *void) i32 as sinty_snap_button_available
+extern c fn nativeSnapEnter(widget *void) void as sinty_snap_button_enter
+extern c fn nativeSnapLeave(widget *void) void as sinty_snap_button_leave
+extern c fn nativeBorderWidget(window *void, frame *void) i32 as sinty_window_set_border_widget
+extern c fn nativeSystemBars(window *void) i32 as sinty_window_sync_system_bars
+extern c fn nativeStartEdge(window *void, reserved i32) i32 as sinty_window_reserve_start_edge
+
+// Tells whether the compositor shows its snap layout picker when the
+// pointer rests on a maximize button of this display.
+fn SnapLayoutsAvailable(widget sit.IsWidget) bool {
+    // SAFETY: the widget is live; the call only reads its display.
+    unsafe {
+        return nativeSnapAvailable(widget.Pointer()) != 0
+    }
+}
+
+fn snapEnter(widget *void) void {
+    // SAFETY: the widget is live while its controllers run.
+    unsafe { nativeSnapEnter(widget) }
+}
+
+fn snapLeave(widget *void) void {
+    // SAFETY: the widget is live while its controllers run.
+    unsafe { nativeSnapLeave(widget) }
+}
+
+// Connects a maximize button drawn by the app to the snap layout picker
+// of the desktop: resting the pointer on it shows the picker, like the
+// maximize button of a compositor titlebar. Where the compositor has no
+// picker the button stays a plain maximize button. Repeated calls on the
+// same button do nothing.
+fn AttachSnapLayouts(button sit.IsWidget) void {
+    const pointer = button.Pointer()
+    if ObjectHas(pointer, "snap-layouts") return
+    SetObjectText(pointer, "snap-layouts", "1")
+    const motion = sit.NewEventControllerMotion()
+    discard motion.ConnectEnter(fn(x f64, y f64) void capture(pointer) {
+        discard x
+        discard y
+        snapEnter(pointer)
+    })
+    discard motion.ConnectLeave(fn() void capture(pointer) {
+        snapLeave(pointer)
+    })
+    const widget = sit.WidgetFrom(pointer, false)
+    widget.AddController(motion)
+    const press = sit.NewGestureClick()
+    press.SetButton(0)
+    press.SetPropagationPhase(.Capture)
+    discard press.ConnectPressed(fn(count i32, x f64, y f64) void capture(
+            pointer) {
+            discard count
+            discard x
+            discard y
+            snapLeave(pointer)
+        })
+    widget.AddController(press)
+    discard widget.ConnectUnmap(fn() void capture(pointer) {
+        snapLeave(pointer)
+    })
+    discard widget.ConnectRealize(fn() void capture(pointer) {
+        const shown = sit.WidgetFrom(pointer, false)
+        if SnapLayoutsAvailable(shown) { shown.SetHasTooltip(false) }
+    })
+}
+
+// Hands the frame of a window to the toolkit, so the compositor sees its
+// rounded card as the window.
+fn SetWindowBorderWidget(window sit.IsWidget, frame sit.IsWidget) bool {
+    // SAFETY: both widgets are live; the toolkit keeps its own reference.
+    unsafe {
+        return nativeBorderWidget(window.Pointer(), frame.Pointer()) != 0
+    }
+}
+
+// Paints the system bars of a hosted window with the window colour.
+fn SyncSystemBars(window sit.IsWidget) bool {
+    // SAFETY: the window is live; the call reads its style.
+    unsafe {
+        return nativeSystemBars(window.Pointer()) != 0
+    }
+}
+
+// Keeps the start edge of a hosted window from the system back gesture,
+// so a swipe there opens the sidebar drawer.
+fn ReserveStartEdge(window sit.IsWidget, reserved bool) bool {
+    // SAFETY: the window is live while it is mapped.
+    unsafe {
+        return nativeStartEdge(window.Pointer(), if reserved { 1 } else { 0 }) != 0
+    }
+}
+
+fn wmPreferencesSchema() String {
+    "org.gnome.desktop.wm.preferences"
+}
+
+// Returns the window button layout, such as ":minimize,maximize,close":
+// the desktop preference first, then the toolkit setting.
+fn DecorationLayout() String {
+    match SafeSettings(wmPreferencesSchema()) {
+        Some(settings): {
+            const layout = settings.GetString("button-layout")
+            if layout != "" return layout
+        }
+        None: {}
+    }
+    match sit.SettingsGetDefault() {
+        Some(settings): {
+            const layout = gobject.GetStringProperty(settings.Pointer(),
+                "sit-decoration-layout")
+            if layout != "" return layout
+        }
+        None: {}
+    }
+    ":close"
+}
+
+// Runs a handler when the window button layout preference changes.
+fn WatchDecorationLayout($changed fn() void) void {
+    match SafeSettings(wmPreferencesSchema()) {
+        Some(settings): {
+            const kept = gobject.Ref(settings.Pointer())
+            discard gobject.ConnectNotice(kept, "changed::button-layout",
+                $changed)
+        }
+        None: {}
+    }
+}
+
+// Says which window controls a layout shows and on which side.
+struct ControlLayout {
+    // Tells whether the controls sit at the start.
+    OnStart bool
+    // Shows the close button.
+    Close bool
+    // Shows the minimize button.
+    Minimize bool
+    // Shows the maximize button.
+    Maximize bool
+}
+
+// Reads a button layout such as "close:" or ":minimize,maximize,close".
+fn ParseControlLayout(layout String) ControlLayout {
+    const parts = texts.Split(layout, 58)
+    const left = if parts.Len() > 0 { parts.At(0) } else { "" }
+    const right = if parts.Len() > 1 { parts.At(1) } else { "" }
+    const closeLeft = text.Contains(left, "close")
+    const minLeft = text.Contains(left, "minimize")
+    const maxLeft = text.Contains(left, "maximize")
+    const closeRight = text.Contains(right, "close")
+    const minRight = text.Contains(right, "minimize")
+    const maxRight = text.Contains(right, "maximize")
+    ControlLayout {
+        OnStart = closeLeft || (!closeRight && (minLeft || maxLeft))
+        Close = closeLeft || closeRight
+        Minimize = minLeft || minRight
+        Maximize = maxLeft || maxRight
+    }
+}
+
+fn rootWindowOf(widget *void) Option<sit.Window> {
+    const root = match sit.WidgetFrom(widget, false).GetRoot() {
+        Some(present): present
+        None: { return .None }
+    }
+    .Some(sit.WindowFrom(root.Pointer(), false))
+}
+
+fn toggleMaximized(window sit.Window) void {
+    if window.IsMaximized() {
+        window.Unmaximize()
+        return
+    }
+    window.Maximize()
+}
+
+// Holds the toolbar of a window: a leading area, a centred title and a
+// trailing area with the window controls.
+struct ToolBar {
+    // Holds the bar.
+    Box sit.Box
+    // Holds the title.
+    TitleLabel sit.Label
+    // Holds the leading area.
+    StartBox sit.Box
+    // Holds the trailing area.
+    EndBox sit.Box
+    // Holds the minimize button, hidden by default.
+    MinimizeButton sit.Button
+    // Holds the maximize button, hidden by default.
+    MaximizeButton sit.Button
+    // Holds the close button.
+    CloseButton sit.Button
+
+    fn owner(self) *void {
+        self.Box.Pointer()
+    }
+
+    // Tells whether the bar sits in the layout or floats over content.
+    fn IsStatic(self) bool {
+        ObjectNumber(self.owner(), "is-static", 1.0) > 0.0
+    }
+
+    // Puts the bar in the layout, or floats it over the content.
+    fn SetIsStatic(self, value bool) void {
+        SetObjectNumber(self.owner(), "is-static", if value { 1.0 } else {
+            0.0 })
+        if value {
+            self.Box.RemoveCssClass("toolbar-scroll-under")
+        } else {
+            self.Box.AddCssClass("toolbar-scroll-under")
+        }
+        EmitObjectEvent(self.owner(), "is-static")
+    }
+
+    // Runs a handler when the bar moves in or out of the layout.
+    fn OnIsStaticChanged(self, $handler fn() void) void {
+        OnObjectEvent(self.owner(), "is-static", $handler)
+    }
+
+    // Returns the height of the bar.
+    fn Height(self) i32 {
+        46
+    }
+
+    // Shows the minimize and maximize controls that the button layout
+    // preference asks for, and follows its changes.
+    fn EnableWindowControls(self) void {
+        self.applyButtonLayout()
+        const owner = self.owner()
+        if ObjectHas(owner, "watching-layout") return
+        SetObjectText(owner, "watching-layout", "1")
+        WatchDecorationLayout(fn() void capture(owner) {
+            toolBarOf(owner).applyButtonLayout()
+        })
+    }
+
+    fn applyButtonLayout(self) void {
+        if self.Box.HasCssClass("ssd-mode") {
+            self.MinimizeButton.SetVisible(false)
+            self.MaximizeButton.SetVisible(false)
+            self.CloseButton.SetVisible(false)
+            return
+        }
+        const layout = ParseControlLayout(DecorationLayout())
+        detachControl(self.MinimizeButton)
+        detachControl(self.MaximizeButton)
+        detachControl(self.CloseButton)
+        if layout.OnStart {
+            self.StartBox.Prepend(self.MinimizeButton)
+            self.StartBox.Prepend(self.MaximizeButton)
+            self.StartBox.Prepend(self.CloseButton)
+        } else {
+            self.EndBox.Append(self.MinimizeButton)
+            self.EndBox.Append(self.MaximizeButton)
+            self.EndBox.Append(self.CloseButton)
+        }
+        self.MinimizeButton.SetVisible(layout.Minimize)
+        self.MaximizeButton.SetVisible(layout.Maximize)
+        self.CloseButton.SetVisible(layout.Close)
+    }
+
+    // Turns the bar into the strip under server-side decorations.
+    fn SetSsdMode(self, enabled bool) void {
+        if enabled {
+            self.Box.AddCssClass("ssd-mode")
+            self.CloseButton.SetVisible(false)
+            self.MinimizeButton.SetVisible(false)
+            self.MaximizeButton.SetVisible(false)
+            self.SetIsStatic(true)
+            return
+        }
+        self.Box.RemoveCssClass("ssd-mode")
+        self.CloseButton.SetVisible(true)
+        self.TitleLabel.SetVisible(true)
+    }
+
+    // Shows a title in the centre.
+    fn SetTitle(self, title String) void {
+        self.TitleLabel.SetLabel(title)
+    }
+
+    // Puts a widget in place of the title, or the title back when none.
+    fn SetTitleWidget(self, widget Option<sit.Widget>) void {
+        const owner = self.owner()
+        const custom = ObjectPointer(owner, "title-widget")
+        if !isNull(custom) {
+            const shown = sit.WidgetFrom(custom, false)
+            match shown.GetParent() {
+                Some(parent): {
+                    if parent.Pointer() == owner { self.Box.Remove(shown) }
+                }
+                None: {}
+            }
+            ForgetObjectData(owner, "title-widget")
+        }
+        match widget {
+            Some(next): {
+                match self.TitleLabel.GetParent() {
+                    Some(parent): {
+                        if parent.Pointer() == owner {
+                            self.Box.Remove(self.TitleLabel)
+                        }
+                    }
+                    None: {}
+                }
+                next.SetHexpand(true)
+                next.SetHalign(.Fill)
+                next.SetValign(.Center)
+                self.Box.InsertChildAfter(next, self.StartBox)
+                SetObjectPointer(owner, "title-widget", next.Pointer())
+            }
+            None: {
+                if !isPresent(self.TitleLabel.GetParent()) {
+                    self.Box.InsertChildAfter(self.TitleLabel, self.StartBox)
+                }
+            }
+        }
+    }
+
+    // Adds a widget to the leading area.
+    fn PackStart(self, widget sit.IsWidget) void {
+        self.StartBox.Append(widget)
+    }
+
+    // Adds a widget to the trailing area, before the window controls.
+    fn PackEnd(self, widget sit.IsWidget) void {
+        self.EndBox.Prepend(widget)
+    }
+}
+
+fn detachControl(widget sit.IsWidget) void {
+    const shown = sit.WidgetFrom(widget.Pointer(), false)
+    const parent = match shown.GetParent() {
+        Some(present): present
+        None: { return }
+    }
+    if parent.GetCssName() == "box" {
+        sit.BoxFrom(parent.Pointer(), false).Remove(shown)
+    }
+}
+
+fn toolBarOf(box *void) ToolBar {
+    ToolBar {
+        Box = sit.BoxFrom(box, false)
+        TitleLabel = sit.LabelFrom(ObjectPointer(box, "title-label"), false)
+        StartBox = sit.BoxFrom(ObjectPointer(box, "start-box"), false)
+        EndBox = sit.BoxFrom(ObjectPointer(box, "end-box"), false)
+        MinimizeButton = sit.ButtonFrom(ObjectPointer(box, "minimize"), false)
+        MaximizeButton = sit.ButtonFrom(ObjectPointer(box, "maximize"), false)
+        CloseButton = sit.ButtonFrom(ObjectPointer(box, "close"), false)
+    }
+}
+
+fn toolbarControl(icon String, tooltip String) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass("flat")
+    button.AddCssClass("image-button")
+    button.SetValign(.Center)
+    button.SetTooltipText(tooltip)
+    button
+}
+
+// Creates a toolbar.
+fn NewToolBar() ToolBar {
+    const box = sit.NewBox(.Horizontal, 6)
+    const owner = box.Pointer()
+    box.AddCssClass("singularity-toolbar")
+    box.SetSizeRequest(-1, 46)
+    const start = sit.NewBox(.Horizontal, 6)
+    start.SetHexpand(false)
+    start.SetHalign(.Start)
+    start.SetMarginTop(3)
+    start.SetMarginBottom(3)
+    box.Append(start)
+    const title = sit.NewLabel("")
+    title.AddCssClass("title")
+    title.SetHexpand(true)
+    title.SetHalign(.Center)
+    box.Append(title)
+    const end = sit.NewBox(.Horizontal, 6)
+    end.SetHexpand(false)
+    end.SetHalign(.End)
+    end.SetMarginTop(3)
+    end.SetMarginBottom(3)
+    const minimize = toolbarControl("window-minimize-symbolic",
+        i18n.Tr("Minimize Window"))
+    minimize.SetVisible(false)
+    discard minimize.ConnectClicked(fn() void capture(owner) {
+        match rootWindowOf(owner) {
+            Some(window): window.Minimize()
+            None: {}
+        }
+    })
+    end.Append(minimize)
+    const maximize = toolbarControl("window-maximize-symbolic",
+        i18n.Tr("Maximize Window"))
+    maximize.SetVisible(false)
+    discard maximize.ConnectClicked(fn() void capture(owner) {
+        match rootWindowOf(owner) {
+            Some(window): toggleMaximized(window)
+            None: {}
+        }
+    })
+    AttachSnapLayouts(maximize)
+    end.Append(maximize)
+    const close = NewCloseButton()
+    discard close.Button.ConnectClicked(fn() void capture(owner) {
+        match rootWindowOf(owner) {
+            Some(window): window.Close()
+            None: {}
+        }
+    })
+    end.Append(close.Button)
+    box.Append(end)
+    SetObjectPointer(owner, "title-label", title.Pointer())
+    SetObjectPointer(owner, "start-box", start.Pointer())
+    SetObjectPointer(owner, "end-box", end.Pointer())
+    SetObjectPointer(owner, "minimize", minimize.Pointer())
+    SetObjectPointer(owner, "maximize", maximize.Pointer())
+    SetObjectPointer(owner, "close", close.Button.Pointer())
+    box.AddCssClass("toolbar-scroll-under")
+    SetObjectNumber(owner, "is-static", 1.0)
+    toolBarOf(owner)
+}
+
+fn windowControlBubble(icon String, tooltip String) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass("flat")
+    button.AddCssClass("singularity-hover-btn")
+    button.SetSizeRequest(20, 20)
+    button.SetValign(.Center)
+    button.SetTooltipText(tooltip)
+    button.AddCssClass("singularity-window-control")
+    button
+}
+
+// Lays a row of bubbles over a content widget: window controls placed
+// after the button layout preference, and the app bubbles. Under
+// server-side decorations or the classic titlebar the app bubbles go to
+// the tool row of the window instead.
+struct HoverControls {
+    // Holds the widget to place.
+    Root sit.Box
+
+    fn owner(self) *void {
+        self.Root.Pointer()
+    }
+
+    fn part(self, key String) *void {
+        ObjectPointer(self.owner(), key)
+    }
+
+    fn bubbleBox(self) BubbleBox {
+        BubbleBox { Widget = sit.WidgetFrom(self.part("custom-box"), false) }
+    }
+
+    // Tells whether the bubbles go to the tool row of the window.
+    fn IsSsdBypass(self) bool {
+        ObjectNumber(self.owner(), "ssd-bypass", 0.0) > 0.0
+    }
+
+    fn bypassWindow(self) Option<AppWindow> {
+        if !self.IsSsdBypass() return .None
+        const window = self.part("bypass-window")
+        if isNull(window) return .None
+        AppWindowOf(sit.WindowFrom(window, false))
+    }
+
+    // Sets the content under the bubbles.
+    fn SetContent(self, widget sit.IsWidget) void {
+        if self.IsSsdBypass() {
+            ClearBox(self.Root)
+            self.Root.Append(widget)
+            return
+        }
+        sit.OverlayFrom(self.part("overlay"), false).SetChild(
+            sit.WidgetFrom(widget.Pointer(), false))
+    }
+
+    // Adds a bubble at the end of the row.
+    fn Add(self, widget sit.IsWidget) void {
+        match self.bypassWindow() {
+            Some(window): {
+                window.AddTool(widget, false, false)
+                return
+            }
+            None: {}
+        }
+        PrepareBubble(widget)
+        self.bubbleBox().AddItem(widget)
+    }
+
+    // Adds a plain text bubble.
+    fn AddTextButton(self, label String, $handler fn() void) sit.Button {
+        const button = sit.NewButtonWithLabel(label)
+        button.AddCssClass("flat")
+        discard button.ConnectClicked($handler)
+        self.Add(button)
+        button
+    }
+
+    // Adds the accent bubble of the main action.
+    fn AddSuggestedButton(self, label String, $handler fn() void) sit.Button {
+        const button = sit.NewButtonWithLabel(label)
+        button.AddCssClass("flat")
+        button.AddCssClass("suggested-action")
+        discard button.ConnectClicked($handler)
+        self.Add(button)
+        button
+    }
+
+    // Adds a separator between groups of bubbles.
+    fn AddSeparator(self) void {
+        const line = sit.NewBox(.Horizontal, 0)
+        line.AddCssClass("singularity-hover-sep")
+        self.bubbleBox().AddItem(line)
+    }
+
+    // Sets how long a bubble stays in a narrow row; lower moves first.
+    fn SetBubblePriority(self, bubble sit.IsWidget, priority i32) void {
+        self.bubbleBox().SetPriority(bubble, priority)
+    }
+
+    // Marks the bubble of the app menu, kept on welcome pages.
+    fn MarkAppMenu(self, bubble sit.IsWidget) void {
+        self.bubbleBox().MarkAppMenu(bubble)
+    }
+
+    // Places a bubble at the far end of the row.
+    fn MarkTrailing(self, bubble sit.IsWidget) void {
+        match self.bypassWindow() {
+            Some(window): {
+                window.AddTool(bubble, true, false)
+                return
+            }
+            None: {}
+        }
+        self.bubbleBox().MarkTrailing(bubble)
+    }
+
+    // Tells whether the app added its own sidebar toggle.
+    fn HasOwnSidebarToggle(self) bool {
+        self.bubbleBox().HasSidebarToggle()
+    }
+
+    // Hides every bubble but the app menu while a welcome page shows.
+    fn SetWelcome(self, welcome bool) void {
+        if welcome && self.bubbleBox().Expanded() { self.CollapseSearch() }
+        self.bubbleBox().SetWelcome(welcome)
+    }
+
+    // Places the sidebar toggle at the start of the row.
+    fn SetSidebarToggle(self, toggle sit.Button) void {
+        SetObjectPointer(self.owner(), "sidebar-toggle", toggle.Pointer())
+        match self.bypassWindow() {
+            Some(window): {
+                window.AddTool(toggle, false, true)
+                return
+            }
+            None: {}
+        }
+        toggle.AddCssClass("flat")
+        PrepareBubble(toggle)
+        toggle.AddCssClass("image-button")
+        sit.BoxFrom(self.part("left-box"), false).Prepend(toggle)
+    }
+
+    // Fades the whole row out, or back in.
+    fn SetRowHidden(self, hidden bool) void {
+        const rowPointer = self.part("row")
+        if isNull(rowPointer) return
+        const row = sit.WidgetFrom(rowPointer, false)
+        if hidden {
+            const fade = Tween(WidgetProperties(row), "opacity", 0.0,
+                DurationMs(.Small), .Exit)
+            fade.OnDone(fn() void capture(rowPointer) {
+                const shown = sit.WidgetFrom(rowPointer, false)
+                if shown.GetOpacity() == 0.0 { shown.SetVisible(false) }
+            })
+            row.SetCanTarget(false)
+            return
+        }
+        row.SetVisible(true)
+        row.SetCanTarget(true)
+        discard Tween(WidgetProperties(row), "opacity", 1.0,
+            DurationMs(.Medium), .Enter)
+    }
+
+    // Drops the window controls on a TV, where the remote closes apps.
+    fn SetTv(self, tv bool) void {
+        const current = ObjectNumber(self.owner(), "no-controls", 0.0) > 0.0
+        if current == tv return
+        SetObjectNumber(self.owner(), "no-controls", if tv { 1.0 } else {
+            0.0 })
+        if !tv && self.bubbleBox().Expanded() { self.closeSearch(false) }
+        self.applyControlsVisibility()
+        self.syncTvRow()
+    }
+
+    fn syncTvRow(self) void {
+        const rowPointer = self.part("row")
+        if isNull(rowPointer) return
+        const row = sit.WidgetFrom(rowPointer, false)
+        const show = ObjectNumber(self.owner(), "no-controls", 0.0) == 0.0 || self.bubbleBox().Expanded()
+        row.SetVisible(show)
+        row.SetCanTarget(show)
+        row.SetOpacity(1.0)
+    }
+
+    // Keeps only the close and maximize bubbles, for phone widths.
+    fn SetCompactControls(self, compact bool) void {
+        const current = ObjectNumber(self.owner(), "compact", 0.0) > 0.0
+        if current == compact return
+        SetObjectNumber(self.owner(), "compact", if compact { 1.0 } else {
+            0.0 })
+        self.applyControlsVisibility()
+    }
+
+    // Tells whether a collapsed search is expanded across the row.
+    fn SearchExpanded(self) bool {
+        self.bubbleBox().Expanded()
+    }
+
+    // Closes the expanded search and clears its text.
+    fn CollapseSearch(self) void {
+        self.closeSearch(true)
+    }
+
+    fn expandSearch(self, search SearchBubble) void {
+        const row = sit.WidgetFrom(self.part("row"), false)
+        const overhead = row.GetWidth() - self.bubbleBox().Widget.GetWidth()
+        self.bubbleBox().SetExpanded(.Some(SearchBubbleOf(search.Root)), numeric.MaxInt(0, overhead))
+        self.applyControlsVisibility()
+        discard search.Entry().GrabFocus()
+        const root = search.Root.Pointer()
+        if ObjectHas(root, "stop-search-hooked") return
+        SetObjectText(root, "stop-search-hooked", "1")
+        const owner = self.owner()
+        discard search.Entry().ConnectStopSearch(fn() void capture(owner) {
+            const controls = HoverControls { Root = sit.BoxFrom(owner, false) }
+            if controls.bubbleBox().Expanded() { controls.CollapseSearch() }
+        })
+    }
+
+    fn closeSearch(self, clear bool) void {
+        const search = match self.bubbleBox().ExpandedSearch() {
+            Some(present): present
+            None: { return }
+        }
+        self.bubbleBox().SetExpanded(.None, 0)
+        self.applyControlsVisibility()
+        if clear { search.SetText("") }
+        self.syncTvRow()
+    }
+
+    fn applyControlsVisibility(self) void {
+        if self.IsSsdBypass() return
+        const expanded = self.bubbleBox().Expanded()
+        const left = sit.BoxFrom(self.part("left-box"), false)
+        const right = sit.BoxFrom(self.part("right-box"), false)
+        left.SetVisible(!expanded)
+        sit.WidgetFrom(self.part("spacer"), false).SetVisible(!expanded)
+        self.bubbleBox().Widget.SetHexpand(expanded)
+        const compact = ObjectNumber(self.owner(), "compact", 0.0) > 0.0
+        const noControls = ObjectNumber(self.owner(), "no-controls", 0.0) > 0.0
+        const custom = self.part("custom-box")
+        const toggle = self.part("sidebar-toggle")
+        const close = self.part("close-button")
+        const maximize = self.part("maximize-button")
+        var index = 0
+        while index < 2 {
+            const box = sit.WidgetFrom(if index == 0 { left.Pointer() } else { right.Pointer() }, false)
+            index += 1
+            var child = box.GetFirstChild()
+            while true {
+                const current = match child {
+                    Some(present): present
+                    None: { break }
+                }
+                child = current.GetNextSibling()
+                const pointer = current.Pointer()
+                if pointer == custom continue
+                if pointer == toggle {
+                    if noControls { current.SetVisible(false) }
+                    continue
+                }
+                const kept = !compact || pointer == close || pointer == maximize
+                current.SetVisible(!expanded && kept && !(noControls && current.HasCssClass("singularity-window-control")))
+            }
+        }
+    }
+
+    // Adds an item to the menu the close bubble opens. With no items the
+    // close bubble closes the window directly.
+    fn AddCloseMenuItem(self, label String, icon String, $handler fn() void) void {
+        const owner = self.owner()
+        const count = TruncateToInt(ObjectNumber(owner, "close-count", 0.0))
+        const key = "close-item:" + indexText(count)
+        SetObjectText(owner, key + ":label", label)
+        SetObjectText(owner, key + ":icon", icon)
+        OnObjectEvent(owner, key, $handler)
+        SetObjectNumber(owner, "close-count", f64.From(count + 1))
+    }
+
+    // Adds a separator to the menu the close bubble opens.
+    fn AddCloseMenuSeparator(self) void {
+        const owner = self.owner()
+        const count = TruncateToInt(ObjectNumber(owner, "close-count", 0.0))
+        SetObjectText(owner, "close-item:" + indexText(count) + ":separator", "1")
+        SetObjectNumber(owner, "close-count", f64.From(count + 1))
+    }
+
+    fn rebuildControls(self) void {
+        const windowPointer = self.part("bubble-window")
+        if isNull(windowPointer) return
+        const owner = self.owner()
+        const left = sit.BoxFrom(self.part("left-box"), false)
+        const right = sit.BoxFrom(self.part("right-box"), false)
+        const toggle = self.part("sidebar-toggle")
+        const custom = self.part("custom-box")
+        clearExcept(left, toggle)
+        clearExcept(right, custom)
+        ForgetObjectData(owner, "maximize-button")
+        const layout = ParseControlLayout(DecorationLayout())
+        const withDrag = ObjectNumber(owner, "with-drag", 1.0) > 0.0
+        const withClose = ObjectNumber(owner, "with-close", 1.0) > 0.0
+        const target = if layout.OnStart { left } else { right }
+        if layout.OnStart {
+            if withClose && layout.Close { self.installClose(target) }
+            if layout.Maximize { self.installMaximize(target) }
+            if layout.Minimize { self.installMinimize(target) }
+            if withDrag { target.Append(dragBubble()) }
+        } else {
+            if withDrag { target.Append(dragBubble()) }
+            if layout.Minimize { self.installMinimize(target) }
+            if layout.Maximize { self.installMaximize(target) }
+            if withClose && layout.Close { self.installClose(target) }
+        }
+        self.applyControlsVisibility()
+    }
+
+    fn installMinimize(self, target sit.Box) void {
+        const window = self.part("bubble-window")
+        const button = windowControlBubble("window-minimize-symbolic",
+            i18n.Tr("Minimize Window"))
+        discard button.ConnectClicked(fn() void capture(window) {
+            sit.WindowFrom(window, false).Minimize()
+        })
+        target.Append(button)
+    }
+
+    fn installMaximize(self, target sit.Box) void {
+        const window = self.part("bubble-window")
+        const button = windowControlBubble("window-maximize-symbolic",
+            i18n.Tr("Maximize Window"))
+        discard button.ConnectClicked(fn() void capture(window) {
+            toggleMaximized(sit.WindowFrom(window, false))
+        })
+        AttachSnapLayouts(button)
+        SetObjectPointer(self.owner(), "maximize-button", button.Pointer())
+        target.Append(button)
+    }
+
+    fn installClose(self, target sit.Box) void {
+        const owner = self.owner()
+        const button = sit.NewButtonFromIconName("window-close-symbolic")
+        button.AddCssClass("singularity-hover-btn")
+        button.SetSizeRequest(20, 20)
+        button.SetValign(.Center)
+        button.SetTooltipText(i18n.Tr("Close Window"))
+        button.AddCssClass("singularity-window-control")
+        discard button.ConnectClicked(fn() void capture(owner) {
+            hoverCloseClicked(owner)
+        })
+        SetObjectPointer(owner, "close-button", button.Pointer())
+        target.Append(button)
+    }
+}
+
+fn clearExcept(box sit.Box, keep *void) void {
+    var child = box.GetFirstChild()
+    while true {
+        const current = match child {
+            Some(present): present
+            None: { return }
+        }
+        child = current.GetNextSibling()
+        if current.Pointer() != keep { box.Remove(current) }
+    }
+}
+
+fn hoverCloseClicked(owner *void) void {
+    const count = TruncateToInt(ObjectNumber(owner, "close-count", 0.0))
+    const window = ObjectPointer(owner, "bubble-window")
+    if count == 0 {
+        if !isNull(window) { sit.WindowFrom(window, false).Close() }
+        return
+    }
+    const close = sit.WidgetFrom(ObjectPointer(owner, "close-button"), false)
+    const menu = NewContextMenu(close)
+    menu.PointAt(0, 0)
+    var index = 0
+    while index < count {
+        const key = "close-item:" + indexText(index)
+        index += 1
+        if ObjectHas(owner, key + ":separator") {
+            menu.AddSeparator()
+            continue
+        }
+        menu.AddItem(ObjectText(owner, key + ":label"), ObjectText(owner,
+                key + ":icon"), fn() void capture(owner, key) {
+                EmitObjectEvent(owner, key)
+            })
+    }
+    menu.Popup()
+}
+
+fn newHoverControlsHost() HoverControls {
+    const root = sit.NewBox(.Vertical, 0)
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const owner = root.Pointer()
+    const left = sit.NewBox(.Horizontal, 4)
+    const right = sit.NewBox(.Horizontal, 4)
+    const custom = NewBubbleBox()
+    SetObjectPointer(owner, "left-box", left.Pointer())
+    SetObjectPointer(owner, "right-box", right.Pointer())
+    SetObjectPointer(owner, "custom-box", custom.Widget.Pointer())
+    HoverControls { Root = root }
+}
+
+// Creates hover controls with an empty bubble row and no window controls.
+fn NewHoverControls() HoverControls {
+    const controls = newHoverControlsHost()
+    const owner = controls.owner()
+    const custom = controls.bubbleBox()
+    custom.OnSearchActivated(fn(search SearchBubble) void capture(owner) {
+        HoverControls { Root = sit.BoxFrom(owner, false) }.expandSearch(search)
+    })
+    custom.OnSearchCloseRequested(fn() void capture(owner) {
+        HoverControls { Root = sit.BoxFrom(owner, false) }.CollapseSearch()
+    })
+    custom.OnSearchFits(fn() void capture(owner) {
+        HoverControls { Root = sit.BoxFrom(owner, false) }.closeSearch(false)
+    })
+    const overlay = sit.NewOverlay()
+    overlay.SetHexpand(true)
+    overlay.SetVexpand(true)
+    overlay.AddCssClass("singularity-hover-overlay")
+    const row = sit.NewBox(.Horizontal, 4)
+    row.SetHalign(.Fill)
+    row.SetValign(.Start)
+    row.SetHexpand(true)
+    row.SetMarginTop(10)
+    row.SetMarginStart(10)
+    row.SetMarginEnd(10)
+    row.AddCssClass("singularity-hover-row")
+    row.AddCssClass("singularity-hover-controls")
+    const spacer = sit.NewBox(.Horizontal, 0)
+    spacer.SetHexpand(true)
+    const left = sit.BoxFrom(controls.part("left-box"), false)
+    const right = sit.BoxFrom(controls.part("right-box"), false)
+    row.Append(left)
+    row.Append(spacer)
+    row.Append(right)
+    right.Append(custom.Widget)
+    overlay.AddOverlay(row)
+    controls.Root.Append(overlay)
+    SetObjectPointer(owner, "overlay", overlay.Pointer())
+    SetObjectPointer(owner, "row", row.Pointer())
+    SetObjectPointer(owner, "spacer", spacer.Pointer())
+    controls
+}
+
+// Creates hover controls that carry the window controls of a window: a
+// drag bubble, minimize and maximize as the button layout asks, and a
+// close bubble. Under server-side decorations or the classic titlebar
+// the bubbles go to the tool row of the window instead.
+fn HoverControlsForWindow(
+    window sit.IsWidget,
+    withDrag bool,
+    withClose bool
+) HoverControls {
+    const pointer = window.Pointer()
+    const shown = sit.WidgetFrom(pointer, false)
+    if shown.HasCssClass("ssd-mode") || shown.HasCssClass("legacy-titlebar") {
+        const controls = newHoverControlsHost()
+        SetObjectNumber(controls.owner(), "ssd-bypass", 1.0)
+        SetObjectPointer(controls.owner(), "bypass-window", pointer)
+        return controls
+    }
+    const controls = NewHoverControls()
+    const owner = controls.owner()
+    SetObjectPointer(owner, "bubble-window", pointer)
+    SetObjectNumber(owner, "with-drag", if withDrag { 1.0 } else { 0.0 })
+    SetObjectNumber(owner, "with-close", if withClose { 1.0 } else { 0.0 })
+    controls.rebuildControls()
+    WatchDecorationLayout(fn() void capture(owner) {
+        HoverControls { Root = sit.BoxFrom(owner, false) }.rebuildControls()
+    })
+    controls
+}
