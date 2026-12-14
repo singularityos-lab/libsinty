@@ -214,3 +214,44 @@ sinty_snap_button_leave(SitWidget *widget)
 	(void)widget;
 #endif
 }
+
+void
+sinty_accessible_set_label (void *widget, const char *label)
+{
+  if (!SIT_IS_ACCESSIBLE (widget))
+    return;
+  sit_accessible_update_property (SIT_ACCESSIBLE (widget),
+                                  SIT_ACCESSIBLE_PROPERTY_LABEL, label,
+                                  -1);
+}
+
+typedef void (*SintyMapCallback) (void *widget, void *data);
+
+typedef struct {
+  SintyMapCallback callback;
+  void *data;
+} SintyMapHook;
+
+static gboolean
+sinty_map_emitted (GSignalInvocationHint *hint, guint count, const GValue *values, gpointer user)
+{
+  SintyMapHook *hook = user;
+  (void) hint;
+  if (count < 1 || !G_VALUE_HOLDS_OBJECT (&values[0])) return TRUE;
+  GObject *object = g_value_get_object (&values[0]);
+  if (object != NULL) hook->callback (object, hook->data);
+  return TRUE;
+}
+
+gulong
+sinty_widget_map_hook (SintyMapCallback callback, void *data)
+{
+  gpointer klass = g_type_class_ref (sit_widget_get_type ());
+  guint id = g_signal_lookup ("map", sit_widget_get_type ());
+  g_type_class_unref (klass);
+  if (id == 0) return 0;
+  SintyMapHook *hook = g_new0 (SintyMapHook, 1);
+  hook->callback = callback;
+  hook->data = data;
+  return g_signal_add_emission_hook (id, 0, sinty_map_emitted, hook, g_free);
+}
