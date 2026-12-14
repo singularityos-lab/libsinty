@@ -73,6 +73,12 @@ struct PortalRequest {
         self.finish("")
     }
 
+    fn begin(self) void {
+        if self.Pending() return
+        SetObjectText(self.pointer(), "portal-pending", "1")
+        discard gobject.Ref(self.pointer())
+    }
+
     fn finish(self, uri String) void {
         if !self.Pending() return
         SetObjectText(self.pointer(), "portal-pending", "")
@@ -88,6 +94,7 @@ struct PortalRequest {
         }
         SetObjectNumber(self.pointer(), "portal-subscription", 0.0)
         EmitObjectText(self.pointer(), "portal-done", uri)
+        gobject.Unref(self.pointer())
     }
 
     // Asks the portal to let the user open one file. Patterns are globs
@@ -102,6 +109,7 @@ struct PortalRequest {
         $done fn(String) void
     ) void {
         OnObjectText(self.pointer(), "portal-done", $done)
+        self.begin()
         const bus = match SessionBus() {
             Some(found): found
             None: {
@@ -109,7 +117,6 @@ struct PortalRequest {
                 return
             }
         }
-        SetObjectText(self.pointer(), "portal-pending", "1")
         const token = nextPortalToken("singularity_files_")
         const handle = "/org/freedesktop/portal/desktop/request/" +
             portalSender(bus.UniqueName()) + "/" + token
@@ -160,7 +167,7 @@ struct PortalRequest {
         token String,
         $answer fn(Variant) void
     ) void {
-        SetObjectText(self.pointer(), "portal-pending", "1")
+        self.begin()
         const handle = "/org/freedesktop/portal/desktop/request/" +
             portalSender(bus.UniqueName()) + "/" + token
         SetObjectText(self.pointer(), "portal-handle", handle)
@@ -186,30 +193,51 @@ struct PortalRequest {
     // gets the colour, or nothing when the user cancels or the portal
     // fails.
     fn PickColor(self, $done fn(Option<Color>) void) void {
+        self.PickColorOutcome(fn(pick ColorPick) void capture($done) {
+            match pick.Outcome {
+                Picked: done(.Some(pick.Color))
+                Cancelled: done(.None)
+                Unsupported: done(.None)
+                Refused: done(.None)
+                Missing: done(.None)
+                Invalid: done(.None)
+                Failed: {
+                    glib.Warning("Singularity", "eyedropper failed: " +
+                        pick.Detail)
+                    done(.None)
+                }
+            }
+        })
+    }
+
+    // Asks the portal to let the user pick a colour on the screen. Done
+    // learns how the pick ended, with the colour when one was picked.
+    fn PickColorOutcome(self, $done fn(ColorPick) void) void {
         const state = self.pointer()
         OnObjectText(state, "portal-done", fn(answer String) void capture(
                 state,
                 $done
             ) {
                 discard answer
-                if ObjectText(state, "portal-color") != "1" {
-                    done(.None)
-                    return
-                }
-                done(
-                    .Some(
-                        Rgba(
-                            ObjectNumber(state, "portal-red", 0.0),
-                            ObjectNumber(state, "portal-green", 0.0),
-                            ObjectNumber(state, "portal-blue", 0.0),
-                            1.0
-                        )
+                done(ColorPick {
+                    Outcome = colorPickOutcomeOf(
+                        ObjectText(state, "portal-outcome")
                     )
-                )
+                    Color = Rgba(
+                        ObjectNumber(state, "portal-red", 0.0),
+                        ObjectNumber(state, "portal-green", 0.0),
+                        ObjectNumber(state, "portal-blue", 0.0),
+                        1.0
+                    )
+                    Detail = ObjectText(state, "portal-detail")
+                })
             })
+        SetObjectText(state, "portal-outcome", "failed")
         const bus = match SessionBus() {
             Some(found): found
             None: {
+                SetObjectText(state, "portal-detail", "no session bus")
+                self.begin()
                 self.finish("")
                 return
             }
@@ -236,9 +264,9 @@ struct PortalRequest {
                         discard found
                     }
                     None: {
-                        glib.Warning(
-                            "Singularity", "eyedropper failed: " + failure
-                        )
+                        SetObjectText(state, "portal-outcome",
+                            portalFailureOutcome(failure))
+                        SetObjectText(state, "portal-detail", failure)
                         PortalRequestFrom(state).finish("")
                     }
                 }
@@ -247,9 +275,66 @@ struct PortalRequest {
     }
 }
 
+// Tells how a colour pick through the desktop portal ended.
+enum ColorPickOutcome {
+    // A colour was picked.
+    Picked
+    // The user cancelled.
+    Cancelled
+    // The desktop portal is missing or cannot pick colours.
+    Unsupported
+    // The portal answered that the pick failed.
+    Refused
+    // The portal answered without a colour.
+    Missing
+    // The portal answered with a colour that is not a number.
+    Invalid
+    // The call to the portal failed; the detail tells why.
+    Failed
+}
+
+// Holds how a colour pick ended and the colour when one was picked.
+struct ColorPick {
+    // Tells how the pick ended.
+    Outcome ColorPickOutcome
+    // Holds the colour, opaque, when one was picked.
+    Color Color
+    // Holds the error text of a failed call.
+    Detail String
+}
+
+fn colorPickOutcomeOf(token String) ColorPickOutcome {
+    if token == "picked" return .Picked
+    if token == "cancelled" return .Cancelled
+    if token == "unsupported" return .Unsupported
+    if token == "refused" return .Refused
+    if token == "missing" return .Missing
+    if token == "invalid" return .Invalid
+    .Failed
+}
+
+fn portalFailureOutcome(failure String) String {
+    if text.Contains(failure, "ServiceUnknown") return "unsupported"
+    if text.Contains(failure, "NameHasNoOwner") return "unsupported"
+    if text.Contains(failure, "UnknownMethod") return "unsupported"
+    if text.Contains(failure, "UnknownInterface") return "unsupported"
+    if text.Contains(failure, "UnknownObject") return "unsupported"
+    if text.Contains(failure, "NotSupported") return "unsupported"
+    "failed"
+}
+
 fn storePickedColor(state *void, parameters Variant) void {
     if parameters.Len() < 2 return
-    if parameters.At(0).Uint32() != 0 return
+    const code = parameters.At(0).Uint32()
+    if code == 1 {
+        SetObjectText(state, "portal-outcome", "cancelled")
+        return
+    }
+    if code != 0 {
+        SetObjectText(state, "portal-outcome", "refused")
+        return
+    }
+    SetObjectText(state, "portal-outcome", "missing")
     const color = match parameters.At(1).Lookup("color") {
         Some(found): found
         None: {
@@ -257,10 +342,17 @@ fn storePickedColor(state *void, parameters Variant) void {
         }
     }
     if !color.Is("(ddd)") return
-    SetObjectNumber(state, "portal-red", color.At(0).Double())
-    SetObjectNumber(state, "portal-green", color.At(1).Double())
-    SetObjectNumber(state, "portal-blue", color.At(2).Double())
-    SetObjectText(state, "portal-color", "1")
+    const red = color.At(0).Double()
+    const green = color.At(1).Double()
+    const blue = color.At(2).Double()
+    if red != red || green != green || blue != blue {
+        SetObjectText(state, "portal-outcome", "invalid")
+        return
+    }
+    SetObjectNumber(state, "portal-red", red)
+    SetObjectNumber(state, "portal-green", green)
+    SetObjectNumber(state, "portal-blue", blue)
+    SetObjectText(state, "portal-outcome", "picked")
 }
 
 fn portalFilters(filterName String, patterns texts.List) Variant {
