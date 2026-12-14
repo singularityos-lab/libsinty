@@ -1,0 +1,1029 @@
+package sinty
+
+import sinty.collections as col
+import sinty.numeric as num
+import sit
+import sit.glib
+import sit.gobject
+import std.format
+import std.text
+import texts
+
+fn hlEngineKey() String {
+    "source-highlight"
+}
+
+fn hlTagPrefix() String {
+    "sinty-hl:"
+}
+
+fn hlLinesPerTick() i32 {
+    400
+}
+
+fn hlIdlePriority() i32 {
+    200
+}
+
+fn hlPutNumber(&list num.Numbers, at i32, value f64) void {
+    if at < list.Len() {
+        list.Set(at, value)
+        return
+    }
+    list.Push(value)
+}
+
+fn hlPutText(&list texts.List, at i32, value String) void {
+    if at < list.Len() {
+        list.Set(at, text.Copy(value))
+        return
+    }
+    list.Append(text.Copy(value))
+}
+
+fn hlChain(base String, style String) String {
+    if style == "" return text.Copy(base)
+    if base == "" return text.Copy(style)
+    base + ">" + style
+}
+
+fn hlRegexHit(
+    &regexes col.Vec<glib.Regex>,
+    rx i32,
+    subject glib.RegexSubject,
+    pos i32
+) Option<glib.RegexHit> {
+    var regex = regexes.Take(rx)
+    const hit = glib.RegexMatchAt(regex, subject, pos, 0)
+    regexes.Put(rx, $regex)
+    hit
+}
+
+fn hlNextChar(value String, at i32) i32 {
+    var next = at + 1
+    const length = text.ByteLen(value)
+    const start = u64.From(next) else {
+        return next
+    }
+    var cursor = start
+    while cursor < length && (texts.ByteAt(value, cursor) & 192) == 128 {
+        cursor += 1
+        next += 1
+    }
+    next
+}
+
+fn hlLineText(buffer sit.TextBuffer, line i32) String {
+    const start = sit.TextBufferIterAtLine(buffer, line)
+    match start {
+        Some(first): {
+            if sit.TextIterEndsLine(first) return ""
+            const step = sit.TextIterForwardToLineEnd(first)
+            return sit.TextBufferRangeText(buffer, first, step.At, true)
+        }
+        None: {}
+    }
+    ""
+}
+
+// Highlights one text buffer from a language definition and a style
+// scheme. It keeps the context stack at the end of every line, so an edit
+// only analyses lines until the state settles again.
+struct hlEngine {
+    model hlModel
+    scheme SourceStyleScheme
+    hasScheme bool
+    language String
+    buffer *void
+    states num.Numbers
+    dirtyFrom i32
+    dirtyTo i32
+    pendingLine i32
+    stateIndex col.Map<i32>
+    stateFirst num.Numbers
+    stateLen num.Numbers
+    flatDef num.Numbers
+    flatEnd num.Numbers
+    flatDeep num.Numbers
+    flatStyle texts.List
+    flatOnce texts.List
+    depth i32
+    stDef num.Numbers
+    stEnd num.Numbers
+    stDeep num.Numbers
+    stStyle texts.List
+    stChain texts.List
+    stOnce texts.List
+    cacheStamp num.Numbers
+    cacheFrom num.Numbers
+    cacheStart num.Numbers
+    stamp i32
+    dollar i32
+    marks num.Numbers
+    styleKeys texts.List
+    tagged texts.List
+    runLine num.Numbers
+    runFrom num.Numbers
+    runTo num.Numbers
+    runStyle num.Numbers
+
+    fn active(self) bool {
+        self.model.Main >= 0 && self.hasScheme
+    }
+
+    fn lineCount(self) i32 {
+        sit.TextBufferFrom(self.buffer, false).GetLineCount()
+    }
+
+    fn push(&self, def i32, endRx i32, deep bool, style String) void {
+        const level = self.depth
+        var chain = ""
+        if level > 0 {
+            chain = hlChain(self.stChain.At(level - 1), style)
+        }
+        hlPutNumber(&self.stDef, level, num.Real(def))
+        hlPutNumber(&self.stEnd, level, num.Real(endRx))
+        var deepValue = 0.0
+        if deep {
+            deepValue = 1.0
+        }
+        hlPutNumber(&self.stDeep, level, deepValue)
+        hlPutText(&self.stStyle, level, style)
+        hlPutText(&self.stChain, level, chain)
+        hlPutText(&self.stOnce, level, ",")
+        self.depth = level + 1
+    }
+
+    fn resetStack(&self) void {
+        self.depth = 0
+        self.push(self.model.Main, -1, false, "")
+    }
+
+    fn deepAt(self, level i32) bool {
+        self.stDeep.At(level) > 0.5
+    }
+
+    fn defAt(self, level i32) i32 {
+        num.Int(self.stDef.At(level))
+    }
+
+    fn stateKey(self) String {
+        var key = ""
+        var level = 0
+        while level < self.depth {
+            key = key + format.I32(self.defAt(level)) + "," +
+                format.I32(num.Int(self.stEnd.At(level))) + "," +
+                format.I32(num.Int(self.stDeep.At(level))) + "," +
+                self.stStyle.At(level) + "," + self.stOnce.At(level) + ";"
+            level += 1
+        }
+        key
+    }
+
+    fn intern(&self) i32 {
+        const key = self.stateKey()
+        const known = hlMapGet(self.stateIndex, key)
+        if known >= 0 return known
+        const id = self.stateFirst.Len()
+        self.stateIndex.Set(key, id)
+        self.stateFirst.Push(num.Real(self.flatDef.Len()))
+        self.stateLen.Push(num.Real(self.depth))
+        var level = 0
+        while level < self.depth {
+            self.flatDef.Push(self.stDef.At(level))
+            self.flatEnd.Push(self.stEnd.At(level))
+            self.flatDeep.Push(self.stDeep.At(level))
+            self.flatStyle.Append(text.Copy(self.stStyle.At(level)))
+            self.flatOnce.Append(text.Copy(self.stOnce.At(level)))
+            level += 1
+        }
+        id
+    }
+
+    fn restore(&self, state i32) void {
+        if state < 0 {
+            self.resetStack()
+            return
+        }
+        const first = num.Int(self.stateFirst.At(state))
+        const count = num.Int(self.stateLen.At(state))
+        self.depth = 0
+        var index = 0
+        while index < count {
+            const at = first + index
+            const style = text.Copy(self.flatStyle.At(at))
+            const once = text.Copy(self.flatOnce.At(at))
+            self.push(
+                num.Int(self.flatDef.At(at)),
+                num.Int(self.flatEnd.At(at)),
+                self.flatDeep.At(at) > 0.5,
+                style
+            )
+            hlPutText(&self.stOnce, index, once)
+            index += 1
+        }
+    }
+
+    fn ensureCache(&self) void {
+        while self.cacheStamp.Len() < self.model.regexes.Len() {
+            self.cacheStamp.Push(-1.0)
+            self.cacheFrom.Push(0.0)
+            self.cacheStart.Push(-1.0)
+        }
+    }
+
+    fn startOf(&self, rx i32, subject glib.RegexSubject, pos i32) i32 {
+        self.ensureCache()
+        if num.Int(self.cacheStamp.At(rx)) == self.stamp {
+            const from = num.Int(self.cacheFrom.At(rx))
+            const start = num.Int(self.cacheStart.At(rx))
+            if from <= pos && (start < 0 || start >= pos) return start
+        }
+        var start = -1
+        match hlRegexHit(&self.model.regexes, rx, subject, pos) {
+            Some(hit): { start = hit.Start() }
+            None: {}
+        }
+        self.cacheStamp.Set(rx, num.Real(self.stamp))
+        self.cacheFrom.Set(rx, num.Real(pos))
+        self.cacheStart.Set(rx, num.Real(start))
+        start
+    }
+
+    fn usedOnce(self, level i32, entry i32) bool {
+        text.Contains(self.stOnce.At(level), "," + format.I32(entry) + ",")
+    }
+
+    fn markOnce(&self, level i32, entry i32) void {
+        const marked = self.stOnce.At(level) + format.I32(entry) + ","
+        self.stOnce.Set(level, $marked)
+    }
+
+    fn styleIndexOf(&self, chain String) i32 {
+        const known = self.styleKeys.Find(chain)
+        if known >= 0 return known
+        self.styleKeys.Append(text.Copy(chain))
+        self.styleKeys.Len() - 1
+    }
+
+    fn paint(&self, from i32, to i32, chain String) void {
+        if to <= from || chain == "" return
+        const value = num.Real(self.styleIndexOf(chain))
+        var at = from
+        while at < to && at < self.marks.Len() {
+            self.marks.Set(at, value)
+            at += 1
+        }
+    }
+
+    fn childStyle(self, entry i32, parentDeep bool) String {
+        if parentDeep return ""
+        const mode = num.Int(self.model.resMode.At(entry))
+        if mode == 2 return ""
+        if mode == 1 return text.Copy(self.model.resStyle.At(entry))
+        text.Copy(self.model.defStyles.At(num.Int(self.model.resDef.At(entry))))
+    }
+
+    fn childDeep(self, entry i32, parentDeep bool) bool {
+        parentDeep || num.Int(self.model.resMode.At(entry)) == 2
+    }
+
+    fn paintSubs(&self, def i32, place i32, hit glib.RegexHit, base String, deep bool) void {
+        if deep return
+        const first = num.Int(self.model.subFirst.At(def))
+        const count = num.Int(self.model.subCount.At(def))
+        var index = 0
+        while index < count {
+            const sub = num.Int(self.model.subOrder.At(first + index))
+            index += 1
+            if num.Int(self.model.subWhere.At(sub)) != place continue
+            const style = text.Copy(self.model.subStyle.At(sub))
+            if style == "" continue
+            const group = num.Int(self.model.subNumber.At(sub))
+            match hit.Span(group) {
+                Some(span): { self.paint(span.Start, span.End, hlChain(base, style)) }
+                None: {}
+            }
+        }
+    }
+
+    fn analyze(&self, line i32, lineText String) void {
+        const subject = glib.NewRegexSubject(lineText)
+        const length = subject.Length()
+        self.stamp += 1
+        self.marks.Truncate(0)
+        var fill = 0
+        while fill < length {
+            self.marks.Push(-1.0)
+            fill += 1
+        }
+        var pos = 0
+        var zeroAt = -1
+        var zeroCount = 0
+        while pos <= length {
+            const top = self.depth - 1
+            var bestStart = length + 1
+            var bestKind = -1
+            var bestRef = -1
+            var bestRx = -1
+            if top >= 1 {
+                const ownEnd = num.Int(self.stEnd.At(top))
+                if ownEnd >= 0 {
+                    const start = self.startOf(ownEnd, subject, pos)
+                    if start >= 0 && start < bestStart {
+                        bestStart = start
+                        bestKind = 0
+                        bestRef = top
+                        bestRx = ownEnd
+                    }
+                }
+            }
+            var k = top
+            while k >= 2 {
+                if !self.model.option(self.defAt(k), hlExtendParent()) {
+                    const parent = k - 1
+                    var rx = num.Int(self.stEnd.At(parent))
+                    if rx < 0 && self.model.option(self.defAt(parent), hlEndAtLineEnd()) {
+                        rx = self.dollar
+                    }
+                    if rx >= 0 {
+                        const start = self.startOf(rx, subject, pos)
+                        if start >= 0 && start < bestStart {
+                            bestStart = start
+                            bestKind = 0
+                            bestRef = parent
+                            bestRx = rx
+                        }
+                    }
+                }
+                k -= 1
+            }
+            const def = self.defAt(top)
+            const first = self.model.childFirst(def)
+            const count = self.model.childCount(def)
+            var c = 0
+            while c < count {
+                const entry = first + c
+                c += 1
+                const child = num.Int(self.model.resDef.At(entry))
+                if line != 0 && self.model.option(child, hlFirstLineOnly()) continue
+                if self.model.option(child, hlOnceOnly()) && self.usedOnce(top, entry) continue
+                var rx = num.Int(self.model.startRx.At(child))
+                if self.model.hasDef(child, hlHasMatch()) {
+                    rx = num.Int(self.model.matchRx.At(child))
+                }
+                if rx < 0 continue
+                const start = self.startOf(rx, subject, pos)
+                if start >= 0 && start < bestStart {
+                    bestStart = start
+                    bestKind = 1
+                    bestRef = entry
+                    bestRx = rx
+                }
+            }
+            if bestKind < 0 break
+            var s = bestStart
+            var e = bestStart
+            var simple = false
+            const before = text.Copy(self.stChain.At(top))
+            match hlRegexHit(&self.model.regexes, bestRx, subject, pos) {
+                Some(hit): {
+                    s = hit.Start()
+                    e = hit.End()
+                    self.paint(pos, s, before)
+                    if bestKind == 0 {
+                        self.endLevel(bestRef, hit)
+                    }
+                    if bestKind == 1 {
+                        simple = self.enterChild(top, bestRef, hit, lineText)
+                    }
+                }
+                None: { break }
+            }
+            if e > s {
+                pos = e
+                zeroCount = 0
+                continue
+            }
+            if simple {
+                pos = hlNextChar(lineText, s)
+                continue
+            }
+            if s == zeroAt {
+                zeroCount += 1
+            } else {
+                zeroAt = s
+                zeroCount = 1
+            }
+            pos = s
+            if zeroCount > 16 {
+                if s >= length break
+                pos = hlNextChar(lineText, s)
+                zeroCount = 0
+            }
+        }
+        if pos < length {
+            const rest = text.Copy(self.stChain.At(self.depth - 1))
+            self.paint(pos, length, rest)
+        }
+        var level = 1
+        while level < self.depth {
+            if self.model.option(self.defAt(level), hlEndAtLineEnd()) {
+                self.depth = level
+                break
+            }
+            level += 1
+        }
+        self.collectRuns(line, lineText)
+    }
+
+    fn endLevel(&self, level i32, hit glib.RegexHit) void {
+        const def = self.defAt(level)
+        var chain = text.Copy(self.stChain.At(level))
+        if self.model.option(def, hlStyleInside()) {
+            chain = text.Copy(self.stChain.At(level - 1))
+        }
+        self.paint(hit.Start(), hit.End(), chain)
+        self.paintSubs(def, 2, hit, chain, self.deepAt(level))
+        self.depth = level
+        if self.model.option(def, hlEndParent()) && self.depth > 1 {
+            self.depth = self.depth - 1
+        }
+    }
+
+    fn enterChild(&self, top i32, entry i32, hit glib.RegexHit, lineText String) bool {
+        const child = num.Int(self.model.resDef.At(entry))
+        const parentDeep = self.deepAt(top)
+        const style = self.childStyle(entry, parentDeep)
+        const deep = self.childDeep(entry, parentDeep)
+        const outer = text.Copy(self.stChain.At(top))
+        const chain = hlChain(outer, style)
+        if self.model.option(child, hlOnceOnly()) {
+            self.markOnce(top, entry)
+        }
+        if self.model.hasDef(child, hlHasMatch()) {
+            self.paint(hit.Start(), hit.End(), chain)
+            self.paintSubs(child, 0, hit, chain, deep)
+            if self.model.option(child, hlEndParent()) && top >= 1 {
+                self.depth = top
+            }
+            return true
+        }
+        if self.model.option(child, hlStyleInside()) {
+            self.paint(hit.Start(), hit.End(), outer)
+        } else {
+            self.paint(hit.Start(), hit.End(), chain)
+        }
+        self.paintSubs(child, 1, hit, chain, deep)
+        var endRx = num.Int(self.model.endRx.At(child))
+        if endRx == -2 {
+            endRx = self.model.dynamicEnd(child, lineText, hit)
+        }
+        self.push(child, endRx, deep, style)
+        false
+    }
+
+    fn collectRuns(&self, line i32, lineText String) void {
+        const length = text.ByteLen(lineText)
+        var cursor u64 = 0
+        var at = 0
+        var chars = 0
+        var current = -1
+        var runStart = 0
+        while cursor < length {
+            if (texts.ByteAt(lineText, cursor) & 192) != 128 {
+                const value = num.Int(self.marks.At(at))
+                if value != current {
+                    if current >= 0 {
+                        self.addRun(line, runStart, chars, current)
+                    }
+                    current = value
+                    runStart = chars
+                }
+                chars += 1
+            }
+            cursor += 1
+            at += 1
+        }
+        if current >= 0 {
+            self.addRun(line, runStart, chars, current)
+        }
+    }
+
+    fn addRun(&self, line i32, from i32, to i32, style i32) void {
+        self.runLine.Push(num.Real(line))
+        self.runFrom.Push(num.Real(from))
+        self.runTo.Push(num.Real(to))
+        self.runStyle.Push(num.Real(style))
+    }
+
+    fn tagFor(&self, table sit.TextTagTable, style i32) Option<sit.TextTag> {
+        const chain = text.Copy(self.styleKeys.At(style))
+        const name = hlTagPrefix() + chain
+        if self.tagged.Contains(chain) return table.Lookup(name)
+        const tag = sit.NewTextTag(name)
+        hlStyleTag(tag, self.scheme, self.model, chain)
+        discard table.Add(tag)
+        tag.SetPriority(0)
+        self.tagged.Append(text.Copy(chain))
+        table.Lookup(name)
+    }
+
+    fn clearTags(&self, buffer sit.TextBuffer, first sit.TextIter, last sit.TextIter) void {
+        const table = buffer.GetTagTable()
+        var index = 0
+        while index < self.tagged.Len() {
+            match table.Lookup(hlTagPrefix() + self.tagged.At(index)) {
+                Some(tag): { sit.TextBufferRemoveTag(buffer, tag, first, last) }
+                None: {}
+            }
+            index += 1
+        }
+    }
+
+    fn dropTags(&self) void {
+        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const table = buffer.GetTagTable()
+        var index = 0
+        while index < self.tagged.Len() {
+            match table.Lookup(hlTagPrefix() + self.tagged.At(index)) {
+                Some(tag): { table.Remove(tag) }
+                None: {}
+            }
+            index += 1
+        }
+        self.tagged = texts.NewList()
+    }
+
+    fn applyRuns(&self, from i32, to i32) void {
+        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const table = buffer.GetTagTable()
+        var first = sit.TextBufferEndIter(buffer)
+        match sit.TextBufferIterAtLine(buffer, from) {
+            Some(start): { first = start }
+            None: {}
+        }
+        var last = sit.TextBufferEndIter(buffer)
+        match sit.TextBufferIterAtLine(buffer, to) {
+            Some(next): { last = next }
+            None: {}
+        }
+        self.clearTags(buffer, first, last)
+        var index = 0
+        while index < self.runLine.Len() {
+            const line = num.Int(self.runLine.At(index))
+            const start = sit.TextBufferIterAtLineOffset(buffer, line, num.Int(self.runFrom.At(index)))
+            const stop = sit.TextBufferIterAtLineOffset(buffer, line, num.Int(self.runTo.At(index)))
+            const tag = self.tagFor(table, num.Int(self.runStyle.At(index)))
+            index += 1
+            match tag {
+                Some(found): {
+                    match start {
+                        Some(a): {
+                            match stop {
+                                Some(b): { sit.TextBufferApplyTag(buffer, found, a, b) }
+                                None: {}
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+        }
+        self.runLine.Truncate(0)
+        self.runFrom.Truncate(0)
+        self.runTo.Truncate(0)
+        self.runStyle.Truncate(0)
+    }
+
+    fn invalidateAll(&self) void {
+        const count = self.lineCount()
+        self.states.Truncate(0)
+        var index = 0
+        while index < count {
+            self.states.Push(-1.0)
+            index += 1
+        }
+        self.dirtyFrom = 0
+        self.dirtyTo = count - 1
+    }
+
+    fn clearAll(&self) void {
+        const buffer = sit.TextBufferFrom(self.buffer, false)
+        self.clearTags(buffer, sit.TextBufferStartIter(buffer), sit.TextBufferEndIter(buffer))
+    }
+
+    // Analyses up to a budget of lines from the first stale one and returns
+    // whether stale lines remain.
+    fn work(&self, budget i32) bool {
+        if !self.active() return false
+        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const count = buffer.GetLineCount()
+        if self.states.Len() != count {
+            self.invalidateAll()
+        }
+        if self.dirtyFrom >= count return false
+        const from = self.dirtyFrom
+        var line = from
+        if line == 0 {
+            self.restore(-1)
+        } else {
+            self.restore(num.Int(self.states.At(line - 1)))
+        }
+        var settled = false
+        var done = 0
+        while line < count && done < budget {
+            self.analyze(line, hlLineText(buffer, line))
+            const state = self.intern()
+            const previous = num.Int(self.states.At(line))
+            self.states.Set(line, num.Real(state))
+            line += 1
+            done += 1
+            if line > self.dirtyTo && previous == state {
+                settled = true
+                break
+            }
+        }
+        self.applyRuns(from, line)
+        if settled || line >= count {
+            self.dirtyFrom = count
+            self.dirtyTo = -1
+            return false
+        }
+        self.dirtyFrom = line
+        true
+    }
+
+    fn edited(&self) void {
+        const count = self.lineCount()
+        const known = self.states.Len()
+        if self.pendingLine < 0 || known == 0 {
+            self.invalidateAll()
+            return
+        }
+        var line = self.pendingLine
+        if line >= known {
+            line = known - 1
+        }
+        const delta = count - known
+        if delta > 0 {
+            var added = 0
+            while added < delta {
+                self.states.Insert(line + 1, -1.0)
+                added += 1
+            }
+        }
+        if delta < 0 {
+            self.states.Remove(line + 1, 0 - delta)
+        }
+        if self.dirtyTo > line {
+            self.dirtyTo = self.dirtyTo + delta
+        }
+        self.states.Set(line, -1.0)
+        if line < self.dirtyFrom {
+            self.dirtyFrom = line
+        }
+        var reach = line
+        if delta > 0 {
+            reach = line + delta
+        }
+        if reach > self.dirtyTo {
+            self.dirtyTo = reach
+        }
+        self.pendingLine = -1
+    }
+
+    fn schedule(&self) void {
+        if !self.active() return
+        if ObjectNumber(self.buffer, "source-highlight-busy", 0.0) > 0.5 return
+        SetObjectNumber(self.buffer, "source-highlight-busy", 1.0)
+        const held = gobject.ObjectFrom(self.buffer, false)
+        discard glib.IdleAddFull(hlIdlePriority(), fn() bool capture($held) {
+            const target = held.Pointer()
+            EmitObjectText(target, hlEngineKey(), "work")
+            if ObjectNumber(target, "source-highlight-more", 0.0) > 0.5 return true
+            SetObjectNumber(target, "source-highlight-busy", 0.0)
+            false
+        })
+    }
+
+    fn setLanguage(&self, id String) void {
+        self.clearAll()
+        self.language = text.Copy(id)
+        SetObjectText(self.buffer, "source-language", id)
+        if id == "" {
+            self.model = hlNewModel()
+            return
+        }
+        self.model = hlLoadModel(SourceLanguages(), id)
+        self.dollar = self.model.compile("$")
+        self.resetEngineState()
+    }
+
+    fn setScheme(&self, $scheme SourceStyleScheme) void {
+        self.dropTags()
+        const loaded = scheme.loaded
+        if loaded {
+            SetObjectText(self.buffer, "source-style-scheme", scheme.Id)
+        }
+        self.scheme = scheme
+        self.hasScheme = loaded
+        self.resetEngineState()
+    }
+
+    fn resetEngineState(&self) void {
+        self.stateIndex = col.NewMap<i32>()
+        self.stateFirst.Truncate(0)
+        self.stateLen.Truncate(0)
+        self.flatDef.Truncate(0)
+        self.flatEnd.Truncate(0)
+        self.flatDeep.Truncate(0)
+        self.flatStyle = texts.NewList()
+        self.flatOnce = texts.NewList()
+        self.cacheStamp.Truncate(0)
+        self.cacheFrom.Truncate(0)
+        self.cacheStart.Truncate(0)
+        self.styleKeys = texts.NewList()
+        self.invalidateAll()
+    }
+
+    fn command(&self, line String) void {
+        var name = text.Copy(line)
+        var value = ""
+        match text.Find(line, "\t") {
+            Some(at): {
+                name = hlSlice(line, 0, at)
+                value = hlSlice(line, at + 1, text.ByteLen(line))
+            }
+            None: {}
+        }
+        if name == "at" {
+            self.pendingLine = num.ParseInt(value)
+            return
+        }
+        if name == "changed" {
+            self.edited()
+            self.schedule()
+            return
+        }
+        if name == "work" {
+            var more = 0.0
+            if self.work(hlLinesPerTick()) {
+                more = 1.0
+            }
+            SetObjectNumber(self.buffer, "source-highlight-more", more)
+            return
+        }
+        if name == "language" {
+            self.setLanguage(value)
+            self.schedule()
+            return
+        }
+        if name == "scheme" {
+            var scheme = hlSchemeById(value)
+            self.setScheme($scheme)
+            self.schedule()
+            return
+        }
+        if name == "scheme-xml" {
+            var scheme = hlLoadScheme(value, 0)
+            self.setScheme($scheme)
+            self.schedule()
+            return
+        }
+        if name == "all" {
+            const buffer = sit.TextBufferFrom(self.buffer, false)
+            var more = true
+            while more {
+                more = self.work(buffer.GetLineCount() + 1)
+            }
+        }
+    }
+}
+
+fn hlNewEngine(buffer *void) hlEngine {
+    hlEngine {
+        model = hlNewModel()
+        scheme = hlEmptyScheme("", "")
+        hasScheme = false
+        language = ""
+        buffer = buffer
+        states = num.NewNumbers()
+        dirtyFrom = 0
+        dirtyTo = -1
+        pendingLine = -1
+        stateIndex = col.NewMap<i32>()
+        stateFirst = num.NewNumbers()
+        stateLen = num.NewNumbers()
+        flatDef = num.NewNumbers()
+        flatEnd = num.NewNumbers()
+        flatDeep = num.NewNumbers()
+        flatStyle = texts.NewList()
+        flatOnce = texts.NewList()
+        depth = 0
+        stDef = num.NewNumbers()
+        stEnd = num.NewNumbers()
+        stDeep = num.NewNumbers()
+        stStyle = texts.NewList()
+        stChain = texts.NewList()
+        stOnce = texts.NewList()
+        cacheStamp = num.NewNumbers()
+        cacheFrom = num.NewNumbers()
+        cacheStart = num.NewNumbers()
+        stamp = 0
+        dollar = -1
+        marks = num.NewNumbers()
+        styleKeys = texts.NewList()
+        tagged = texts.NewList()
+        runLine = num.NewNumbers()
+        runFrom = num.NewNumbers()
+        runTo = num.NewNumbers()
+        runStyle = num.NewNumbers()
+    }
+}
+
+fn hlUnderline(value String) i32 {
+    if value == "none" || value == "false" return 0
+    if value == "double" return 2
+    if value == "low" return 3
+    if value == "error" return 4
+    1
+}
+
+fn hlScale(value String) f64 {
+    if value == "xx-small" return 0.5787037037037
+    if value == "x-small" return 0.6944444444444
+    if value == "small" return 0.8333333333333
+    if value == "medium" return 1.0
+    if value == "large" return 1.2
+    if value == "x-large" return 1.44
+    if value == "xx-large" return 1.728
+    match num.TryParseDouble(value) {
+        Some(scale): { return scale }
+        None: {}
+    }
+    1.0
+}
+
+fn hlSchemeStyle(scheme SourceStyleScheme, model hlModel, style String) i32 {
+    var current = text.Copy(style)
+    var guard = 0
+    while current != "" && guard < 16 {
+        const found = scheme.IndexOf(current)
+        if found >= 0 return found
+        current = model.StyleMap(current)
+        guard += 1
+    }
+    - 1
+}
+
+// Sets a tag to the merged look of a chain of language styles, the
+// innermost style winning for every attribute it sets.
+fn hlStyleTag(tag sit.TextTag, scheme SourceStyleScheme, model hlModel, chain String) void {
+    var foreground = ""
+    var background = ""
+    var lineBackground = ""
+    var underline = ""
+    var scale = ""
+    var bold = -1.0
+    var italic = -1.0
+    var strikethrough = -1.0
+    const parts = texts.Split(chain, 62)
+    var index = 0
+    while index < parts.Len() {
+        const at = hlSchemeStyle(scheme, model, parts.At(index))
+        index += 1
+        if at < 0 continue
+        if scheme.foreground.At(at) != "" {
+            foreground = text.Copy(scheme.foreground.At(at))
+        }
+        if scheme.background.At(at) != "" {
+            background = text.Copy(scheme.background.At(at))
+        }
+        if scheme.lineBackground.At(at) != "" {
+            lineBackground = text.Copy(scheme.lineBackground.At(at))
+        }
+        if scheme.underline.At(at) != "" {
+            underline = text.Copy(scheme.underline.At(at))
+        }
+        if scheme.scale.At(at) != "" {
+            scale = text.Copy(scheme.scale.At(at))
+        }
+        if scheme.bold.At(at) >= 0.0 {
+            bold = scheme.bold.At(at)
+        }
+        if scheme.italic.At(at) >= 0.0 {
+            italic = scheme.italic.At(at)
+        }
+        if scheme.strikethrough.At(at) >= 0.0 {
+            strikethrough = scheme.strikethrough.At(at)
+        }
+    }
+    const pointer = tag.Pointer()
+    if foreground != "" {
+        gobject.SetStringProperty(pointer, "foreground", foreground)
+    }
+    if background != "" {
+        gobject.SetStringProperty(pointer, "background", background)
+    }
+    if lineBackground != "" {
+        gobject.SetStringProperty(pointer, "paragraph-background", lineBackground)
+    }
+    if underline != "" {
+        gobject.SetIntProperty(pointer, "underline", hlUnderline(underline))
+    }
+    if scale != "" {
+        gobject.SetDoubleProperty(pointer, "scale", hlScale(scale))
+    }
+    if bold >= 0.0 {
+        var weight = 400
+        if bold > 0.5 {
+            weight = 700
+        }
+        gobject.SetIntProperty(pointer, "weight", weight)
+    }
+    if italic >= 0.0 {
+        var slant = 0
+        if italic > 0.5 {
+            slant = 2
+        }
+        gobject.SetIntProperty(pointer, "style", slant)
+    }
+    if strikethrough >= 0.0 {
+        gobject.SetBoolProperty(pointer, "strikethrough", strikethrough > 0.5)
+    }
+}
+
+fn hlEnsureEngine(buffer *void) void {
+    if HasObjectHandlers(buffer, hlEngineKey()) return
+    const engine = hlNewEngine(buffer)
+    OnObjectText(buffer, hlEngineKey(), fn(line String) void capture(var $engine) {
+        engine.command(line)
+    })
+    const wrapped = sit.TextBufferFrom(buffer, false)
+    discard sit.TextBufferConnectInsertText(wrapped, fn(at sit.TextIter, value String) void capture(buffer) {
+        discard value
+        EmitObjectText(buffer, hlEngineKey(), "at\t" + format.I32(sit.TextIterLine(at)))
+    })
+    discard sit.TextBufferConnectDeleteRange(wrapped, fn(first sit.TextIter, last sit.TextIter) void capture(buffer) {
+        discard last
+        EmitObjectText(buffer, hlEngineKey(), "at\t" + format.I32(sit.TextIterLine(first)))
+    })
+    discard wrapped.ConnectChanged(fn() void capture(buffer) {
+        EmitObjectText(buffer, hlEngineKey(), "changed")
+    })
+}
+
+// Highlights a text buffer with a language from the definition folders,
+// such as "c" or "python"; "" stops highlighting. The buffer keeps its
+// style scheme, or uses the desktop's terminal theme when it has none.
+fn SetSourceBufferLanguage(buffer sit.TextBuffer, id String) void {
+    const pointer = buffer.Pointer()
+    hlEnsureEngine(pointer)
+    if ObjectText(pointer, "source-style-scheme") == "" {
+        EmitObjectText(pointer, hlEngineKey(), "scheme\tsinty-auto")
+    }
+    EmitObjectText(pointer, hlEngineKey(), "language\t" + id)
+}
+
+// Picks the language of a buffer from a file name, and returns its id,
+// or "" when no language fits.
+fn SetSourceBufferLanguageForFile(buffer sit.TextBuffer, fileName String) String {
+    const id = GuessSourceLanguage(fileName)
+    SetSourceBufferLanguage(buffer, id)
+    id
+}
+
+// Returns the language id a buffer is highlighted with, or "".
+fn SourceBufferLanguage(buffer sit.TextBuffer) String {
+    ObjectText(buffer.Pointer(), "source-language")
+}
+
+// Colours a buffer with a style scheme by id from the scheme folders, or
+// a "sinty-" scheme made from a terminal theme.
+fn SetSourceBufferStyleScheme(buffer sit.TextBuffer, id String) void {
+    const pointer = buffer.Pointer()
+    hlEnsureEngine(pointer)
+    EmitObjectText(pointer, hlEngineKey(), "scheme\t" + id)
+}
+
+// Colours a buffer with a style scheme given as XML text.
+fn SetSourceBufferStyleSchemeXml(buffer sit.TextBuffer, source String) void {
+    const pointer = buffer.Pointer()
+    hlEnsureEngine(pointer)
+    EmitObjectText(pointer, hlEngineKey(), "scheme-xml\t" + source)
+}
+
+// Returns the id of the style scheme a buffer uses, or "".
+fn SourceBufferStyleScheme(buffer sit.TextBuffer) String {
+    ObjectText(buffer.Pointer(), "source-style-scheme")
+}
+
+// Highlights the whole buffer now instead of in idle steps, for printing
+// or exporting.
+fn HighlightSourceBufferNow(buffer sit.TextBuffer) void {
+    const pointer = buffer.Pointer()
+    if !HasObjectHandlers(pointer, hlEngineKey()) return
+    EmitObjectText(pointer, hlEngineKey(), "all")
+}

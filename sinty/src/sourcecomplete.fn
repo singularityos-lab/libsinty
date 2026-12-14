@@ -1,0 +1,284 @@
+package sinty
+
+import sit
+import sit.display
+import sit.glib
+import sit.gobject as gobject
+import std.text
+import texts
+
+fn completionMinimum() u64 {
+    3
+}
+
+fn completionRows() i32 {
+    8
+}
+
+fn completionLineWindow() i32 {
+    1500
+}
+
+fn completionGathered() i32 {
+    200
+}
+
+fn completionWordByte(value u64) bool {
+    if value >= 128 || value == 95 return true
+    if value >= 48 && value <= 57 return true
+    if value >= 65 && value <= 90 return true
+    value >= 97 && value <= 122
+}
+
+fn completionWordChar(value u32) bool {
+    value == 95 || glib.UnicharIsalnum(value)
+}
+
+fn completionPopover(editor *void) *void {
+    ObjectPointer(editor, "source-completion-popover")
+}
+
+fn completionList(editor *void) sit.ListBox {
+    sit.ListBoxFrom(ObjectPointer(editor, "source-completion-list"), false)
+}
+
+fn completionVisible(editor *void) bool {
+    const popover = completionPopover(editor)
+    if isNull(popover) return false
+    sit.PopoverFrom(popover, false).GetVisible()
+}
+
+fn completionHide(editor *void) void {
+    const popover = completionPopover(editor)
+    if isNull(popover) return
+    sit.PopoverFrom(popover, false).Popdown()
+}
+
+fn completionEnsurePopover(editor *void) void {
+    if !isNull(completionPopover(editor)) return
+    const textView = sit.TextViewFrom(editor, false)
+    const popover = sit.NewPopover()
+    popover.SetHasArrow(false)
+    popover.SetAutohide(false)
+    popover.SetCanFocus(false)
+    popover.AddCssClass("context-menu")
+    popover.AddCssClass("source-completion")
+    popover.SetPosition(.Bottom)
+    const list = sit.NewListBox()
+    list.SetCanFocus(false)
+    list.SetSelectionMode(.Browse)
+    discard list.ConnectRowActivated(fn(row sit.ListBoxRow) void capture(editor) {
+        completionAccept(editor, row.GetIndex())
+    })
+    popover.SetChild(list)
+    popover.SetParent(textView)
+    const pointer = popover.Pointer()
+    discard textView.ConnectDestroy(fn() void capture(pointer) {
+        sit.WidgetFrom(pointer, false).Unparent()
+    })
+    SetObjectReference(editor, "source-completion-popover", pointer)
+    SetObjectReference(editor, "source-completion-list", list.Pointer())
+}
+
+fn completionInstall(editor *void) void {
+    if sourceFlag(editor, "source-completion-installed", false) return
+    setSourceFlag(editor, "source-completion-installed", true)
+    const focus = sit.NewEventControllerFocus()
+    discard focus.ConnectLeave(fn() void capture(editor) {
+        completionHide(editor)
+    })
+    sit.TextViewFrom(editor, false).AddController(focus)
+}
+
+// Notes a change of the text; typing refreshes the proposals, while a
+// change made while accepting one does not.
+fn completionNoticeChange(editor *void) void {
+    if !sourceFlag(editor, "source-completion", false) return
+    if !sourceFlag(editor, "source-completion-mute", false) {
+        setSourceFlag(editor, "source-completion-typed", true)
+    }
+    completionSchedule(editor)
+}
+
+fn completionSchedule(editor *void) void {
+    if !sourceFlag(editor, "source-completion", false) return
+    if sourceFlag(editor, "source-completion-busy", false) return
+    setSourceFlag(editor, "source-completion-busy", true)
+    const held = gobject.ObjectFrom(editor, false)
+    discard glib.IdleAddFull(200, fn() bool capture($held) {
+        completionRefresh(held.Pointer())
+        false
+    })
+}
+
+fn completionPrefixStart(buffer sit.TextBuffer, cursor sit.TextIter) sit.TextIter {
+    var start = cursor
+    var guard = 0
+    while guard < 256 {
+        const step = sit.TextIterBackwardChar(start)
+        if !step.Done return start
+        if !completionWordChar(sit.TextIterChar(step.At)) return start
+        start = step.At
+        guard += 1
+    }
+    start
+}
+
+fn completionWords(buffer sit.TextBuffer, line i32, prefix String) texts.List {
+    var first = line - completionLineWindow()
+    if first < 0 {
+        first = 0
+    }
+    const start = sourceLineStart(buffer, first)
+    var stop = sit.TextBufferEndIter(buffer)
+    match sit.TextBufferIterAtLine(buffer, line + completionLineWindow() + 1) {
+        Some(next): { stop = next }
+        None: {}
+    }
+    const body = sit.TextBufferRangeText(buffer, start, stop, false)
+    const length = text.ByteLen(body)
+    const prefixLength = text.ByteLen(prefix)
+    var found = texts.NewList()
+    var cursor u64 = 0
+    var wordStart u64 = 0
+    var inWord = false
+    while cursor <= length {
+        var isWord = false
+        if cursor < length {
+            isWord = completionWordByte(texts.ByteAt(body, cursor))
+        }
+        if isWord && !inWord {
+            wordStart = cursor
+            inWord = true
+        }
+        if !isWord && inWord {
+            inWord = false
+            if cursor - wordStart > prefixLength {
+                const word = texts.Slice(body, wordStart, cursor)
+                if text.StartsWith(word, prefix) && !found.Contains(word) {
+                    found.Append($word)
+                    if found.Len() >= completionGathered() break
+                }
+            }
+        }
+        cursor += 1
+    }
+    found.Sorted()
+}
+
+fn completionRefresh(editor *void) void {
+    setSourceFlag(editor, "source-completion-busy", false)
+    const typed = sourceFlag(editor, "source-completion-typed", false)
+    setSourceFlag(editor, "source-completion-typed", false)
+    if !typed || !sourceFlag(editor, "source-completion", false) {
+        completionHide(editor)
+        return
+    }
+    const textView = sit.TextViewFrom(editor, false)
+    const buffer = textView.GetBuffer()
+    if !textView.HasFocus() || buffer.GetHasSelection() {
+        completionHide(editor)
+        return
+    }
+    const cursor = sourceCursor(buffer)
+    const start = completionPrefixStart(buffer, cursor)
+    const prefix = sit.TextBufferRangeText(buffer, start, cursor, false)
+    if text.ByteLen(prefix) < completionMinimum() {
+        completionHide(editor)
+        return
+    }
+    const words = completionWords(buffer, sit.TextIterLine(cursor), prefix)
+    if words.Len() == 0 {
+        completionHide(editor)
+        return
+    }
+    completionEnsurePopover(editor)
+    const list = completionList(editor)
+    list.RemoveAll()
+    var joined = ""
+    var shown = 0
+    while shown < words.Len() && shown < completionRows() {
+        const label = sit.NewLabel(words.At(shown))
+        label.SetHalign(.Start)
+        list.Append(label)
+        joined = joined + words.At(shown) + "\n"
+        shown += 1
+    }
+    SetObjectText(editor, "source-completion-words", joined)
+    SetObjectText(editor, "source-completion-prefix", prefix)
+    match list.GetRowAtIndex(0) {
+        Some(row): { list.SelectRow(row) }
+        None: {}
+    }
+    const location = sit.TextViewIterLocation(textView, start)
+    const at = textView.BufferToWindowCoords(.Widget, location.X, location.Y)
+    const popover = sit.PopoverFrom(completionPopover(editor), false)
+    popover.SetPointingTo(Option<display.Rectangle>.Some(display.Rectangle {
+        X = at.WindowX
+        Y = at.WindowY
+        Width = 1
+        Height = location.Height
+    }))
+    popover.Popup()
+}
+
+fn completionAccept(editor *void, index i32) void {
+    const words = texts.Split(ObjectText(editor, "source-completion-words"), 10)
+    completionHide(editor)
+    if index < 0 || index >= words.Len() return
+    const word = words.At(index)
+    const prefix = ObjectText(editor, "source-completion-prefix")
+    const prefixLength = text.ByteLen(prefix)
+    const length = text.ByteLen(word)
+    if length <= prefixLength return
+    const rest = texts.Slice(word, prefixLength, length)
+    const buffer = sourceBuffer(editor)
+    setSourceFlag(editor, "source-completion-mute", true)
+    buffer.BeginUserAction()
+    buffer.InsertAtCursor(rest, -1)
+    buffer.EndUserAction()
+    setSourceFlag(editor, "source-completion-mute", false)
+}
+
+fn completionMove(editor *void, delta i32) void {
+    const list = completionList(editor)
+    var index = 0
+    match list.GetSelectedRow() {
+        Some(row): { index = row.GetIndex() + delta }
+        None: {}
+    }
+    if index < 0 return
+    match list.GetRowAtIndex(index) {
+        Some(row): { list.SelectRow(row) }
+        None: {}
+    }
+}
+
+// Handles the keys of an open proposal list: arrows choose, Return or Tab
+// accept, Escape closes. Returns whether the key was used.
+fn completionKey(editor *void, value u32, state u32) bool {
+    if !completionVisible(editor) return false
+    if (state & commandMasks()) != 0 return false
+    if value == escapeKey() {
+        completionHide(editor)
+        return true
+    }
+    if value == keyDown() {
+        completionMove(editor, 1)
+        return true
+    }
+    if value == keyUp() {
+        completionMove(editor, -1)
+        return true
+    }
+    if value == keyReturn() || value == keyPadEnter() || value == keyTab() {
+        var index = 0
+        match completionList(editor).GetSelectedRow() {
+            Some(row): { index = row.GetIndex() }
+            None: {}
+        }
+        completionAccept(editor, index)
+        return true
+    }
+    false
+}
