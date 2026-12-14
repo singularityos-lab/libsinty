@@ -1,0 +1,321 @@
+package sinty.services
+
+import reals
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+// Why ejecting a medium failed.
+enum EjectProblem {
+    None
+    Busy
+    NotAuthorized
+    Failed
+}
+
+// A removable drive that holds a volume the user may open or eject.
+struct RemovableMedium implements col.Cloner<RemovableMedium> {
+    // Holds the UDisks2 path of the drive.
+    Drive String
+    // Holds the volume label, or the vendor and model; "" when unknown.
+    Title String
+    // Holds the full color icon name.
+    IconName String
+    // Holds the symbolic icon name.
+    SymbolicIcon String
+    // Holds where the first volume is mounted, or "".
+    MountPoint String
+    // Holds the size in bytes.
+    Size u64
+    // Holds the free bytes, when HasUsage.
+    Free u64
+    // Tells whether Size and Free come from the mounted filesystem.
+    HasUsage bool
+    // Tells whether it is being ejected.
+    Busy bool
+    // Holds why the last eject failed.
+    Problem EjectProblem
+
+    // Tells whether a volume of it is mounted.
+    fn Mounted(self) bool {
+        self.MountPoint != ""
+    }
+
+    // Returns the used share of the filesystem, from 0 to 1.
+    fn UsedFraction(self) f64 {
+        if !self.HasUsage || self.Size == 0 return 0.0
+        var used u64 = 0
+        if self.Size > self.Free { used = self.Size - self.Free }
+        reals.Clamped(reals.OfUnsigned(used) / reals.OfUnsigned(self.Size), 0.0,
+            1.0)
+    }
+
+    // Returns a separate copy.
+    fn Clone(self) RemovableMedium {
+        RemovableMedium {
+            Drive = text.Copy(self.Drive)
+            Title = text.Copy(self.Title)
+            IconName = text.Copy(self.IconName)
+            SymbolicIcon = text.Copy(self.SymbolicIcon)
+            MountPoint = text.Copy(self.MountPoint)
+            Size = self.Size
+            Free = self.Free
+            HasUsage = self.HasUsage
+            Busy = self.Busy
+            Problem = self.Problem
+        }
+    }
+}
+
+fn removableDrive(objects UDisksObjects, drive String) bool {
+    if objects.Flag(drive, UDisksDrive(), "Removable") return true
+    if objects.Flag(drive, UDisksDrive(), "MediaRemovable") return true
+    const bus = objects.Text(drive, UDisksDrive(), "ConnectionBus")
+    bus == "usb" || bus == "sdio" || bus == "ieee1394"
+}
+
+fn removableUserMount(point String) bool {
+    text.StartsWith(point, "/run/media/") || text.StartsWith(point,
+        "/media/") || text.StartsWith(point, "/mnt/")
+}
+
+fn removableHoldsSystem(objects UDisksObjects, volumes texts.List) bool {
+    var index = 0
+    while index < volumes.Len() {
+        const volume = volumes.At(index)
+        index += 1
+        if !objects.Has(volume, UDisksFilesystem()) continue
+        const points = objects.MountPoints(volume)
+        var position = 0
+        while position < points.Len() {
+            const point = points.At(position)
+            position += 1
+            if !removableUserMount(point) return true
+        }
+    }
+    false
+}
+
+fn removableVolumes(objects UDisksObjects, disk String) texts.List {
+    var blocks = texts.NewList()
+    blocks.Append(text.Copy(disk))
+    const partitions = objects.Partitions(disk)
+    var index = 0
+    while index < partitions.Len() {
+        blocks.Append(text.Copy(partitions.At(index)))
+        index += 1
+    }
+    var found = texts.NewList()
+    index = 0
+    while index < blocks.Len() {
+        const block = blocks.At(index)
+        index += 1
+        if objects.Has(block, UDisksEncrypted()) {
+            const clear = objects.Cleartext(block)
+            if clear != "" {
+                found.Append($clear)
+                continue
+            }
+            found.Append(text.Copy(block))
+            continue
+        }
+        if objects.Has(block, UDisksFilesystem()) {
+            found.Append(text.Copy(block))
+        }
+    }
+    found
+}
+
+fn removableIcons(objects UDisksObjects, drive String, &medium RemovableMedium)
+    void {
+    const media = objects.Text(drive, UDisksDrive(), "Media")
+    if text.StartsWith(media, "flash_sd") || text.StartsWith(media,
+        "flash_mmc") || objects.Text(drive, UDisksDrive(), "ConnectionBus") ==
+        "sdio" {
+        medium.IconName = "media-flash"
+        medium.SymbolicIcon = "media-flash-symbolic"
+        return
+    }
+    if text.StartsWith(media, "optical") {
+        medium.IconName = "media-optical"
+        medium.SymbolicIcon = "media-optical-symbolic"
+    }
+}
+
+fn removableMediumOf(
+    objects UDisksObjects,
+    drive String,
+    disk String,
+    volumes texts.List
+) RemovableMedium {
+    var medium = RemovableMedium {
+        Drive = text.Copy(drive)
+        Title = ""
+        IconName = "drive-removable-media"
+        SymbolicIcon = "drive-removable-media-symbolic"
+        MountPoint = ""
+        Size = objects.Unsigned(disk, UDisksBlock(), "Size")
+        Free = 0
+        HasUsage = false
+        Busy = false
+        Problem = .None
+    }
+    var label = ""
+    var index = 0
+    while index < volumes.Len() {
+        const volume = volumes.At(index)
+        index += 1
+        if label == "" {
+            label = objects.Text(volume, UDisksBlock(), "IdLabel")
+        }
+        if medium.MountPoint == "" && objects.Has(volume, UDisksFilesystem()) {
+            const points = objects.MountPoints(volume)
+            if points.Len() > 0 {
+                medium.MountPoint = text.Copy(points.At(0))
+            }
+        }
+    }
+    if label == "" {
+        const vendor = texts.TrimSpace(objects.Text(drive, UDisksDrive(),
+            "Vendor"))
+        const model = texts.TrimSpace(objects.Text(drive, UDisksDrive(),
+            "Model"))
+        label = texts.TrimSpace(vendor + " " + model)
+    }
+    medium.Title = label
+    removableIcons(objects, drive, &medium)
+    medium
+}
+
+// Lists the removable media in a UDisks2 snapshot, leaving out drives that
+// hold system volumes. Usage is not filled in; see ReadRemovableUsage.
+fn RemovableMediaIn(objects UDisksObjects) col.Vec<RemovableMedium> {
+    var found = col.NewVec<RemovableMedium>()
+    const drives = objects.Drives()
+    var index = 0
+    while index < drives.Len() {
+        const drive = drives.At(index)
+        index += 1
+        if !removableDrive(objects, drive) continue
+        const disk = objects.BlockForDrive(drive)
+        if disk == "" || objects.Flag(disk, UDisksBlock(), "HintIgnore") continue
+        const volumes = removableVolumes(objects, disk)
+        if volumes.Len() == 0 || removableHoldsSystem(objects, volumes) continue
+        found.Push(removableMediumOf(objects, drive, disk, volumes))
+    }
+    found
+}
+
+// Fills in the filesystem size and free space of mounted media; this
+// reads the disk, so run it off the main thread.
+fn ReadRemovableUsage(media col.Vec<RemovableMedium>) col.Vec<RemovableMedium> {
+    var found = col.NewVec<RemovableMedium>()
+    media.Each(fn(position i32, medium RemovableMedium) void capture(&found) {
+        discard position
+        var filled = medium.Clone()
+        if filled.Mounted() {
+            match gio.ReadFilesystemUsage(filled.MountPoint) {
+                Some(usage): {
+                    if usage.Size > 0 {
+                        filled.Size = usage.Size
+                        filled.Free = usage.Free
+                        filled.HasUsage = true
+                    }
+                }
+                None: {}
+            }
+        }
+        found.Push($filled)
+    })
+    found
+}
+
+fn ejectProblemOf(error String) EjectProblem {
+    if text.Contains(error, "DeviceBusy") return .Busy
+    if text.Contains(error, "target is busy") return .Busy
+    if text.Contains(error, "NotAuthorized") return .NotAuthorized
+    .Failed
+}
+
+fn ejectSteps(objects UDisksObjects, drive String) texts.List {
+    var steps = texts.NewList()
+    const disk = objects.BlockForDrive(drive)
+    if disk != "" {
+        var blocks = texts.NewList()
+        blocks.Append(text.Copy(disk))
+        const partitions = objects.Partitions(disk)
+        var index = 0
+        while index < partitions.Len() {
+            blocks.Append(text.Copy(partitions.At(index)))
+            index += 1
+        }
+        index = 0
+        while index < blocks.Len() {
+            const block = blocks.At(index)
+            index += 1
+            if objects.Has(block, UDisksEncrypted()) {
+                const clear = objects.Cleartext(block)
+                if clear != "" {
+                    if objects.Has(clear, UDisksFilesystem()) &&
+                        objects.MountPoints(clear).Len() > 0 {
+                        steps.Append(clear + " " + UDisksFilesystem() +
+                            " Unmount")
+                    }
+                    steps.Append(block + " " + UDisksEncrypted() + " Lock")
+                }
+            }
+            if objects.Has(block, UDisksFilesystem()) &&
+                objects.MountPoints(block).Len() > 0 {
+                steps.Append(block + " " + UDisksFilesystem() + " Unmount")
+            }
+        }
+    }
+    if objects.Flag(drive, UDisksDrive(), "CanPowerOff") {
+        steps.Append(drive + " " + UDisksDrive() + " PowerOff")
+        return steps
+    }
+    if objects.Flag(drive, UDisksDrive(), "Ejectable") {
+        steps.Append(drive + " " + UDisksDrive() + " Eject")
+    }
+    steps
+}
+
+fn ejectDriveSync(drive String) String {
+    const bus = match sinty.SystemBus() {
+        Some(found): { found }
+        None: { return "org.freedesktop.UDisks2.Error.Failed" }
+    }
+    const objects = match ReadUDisksSync(bus) {
+        Some(found): { found }
+        None: { return "org.freedesktop.UDisks2.Error.Failed" }
+    }
+    const steps = ejectSteps(objects, drive)
+    var index = 0
+    while index < steps.Len() {
+        const parts = texts.Split(steps.At(index), 32)
+        index += 1
+        const error = CallUDisksSync(bus, parts.At(0), parts.At(1),
+            parts.At(2))
+        if error != "" return error
+    }
+    ""
+}
+
+// Unmounts and locks every volume of a drive, then powers it off or
+// ejects it, off the main thread. Done gets .None on success.
+fn EjectRemovable(drive String, $done fn(EjectProblem) void) void {
+    const wanted = text.Copy(drive)
+    discard sinty.RunWithResult<String>(
+        fn() String capture($wanted) { ejectDriveSync(wanted) },
+        fn(error String) void capture($done) {
+            if error == "" {
+                done(.None)
+                return
+            }
+            done(ejectProblemOf(error))
+        })
+}
