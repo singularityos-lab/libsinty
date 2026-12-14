@@ -1,0 +1,1177 @@
+package sinty
+
+import reals
+import sinty.i18n
+import sit
+import sit.gio as gio
+import sit.glib as glib
+import sit.gobject as gobject
+import sit.pango as pango
+import std.text
+import texts
+
+extern c fn spellMenuItemNew(
+    label *const u8,
+    detailed *const u8
+) *void as g_menu_item_new
+extern c fn spellMenuItemTarget(
+    item *void,
+    command *const u8,
+    target *void
+) void as g_menu_item_set_action_and_target_value
+extern c fn spellMenuAppendItem(menu *void, item *void) void as g_menu_append_item
+extern c fn spellObjectUnref(instance *void) void as g_object_unref
+extern c fn spellMenuRemoveAll(menu *void) void as g_menu_remove_all
+
+fn spellerKey() String {
+    "singularity-speller"
+}
+
+fn spellLanguageKey() String {
+    "singularity-spell-language"
+}
+
+fn spellTextViewKind() f64 {
+    1.0
+}
+
+fn spellEntryKind() f64 {
+    2.0
+}
+
+// Turns on spell checking for every text field of an application. Any
+// text textView or entry that takes the keyboard focus in one of its windows
+// gets misspelled words underlined, with corrections and "Add to
+// Dictionary" in its context menu. Password, number, email, URL and
+// terminal fields are skipped, as are fields that ask for no spell
+// checking and source code views that do not ask for it.
+fn InstallSpellIntegration(application sit.Application) void {
+    discard application.ConnectWindowAdded(
+        fn(window sit.Window) void {
+            spellWatchWindow(window.Pointer())
+        }
+    )
+    var index u32 = 0
+    while true {
+        match application.WindowAt(index) {
+            Some(window): {
+                spellWatchWindow(window.Pointer())
+            }
+            None: {
+                return
+            }
+        }
+        index = index + 1
+    }
+}
+
+// Spell checks a widget now if it is a text field that wants it.
+fn AttachSpelling(widget sit.IsWidget) void {
+    spellAttach(widget.Pointer())
+}
+
+// Spell checks a field in one language, such as en_US, instead of the
+// languages of the desktop; an empty language goes back to them.
+fn SetSpellLanguage(widget sit.IsWidget, language String) void {
+    spellSetLanguage(widget.Pointer(), language)
+}
+
+fn spellSetLanguage(pointer *void, language String) void {
+    SetObjectText(pointer, spellLanguageKey(), language)
+    if gobject.InstanceIsA(pointer, sit.EntryType()) {
+        match sit.EditableFrom(pointer, false).GetDelegate() {
+            Some(inner): spellSetLanguage(inner.Pointer(), language)
+            None: {}
+        }
+        return
+    }
+    spellAttach(pointer)
+    const state = ObjectPointer(pointer, spellerKey())
+    if isNull(state) return
+    if ObjectNumber(state, "kind", 0.0) == spellTextViewKind() {
+        spellRecheckAll(state)
+        return
+    }
+    spellScheduleEntry(state)
+}
+
+fn spellCheckerFor(pointer *void) SpellChecker {
+    const language = ObjectText(pointer, spellLanguageKey())
+    if language == "" return DefaultSpellChecker()
+    SpellCheckerForLanguage(language)
+}
+
+fn spellWatchWindow(window *void) void {
+    discard gobject.ConnectNotice(
+        window,
+        "notify::focus-widget",
+        fn() void capture(window) {
+            match sit.WindowFocus(sit.WindowFrom(window, false)) {
+                Some(focused): spellAttach(focused.Pointer())
+                None: {}
+            }
+        }
+    )
+}
+
+fn spellAttach(pointer *void) void {
+    if isNull(pointer) return
+    if !isNull(ObjectPointer(pointer, spellerKey())) return
+    if gobject.InstanceIsA(pointer, sit.EntryType()) {
+        match sit.EditableFrom(pointer, false).GetDelegate() {
+            Some(inner): spellAttach(inner.Pointer())
+            None: {}
+        }
+        return
+    }
+    if gobject.InstanceIsA(pointer, sit.TextViewType()) {
+        const textView = sit.TextViewFrom(pointer, false)
+        const hints = textView.GetInputHints()
+        const source = text.StartsWith(gobject.TypeName(textView), "GtkSource") &&
+            (hints & sit.InputHintsSpellcheck()) == 0
+        if !textView.GetEditable() || source || !spellWanted(textView.GetInputPurpose(), hints) return
+        newTextViewSpeller(textView)
+        return
+    }
+    if !gobject.InstanceIsA(pointer, sit.TextType()) return
+    const field = sit.TextFrom(pointer, false)
+    if !field.GetVisibility() || !isNull(sit.TextAttributesPointer(field)) return
+    if !spellWanted(field.GetInputPurpose(), field.GetInputHints()) return
+    newEntrySpeller(field)
+}
+
+fn spellWanted(purpose sit.InputPurpose, hints u32) bool {
+    if (hints & sit.InputHintsNoSpellcheck()) != 0 return false
+    match purpose {
+        FreeForm: true
+        Alpha: true
+        Name: true
+        _: false
+    }
+}
+
+fn spellIsAlpha(code u64) bool {
+    const value = u32.From(code) else {
+        return false
+    }
+    glib.UnicharIsalpha(value)
+}
+
+fn spellIsDigit(code u64) bool {
+    const value = u32.From(code) else {
+        return false
+    }
+    glib.UnicharIsdigit(value)
+}
+
+fn spellCheckable(word String) bool {
+    const length = text.ByteLen(word)
+    var offset u64 = 0
+    var count = 0
+    while offset < length {
+        const rune = texts.RuneAt(word, offset)
+        if spellIsDigit(rune.Code) || rune.Code == 95 || rune.Code == 64 || rune.Code == 47 {
+            return false
+        }
+        offset = offset + rune.Width
+        count = count + 1
+    }
+    count >= 2
+}
+
+fn spellSuggestions(word String, checker SpellChecker) gio.Menu {
+    const menu = gio.NewMenu()
+    const found = checker.Suggest(word, 5)
+    var index = 0
+    while index < found.Len() {
+        const suggestion = found.At(index)
+        spellAppendItem(menu, suggestion, "spell.replace", suggestion)
+        index = index + 1
+    }
+    spellAppendItem(menu, i18n.Tr("Add to Dictionary"), "spell.add", word)
+    menu
+}
+
+fn spellAppendItem(menu gio.Menu, label String, detailed String, target String) void {
+    const named = glib.NewCText(label)
+    const command = glib.NewCText(detailed)
+    const value = VariantText(target)
+    // SAFETY: the item copies its texts and target and the menu keeps it.
+    unsafe {
+        const item = spellMenuItemNew(named.Pointer(), null<*const u8>())
+        spellMenuItemTarget(item, command.Pointer(), value.Pointer())
+        spellMenuAppendItem(menu.Pointer(), item)
+        spellObjectUnref(item)
+    }
+}
+
+fn spellTextAction(name String, $handler fn(String) void) gio.SimpleAction {
+    const named = glib.NewCText(name)
+    const spelling = glib.NewCText("s")
+    var pointer = nullPointer()
+    // SAFETY: the action copies the type, which is then freed.
+    unsafe {
+        const kind = variantTypeNew(spelling.Pointer())
+        pointer = simpleAction(named.Pointer(), kind)
+        variantTypeFree(kind)
+    }
+    const callback = cCallback<extern c fn(*void, *void, *void) void>(
+        fn(instance *void, parameter *void) void capture($handler) {
+            discard instance
+            if isNull(parameter) return
+            handler(VariantBorrowed(parameter).Text())
+        },
+        userData = 3
+    )
+    const native = $callback.IntoNative()
+    discard gobject.Connect(
+        pointer,
+        "activate",
+        pointerAddress(native.Function),
+        native.Data,
+        pointerAddress(native.Destroy)
+    )
+    gio.SimpleActionFrom(pointer, true)
+}
+
+fn spellInstallMenu(state *void, widget *void, existing Option<gio.MenuModel>) gio.Menu {
+    const section = gio.NewMenu()
+    SetObjectReference(state, "section", section.Pointer())
+    const extra = gio.NewMenu()
+    extra.AppendSection("", section)
+    match existing {
+        Some(model): extra.AppendSection("", model)
+        None: {}
+    }
+    const group = gio.NewSimpleActionGroup()
+    group.AddAction(
+        spellTextAction(
+            "replace",
+            fn(replacement String) void capture(state) {
+            spellReplace(state, replacement)
+        }
+        )
+    )
+    group.AddAction(
+        spellTextAction(
+            "add",
+            fn(word String) void capture(state) {
+            spellMenuChecker(state).AddToDictionary(word)
+        }
+        )
+    )
+    sit.WidgetFrom(widget, false).InsertActionGroup("spell", group)
+    extra
+}
+
+fn spellSection(state *void) gio.Menu {
+    gio.MenuFrom(ObjectPointer(state, "section"), false)
+}
+
+fn spellClearSection(state *void) void {
+    const section = ObjectPointer(state, "section")
+    if isNull(section) return
+    // SAFETY: the state keeps a reference on the section menu.
+    unsafe {
+        spellMenuRemoveAll(section)
+    }
+}
+
+fn spellMenuChecker(state *void) SpellChecker {
+    const kept = ObjectPointer(state, "menu-checker")
+    if isNull(kept) return DefaultSpellChecker()
+    SpellChecker { state = kept }
+}
+
+fn spellAddressKey(pointer *void) String {
+    const address = u64.From(pointerAddress(pointer))
+    texts.FormatUnsigned(address, 16)
+}
+
+fn spellObserve(state *void, checker SpellChecker) void {
+    const key = "observed:" + spellAddressKey(checker.Pointer())
+    if ObjectNumber(state, key, 0.0) != 0.0 return
+    const id = checker.OnChanged(
+        fn() void capture(state) {
+            spellRefresh(state)
+        }
+    )
+    SetObjectNumber(state, key, FloatOfInt(id))
+    const count = RoundToInt(ObjectNumber(state, "observed-count", 0.0))
+    SetObjectPointer(state, "observed-" + wholeText(i64.From(count)), checker.Pointer())
+    SetObjectNumber(state, "observed-count", FloatOfInt(count + 1))
+}
+
+fn spellForgetObservers(state *void) void {
+    const count = RoundToInt(ObjectNumber(state, "observed-count", 0.0))
+    var index = 0
+    while index < count {
+        const slot = "observed-" + wholeText(i64.From(index))
+        const checker = SpellChecker { state = ObjectPointer(state, slot) }
+        const key = "observed:" + spellAddressKey(checker.Pointer())
+        checker.Disconnect(RoundToInt(ObjectNumber(state, key, 0.0)))
+        SetObjectNumber(state, key, 0.0)
+        SetObjectPointer(state, slot, nullPointer())
+        index = index + 1
+    }
+    SetObjectNumber(state, "observed-count", 0.0)
+}
+
+fn spellRefresh(state *void) void {
+    if ObjectNumber(state, "kind", 0.0) == spellTextViewKind() {
+        spellRecheckAll(state)
+        return
+    }
+    spellScheduleEntry(state)
+}
+
+fn spellStopTimer(state *void) void {
+    const id = RoundToUnsigned(ObjectNumber(state, "recheck-id", 0.0))
+    if id == 0 return
+    discard glib.SourceRemove(id)
+    SetObjectNumber(state, "recheck-id", 0.0)
+}
+
+fn spellSetTimer(state *void, id u32) void {
+    SetObjectNumber(state, "recheck-id", FloatOfUnsigned(id))
+}
+
+fn spellTruncate(value f64) i32 {
+    const whole = i32.From(reals.Whole(value)) else {
+        return 0
+    }
+    whole
+}
+
+fn spellComposing(state *void) bool {
+    ObjectNumber(state, "composing", 0.0) != 0.0
+}
+
+fn spellSetComposing(state *void, preedit String) void {
+    if preedit == "" {
+        SetObjectNumber(state, "composing", 0.0)
+        return
+    }
+    SetObjectNumber(state, "composing", 1.0)
+}
+
+fn spellAddHandler(state *void, key String, id u64) void {
+    const listed = ObjectText(state, key)
+    const entry = texts.FormatUnsigned(id, 10)
+    if listed == "" {
+        SetObjectText(state, key, entry)
+        return
+    }
+    SetObjectText(state, key, listed + "," + entry)
+}
+
+fn spellDropHandlers(state *void, key String, instance *void) void {
+    const listed = ObjectText(state, key)
+    SetObjectText(state, key, "")
+    if listed == "" || isNull(instance) return
+    const entries = texts.Split(listed, 44)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index = index + 1
+        const id = texts.ParseUnsigned(entry, 10, 64) else {
+            continue
+        }
+        gobject.Disconnect(instance, id)
+    }
+}
+
+fn spellViewPointer(state *void) *void {
+    ObjectPointer(state, "view")
+}
+
+fn spellBuffer(state *void) sit.TextBuffer {
+    sit.TextBufferFrom(ObjectPointer(state, "buffer"), false)
+}
+
+fn spellTag(state *void) sit.TextTag {
+    sit.TextTagFrom(ObjectPointer(state, "tag"), false)
+}
+
+fn spellMarkIter(state *void, key String) sit.TextIter {
+    sit.TextBufferIterAtMark(
+        spellBuffer(state),
+        sit.TextMarkFrom(ObjectPointer(state, key), false)
+    )
+}
+
+fn spellCursorIter(state *void) sit.TextIter {
+    const buffer = spellBuffer(state)
+    sit.TextBufferIterAtMark(buffer, buffer.GetInsert())
+}
+
+fn spellDirtyCount(state *void) i32 {
+    RoundToInt(ObjectNumber(state, "dirty-count", 0.0))
+}
+
+fn spellDirtyKey(side String, index i32) String {
+    "dirty-" + side + "-" + wholeText(i64.From(index))
+}
+
+fn spellDeleteMark(state *void, mark *void) void {
+    if isNull(mark) return
+    const wrapped = sit.TextMarkFrom(mark, false)
+    if wrapped.GetDeleted() return
+    spellBuffer(state).DeleteMark(wrapped)
+}
+
+fn spellDirtyRemoveAt(state *void, index i32) void {
+    const count = spellDirtyCount(state)
+    if index < 0 || index >= count return
+    spellDeleteMark(state, ObjectPointer(state, spellDirtyKey("start", index)))
+    spellDeleteMark(state, ObjectPointer(state, spellDirtyKey("end", index)))
+    var at = index
+    while at + 1 < count {
+        SetObjectPointer(
+            state,
+            spellDirtyKey("start", at),
+            ObjectPointer(state, spellDirtyKey("start", at + 1))
+        )
+        SetObjectPointer(
+            state,
+            spellDirtyKey("end", at),
+            ObjectPointer(state, spellDirtyKey("end", at + 1))
+        )
+        at = at + 1
+    }
+    SetObjectPointer(state, spellDirtyKey("start", count - 1), nullPointer())
+    SetObjectPointer(state, spellDirtyKey("end", count - 1), nullPointer())
+    SetObjectNumber(state, "dirty-count", FloatOfInt(count - 1))
+}
+
+fn spellDirtyClear(state *void) void {
+    while spellDirtyCount(state) > 0 {
+        spellDirtyRemoveAt(state, spellDirtyCount(state) - 1)
+    }
+}
+
+fn spellDirtyInsert(state *void, front bool, start sit.TextIter, end sit.TextIter) void {
+    const buffer = spellBuffer(state)
+    const first = sit.TextBufferCreateMark(buffer, start, true)
+    const last = sit.TextBufferCreateMark(buffer, end, false)
+    const count = spellDirtyCount(state)
+    if !front {
+        SetObjectPointer(state, spellDirtyKey("start", count), first.Pointer())
+        SetObjectPointer(state, spellDirtyKey("end", count), last.Pointer())
+        SetObjectNumber(state, "dirty-count", FloatOfInt(count + 1))
+        return
+    }
+    var at = count
+    while at > 0 {
+        SetObjectPointer(
+            state,
+            spellDirtyKey("start", at),
+            ObjectPointer(state, spellDirtyKey("start", at - 1))
+        )
+        SetObjectPointer(
+            state,
+            spellDirtyKey("end", at),
+            ObjectPointer(state, spellDirtyKey("end", at - 1))
+        )
+        at = at - 1
+    }
+    SetObjectPointer(state, spellDirtyKey("start", 0), first.Pointer())
+    SetObjectPointer(state, spellDirtyKey("end", 0), last.Pointer())
+    SetObjectNumber(state, "dirty-count", FloatOfInt(count + 1))
+}
+
+fn spellLanguageTagKnown(state *void, tag *void) bool {
+    const listed = ObjectText(state, "language-tags")
+    if listed == "" return false
+    texts.Split(listed, 44).Find(spellAddressKey(tag)) >= 0
+}
+
+fn spellLanguageTagAdd(state *void, tag *void) void {
+    if spellLanguageTagKnown(state, tag) return
+    const listed = ObjectText(state, "language-tags")
+    const entry = spellAddressKey(tag)
+    if listed == "" {
+        SetObjectText(state, "language-tags", entry)
+        return
+    }
+    SetObjectText(state, "language-tags", listed + "," + entry)
+}
+
+fn spellLanguageTagRemove(state *void, tag *void) bool {
+    if !spellLanguageTagKnown(state, tag) return false
+    const entries = texts.Split(ObjectText(state, "language-tags"), 44)
+    const entry = spellAddressKey(tag)
+    var kept = texts.NewList()
+    var index = 0
+    while index < entries.Len() {
+        const item = entries.At(index)
+        if item != entry {
+            kept.Append($item)
+        }
+        index = index + 1
+    }
+    SetObjectText(state, "language-tags", texts.Join(kept, ","))
+    true
+}
+
+fn spellLanguageSet(tag *void) bool {
+    gobject.GetBoolProperty(tag, "language-set")
+}
+
+fn newTextViewSpeller(textView sit.TextView) void {
+    const holder = NewStateObject()
+    const state = holder.Pointer()
+    const pointer = textView.Pointer()
+    SetObjectReference(pointer, spellerKey(), state)
+    SetObjectPointer(state, "view", pointer)
+    SetObjectNumber(state, "kind", spellTextViewKind())
+    const checker = DefaultSpellChecker()
+    SetObjectPointer(state, "menu-checker", checker.Pointer())
+    spellObserve(state, checker)
+    textView.SetExtraMenu(spellInstallMenu(state, pointer, textView.GetExtraMenu()))
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    click.SetPropagationPhase(.Capture)
+    discard click.ConnectPressed(
+        fn(presses i32, x f64, y f64) void capture(state) {
+            discard presses
+            spellPrepareViewMenu(state, x, y)
+        }
+    )
+    textView.AddController(click)
+    discard gobject.ConnectNotice(
+        pointer,
+        "notify::buffer",
+        fn() void capture(state) {
+            spellBindBuffer(state)
+        }
+    )
+    discard gobject.ConnectNotice(
+        pointer,
+        "notify::has-focus",
+        fn() void capture(state) {
+            spellCursorMoved(state)
+        }
+    )
+    discard gobject.ConnectNotice(
+        pointer,
+        "notify::input-hints",
+        fn() void capture(state) {
+            spellRecheckAll(state)
+        }
+    )
+    discard gobject.ConnectNotice(
+        pointer,
+        "notify::input-purpose",
+        fn() void capture(state) {
+            spellRecheckAll(state)
+        }
+    )
+    discard textView.ConnectPreeditChanged(
+        fn(preedit String) void capture(state) {
+            spellSetComposing(state, preedit)
+            if !spellComposing(state) {
+                spellCursorMoved(state)
+            }
+        }
+    )
+    discard connectEvent(
+        pointer,
+        "destroy",
+        fn() void capture(state) {
+            spellUnbindBuffer(state)
+            spellForgetObservers(state)
+            SetObjectPointer(state, "view", nullPointer())
+        }
+    )
+    spellBindBuffer(state)
+}
+
+fn spellUnbindBuffer(state *void) void {
+    spellStopTimer(state)
+    const pointer = ObjectPointer(state, "buffer")
+    if isNull(pointer) {
+        SetObjectText(state, "language-tags", "")
+        return
+    }
+    spellDirtyClear(state)
+    SetObjectText(state, "language-tags", "")
+    const buffer = spellBuffer(state)
+    const table = buffer.GetTagTable()
+    spellDropHandlers(state, "buffer-handlers", pointer)
+    spellDropHandlers(state, "table-handlers", table.Pointer())
+    spellClearSection(state)
+    table.Remove(spellTag(state))
+    spellDeleteMark(state, ObjectPointer(state, "word-start"))
+    spellDeleteMark(state, ObjectPointer(state, "word-end"))
+    spellDeleteMark(state, ObjectPointer(state, "previous-cursor"))
+    ForgetObjectData(state, "tag")
+    ForgetObjectData(state, "buffer")
+}
+
+fn spellBindBuffer(state *void) void {
+    const viewPointer = spellViewPointer(state)
+    if isNull(viewPointer) return
+    spellUnbindBuffer(state)
+    const textView = sit.TextViewFrom(viewPointer, false)
+    const buffer = textView.GetBuffer()
+    SetObjectReference(state, "buffer", buffer.Pointer())
+    const tag = sit.NewAnonymousTextTag()
+    match gobject.TypeFromName("PangoUnderline") {
+        Some(kind): gobject.SetEnumProperty(tag.Pointer(), "underline", kind, 4)
+        None: {}
+    }
+    const table = buffer.GetTagTable()
+    discard table.Add(tag)
+    SetObjectReference(state, "tag", tag.Pointer())
+    const start = sit.TextBufferStartIter(buffer)
+    const cursor = sit.TextBufferIterAtMark(buffer, buffer.GetInsert())
+    SetObjectPointer(state, "word-start", sit.TextBufferCreateMark(buffer, start, true).Pointer())
+    SetObjectPointer(state, "word-end", sit.TextBufferCreateMark(buffer, start, false).Pointer())
+    SetObjectPointer(
+        state,
+        "previous-cursor",
+        sit.TextBufferCreateMark(buffer, cursor, true).Pointer()
+    )
+    spellAddHandler(
+        state,
+        "buffer-handlers",
+        sit.TextBufferConnectInsertText(
+            buffer,
+            fn(position sit.TextIter, value String) void capture(state) {
+            discard value
+            spellQueueRange(state, position, position)
+        }
+        )
+    )
+    spellAddHandler(
+        state,
+        "buffer-handlers",
+        sit.TextBufferConnectDeleteRange(
+            buffer,
+            fn(first sit.TextIter, last sit.TextIter) void capture(state) {
+            spellQueueRange(state, first, last)
+        }
+        )
+    )
+    spellAddHandler(
+        state,
+        "buffer-handlers",
+        gobject.ConnectNotice(
+            buffer.Pointer(),
+            "notify::cursor-position",
+            fn() void capture(state) {
+            spellCursorMoved(state)
+        }
+        )
+    )
+    spellAddHandler(
+        state,
+        "buffer-handlers",
+        sit.TextBufferConnectApplyTagAfter(
+            buffer,
+            fn(language sit.TextTag, first sit.TextIter, last sit.TextIter) void capture(state) {
+            spellLanguageRange(state, language, first, last)
+        }
+        )
+    )
+    spellAddHandler(
+        state,
+        "buffer-handlers",
+        sit.TextBufferConnectRemoveTagAfter(
+            buffer,
+            fn(language sit.TextTag, first sit.TextIter, last sit.TextIter) void capture(state) {
+            spellLanguageRange(state, language, first, last)
+        }
+        )
+    )
+    table.Foreach(
+        fn(applied sit.TextTag) void capture(state) {
+            if spellLanguageSet(applied.Pointer()) {
+                spellLanguageTagAdd(state, applied.Pointer())
+            }
+        }
+    )
+    spellAddHandler(
+        state,
+        "table-handlers",
+        table.ConnectTagChanged(
+            fn(changed sit.TextTag, sizeChanged bool) void capture(state) {
+            discard sizeChanged
+            const tagPointer = changed.Pointer()
+            const known = spellLanguageTagKnown(state, tagPointer)
+            const set = spellLanguageSet(tagPointer)
+            if set {
+                spellLanguageTagAdd(state, tagPointer)
+            } else {
+                discard spellLanguageTagRemove(state, tagPointer)
+            }
+            if known || set {
+                spellRecheckAll(state)
+            }
+        }
+        )
+    )
+    spellAddHandler(
+        state,
+        "table-handlers",
+        table.ConnectTagAdded(
+            fn(added sit.TextTag) void capture(state) {
+            if spellLanguageSet(added.Pointer()) {
+                spellLanguageTagAdd(state, added.Pointer())
+            }
+        }
+        )
+    )
+    spellAddHandler(
+        state,
+        "table-handlers",
+        table.ConnectTagRemoved(
+            fn(removed sit.TextTag) void capture(state) {
+            const known = spellLanguageTagRemove(state, removed.Pointer())
+            if known || spellLanguageSet(removed.Pointer()) {
+                spellRecheckAll(state)
+            }
+        }
+        )
+    )
+    spellRecheckAll(state)
+}
+
+fn spellLanguageRange(
+    state *void,
+    language sit.TextTag,
+    start sit.TextIter,
+    end sit.TextIter
+) void {
+    if !spellLanguageSet(language.Pointer()) return
+    spellLanguageTagAdd(state, language.Pointer())
+    spellQueueRange(state, start, end)
+}
+
+fn spellCursorMoved(state *void) void {
+    if isNull(spellViewPointer(state)) || isNull(ObjectPointer(state, "buffer")) return
+    const previous = spellMarkIter(state, "previous-cursor")
+    const cursor = spellCursorIter(state)
+    spellQueueRange(state, previous, previous)
+    spellQueueRange(state, cursor, cursor)
+    sit.TextBufferMoveMark(
+        spellBuffer(state),
+        sit.TextMarkFrom(ObjectPointer(state, "previous-cursor"), false),
+        cursor
+    )
+}
+
+fn spellQueueRange(state *void, start sit.TextIter, end sit.TextIter) void {
+    if isNull(spellViewPointer(state)) || isNull(ObjectPointer(state, "buffer")) return
+    var from = start
+    var to = end
+    const back = sit.TextIterBackwardChar(from)
+    from = back.At
+    if back.Done && !sit.TextIterStartsWord(from) {
+        from = sit.TextIterBackwardWordStart(from).At
+    }
+    const ahead = sit.TextIterForwardChar(to)
+    to = ahead.At
+    if ahead.Done && !sit.TextIterEndsWord(to) {
+        to = sit.TextIterForwardWordEnd(to).At
+    }
+    var index = spellDirtyCount(state) - 1
+    while index >= 0 {
+        const left = spellMarkIter(state, spellDirtyKey("start", index))
+        const right = spellMarkIter(state, spellDirtyKey("end", index))
+        if sit.TextIterCompare(from, right) > 0 || sit.TextIterCompare(to, left) < 0 {
+            index = index - 1
+            continue
+        }
+        if sit.TextIterCompare(left, from) < 0 {
+            from = left
+        }
+        if sit.TextIterCompare(right, to) > 0 {
+            to = right
+        }
+        spellDirtyRemoveAt(state, index)
+        index = index - 1
+    }
+    spellDirtyInsert(state, true, from, to)
+    spellStopTimer(state)
+    spellSetTimer(
+        state,
+        glib.TimeoutAddFull(
+            0,
+            300,
+            fn() bool capture(state) {
+            SetObjectNumber(state, "recheck-id", 0.0)
+            spellStartCheck(state)
+            false
+        }
+        )
+    )
+}
+
+fn spellRecheckAll(state *void) void {
+    if isNull(spellViewPointer(state)) || isNull(ObjectPointer(state, "buffer")) return
+    spellStopTimer(state)
+    spellDirtyClear(state)
+    const buffer = spellBuffer(state)
+    spellDirtyInsert(state, false, sit.TextBufferStartIter(buffer), sit.TextBufferEndIter(buffer))
+    spellStartCheck(state)
+}
+
+fn spellStartCheck(state *void) void {
+    spellSetTimer(
+        state,
+        glib.IdleAddFull(
+            300,
+            fn() bool capture(state) {
+            const more = spellCheckSlice(state)
+            if !more {
+                SetObjectNumber(state, "recheck-id", 0.0)
+            }
+            more
+        }
+        )
+    )
+}
+
+fn spellCheckerAt(state *void, iter sit.TextIter) SpellChecker {
+    var checker = spellCheckerFor(spellViewPointer(state))
+    const language = sit.TextIterTagLanguage(iter)
+    if language != "" {
+        checker = SpellCheckerForLanguage(language)
+    }
+    spellObserve(state, checker)
+    checker
+}
+
+fn spellCheckSlice(state *void) bool {
+    const viewPointer = spellViewPointer(state)
+    if isNull(viewPointer) || spellDirtyCount(state) == 0 return false
+    const field = sit.TextViewFrom(viewPointer, false)
+    const buffer = spellBuffer(state)
+    const tag = spellTag(state)
+    if !DefaultSpellChecker().Enabled() ||
+        !spellWanted(field.GetInputPurpose(), field.GetInputHints()) {
+        sit.TextBufferRemoveTag(
+            buffer,
+            tag,
+            sit.TextBufferStartIter(buffer),
+            sit.TextBufferEndIter(buffer)
+        )
+        spellDirtyClear(state)
+        return false
+    }
+    const start = spellMarkIter(state, spellDirtyKey("start", 0))
+    const limit = spellMarkIter(state, spellDirtyKey("end", 0))
+    const cursor = spellCursorIter(state)
+    var stop = start
+    var step = 0
+    while step < 128 && sit.TextIterCompare(stop, limit) < 0 {
+        const before = stop
+        stop = sit.TextIterForwardWordEnd(stop).At
+        if sit.TextIterEqual(stop, before) {
+            break
+        }
+        step = step + 1
+    }
+    if sit.TextIterCompare(stop, limit) > 0 {
+        stop = limit
+    }
+    sit.TextBufferRemoveTag(buffer, tag, start, stop)
+    const focused = field.HasFocus() || spellComposing(state)
+    var iter = start
+    while sit.TextIterCompare(iter, stop) < 0 {
+        const before = iter
+        iter = sit.TextIterForwardWordEnd(iter).At
+        if sit.TextIterEqual(iter, before) ||
+            sit.TextIterCompare(iter, stop) > 0 ||
+            !sit.TextIterEndsWord(iter) {
+            break
+        }
+        const begin = sit.TextIterBackwardWordStart(iter).At
+        if focused && (sit.TextIterInRange(cursor, begin, iter) || sit.TextIterEqual(cursor, iter)) {
+            continue
+        }
+        const word = sit.TextBufferRangeText(buffer, begin, iter, false)
+        if spellCheckable(word) && !spellCheckerAt(state, begin).Check(word) {
+            sit.TextBufferApplyTag(buffer, tag, begin, iter)
+        }
+    }
+    if sit.TextIterCompare(stop, limit) >= 0 || sit.TextIterEqual(stop, start) {
+        spellDirtyRemoveAt(state, 0)
+    } else {
+        sit.TextBufferMoveMark(
+            buffer,
+            sit.TextMarkFrom(ObjectPointer(state, spellDirtyKey("start", 0)), false),
+            stop
+        )
+    }
+    spellDirtyCount(state) > 0
+}
+
+fn spellPrepareViewMenu(state *void, x f64, y f64) void {
+    spellClearSection(state)
+    const viewPointer = spellViewPointer(state)
+    if isNull(viewPointer) || isNull(ObjectPointer(state, "buffer")) return
+    const textView = sit.TextViewFrom(viewPointer, false)
+    const coords = textView.WindowToBufferCoords(.Widget, spellTruncate(x), spellTruncate(y))
+    const found = sit.TextViewIterAtLocation(textView, coords.BufferX, coords.BufferY)
+    var iter = sit.TextBufferStartIter(spellBuffer(state))
+    match found {
+        Some(at): {
+            iter = at
+        }
+        None: {
+            return
+        }
+    }
+    if !sit.TextIterInsideWord(iter) && !sit.TextIterEndsWord(iter) return
+    var start = iter
+    var end = iter
+    if !sit.TextIterStartsWord(start) {
+        start = sit.TextIterBackwardWordStart(start).At
+    }
+    if !sit.TextIterEndsWord(end) {
+        end = sit.TextIterForwardWordEnd(end).At
+    }
+    const buffer = spellBuffer(state)
+    const word = sit.TextBufferRangeText(buffer, start, end, false)
+    const checker = spellCheckerAt(state, start)
+    SetObjectPointer(state, "menu-checker", checker.Pointer())
+    if !checker.Enabled() || !spellCheckable(word) || checker.Check(word) return
+    sit.TextBufferMoveMark(buffer, sit.TextMarkFrom(ObjectPointer(state, "word-start"), false), start)
+    sit.TextBufferMoveMark(buffer, sit.TextMarkFrom(ObjectPointer(state, "word-end"), false), end)
+    spellSection(state).AppendSection("", spellSuggestions(word, checker))
+}
+
+fn spellReplace(state *void, replacement String) void {
+    if ObjectNumber(state, "kind", 0.0) == spellEntryKind() {
+        spellReplaceEntry(state, replacement)
+        return
+    }
+    if isNull(ObjectPointer(state, "buffer")) return
+    const buffer = spellBuffer(state)
+    const start = spellMarkIter(state, "word-start")
+    const end = spellMarkIter(state, "word-end")
+    buffer.BeginUserAction()
+    sit.TextBufferDeleteRange(buffer, start, end)
+    sit.TextBufferInsertAt(buffer, spellMarkIter(state, "word-start"), replacement)
+    buffer.EndUserAction()
+}
+
+fn newEntrySpeller(field sit.Text) void {
+    const holder = NewStateObject()
+    const state = holder.Pointer()
+    const pointer = field.Pointer()
+    SetObjectReference(pointer, spellerKey(), state)
+    SetObjectPointer(state, "view", pointer)
+    SetObjectNumber(state, "kind", spellEntryKind())
+    const checker = spellCheckerFor(pointer)
+    SetObjectPointer(state, "menu-checker", checker.Pointer())
+    spellObserve(state, DefaultSpellChecker())
+    spellObserve(state, checker)
+    field.SetExtraMenu(spellInstallMenu(state, pointer, field.GetExtraMenu()))
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    click.SetPropagationPhase(.Capture)
+    discard click.ConnectPressed(
+        fn(presses i32, x f64, y f64) void capture(state) {
+            discard presses
+            discard x
+            discard y
+            spellPrepareEntryMenu(state)
+        }
+    )
+    field.AddController(click)
+    discard sit.EditableFrom(pointer, false).ConnectChanged(
+        fn() void capture(state) {
+            spellScheduleEntry(state)
+        }
+    )
+    const watched = texts.Split(
+        "cursor-position,has-focus,input-hints,input-purpose,visibility",
+        44
+    )
+    var index = 0
+    while index < watched.Len() {
+        discard gobject.ConnectNotice(
+            pointer,
+            "notify::" + watched.At(index),
+            fn() void capture(state) {
+                spellScheduleEntry(state)
+            }
+        )
+        index = index + 1
+    }
+    discard field.ConnectPreeditChanged(
+        fn(preedit String) void capture(state) {
+            spellSetComposing(state, preedit)
+            if !spellComposing(state) {
+                spellScheduleEntry(state)
+            }
+        }
+    )
+    discard connectEvent(
+        pointer,
+        "destroy",
+        fn() void capture(state) {
+            spellStopTimer(state)
+            spellForgetObservers(state)
+            SetObjectPointer(state, "view", nullPointer())
+        }
+    )
+    spellRecheckEntry(state)
+}
+
+fn spellScheduleEntry(state *void) void {
+    if isNull(spellViewPointer(state)) return
+    spellStopTimer(state)
+    spellSetTimer(
+        state,
+        glib.TimeoutAddFull(
+            0,
+            300,
+            fn() bool capture(state) {
+            SetObjectNumber(state, "recheck-id", 0.0)
+            spellRecheckEntry(state)
+            false
+        }
+        )
+    )
+}
+
+struct spellWord {
+    Found bool
+    Start u64
+    End u64
+}
+
+fn spellNextWord(content String, from u64) spellWord {
+    const length = text.ByteLen(content)
+    var position = from
+    while position < length {
+        const before = position
+        const rune = texts.RuneAt(content, position)
+        position = position + rune.Width
+        if spellIsAlpha(rune.Code) {
+            var end = position
+            var inner = position
+            while inner < length {
+                const next = texts.RuneAt(content, inner)
+                if !spellIsAlpha(next.Code) && next.Code != 39 {
+                    break
+                }
+                inner = inner + next.Width
+                end = inner
+            }
+            return spellWord { Found = true Start = before End = end }
+        }
+    }
+    spellWord { Found = false Start = length End = length }
+}
+
+fn spellByteOfChar(content String, chars i32) u64 {
+    const length = text.ByteLen(content)
+    var offset u64 = 0
+    var count = 0
+    while offset < length && count < chars {
+        offset = offset + texts.RuneAt(content, offset).Width
+        count = count + 1
+    }
+    offset
+}
+
+fn spellCharOfByte(content String, bytes u64) i32 {
+    var offset u64 = 0
+    var count = 0
+    while offset < bytes {
+        const width = texts.RuneAt(content, offset).Width
+        if width == 0 {
+            break
+        }
+        offset = offset + width
+        count = count + 1
+    }
+    count
+}
+
+fn spellRecheckEntry(state *void) void {
+    const pointer = spellViewPointer(state)
+    if isNull(pointer) return
+    const field = sit.TextFrom(pointer, false)
+    const current = sit.TextAttributesPointer(field)
+    if !isNull(current) && current != ObjectPointer(state, "spell-attrs") return
+    const checker = spellCheckerFor(pointer)
+    SetObjectPointer(state, "menu-checker", checker.Pointer())
+    spellObserve(state, checker)
+    const attributes = pango.NewAttrList()
+    const editable = sit.EditableFrom(pointer, false)
+    if field.GetVisibility() &&
+        spellWanted(field.GetInputPurpose(), field.GetInputHints()) &&
+        checker.Enabled() &&
+        checker.Available() {
+        const content = editable.GetText()
+        const cursor = spellByteOfChar(content, editable.GetPosition())
+        const focused = field.HasFocus() || spellComposing(state)
+        var index u64 = 0
+        while index < text.ByteLen(content) {
+            const found = spellNextWord(content, index)
+            if !found.Found {
+                break
+            }
+            index = found.End
+            if focused && cursor >= found.Start && cursor <= found.End {
+                continue
+            }
+            const word = texts.Slice(content, found.Start, found.End)
+            if spellCheckable(word) && !checker.Check(word) {
+                const first = u32.From(found.Start) else {
+                    continue
+                }
+                const last = u32.From(found.End) else {
+                    continue
+                }
+                attributes.InsertUnderline(.Error, first, last)
+            }
+        }
+    }
+    SetObjectPointer(state, "spell-attrs", attributes.Pointer())
+    sit.TextSetAttributes(field, attributes)
+}
+
+fn spellPrepareEntryMenu(state *void) void {
+    spellClearSection(state)
+    const pointer = spellViewPointer(state)
+    if isNull(pointer) return
+    const checker = spellCheckerFor(pointer)
+    SetObjectPointer(state, "menu-checker", checker.Pointer())
+    if !checker.Enabled() return
+    const editable = sit.EditableFrom(pointer, false)
+    const content = editable.GetText()
+    const cursor = spellByteOfChar(content, editable.GetPosition())
+    var index u64 = 0
+    while true {
+        const found = spellNextWord(content, index)
+        if !found.Found return
+        index = found.End
+        if cursor < found.Start || cursor > found.End {
+            continue
+        }
+        const word = texts.Slice(content, found.Start, found.End)
+        if !spellCheckable(word) || checker.Check(word) return
+        SetObjectNumber(state, "word-start", FloatOfInt(spellCharOfByte(content, found.Start)))
+        SetObjectNumber(state, "word-end", FloatOfInt(spellCharOfByte(content, found.End)))
+        spellSection(state).AppendSection("", spellSuggestions(word, checker))
+        return
+    }
+}
+
+fn spellReplaceEntry(state *void, replacement String) void {
+    const pointer = spellViewPointer(state)
+    if isNull(pointer) return
+    const editable = sit.EditableFrom(pointer, false)
+    const start = RoundToInt(ObjectNumber(state, "word-start", 0.0))
+    const end = RoundToInt(ObjectNumber(state, "word-end", 0.0))
+    editable.DeleteText(start, end)
+    discard sit.EditableInsertText(editable, replacement, start)
+}

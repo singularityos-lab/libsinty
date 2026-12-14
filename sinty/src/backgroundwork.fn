@@ -1,0 +1,314 @@
+package sinty
+
+import sit
+import sit.glib as glib
+import sit.gobject as gobject
+import texts
+
+extern c fn backgroundNew(id i32, thread i32) *void as sinty_background_new
+extern c fn backgroundRef(handle *void) *void as sinty_background_ref
+extern c fn backgroundUnref(handle *void) void as sinty_background_unref
+extern c fn backgroundCurrentTid() i32 as sinty_background_current_tid
+extern c fn backgroundLowerSelf() void as sinty_background_lower_self
+extern c fn backgroundEnter(handle *void) void as sinty_background_enter
+extern c fn backgroundFinish(handle *void) void as sinty_background_finish
+extern c fn backgroundSetForeground(handle *void, value i32) void as sinty_background_set_foreground
+extern c fn backgroundForeground(handle *void) i32 as sinty_background_foreground
+extern c fn backgroundFinished(handle *void) i32 as sinty_background_finished
+extern c fn backgroundOnMain() i32 as sinty_background_on_main
+
+// Runs long work at idle CPU and disk priority so the desktop stays
+// responsive, and back at normal priority while a progress bar of it is
+// on screen in the active window.
+struct BackgroundWork {
+    native *void
+
+    // Tells whether the work runs at normal priority because its bar is
+    // in view.
+    fn Foreground(self) bool {
+        // SAFETY: the handle is alive while this value holds a reference.
+        unsafe {
+            return backgroundForeground(self.native) != 0
+        }
+    }
+
+    // Moves the calling thread under this work, for work made on the main
+    // thread with NewBackgroundWork and handed to a worker.
+    fn Enter(self) void {
+        // SAFETY: the handle is alive and locks its own state.
+        unsafe {
+            backgroundEnter(self.native)
+        }
+    }
+
+    // Returns another handle on the same work, for a worker thread.
+    fn Share(self) BackgroundWork {
+        // SAFETY: the new reference is owned by the returned value.
+        unsafe {
+            return BackgroundWork { native = backgroundRef(self.native) }
+        }
+    }
+
+    // Raises the priority while a progress bar is mapped in the active
+    // window. Call on the main thread.
+    fn Follow(self, bar sit.IsWidget) void {
+        backgroundFollow(self.native, bar.Pointer())
+    }
+
+    // Stops following the bar and goes back to idle priority.
+    fn Unfollow(self) void {
+        backgroundUnfollow(self.native)
+    }
+
+    // Restores normal priority for good; safe from any thread.
+    fn Finish(self) void {
+        const native = self.native
+        // SAFETY: the handle is alive and locks its own state.
+        unsafe {
+            backgroundFinish(native)
+            if backgroundOnMain() != 0 {
+                backgroundDropBar(native)
+                return
+            }
+            discard backgroundRef(native)
+        }
+        discard glib.IdleAddFull(
+            0,
+            fn() bool capture(native) {
+                backgroundDropBar(native)
+                // SAFETY: drops the reference taken for this callback.
+                unsafe {
+                    backgroundUnref(native)
+                }
+                false
+            }
+        )
+    }
+
+    fn drop(&self) void {
+        if isNull(self.native) return
+        // SAFETY: the reference held by this value is released once.
+        unsafe {
+            backgroundUnref(self.native)
+        }
+    }
+}
+
+// Lowers the calling thread now; Finish restores it.
+fn EnterBackgroundWork() BackgroundWork {
+    // SAFETY: the new handle is owned by the returned value.
+    unsafe {
+        return BackgroundWork { native = backgroundNew(backgroundCurrentTid(), 1) }
+    }
+}
+
+// Makes work on the main thread that follows a progress bar; a worker
+// thread joins it with Share and Enter.
+fn NewBackgroundWork(bar sit.IsWidget) BackgroundWork {
+    const work = backgroundHandle(0, 1)
+    work.Follow(bar)
+    work
+}
+
+fn backgroundHandle(id i32, thread i32) BackgroundWork {
+    // SAFETY: the new handle is owned by the returned value.
+    unsafe {
+        return BackgroundWork { native = backgroundNew(id, thread) }
+    }
+}
+
+// Tracks whether a bar is in view without changing any priority.
+fn ObserveBackgroundWork() BackgroundWork {
+    // SAFETY: the new handle is owned by the returned value.
+    unsafe {
+        return BackgroundWork { native = backgroundNew(0, 0) }
+    }
+}
+
+// Lowers a whole process with its threads and children.
+fn BackgroundWorkForProcess(pid i32) BackgroundWork {
+    // SAFETY: the new handle is owned by the returned value.
+    unsafe {
+        return BackgroundWork { native = backgroundNew(pid, 0) }
+    }
+}
+
+// Lowers the CPU and disk priority of the whole process for good.
+fn LowerProcessPriority() void {
+    // SAFETY: changes only the priority of this process.
+    unsafe {
+        backgroundLowerSelf()
+    }
+}
+
+fn backgroundKey(native *void) String {
+    "background-work:" + texts.FormatUnsigned(u64.From(pointerAddress(native)), 16)
+}
+
+fn backgroundState(native *void) *void {
+    ObjectPointer(MainState(), backgroundKey(native))
+}
+
+fn backgroundAddHandler(state *void, key String, id u64) void {
+    const listed = ObjectText(state, key)
+    const entry = texts.FormatUnsigned(id, 10)
+    if listed == "" {
+        SetObjectText(state, key, entry)
+        return
+    }
+    SetObjectText(state, key, listed + "," + entry)
+}
+
+fn backgroundDropHandlers(state *void, key String, instance *void) void {
+    const listed = ObjectText(state, key)
+    SetObjectText(state, key, "")
+    if listed == "" || isNull(instance) return
+    const entries = texts.Split(listed, 44)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index = index + 1
+        const id = texts.ParseUnsigned(entry, 10, 64) else {
+            continue
+        }
+        gobject.Disconnect(instance, id)
+    }
+}
+
+fn backgroundFollow(native *void, bar *void) void {
+    backgroundUnfollow(native)
+    // SAFETY: the handle is alive while the caller holds it.
+    unsafe {
+        if backgroundFinished(native) != 0 return
+    }
+    const holder = NewStateObject()
+    const state = holder.Pointer()
+    // SAFETY: the state keeps its own reference until the bar is dropped.
+    unsafe {
+        SetObjectPointer(state, "native", backgroundRef(native))
+    }
+    SetObjectReference(state, "bar", bar)
+    SetObjectReference(MainState(), backgroundKey(native), state)
+    backgroundAddHandler(
+        state,
+        "bar-handlers",
+        connectEvent(
+            bar,
+            "map",
+            fn() void capture(native) {
+            backgroundUpdate(native)
+        }
+        )
+    )
+    backgroundAddHandler(
+        state,
+        "bar-handlers",
+        connectEvent(
+            bar,
+            "unmap",
+            fn() void capture(native) {
+            backgroundUpdate(native)
+        }
+        )
+    )
+    backgroundAddHandler(
+        state,
+        "bar-handlers",
+        gobject.ConnectNotice(
+            bar,
+            "notify::root",
+            fn() void capture(native) {
+            backgroundWatchWindow(native)
+            backgroundUpdate(native)
+        }
+        )
+    )
+    backgroundWatchWindow(native)
+    backgroundUpdate(native)
+}
+
+fn backgroundUnfollow(native *void) void {
+    backgroundDropBar(native)
+    // SAFETY: the handle is alive while the caller holds it.
+    unsafe {
+        backgroundSetForeground(native, 0)
+    }
+}
+
+fn backgroundDropBar(native *void) void {
+    const state = backgroundState(native)
+    if isNull(state) return
+    backgroundUnwatchWindow(state)
+    backgroundDropHandlers(state, "bar-handlers", ObjectPointer(state, "bar"))
+    const kept = ObjectPointer(state, "native")
+    SetObjectPointer(state, "native", nullPointer())
+    ForgetObjectData(MainState(), backgroundKey(native))
+    if isNull(kept) return
+    // SAFETY: releases the reference the state took in backgroundFollow.
+    unsafe {
+        backgroundUnref(kept)
+    }
+}
+
+fn backgroundWatchWindow(native *void) void {
+    const state = backgroundState(native)
+    if isNull(state) return
+    backgroundUnwatchWindow(state)
+    const bar = ObjectPointer(state, "bar")
+    if isNull(bar) return
+    var window = nullPointer()
+    match sit.WidgetFrom(bar, false).GetRoot() {
+        Some(root): {
+            window = root.Pointer()
+        }
+        None: {
+            return
+        }
+    }
+    if !gobject.InstanceIsA(window, sit.WindowType()) return
+    SetObjectReference(state, "window", window)
+    const watched = texts.Split("is-active,suspended,visible", 44)
+    var index = 0
+    while index < watched.Len() {
+        backgroundAddHandler(
+            state,
+            "window-handlers",
+            gobject.ConnectNotice(
+                window,
+                "notify::" + watched.At(index),
+                fn() void capture(native) {
+                backgroundUpdate(native)
+            }
+            )
+        )
+        index = index + 1
+    }
+}
+
+fn backgroundUnwatchWindow(state *void) void {
+    const window = ObjectPointer(state, "window")
+    backgroundDropHandlers(state, "window-handlers", window)
+    if isNull(window) return
+    ForgetObjectData(state, "window")
+}
+
+fn backgroundUpdate(native *void) void {
+    const state = backgroundState(native)
+    var value = false
+    if !isNull(state) {
+        const bar = ObjectPointer(state, "bar")
+        const window = ObjectPointer(state, "window")
+        if !isNull(bar) && !isNull(window) {
+            const shown = sit.WindowFrom(window, false)
+            value = sit.WidgetFrom(bar, false).GetMapped() &&
+                shown.GetVisible() &&
+                shown.IsActive() &&
+                !shown.IsSuspended()
+        }
+    }
+    const flag = if value { 1 } else { 0 }
+    // SAFETY: the handle is alive while a follow state or caller holds it.
+    unsafe {
+        backgroundSetForeground(native, flag)
+    }
+}
