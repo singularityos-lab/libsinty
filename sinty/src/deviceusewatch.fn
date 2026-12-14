@@ -1,0 +1,180 @@
+package sinty
+
+import linux
+import sit.glib
+import sit.gobject
+import std.text
+import texts
+
+extern c fn watchDeviceFd(
+    priority i32,
+    fd i32,
+    conditions u32,
+    callback extern c fn(i32, u32, *void) i32,
+    data *void,
+    destroy extern c fn(*void) void
+) u32 as g_unix_fd_add_full
+
+fn deviceOpenEvents() u32 { 56 }
+
+fn deviceFolderEvents() u32 { 960 }
+
+fn deviceSettleMilliseconds() u32 { 150 }
+
+struct deviceWatchFile {
+    fd i32
+
+    fn drain(self) void {
+        var reading = true
+        while reading {
+            const data = linux.ReadSome(self.fd, 4096) else {
+                return
+            }
+            const size = data.Len() else { return }
+            reading = size > 0
+        }
+    }
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.fd)
+    }
+}
+
+// Watches the device files whose path starts with a prefix, such as
+// "/dev/video", for being opened and closed, and their folder for devices
+// that come and go. Changed runs once a burst of events settles.
+struct DeviceUseWatch {
+    // Holds the state of the watch.
+    State gobject.Object
+
+    fn pointer(self) *void {
+        self.State.Pointer()
+    }
+
+    // Tells whether every present device is watched; when not, callers
+    // poll as well.
+    fn Complete(self) bool {
+        ObjectText(self.pointer(), "device-watch-complete") == "1"
+    }
+
+    // Stops the watch and closes its descriptor.
+    fn Stop(self) void {
+        const state = self.pointer()
+        const settle = ObjectNumber(state, "device-watch-settle", 0.0)
+        if settle > 0.0 {
+            discard glib.SourceRemove(RoundToUnsigned(settle))
+        }
+        SetObjectNumber(state, "device-watch-settle", 0.0)
+        StopAttributeWatch(RoundToUnsigned(ObjectNumber(state,
+            "device-watch-source", 0.0)))
+        SetObjectNumber(state, "device-watch-source", 0.0)
+        SetObjectText(state, "device-watch-complete", "")
+    }
+}
+
+fn deviceWatchFolder(prefix String) String {
+    glib.PathGetDirname(prefix)
+}
+
+fn deviceWatchBase(prefix String) String {
+    glib.PathGetBasename(prefix)
+}
+
+fn watchDevices(state *void, fd i32) bool {
+    const prefix = ObjectText(state, "device-watch-prefix")
+    const folder = deviceWatchFolder(prefix)
+    const base = deviceWatchBase(prefix)
+    if !IsFolder(folder) return false
+    const watched = texts.Split(ObjectText(state, "device-watch-paths"), 10)
+    var present = texts.NewList()
+    var all = true
+    const names = FolderNames(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.StartsWith(name, base) continue
+        const path = folder + "/" + name
+        if watched.Contains(path) {
+            present.Append($path)
+            continue
+        }
+        match linux.WatchPath(fd, path, deviceOpenEvents()) {
+            Ok(watch): {
+                discard watch
+                present.Append($path)
+            }
+            Err(_): {
+                all = false
+            }
+        }
+    }
+    SetObjectText(state, "device-watch-paths", texts.Join(present, "\n"))
+    all
+}
+
+fn deviceEventsArrived(state *void, file deviceWatchFile) void {
+    file.drain()
+    var complete = ""
+    if watchDevices(state, file.fd) { complete = "1" }
+    SetObjectText(state, "device-watch-complete", complete)
+    if ObjectNumber(state, "device-watch-settle", 0.0) > 0.0 return
+    const settle = glib.TimeoutAddFull(0, deviceSettleMilliseconds(),
+        fn() bool capture(state) {
+            SetObjectNumber(state, "device-watch-settle", 0.0)
+            EmitObjectEvent(state, "device-watch-changed")
+            false
+        })
+    SetObjectNumber(state, "device-watch-settle", FloatOfUnsigned(settle))
+}
+
+// Starts watching the devices whose path starts with prefix. The watch
+// lives until Stop; Complete tells whether it covers every device.
+fn WatchDeviceUse(prefix String, $changed fn() void) DeviceUseWatch {
+    const state = NewStateObject()
+    const pointer = state.Pointer()
+    const watch = DeviceUseWatch { State = state }
+    SetObjectText(pointer, "device-watch-prefix", prefix)
+    discard ConnectObjectEvent(pointer, "device-watch-changed", $changed)
+    const fd = linux.NewWatcher() else { return watch }
+    const folder = deviceWatchFolder(prefix)
+    match linux.WatchPath(fd, folder, deviceFolderEvents()) {
+        Ok(found): {
+            discard found
+        }
+        Err(_): {
+            linux.CloseDescriptor(fd)
+            return watch
+        }
+    }
+    const file = deviceWatchFile { fd = fd }
+    const held = gobject.ObjectFrom(pointer, false)
+    const callback = cCallback<extern c fn(i32, u32, *void) i32>(
+        fn(current i32, flags u32) i32 capture($file, $held) {
+            if current != file.fd || (flags & 56) != 0 return 0
+            deviceEventsArrived(held.Pointer(), file)
+            1
+        },
+        userData = 3
+    )
+    const native = $callback.IntoNative()
+    // SAFETY: GLib owns the closure and closes the watcher on removal.
+    unsafe {
+        const source = watchDeviceFd(
+            0, fd, 1, native.Function, native.Data, native.Destroy
+        )
+        SetObjectNumber(pointer, "device-watch-source",
+            FloatOfUnsigned(source))
+    }
+    var complete = ""
+    if watchDevices(pointer, fd) { complete = "1" }
+    SetObjectText(pointer, "device-watch-complete", complete)
+    watch
+}
+
+// Returns the watch whose state object is at a pointer.
+//
+// SAFETY: the pointer must be the state of a live watch.
+fn DeviceUseWatchFrom(pointer *void) DeviceUseWatch {
+    DeviceUseWatch { State = gobject.ObjectFrom(pointer, false) }
+}

@@ -1,0 +1,184 @@
+package sinty
+
+import sit.gio
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+extern c fn appInfoExecutable(info *void) *const u8 as g_app_info_get_executable
+
+extern c fn currentProcessId() i32 as getpid
+
+extern c fn desktopAppInfoFromFile(
+    path *const u8
+) *void as g_desktop_app_info_new_from_filename
+
+fn launchedDesktopKey() String { "GIO_LAUNCHED_DESKTOP_FILE=" }
+
+fn shownDesktopApp(info *void) Option<DesktopApp> {
+    // SAFETY: the info is alive for the call; the icon gains a reference.
+    unsafe {
+        const id = appInfoId(info)
+        if isNull(pointerCast<*void>(id)) return .None
+        const icon = appInfoIcon(info)
+        var picture = Option<gio.Icon>.None
+        if !isNull(icon) {
+            picture = .Some(gio.IconFrom(gobject.Ref(icon), true))
+        }
+        return .Some(DesktopApp {
+            Id = glib.TextFromPointer(id)
+            Name = optionalText(appInfoName(info))
+            Description = optionalText(appInfoDescription(info))
+            Icon = picture
+        })
+    }
+}
+
+fn takeShownApp(info *void) Option<DesktopApp> {
+    // SAFETY: the reference handed over is released once here.
+    unsafe {
+        if isNull(info) return .None
+        const found = shownDesktopApp(info)
+        appInfoRelease(info)
+        return found
+    }
+}
+
+// Finds the installed app with a desktop id such as
+// "org.example.App.desktop"; names come as the desktop shows them.
+fn DesktopAppForId(id String) Option<DesktopApp> {
+    const named = glib.NewCText(id)
+    // SAFETY: the new info is handed to takeShownApp.
+    unsafe {
+        return takeShownApp(desktopAppInfoNew(named.Pointer()))
+    }
+}
+
+// Finds the app whose desktop file is at a path.
+fn DesktopAppForFile(path String) Option<DesktopApp> {
+    const named = glib.NewCText(path)
+    // SAFETY: the new info is handed to takeShownApp.
+    unsafe {
+        return takeShownApp(desktopAppInfoFromFile(named.Pointer()))
+    }
+}
+
+// Finds the installed app for an executable name: the app whose desktop
+// id is that name, then the first app whose command runs it.
+fn DesktopAppForExecutable(name String) Option<DesktopApp> {
+    if name == "" return .None
+    match DesktopAppForId(name + ".desktop") {
+        Some(found): {
+            return .Some(found)
+        }
+        None: {}
+    }
+    var result = Option<DesktopApp>.None
+    var matched = false
+    // SAFETY: the list and its references are released once here.
+    unsafe {
+        const list = appInfoAll()
+        var node = list
+        while !isNull(node) {
+            const info = *pointerCast<**void>(node)
+            if !matched {
+                const command = appInfoExecutable(info)
+                if !isNull(pointerCast<*void>(command)) &&
+                    glib.PathGetBasename(glib.TextFromPointer(command)) ==
+                    name {
+                    result = shownDesktopApp(info)
+                    matched = true
+                }
+            }
+            appInfoRelease(info)
+            node = *pointerFromAddress<**void>(pointerAddress(node) + 8)
+        }
+        listFree(list)
+    }
+    result
+}
+
+// Returns the id of the running process.
+fn ProcessId() i32 {
+    // SAFETY: getpid has no arguments and cannot fail.
+    unsafe {
+        return currentProcessId()
+    }
+}
+
+fn processPath(pid i32, entry String) String {
+    "/proc/" + format.I32(pid) + "/" + entry
+}
+
+// Returns the command name of a process, or "" when it is gone.
+fn ProcessCommandName(pid i32) String {
+    const contents = fs.ReadTextSync(processPath(pid, "comm"), 4096) else {
+        return ""
+    }
+    texts.Trim(contents)
+}
+
+// Returns the file name of the program a process runs, or "" when it
+// cannot be read.
+fn ProcessExecutableName(pid i32) String {
+    match glib.FileReadLink(processPath(pid, "exe")) {
+        Ok(target): glib.PathGetBasename(target)
+        Err(_): ""
+    }
+}
+
+fn launchedDesktopFile(pid i32) String {
+    const raw = fs.ReadBytesSync(processPath(pid, "environ"), 1048576) else {
+        return ""
+    }
+    const length = raw.Len() else { return "" }
+    const key = launchedDesktopKey()
+    var start u64 = 0
+    var index u64 = 0
+    while index <= length {
+        var ended = index == length
+        if !ended {
+            const byte = raw.At(index) else { return "" }
+            ended = byte == 0
+        }
+        if ended {
+            const item = environItem(raw, start, index)
+            if text.StartsWith(item, key) {
+                return texts.Slice(item, text.ByteLen(key), text.ByteLen(item))
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    ""
+}
+
+fn environItem(raw bytes.Bytes, start u64, end u64) String {
+    if end <= start return ""
+    const part = raw.Slice(start, end) else { return "" }
+    const value = part.Text() else { return "" }
+    value
+}
+
+// Finds the app a process belongs to: the desktop file its launcher
+// recorded in its environment, then the app for its program name.
+fn DesktopAppForProcess(pid i32) Option<DesktopApp> {
+    const launched = launchedDesktopFile(pid)
+    if launched != "" {
+        match DesktopAppForFile(launched) {
+            Some(found): {
+                return .Some(found)
+            }
+            None: {}
+        }
+    }
+    var program = ProcessExecutableName(pid)
+    if program == "" {
+        program = ProcessCommandName(pid)
+    }
+    DesktopAppForExecutable(program)
+}
