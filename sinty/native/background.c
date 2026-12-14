@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include <glib.h>
 
 #include <dirent.h>
