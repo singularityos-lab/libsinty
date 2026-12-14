@@ -1,0 +1,191 @@
+package sinty.system
+
+import sinty.collections as col
+import sit.glib
+import std.format
+import std.parse
+import std.text
+import texts
+
+// An app that is receiving pictures from a camera.
+struct CameraClient {
+    // Holds the name the app gave to its stream, such as "Firefox".
+    Name String
+    // Holds the portal app id when the app came through a portal, or "".
+    AppId String
+    // Holds the process id of the app, or 0 when unknown.
+    Pid i32
+    // Holds the executable name of the app, or "".
+    Binary String
+
+    // Returns a separate copy.
+    fn Clone(self) CameraClient {
+        CameraClient {
+            Name = text.Copy(self.Name)
+            AppId = text.Copy(self.AppId)
+            Pid = self.Pid
+            Binary = text.Copy(self.Binary)
+        }
+    }
+}
+
+fn graphNodeKind() i32 { 1 }
+
+fn graphClientKind() i32 { 2 }
+
+fn graphProp(record *const u8, key String) String {
+    // SAFETY: the graph owns both counted arrays until audioGraphFree.
+    unsafe {
+        const count = pointerCast<*const usize>(record + 16)
+        const arrays = pointerCast<*const *const *const u8>(count + 1)
+        const names = *arrays
+        const values = *(arrays + 1)
+        if isNull(names) || isNull(values) return ""
+        var index usize = 0
+        while index < *count {
+            if glib.TextFromPointer(*(names + index)) == key {
+                return glib.TextFromPointer(*(values + index))
+            }
+            index += 1
+        }
+    }
+    ""
+}
+
+fn graphHas(record *const u8, key String) bool {
+    // SAFETY: the graph owns both counted arrays until audioGraphFree.
+    unsafe {
+        const count = pointerCast<*const usize>(record + 16)
+        const arrays = pointerCast<*const *const *const u8>(count + 1)
+        const names = *arrays
+        if isNull(names) return false
+        var index usize = 0
+        while index < *count {
+            if glib.TextFromPointer(*(names + index)) == key return true
+            index += 1
+        }
+    }
+    false
+}
+
+fn graphFind(graph *void, kind i32, id u32) *const u8 {
+    // SAFETY: rows stay owned by the graph the caller holds.
+    unsafe {
+        const count = audioGraphCount(graph)
+        var index usize = 0
+        while index < count {
+            const record = audioGraphAt(graph, index)
+            if !isNull(record) && atI32(record, 4) == kind &&
+                atU32(record, 0) == id {
+                return record
+            }
+            index += 1
+        }
+        return null<*const u8>()
+    }
+}
+
+fn isCameraNode(record *const u8) bool {
+    const api = graphProp(record, "device.api")
+    if api == "v4l2" || api == "libcamera" return true
+    if graphHas(record, "api.v4l2.path") return true
+    if graphHas(record, "api.libcamera.location") return true
+    const factory = graphProp(record, "factory.name")
+    text.StartsWith(factory, "api.v4l2") || text.StartsWith(factory,
+        "api.libcamera")
+}
+
+fn streamProp(stream *const u8, client *const u8, key String) String {
+    const mine = graphProp(stream, key)
+    if mine != "" return mine
+    // SAFETY: a null client row means the stream names no client.
+    unsafe {
+        if isNull(client) return ""
+    }
+    graphProp(client, key)
+}
+
+fn cameraClientOf(stream *const u8, client *const u8) CameraClient {
+    var name = streamProp(stream, client, "application.name")
+    if name == "" {
+        name = streamProp(stream, client, "node.name")
+    }
+    var pid = 0
+    match parse.I32(streamProp(stream, client, "application.process.id")) {
+        Ok(found): {
+            pid = found
+        }
+        Err(_): {}
+    }
+    CameraClient {
+        Name = name
+        AppId = streamProp(stream, client, "pipewire.access.portal.app_id")
+        Pid = pid
+        Binary = streamProp(stream, client, "application.process.binary")
+    }
+}
+
+fn streamClient(graph *void, stream *const u8) *const u8 {
+    match parse.U32(graphProp(stream, "client.id")) {
+        Ok(id): graphFind(graph, graphClientKind(), id)
+        Err(_): {
+            // SAFETY: a null row tells the caller there is no client.
+            unsafe {
+                return null<*const u8>()
+            }
+        }
+    }
+}
+
+fn cameraStream(graph *void, link *const u8) *const u8 {
+    // SAFETY: rows stay owned by the graph the caller holds.
+    unsafe {
+        const none = null<*const u8>()
+        const camera = graphFind(graph, graphNodeKind(), atU32(link, 8))
+        if isNull(camera) return none
+        if graphProp(camera, "media.class") != "Video/Source" return none
+        if !isCameraNode(camera) return none
+        const stream = graphFind(graph, graphNodeKind(), atU32(link, 12))
+        if isNull(stream) return none
+        const kind = graphProp(stream, "media.class")
+        if !text.StartsWith(kind, "Stream/Input/Video") return none
+        return stream
+    }
+}
+
+// Finds the apps whose video streams a link connects to a camera source:
+// a Video/Source node of the v4l2 or libcamera backend. Names and ids
+// come from the stream node, completed by its client. Apps that reach a
+// camera through the camera portal go through PipeWire, which holds the
+// device itself. Blocks on the PipeWire graph; run it off the UI thread.
+fn CameraClientsNow() col.Vec<CameraClient> {
+    var clients = col.NewVec<CameraClient>()
+    var seen = texts.NewList()
+    // SAFETY: every row is read before the graph is released here.
+    unsafe {
+        var graph = null<*void>()
+        const result = audioGraph(addressOf(graph))
+        if isNull(graph) return clients
+        if result < 0 {
+            audioGraphFree(graph)
+            return clients
+        }
+        const count = audioGraphCount(graph)
+        var index usize = 0
+        while index < count {
+            const link = audioGraphAt(graph, index)
+            index += 1
+            if isNull(link) continue
+            const kind = atI32(link, 4)
+            if kind == graphNodeKind() || kind == graphClientKind() continue
+            const stream = cameraStream(graph, link)
+            if isNull(stream) continue
+            const input = format.U32(atU32(link, 12))
+            if seen.Contains(input) continue
+            seen.Append($input)
+            clients.Push(cameraClientOf(stream, streamClient(graph, stream)))
+        }
+        audioGraphFree(graph)
+    }
+    clients
+}
