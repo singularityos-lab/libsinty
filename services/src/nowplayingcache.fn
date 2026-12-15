@@ -1,0 +1,380 @@
+package sinty.services
+
+import sinty
+import sit.glib
+import std.fs
+import std.text
+import texts
+import xdg
+
+// Follows the media player the shell shows: what it plays, its cover and
+// where the track is.
+struct NowPlayingCache {
+    State *void
+
+    fn field(self, key String) String { sinty.ObjectText(self.State, key) }
+
+    fn setText(self, key String, value String) void { sinty.SetObjectText(self.State, key, value) }
+
+    // Returns the title of the track.
+    fn Title(self) String { self.field("title") }
+
+    // Returns the artists of the track, joined by commas.
+    fn Artist(self) String { self.field("artist") }
+
+    // Returns the desktop entry of the player.
+    fn AppId(self) String { self.field("app-id") }
+
+    // Tells whether the player is playing.
+    fn Playing(self) bool { sinty.ObjectHas(self.State, "playing") }
+
+    // Returns the cached cover file, or "" without a cover.
+    fn CoverPath(self) String { self.field("cover-path") }
+
+    // Counts the covers loaded so far, so views can tell a new cover from
+    // the same path.
+    fn CoverSerial(self) u32 {
+        const value = sinty.ObjectInt64(self.State, "cover-serial", 0)
+        const serial = match u32.From(value) {
+            Ok(found): found
+            Err(_): 0
+        }
+        serial
+    }
+
+    // Tells whether a player is followed.
+    fn Active(self) bool { self.field("player") != "" }
+
+    // Returns the length of the track in microseconds, or 0.
+    fn LengthUs(self) i64 { sinty.ObjectInt64(self.State, "length-us", 0) }
+
+    // Returns where the track is now in microseconds.
+    fn PositionUs(self) i64 {
+        var position = sinty.ObjectInt64(self.State, "position-us", 0)
+        if self.Playing() { position += glib.GetMonotonicTime() - sinty.ObjectInt64(self.State, "sampled-us", 0) }
+        const length = self.LengthUs()
+        if length > 0 {
+            if position < 0 return 0
+            if position > length return length
+            return position
+        }
+        if position < 0 return 0
+        position
+    }
+
+    // Calls handler whenever what plays changes.
+    fn ConnectChanged(self, $handler fn() void) i32 { sinty.ConnectObjectEvent(self.State, "changed", $handler) }
+
+    // Removes a handler added with ConnectChanged.
+    fn DisconnectChanged(self, id i32) void { sinty.DisconnectObjectEvent(self.State, "changed", id) }
+
+    fn changed(self) void { sinty.EmitObjectEvent(self.State, "changed") }
+
+    // Toggles playback.
+    fn PlayPause(self) void { self.control("PlayPause") }
+
+    // Skips to the next track.
+    fn Next(self) void { self.control("Next") }
+
+    // Goes back to the previous track.
+    fn Previous(self) void { self.control("Previous") }
+
+    fn control(self, method String) void {
+        const player = self.field("player")
+        if player == "" return
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        const name = text.Copy(method)
+        bus.CallWith(player, mprisPath(), mprisPlayer(), method, sinty.VariantTuple0(), 0, 1000,
+            fn(reply Option<sinty.Variant>, failure String) void capture($name) {
+                match reply {
+                    Some(_): {}
+                    None: { glib.Warning("", "NowPlayingCache: " + name + " failed: " + failure) }
+                }
+            })
+    }
+
+    fn setup(self) void {
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: {
+                glib.Warning("", "NowPlayingCache: cannot get session bus")
+                return
+            }
+        }
+        const state = self.State
+        const watch = bus.SubscribeWith("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+            "/org/freedesktop/DBus", "org.mpris.MediaPlayer2", sinty.BusMatchArgumentNamespace(),
+            fn(sender String, parameters sinty.Variant) void capture(state) {
+                discard sender
+                const cache = NowPlayingCache { State = state }
+                const name = parameters.At(0).Text()
+                const owner = parameters.At(2).Text()
+                if !text.StartsWith(name, mprisPrefix()) return
+                if owner != "" {
+                    cache.connectToPlayer(name)
+                    return
+                }
+                if name != cache.field("player") return
+                cache.disconnectPlayer()
+                cache.setText("player", "")
+                cache.clearCache()
+                cache.resetState()
+                cache.findPlayer()
+            })
+        sinty.SetObjectInt64(self.State, "name-watch", i64.From(watch))
+        self.findPlayer()
+    }
+
+    fn findPlayer(self) void {
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        const state = self.State
+        bus.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames",
+            sinty.VariantTuple0(), 0, 1000, fn(reply Option<sinty.Variant>, failure String) void capture(state) {
+                discard failure
+                match reply {
+                    Some(value): { NowPlayingCache { State = state }.playersListed(value.At(0).Strings()) }
+                    None: {}
+                }
+            })
+    }
+
+    fn playersListed(self, names texts.List) void {
+        var players = texts.NewList()
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if text.StartsWith(name, mprisPrefix()) { players.Append(text.Copy(name)) }
+        }
+        if players.Len() == 0 return
+        const first = text.Copy(players.At(0))
+        self.probePlayers(players, 0, first)
+    }
+
+    fn probePlayers(self, players texts.List, index i32, best String) void {
+        if index >= players.Len() {
+            self.connectToPlayer(best)
+            return
+        }
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        const state = self.State
+        const name = text.Copy(players.At(index))
+        const probed = text.Copy(name)
+        const fallback = text.Copy(best)
+        const remaining = copyPlayerNames(players)
+        bus.CallWith(name, mprisPath(), propertiesInterface(), "Get",
+            sinty.VariantTuple2(sinty.VariantText(mprisPlayer()), sinty.VariantText("PlaybackStatus")), 0, 500,
+            fn(reply Option<sinty.Variant>, failure String) void capture(state, $remaining, index, $probed, $fallback) {
+                discard failure
+                const cache = NowPlayingCache { State = state }
+                var playing = false
+                match reply {
+                    Some(value): { playing = value.At(0).Unboxed().Text() == "Playing" }
+                    None: {}
+                }
+                if playing {
+                    cache.connectToPlayer(probed)
+                    return
+                }
+                cache.probePlayers(remaining, index + 1, fallback)
+            })
+    }
+
+    fn connectToPlayer(self, name String) void {
+        if name == self.field("player") return
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        self.disconnectPlayer()
+        self.setText("player", name)
+        sinty.ForgetObjectData(self.State, "last-art-url")
+        const state = self.State
+        const player = text.Copy(name)
+        const watch = bus.SubscribeWith(name, propertiesInterface(), "PropertiesChanged", mprisPath(), mprisPlayer(), 0,
+            fn(sender String, parameters sinty.Variant) void capture(state, $player) {
+                discard sender
+                discard parameters
+                NowPlayingCache { State = state }.refresh(player)
+            })
+        sinty.SetObjectInt64(self.State, "properties-watch", i64.From(watch))
+        self.loadIdentity(name)
+        self.refresh(name)
+    }
+
+    fn resetState(self) void {
+        self.setText("title", "")
+        self.setText("artist", "")
+        self.setText("app-id", "")
+        sinty.ForgetObjectData(self.State, "playing")
+        self.setText("cover-path", "")
+        sinty.SetObjectInt64(self.State, "length-us", 0)
+        sinty.SetObjectInt64(self.State, "position-us", 0)
+        self.changed()
+    }
+
+    fn loadIdentity(self, name String) void {
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        const state = self.State
+        const player = text.Copy(name)
+        bus.CallWith(name, mprisPath(), propertiesInterface(), "Get",
+            sinty.VariantTuple2(sinty.VariantText("org.mpris.MediaPlayer2"), sinty.VariantText("DesktopEntry")), 0, 1000,
+            fn(reply Option<sinty.Variant>, failure String) void capture(state, $player) {
+                discard failure
+                var entry = ""
+                match reply {
+                    Some(value): {
+                        const inner = value.At(0).Unboxed()
+                        if inner.Is("s") { entry = inner.Text() }
+                    }
+                    None: {}
+                }
+                const cache = NowPlayingCache { State = state }
+                if player != cache.field("player") return
+                cache.setText("app-id", entry)
+                cache.changed()
+            })
+    }
+
+    fn refresh(self, name String) void {
+        if name != self.field("player") return
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        const state = self.State
+        const player = text.Copy(name)
+        bus.CallWith(name, mprisPath(), propertiesInterface(), "GetAll",
+            sinty.VariantTuple1(sinty.VariantText(mprisPlayer())), 0, 1000,
+            fn(reply Option<sinty.Variant>, failure String) void capture(state, $player) {
+                discard failure
+                match reply {
+                    Some(value): { NowPlayingCache { State = state }.apply(player, value.At(0)) }
+                    None: {}
+                }
+            })
+    }
+
+    fn apply(self, name String, properties sinty.Variant) void {
+        if name != self.field("player") return
+        const nowPlaying = TextOf(properties, "PlaybackStatus", "") == "Playing"
+        var title = ""
+        var artist = ""
+        var length i64 = 0
+        match properties.Lookup("Metadata") {
+            Some(metadata): {
+                length = trackLength(metadata)
+                title = TextOf(metadata, "xesam:title", "")
+                artist = trackArtist(metadata)
+                self.updateArt(metadata)
+            }
+            None: {}
+        }
+        sinty.SetObjectInt64(self.State, "position-us", Int64Of(properties, "Position", 0))
+        sinty.SetObjectInt64(self.State, "sampled-us", glib.GetMonotonicTime())
+        if nowPlaying == self.Playing() && title == self.Title() && artist == self.Artist() && length == self.LengthUs() return
+        if nowPlaying {
+            self.setText("playing", "1")
+        } else {
+            sinty.ForgetObjectData(self.State, "playing")
+        }
+        self.setText("title", title)
+        self.setText("artist", artist)
+        sinty.SetObjectInt64(self.State, "length-us", length)
+        self.changed()
+    }
+
+    fn disconnectPlayer(self) void {
+        const watch = sinty.ObjectInt64(self.State, "properties-watch", 0)
+        if watch == 0 return
+        const bus = match sinty.SessionBus() {
+            Some(found): found
+            None: { return }
+        }
+        const id = match u32.From(watch) {
+            Ok(found): found
+            Err(_): { return }
+        }
+        bus.Unsubscribe(id)
+        sinty.SetObjectInt64(self.State, "properties-watch", 0)
+    }
+
+    fn updateArt(self, metadata sinty.Variant) void {
+        const url = TextOf(metadata, "mpris:artUrl", "")
+        if sinty.ObjectHas(self.State, "last-art-url") && url == self.field("last-art-url") return
+        self.setText("last-art-url", url)
+        match CoverSourceOf(url) {
+            Missing: { self.clearCache() }
+            Local: {
+                if CacheLocalCover(url) {
+                    self.loadCover()
+                    return
+                }
+                self.clearCache()
+            }
+            Remote: { self.downloadRemote(url) }
+        }
+    }
+
+    fn downloadRemote(self, url String) void {
+        const state = self.State
+        const source = text.Copy(url)
+        const wanted = text.Copy(url)
+        discard sinty.RunWithResult<bool>(fn() bool capture($source) {
+            const input = text.Copy(source)
+            const job = spawn FetchCover($input)
+            $job.wait()
+        }, fn(ok bool) void capture(state, $wanted) {
+            if !ok return
+            const cache = NowPlayingCache { State = state }
+            if cache.field("last-art-url") != wanted return
+            cache.loadCover()
+        })
+    }
+
+    fn clearCache(self) void {
+        ClearCover()
+        if self.CoverPath() == "" return
+        self.setText("cover-path", "")
+        self.changed()
+    }
+
+    fn loadCover(self) void {
+        self.setText("cover-path", CoverCachePath())
+        sinty.SetObjectInt64(self.State, "cover-serial", sinty.ObjectInt64(self.State, "cover-serial", 0) + 1)
+        self.changed()
+    }
+}
+
+// Returns the cache every view shares, starting it on first use.
+fn NowPlayingCacheDefault() NowPlayingCache {
+    const state = sinty.MainService("now-playing-cache")
+    const cache = NowPlayingCache { State = state }
+    if sinty.ObjectHas(state, "started") return cache
+    sinty.SetObjectText(state, "started", "1")
+    discard glib.MkdirWithParents(xdg.CacheHome() + "/singularity", 448)
+    cache.setup()
+    cache
+}
+
+fn copyPlayerNames(names texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        copied.Append(text.Copy(names.At(index)))
+        index += 1
+    }
+    copied
+}
