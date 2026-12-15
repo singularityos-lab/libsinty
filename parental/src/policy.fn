@@ -1,0 +1,314 @@
+package sinty.parental
+
+import keyfile
+import sit.glib
+import std.format
+import std.parse
+import std.text
+import texts
+
+// What the policy says about the session at a given moment.
+enum Verdict {
+    Allowed
+    Warning
+    LimitReached
+    Bedtime
+}
+
+fn groupApps() String { "Apps" }
+
+fn groupTime() String { "Time" }
+
+fn groupWeb() String { "Web" }
+
+fn copyList(items texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < items.Len() {
+        copied.Append(text.Copy(items.At(index)))
+        index += 1
+    }
+    copied
+}
+
+fn clampInt(value i32, low i32, high i32) i32 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+fn twoDigits(value i32) String {
+    if value < 10 return "0" + format.I32(value)
+    format.I32(value)
+}
+
+// The limits a guardian set for one account.
+struct Policy {
+    UserName String
+    BlockedApps texts.List
+    DailyLimitMinutes i32
+    WarningMinutes i32
+    BedtimeEnabled bool
+    BedtimeStart i32
+    BedtimeEnd i32
+    WebFilterEnabled bool
+    WebAllowListedOnly bool
+    BlockedSites texts.List
+    AllowedSites texts.List
+
+    // Tells whether any limit applies.
+    fn IsActive(self) bool {
+        self.BlockedApps.Len() > 0 || self.DailyLimitMinutes > 0 || self.BedtimeEnabled || self.WebFilterEnabled
+    }
+
+    // Tells whether the app may not run.
+    fn BlocksApp(self, appId String) bool {
+        if appId == "" return false
+        const id = NormalizeAppId(appId)
+        var index = 0
+        while index < self.BlockedApps.Len() {
+            if NormalizeAppId(self.BlockedApps.At(index)) == id return true
+            index += 1
+        }
+        false
+    }
+
+    // Adds the app to the blocked list or takes it off.
+    fn SetAppBlocked(&self, appId String, blocked bool) void {
+        const id = NormalizeAppId(appId)
+        var list = texts.NewList()
+        var index = 0
+        while index < self.BlockedApps.Len() {
+            const item = self.BlockedApps.At(index)
+            if NormalizeAppId(item) != id { list.Append(text.Copy(item)) }
+            index += 1
+        }
+        if blocked { list.Append(text.Copy(id)) }
+        self.BlockedApps = list
+    }
+
+    // Tells whether the minute of the day falls in bedtime.
+    fn InBedtime(self, minuteOfDay i32) bool {
+        if !self.BedtimeEnabled || self.BedtimeStart == self.BedtimeEnd return false
+        if self.BedtimeStart < self.BedtimeEnd {
+            return minuteOfDay >= self.BedtimeStart && minuteOfDay < self.BedtimeEnd
+        }
+        minuteOfDay >= self.BedtimeStart || minuteOfDay < self.BedtimeEnd
+    }
+
+    // Returns the minutes until bedtime starts, 0 during bedtime and -1
+    // without one.
+    fn MinutesUntilBedtime(self, minuteOfDay i32) i32 {
+        if !self.BedtimeEnabled || self.BedtimeStart == self.BedtimeEnd return -1
+        if self.InBedtime(minuteOfDay) return 0
+        ((self.BedtimeStart - minuteOfDay) % 1440 + 1440) % 1440
+    }
+
+    // Returns the seconds of screen time left today, or -1 without a limit.
+    fn SecondsLeft(self, usedSeconds i64) i64 {
+        if self.DailyLimitMinutes <= 0 return -1
+        const left = i64.From(self.DailyLimitMinutes) * 60 - usedSeconds
+        if left < 0 return 0
+        left
+    }
+
+    // Judges the moment against the limits.
+    fn Evaluate(self, minuteOfDay i32, usedSeconds i64) Verdict {
+        if self.InBedtime(minuteOfDay) return .Bedtime
+        const left = self.SecondsLeft(usedSeconds)
+        if left == 0 return .LimitReached
+        var warn = self.WarningMinutes
+        if warn < 0 { warn = 0 }
+        if left > 0 && left <= i64.From(warn) * 60 return .Warning
+        const untilBed = self.MinutesUntilBedtime(minuteOfDay)
+        if untilBed > 0 && untilBed <= warn return .Warning
+        .Allowed
+    }
+
+    // Tells whether the web filter keeps the page from opening.
+    fn BlocksUri(self, uri String) bool {
+        if !self.WebFilterEnabled return false
+        const scheme = uriScheme(uri)
+        if scheme != "http" && scheme != "https" return false
+        const host = HostOf(uri)
+        if host == "" return false
+        if self.WebAllowListedOnly return !hostMatches(host, self.AllowedSites)
+        hostMatches(host, self.BlockedSites)
+    }
+
+    // Writes the policy as key file text.
+    fn ToData(self) String {
+        var file = keyfile.New()
+        discard file.SetStringList(groupApps(), "Blocked", self.BlockedApps)
+        discard file.SetInt64(groupTime(), "DailyLimitMinutes", i64.From(self.DailyLimitMinutes))
+        discard file.SetInt64(groupTime(), "WarningMinutes", i64.From(self.WarningMinutes))
+        discard file.SetBoolean(groupTime(), "Bedtime", self.BedtimeEnabled)
+        discard file.SetString(groupTime(), "BedtimeStart", FormatMinutes(self.BedtimeStart))
+        discard file.SetString(groupTime(), "BedtimeEnd", FormatMinutes(self.BedtimeEnd))
+        discard file.SetBoolean(groupWeb(), "Filter", self.WebFilterEnabled)
+        discard file.SetBoolean(groupWeb(), "AllowListedOnly", self.WebAllowListedOnly)
+        discard file.SetStringList(groupWeb(), "Blocked", self.BlockedSites)
+        discard file.SetStringList(groupWeb(), "Allowed", self.AllowedSites)
+        file.Text()
+    }
+
+    // Returns an independent copy.
+    fn Copy(self) Policy {
+        match PolicyFromData(self.UserName, self.ToData()) {
+            Ok(policy): policy
+            Err(_): NewPolicy(self.UserName)
+        }
+    }
+}
+
+// Returns a policy with no limits for the account.
+fn NewPolicy(userName String) Policy {
+    Policy {
+        UserName = text.Copy(userName)
+        BlockedApps = texts.NewList()
+        DailyLimitMinutes = 0
+        WarningMinutes = 5
+        BedtimeEnabled = false
+        BedtimeStart = 21 * 60
+        BedtimeEnd = 7 * 60
+        WebFilterEnabled = false
+        WebAllowListedOnly = false
+        BlockedSites = texts.NewList()
+        AllowedSites = texts.NewList()
+    }
+}
+
+// Returns the app id without the .desktop suffix, in lower case.
+fn NormalizeAppId(appId String) String {
+    var id = texts.Trim(appId)
+    if text.EndsWith(id, ".desktop") { id = texts.Slice(id, 0, text.ByteLen(id) - 8) }
+    texts.Lower(id)
+}
+
+// Reads a HH:MM time as minutes of the day, or the fallback.
+fn ParseMinutes(hhmm String, fallback i32) i32 {
+    const parts = texts.Split(texts.Trim(hhmm), 58)
+    if parts.Len() != 2 return fallback
+    const hours = parse.I32(parts.At(0)) else { return fallback }
+    const minutes = parse.I32(parts.At(1)) else { return fallback }
+    if hours < 0 || hours > 23 || minutes < 0 || minutes > 59 return fallback
+    hours * 60 + minutes
+}
+
+// Writes minutes of the day as HH:MM.
+fn FormatMinutes(minutes i32) String {
+    const wrapped = ((minutes % 1440) + 1440) % 1440
+    twoDigits(wrapped / 60) + ":" + twoDigits(wrapped % 60)
+}
+
+fn schemeByte(code u64, first bool) bool {
+    if (code >= 65 && code <= 90) || (code >= 97 && code <= 122) return true
+    if first return false
+    (code >= 48 && code <= 57) || code == 43 || code == 45 || code == 46
+}
+
+fn uriScheme(uri String) String {
+    const length = text.ByteLen(uri)
+    var index u64 = 0
+    while index < length {
+        const code = texts.ByteAt(uri, index)
+        if code == 58 {
+            if index == 0 return ""
+            return texts.Lower(texts.Slice(uri, 0, index))
+        }
+        if !schemeByte(code, index == 0) return ""
+        index += 1
+    }
+    ""
+}
+
+// Returns the host of an address in lower case without a trailing dot, or
+// the whole text when it has no scheme; empty when it cannot be read.
+fn HostOf(uri String) String {
+    var host = text.Copy(uri)
+    if uriScheme(uri) != "" {
+        const parsed = glib.UriParse(uri, 0) else { return "" }
+        host = parsed.Host()
+    }
+    if host == "" return ""
+    host = texts.Lower(host)
+    if text.EndsWith(host, ".") { host = texts.Slice(host, 0, text.ByteLen(host) - 1) }
+    host
+}
+
+// Reduces a site entry to the host it names, without www.
+fn NormalizeSite(site String) String {
+    var value = texts.Lower(texts.Trim(site))
+    if text.Contains(value, "://") {
+        const host = HostOf(value)
+        if host != "" { value = host }
+    }
+    match text.Find(value, "/") {
+        Some(slash): { value = texts.Slice(value, 0, slash) }
+        None: {}
+    }
+    if text.StartsWith(value, "www.") { value = texts.Slice(value, 4, text.ByteLen(value)) }
+    value
+}
+
+fn hostMatches(host String, sites texts.List) bool {
+    var index = 0
+    while index < sites.Len() {
+        const site = NormalizeSite(sites.At(index))
+        index += 1
+        if site == "" continue
+        if host == site || text.EndsWith(host, "." + site) return true
+    }
+    false
+}
+
+fn readList(file keyfile.KeyFile, group String, key String) texts.List {
+    var list = texts.NewList()
+    if !file.HasGroup(group) || !file.HasKey(group, key) return list
+    const items = file.StringList(group, key) else { return list }
+    var index = 0
+    while index < items.Len() {
+        const item = texts.Trim(items.At(index))
+        if item != "" { list.Append($item) }
+        index += 1
+    }
+    list
+}
+
+fn readInt(file keyfile.KeyFile, group String, key String, fallback i32) i32 {
+    if !file.HasGroup(group) || !file.HasKey(group, key) return fallback
+    const value = file.Integer(group, key) else { return fallback }
+    value
+}
+
+fn readBool(file keyfile.KeyFile, group String, key String, fallback bool) bool {
+    if !file.HasGroup(group) || !file.HasKey(group, key) return fallback
+    const value = file.Boolean(group, key) else { return fallback }
+    value
+}
+
+fn readString(file keyfile.KeyFile, group String, key String, fallback String) String {
+    if !file.HasGroup(group) || !file.HasKey(group, key) return text.Copy(fallback)
+    const value = file.String(group, key) else { return text.Copy(fallback) }
+    value
+}
+
+// Reads a policy from key file text.
+fn PolicyFromData(userName String, data String) Result<Policy, String> {
+    const file = match keyfile.Parse(data, keyfile.NoFlags()) {
+        Ok(parsed): parsed
+        Err(problem): { return .Err(text.Copy(problem.Message)) }
+    }
+    var policy = NewPolicy(userName)
+    policy.BlockedApps = readList(file, groupApps(), "Blocked")
+    policy.DailyLimitMinutes = clampInt(readInt(file, groupTime(), "DailyLimitMinutes", 0), 0, 24 * 60)
+    policy.WarningMinutes = clampInt(readInt(file, groupTime(), "WarningMinutes", 5), 0, 60)
+    policy.BedtimeEnabled = readBool(file, groupTime(), "Bedtime", false)
+    policy.BedtimeStart = ParseMinutes(readString(file, groupTime(), "BedtimeStart", "21:00"), 21 * 60)
+    policy.BedtimeEnd = ParseMinutes(readString(file, groupTime(), "BedtimeEnd", "07:00"), 7 * 60)
+    policy.WebFilterEnabled = readBool(file, groupWeb(), "Filter", false)
+    policy.WebAllowListedOnly = readBool(file, groupWeb(), "AllowListedOnly", false)
+    policy.BlockedSites = readList(file, groupWeb(), "Blocked")
+    policy.AllowedSites = readList(file, groupWeb(), "Allowed")
+    .Ok(policy)
+}

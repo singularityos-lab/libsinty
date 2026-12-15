@@ -1,0 +1,379 @@
+package sinty.parental
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as sjson
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.format
+import std.parse
+import std.fs
+import std.json as json
+import std.path as paths
+import std.text
+import texts
+
+// The time one app was used.
+struct AppUsage implements col.Cloner<AppUsage> {
+    AppId String
+    Seconds i64
+
+    fn Clone(self) AppUsage { AppUsage { AppId = text.Copy(self.AppId) Seconds = self.Seconds } }
+}
+
+fn usageOrder(first AppUsage, second AppUsage) i32 {
+    if first.Seconds == second.Seconds return text.Compare(first.AppId, second.AppId)
+    if first.Seconds > second.Seconds return -1
+    1
+}
+
+fn usageKey(day String, appId String) String { "u\t" + day + "\t" + appId }
+
+fn appsKey(day String) String { "apps\t" + day }
+
+fn lineList(value String) texts.List {
+    if value == "" return texts.NewList()
+    texts.Split(value, 10)
+}
+
+// The daily app usage of one account, kept in a JSON file.
+struct UsageStore {
+    State *void
+
+    fn path(self) String { sinty.ObjectText(self.State, "path") }
+
+    fn retentionDays(self) i32 { sinty.RoundToInt(sinty.ObjectNumber(self.State, "retention-days", 35.0)) }
+
+    fn dirty(self) bool { sinty.ObjectText(self.State, "dirty") == "1" }
+
+    fn setDirty(self, value bool) void { sinty.SetObjectText(self.State, "dirty", if value { "1" } else { "" }) }
+
+    fn days(self) texts.List { lineList(sinty.ObjectText(self.State, "days")) }
+
+    fn appsOf(self, day String) texts.List { lineList(sinty.ObjectText(self.State, appsKey(day))) }
+
+    // Returns the file the usage is kept in.
+    fn Path(self) String { self.path() }
+
+    // Tells whether the file could be read; false when access was denied.
+    fn Readable(self) bool { sinty.ObjectText(self.State, "unreadable") != "1" }
+
+    fn forgetAll(self) void {
+        const known = self.days()
+        var index = 0
+        while index < known.Len() {
+            const day = known.At(index)
+            const apps = self.appsOf(day)
+            var app = 0
+            while app < apps.Len() {
+                sinty.ForgetObjectData(self.State, usageKey(day, apps.At(app)))
+                app += 1
+            }
+            sinty.ForgetObjectData(self.State, appsKey(day))
+            index += 1
+        }
+        sinty.SetObjectText(self.State, "days", "")
+    }
+
+    fn put(self, day String, appId String, seconds i64) void {
+        var known = self.days()
+        if !known.Contains(day) {
+            known.Append(text.Copy(day))
+            sinty.SetObjectText(self.State, "days", texts.Join(known.Sorted(), "\n"))
+        }
+        var apps = self.appsOf(day)
+        if !apps.Contains(appId) {
+            apps.Append(text.Copy(appId))
+            sinty.SetObjectText(self.State, appsKey(day), texts.Join(apps, "\n"))
+        }
+        sinty.SetObjectInt64(self.State, usageKey(day, appId), seconds)
+    }
+
+    // Reads the file again, dropping what was not saved.
+    fn Load(self) void {
+        self.forgetAll()
+        sinty.SetObjectText(self.State, "unreadable", "")
+        const file = self.path()
+        if !glib.FileTest(file, glib.FileTestExists()) {
+            const folder = paths.Parent(file)
+            if glib.FileTest(folder, glib.FileTestExists()) && !glib.FileTest(folder, glib.FileTestIsDir()) {
+                sinty.SetObjectText(self.State, "unreadable", "1")
+            }
+            return
+        }
+        const content = match fs.ReadTextSync(file, 16777216) {
+            Ok(found): found
+            Err(problem): {
+                match problem {
+                    Permission: { sinty.SetObjectText(self.State, "unreadable", "1") }
+                    _: { glib.Warning("", "Screen time: cannot read " + file) }
+                }
+                return
+            }
+        }
+        const root = json.Parse(content) else {
+            glib.Warning("", "Screen time: cannot read " + file)
+            return
+        }
+        match root {
+            Object(fields): {
+                var object = fields
+                match sjson.TakeObject(&object, "days") {
+                    Some(stored): {
+                        var records = $stored
+                        self.loadDays(&records)
+                    }
+                    None: {}
+                }
+            }
+            _: {}
+        }
+    }
+
+    fn loadDays(self, &records json.Object) void {
+        while true {
+            const entry = match records.PopFront() {
+                Some(found): found
+                None: { break }
+            }
+            const json.ObjectEntry {
+                Key as day
+                Value as value
+            } = entry
+            match value {
+                Object(fields): {
+                    var apps = fields
+                    while true {
+                        const app = match apps.PopFront() {
+                            Some(found): found
+                            None: { break }
+                        }
+                        const json.ObjectEntry {
+                            Key as appId
+                            Value as amount
+                        } = app
+                        match amount {
+                            Number(decimal): {
+                                const seconds = parse.I64(decimal) else { continue }
+                                if seconds > 0 { self.put(day, appId, seconds) }
+                            }
+                            _: {}
+                        }
+                    }
+                }
+                _: {}
+            }
+        }
+    }
+
+    // Adds seconds of use of an app to a day.
+    fn Add(self, day String, appId String, seconds i64) void {
+        if seconds <= 0 || appId == "" return
+        const current = sinty.ObjectInt64(self.State, usageKey(day, appId), 0)
+        self.put(day, appId, current + seconds)
+        self.setDirty(true)
+    }
+
+    // Returns the apps used on a day, most used first.
+    fn Day(self, day String) col.Vec<AppUsage> {
+        var list = col.NewVec<AppUsage>()
+        const apps = self.appsOf(day)
+        var index = 0
+        while index < apps.Len() {
+            const appId = apps.At(index)
+            list.Push(AppUsage { AppId = text.Copy(appId) Seconds = sinty.ObjectInt64(self.State, usageKey(day, appId), 0) })
+            index += 1
+        }
+        list.Sort(usageOrder)
+        list
+    }
+
+    fn prune(self) void {
+        const earlier = glib.GetRealTime() / 1000000 - i64.From(self.retentionDays()) * 86400
+        const cutoff = glib.FormatLocalTime(glib.LocalTimeAt(earlier), "%Y-%m-%d")
+        const known = self.days()
+        var kept = texts.NewList()
+        var index = 0
+        while index < known.Len() {
+            const day = known.At(index)
+            index += 1
+            if text.Compare(day, cutoff) >= 0 {
+                kept.Append(text.Copy(day))
+                continue
+            }
+            const apps = self.appsOf(day)
+            var app = 0
+            while app < apps.Len() {
+                sinty.ForgetObjectData(self.State, usageKey(day, apps.At(app)))
+                app += 1
+            }
+            sinty.ForgetObjectData(self.State, appsKey(day))
+        }
+        sinty.SetObjectText(self.State, "days", texts.Join(kept, "\n"))
+    }
+
+    // Writes the usage to the file when it changed.
+    fn Flush(self) Result<void, String> {
+        if !self.dirty() return .Ok
+        self.prune()
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("version")
+        writer.AddIntValue(1)
+        writer.SetMemberName("days")
+        writer.BeginObject()
+        const known = self.days()
+        var index = 0
+        while index < known.Len() {
+            const day = known.At(index)
+            writer.SetMemberName(day)
+            writer.BeginObject()
+            const apps = self.appsOf(day)
+            var app = 0
+            while app < apps.Len() {
+                writer.SetMemberName(apps.At(app))
+                writer.AddIntValue(sinty.ObjectInt64(self.State, usageKey(day, apps.At(app)), 0))
+                app += 1
+            }
+            writer.EndObject()
+            index += 1
+        }
+        writer.EndObject()
+        writer.EndObject()
+        const file = self.path()
+        discard glib.MkdirWithParents(paths.Parent(file), 448)
+        match glib.FileSetContents(file, bytes.FromText(writer.Text()), glib.FileSetContentsFlagsConsistent(), 384) {
+            Ok: {}
+            Err(problem): { return .Err(text.Copy(problem.Message)) }
+        }
+        self.setDirty(false)
+        .Ok
+    }
+
+    // Forgets every day and writes the empty file.
+    fn Clear(self) Result<void, String> {
+        self.forgetAll()
+        self.setDirty(true)
+        self.Flush()
+    }
+}
+
+// Owns a usage store; the store lives while this or a reference to its
+// state is kept.
+struct JsonUsageStore {
+    object gobject.Object
+
+    // Returns the store.
+    fn Store(self) UsageStore { UsageStore { State = self.object.Pointer() } }
+}
+
+// Opens the usage kept in a file, holding days for the given number of
+// days when saved.
+fn NewJsonUsageStore(file String, retentionDays i32) JsonUsageStore {
+    const object = sinty.NewStateObject()
+    sinty.SetObjectText(object.Pointer(), "path", file)
+    sinty.SetObjectNumber(object.Pointer(), "retention-days", f64.From(retentionDays))
+    const owned = JsonUsageStore { object = object }
+    owned.Store().Load()
+    owned
+}
+
+// Returns the day key of a moment, YYYY-MM-DD.
+fn DayKey(moment glib.LocalTime) String { glib.FormatLocalTime(moment, "%Y-%m-%d") }
+
+fn dayBefore(lastDay glib.LocalTime, daysBack i32) String {
+    DayKey(glib.LocalAddDays(lastDay, -daysBack))
+}
+
+// Adds up the seconds of a list.
+fn UsageTotal(apps col.Vec<AppUsage>) i64 {
+    var sum i64 = 0
+    var index = 0
+    while index < apps.Len() {
+        sum += col.At(apps, index).Seconds
+        index += 1
+    }
+    sum
+}
+
+// Returns the totals of the seven days ending with the given one, oldest
+// first.
+fn WeekTotals(store UsageStore, lastDay glib.LocalTime) col.Vec<i64> {
+    var totals = col.NewVec<i64>()
+    var index = 0
+    while index < 7 {
+        totals.Push(UsageTotal(store.Day(dayBefore(lastDay, 6 - index))))
+        index += 1
+    }
+    totals
+}
+
+// Returns the apps used in the seven days ending with the given one, most
+// used first.
+fn WeekApps(store UsageStore, lastDay glib.LocalTime) col.Vec<AppUsage> {
+    var sums = col.NewVec<AppUsage>()
+    var index = 0
+    while index < 7 {
+        const apps = store.Day(dayBefore(lastDay, 6 - index))
+        var app = 0
+        while app < apps.Len() {
+            const usage = col.At(apps, app)
+            app += 1
+            var found = false
+            var slot = 0
+            while slot < sums.Len() {
+                if col.At(sums, slot).AppId == usage.AppId {
+                    const seconds = usage.Seconds
+                    sums.Edit(slot, fn(&entry AppUsage) void capture(seconds) { entry.Seconds += seconds })
+                    found = true
+                    break
+                }
+                slot += 1
+            }
+            if !found { sums.Push($usage) }
+        }
+        index += 1
+    }
+    sums.Sort(usageOrder)
+    sums
+}
+
+// Returns the total at a position of WeekTotals.
+fn TotalAt(totals col.Vec<i64>, index i32) i64 {
+    var found i64 = 0
+    totals.Visit(index, fn(value i64) void capture(&found) { found = value })
+    found
+}
+
+// Keeps the first entries and adds the rest up under one other entry.
+fn FoldUsage(apps col.Vec<AppUsage>, keep i32, otherId String) col.Vec<AppUsage> {
+    var list = col.NewVec<AppUsage>()
+    var rest i64 = 0
+    var index = 0
+    while index < apps.Len() {
+        const usage = col.At(apps, index)
+        if index < keep {
+            list.Push($usage)
+        } else {
+            rest += usage.Seconds
+        }
+        index += 1
+    }
+    if rest > 0 { list.Push(AppUsage { AppId = text.Copy(otherId) Seconds = rest }) }
+    list
+}
+
+// Writes a duration for people: minutes, or hours and minutes.
+fn FormatDuration(seconds i64) String {
+    const minutes = (seconds + 30) / 60
+    if minutes < 1 {
+        if seconds > 0 return i18n.Tr("Under 1 min")
+        return i18n.Tr("0 min")
+    }
+    if minutes < 60 return i18n.Fill1(i18n.Tr("%d min"), format.I64(minutes))
+    const hours = format.I64(minutes / 60)
+    if minutes % 60 == 0 return i18n.Fill1(i18n.Tr("%d h"), hours)
+    i18n.Fill2(i18n.Tr("%d h %d min"), hours, format.I64(minutes % 60))
+}

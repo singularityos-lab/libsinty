@@ -1,0 +1,553 @@
+package sinty.parental
+
+import keyfile
+import sinty
+import sinty.system as system
+import sit.glib
+import sit.gobject
+import std.fs
+import std.parse
+import std.path as paths
+import std.text
+import texts
+
+fn buildSysconfdir() String { "/etc" }
+
+fn buildPolicyDir() String { "/var/lib/singularity/parental" }
+
+fn configFileName() String { "singularity/parental-controls.conf" }
+
+fn configState() *void { sinty.MainService("parental-config") }
+
+fn systemConfigDirs() texts.List {
+    var dirs = texts.Split(glib.Getenv("XDG_CONFIG_DIRS"), 58).Without("")
+    if dirs.Len() == 0 { dirs.Append("/etc/xdg") }
+    dirs
+}
+
+// The parental controls settings of the system.
+struct Config {
+    data String
+    SourcePath String
+
+    // Returns a setting, or the fallback when it is missing or empty.
+    fn GetString(self, group String, key String, fallback String) String {
+        const file = keyfile.Parse(self.data, keyfile.NoFlags()) else { return text.Copy(fallback) }
+        if !file.HasGroup(group) || !file.HasKey(group, key) return text.Copy(fallback)
+        const found = file.String(group, key) else { return text.Copy(fallback) }
+        const value = texts.Trim(found)
+        if value != "" return value
+        text.Copy(fallback)
+    }
+
+    // Returns where policies are kept: file, malcontent or auto.
+    fn Backend(self) String { self.GetString("Policy", "Backend", "auto") }
+
+    // Returns the folder that holds one policy file per account.
+    fn PolicyDirectory(self) String { self.GetString("Policy", "Directory", buildPolicyDir()) }
+
+    // Returns the usage folder with %h for the home and %u for the account.
+    fn UsageDirectoryTemplate(self) String {
+        self.GetString("Usage", "Directory", "%h/.local/share/singularity/screen-time")
+    }
+
+    // Returns the usage folder of an account.
+    fn UsageDirectoryFor(self, userName String, home String) String {
+        texts.Replace(texts.Replace(self.UsageDirectoryTemplate(), "%h", home), "%u", userName)
+    }
+
+    // Returns how many days of usage are kept, 7 to 3650.
+    fn UsageRetentionDays(self) i32 {
+        const days = parse.I32(self.GetString("Usage", "RetentionDays", "35")) else { return 7 }
+        clampInt(days, 7, 3650)
+    }
+}
+
+fn readConfigText(file String) Option<String> {
+    if !glib.FileTest(file, glib.FileTestIsRegular()) return .None
+    const data = match fs.ReadTextSync(file, 1048576) {
+        Ok(found): found
+        Err(_): {
+            glib.Warning("", "Parental: cannot read " + file)
+            return .None
+        }
+    }
+    match keyfile.Parse(data, keyfile.NoFlags()) {
+        Ok(_): .Some(data)
+        Err(problem): {
+            glib.Warning("", "Parental: cannot read " + file + ": " + problem.Message)
+            .None
+        }
+    }
+}
+
+// Reads the settings from one file.
+fn ConfigFromFile(file String) Config {
+    match readConfigText(file) {
+        Some(data): Config { data = data SourcePath = text.Copy(file) }
+        None: Config { data = "" SourcePath = "" }
+    }
+}
+
+// Reads the settings again from the first system folder that has them.
+fn ReloadConfig() void {
+    const state = configState()
+    sinty.SetObjectText(state, "loaded", "1")
+    sinty.SetObjectText(state, "data", "")
+    sinty.SetObjectText(state, "source", "")
+    var dirs = systemConfigDirs()
+    dirs.Append(buildSysconfdir())
+    var index = 0
+    while index < dirs.Len() {
+        const file = paths.Join(dirs.At(index), configFileName())
+        index += 1
+        const data = match readConfigText(file) {
+            Some(found): found
+            None: { continue }
+        }
+        sinty.SetObjectText(state, "data", data)
+        sinty.SetObjectText(state, "source", file)
+        return
+    }
+}
+
+// Returns the system settings, read once.
+fn ConfigDefault() Config {
+    const state = configState()
+    if !sinty.ObjectHas(state, "loaded") { ReloadConfig() }
+    Config { data = sinty.ObjectText(state, "data") SourcePath = sinty.ObjectText(state, "source") }
+}
+
+fn parentalService() String { "dev.sinty.Parental1" }
+
+fn parentalServicePath() String { "/dev/sinty/Parental1" }
+
+fn busName() String { "org.freedesktop.DBus" }
+
+fn busPath() String { "/org/freedesktop/DBus" }
+
+fn accountsName() String { "org.freedesktop.Accounts" }
+
+fn accountsPath() String { "/org/freedesktop/Accounts" }
+
+fn callNone() u32 { 0 }
+
+fn callInteractive() u32 { 2 }
+
+fn daySeconds(minutes i32) u32 {
+    const seconds = u32.From(minutes * 60) else { return 0 }
+    seconds
+}
+
+// Tells whether an account name is safe to use as a file name.
+fn ValidUserName(userName String) bool {
+    const length = text.ByteLen(userName)
+    if length == 0 || length > 64 || text.StartsWith(userName, "-") return false
+    var index u64 = 0
+    while index < length {
+        const code = texts.ByteAt(userName, index)
+        index += 1
+        if (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) continue
+        if code == 95 || code == 45 || code == 46 continue
+        return false
+    }
+    userName != "." && userName != ".."
+}
+
+// Tells, through the done handler, whether the parental controls service
+// can be reached on the system bus.
+fn ServiceAvailable($done fn(bool) void) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            done(false)
+            return
+        }
+    }
+    bus.CallWith(busName(), busPath(), busName(), "ListActivatableNames", sinty.VariantTuple0(), callNone(), 2000,
+        fn(reply Option<sinty.Variant>, failure String) void capture(bus, $done) {
+            const names = match reply {
+                Some(found): found.At(0).Strings()
+                None: {
+                    discard failure
+                    done(false)
+                    return
+                }
+            }
+            if names.Contains(parentalService()) {
+                done(true)
+                return
+            }
+            bus.CallWith(busName(), busPath(), busName(), "NameHasOwner",
+                sinty.VariantTuple1(sinty.VariantText(parentalService())), callNone(), 2000,
+                fn(owned Option<sinty.Variant>, problem String) void capture($done) {
+                    discard problem
+                    match owned {
+                        Some(found): done(found.At(0).Bool())
+                        None: done(false)
+                    }
+                })
+        })
+}
+
+// Keeps one policy file per account in a folder and saves through the
+// parental controls service.
+struct FilePolicyStore {
+    Directory String
+    Command String
+
+    // Returns the store name.
+    fn Name(self) String { "file" }
+
+    // Returns the policy file of an account, or empty for an unsafe name.
+    fn PathFor(self, userName String) String {
+        if !ValidUserName(userName) return ""
+        paths.Join(self.Directory, userName + ".conf")
+    }
+
+    // Reads the policy of an account; no limits when there is none.
+    fn Load(self, userName String) Policy {
+        const file = self.PathFor(userName)
+        if file == "" || !glib.FileTest(file, glib.FileTestIsRegular()) return NewPolicy(userName)
+        const data = match fs.ReadTextSync(file, 1048576) {
+            Ok(found): found
+            Err(_): {
+                glib.Warning("", "Parental: cannot read " + file)
+                return NewPolicy(userName)
+            }
+        }
+        match PolicyFromData(userName, data) {
+            Ok(policy): policy
+            Err(problem): {
+                glib.Warning("", "Parental: cannot read " + file + ": " + problem)
+                NewPolicy(userName)
+            }
+        }
+    }
+
+    // Saves a policy; the done handler gets an empty text on success or the
+    // reason it failed.
+    fn Save(self, policy Policy, $done fn(String) void) void {
+        if !ValidUserName(policy.UserName) {
+            done("Invalid user name")
+            return
+        }
+        const userName = text.Copy(policy.UserName)
+        const data = policy.ToData()
+        const active = policy.IsActive()
+        const relay = sinty.NewStateObject()
+        discard sinty.ConnectObjectText(relay.Pointer(), "done", $done)
+        ServiceAvailable(fn(available bool) void capture($userName, $data, active, $relay) {
+            if !available {
+                sinty.EmitObjectText(relay.Pointer(), "done", "No parental controls service is available")
+                return
+            }
+            saveThroughService(userName, data, active, relay.Pointer())
+        })
+    }
+}
+
+fn saveThroughService(userName String, data String, active bool, relay *void) void {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            sinty.EmitObjectText(relay, "done", "The system bus is not available")
+            return
+        }
+    }
+    const keep = gobject.ObjectFrom(relay, false)
+    const finish = fn(reply Option<sinty.Variant>, failure String) void capture($keep) {
+        match reply {
+            Some(_): {
+                sinty.EmitObjectText(keep.Pointer(), "done", "")
+                return
+            }
+            None: {}
+        }
+        sinty.EmitObjectText(keep.Pointer(), "done", sinty.StripRemoteError(failure))
+    }
+    if active {
+        bus.CallWith(parentalService(), parentalServicePath(), parentalService(), "SetPolicy",
+            sinty.VariantTuple2(sinty.VariantText(userName), sinty.VariantText(data)), callNone(), 15000, $finish)
+        return
+    }
+    bus.CallWith(parentalService(), parentalServicePath(), parentalService(), "ClearPolicy",
+        sinty.VariantTuple1(sinty.VariantText(userName)), callNone(), 15000, $finish)
+}
+
+fn introspect(bus sinty.Bus, path String) String {
+    const reply = bus.CallSyncWith(accountsName(), path, "org.freedesktop.DBus.Introspectable", "Introspect",
+        sinty.VariantTuple0(), callNone(), 2000) else { return "" }
+    reply.At(0).Text()
+}
+
+fn machineArch() String {
+    const arch = fs.ReadTextSync("/proc/sys/kernel/arch", 4096) else { return "x86_64" }
+    const trimmed = texts.Trim(arch)
+    if trimmed != "" return trimmed
+    "x86_64"
+}
+
+fn findDesktopFile(id String) Option<keyfile.KeyFile> {
+    var dirs = texts.NewList()
+    dirs.Append(glib.GetUserDataDir())
+    var systemDirs = texts.Split(glib.Getenv("XDG_DATA_DIRS"), 58).Without("")
+    if systemDirs.Len() == 0 {
+        systemDirs.Append("/usr/local/share")
+        systemDirs.Append("/usr/share")
+    }
+    var index = 0
+    while index < systemDirs.Len() {
+        dirs.Append(text.Copy(systemDirs.At(index)))
+        index += 1
+    }
+    var at = 0
+    while at < dirs.Len() {
+        const file = paths.Join(paths.Join(dirs.At(at), "applications"), id + ".desktop")
+        at += 1
+        if !glib.FileTest(file, glib.FileTestIsRegular()) continue
+        match keyfile.Open(file, keyfile.NoFlags()) {
+            Ok(found): { return .Some(found) }
+            Err(_): {}
+        }
+    }
+    .None
+}
+
+// Returns the malcontent app filter entries for the blocked apps: flatpak
+// refs and program paths.
+fn AppFilterEntries(policy Policy) texts.List {
+    var entries = texts.NewList()
+    var index = 0
+    while index < policy.BlockedApps.Len() {
+        const id = policy.BlockedApps.At(index)
+        index += 1
+        const file = match findDesktopFile(id) {
+            Some(found): found
+            None: { continue }
+        }
+        if file.HasKey("Desktop Entry", "X-Flatpak") {
+            const flatpak = file.String("Desktop Entry", "X-Flatpak") else { continue }
+            entries.Append("app/" + flatpak + "/" + machineArch() + "/stable")
+            continue
+        }
+        const command = file.String("Desktop Entry", "Exec") else { continue }
+        const argv = match system.ShellParseArgv(command) {
+            Some(found): found
+            None: { continue }
+        }
+        if argv.Len() == 0 continue
+        const program = glib.FindProgramInPath(argv.At(0))
+        if program != "" { entries.Append($program) }
+    }
+    entries
+}
+
+// Keeps policies in files and mirrors them to malcontent through
+// AccountsService.
+struct MalcontentMirrorStore {
+    Files FilePolicyStore
+
+    // Returns the store name.
+    fn Name(self) String { "malcontent" }
+
+    // Returns the policy file of an account.
+    fn PathFor(self, userName String) String { self.Files.PathFor(userName) }
+
+    // Reads the policy of an account.
+    fn Load(self, userName String) Policy { self.Files.Load(userName) }
+
+    // Saves a policy, then mirrors it to malcontent; a failed mirror is
+    // only logged.
+    fn Save(self, policy Policy, $done fn(String) void) void {
+        const userName = text.Copy(policy.UserName)
+        const entries = AppFilterEntries(policy)
+        const bedtime = policy.BedtimeEnabled
+        const start = policy.BedtimeStart
+        const end = policy.BedtimeEnd
+        self.Files.Save(policy, fn(problem String) void capture($userName, $entries, bedtime, start, end, $done) {
+            if problem != "" {
+                done(problem)
+                return
+            }
+            mirrorToMalcontent(userName, entries, bedtime, start, end)
+            done("")
+        })
+    }
+}
+
+fn mirrorFailed(failure String) void {
+    glib.Warning("", "Parental: could not mirror the policy to malcontent: " + sinty.StripRemoteError(failure))
+}
+
+fn setAccountProperty(
+    bus sinty.Bus,
+    path String,
+    iface String,
+    name String,
+    value sinty.Variant,
+    $next fn() void
+) void {
+    bus.CallWith(accountsName(), path, "org.freedesktop.DBus.Properties", "Set",
+        sinty.VariantTuple3(sinty.VariantText(iface), sinty.VariantText(name), sinty.VariantBoxed(value)),
+        callInteractive(), 30000, fn(reply Option<sinty.Variant>, failure String) void capture($next) {
+            match reply {
+                Some(_): { next() }
+                None: { mirrorFailed(failure) }
+            }
+        })
+}
+
+fn mirrorToMalcontent(userName String, entries texts.List, bedtime bool, start i32, end i32) void {
+    var owned = texts.NewList()
+    var copied = 0
+    while copied < entries.Len() {
+        owned.Append(text.Copy(entries.At(copied)))
+        copied += 1
+    }
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: {
+            mirrorFailed("The system bus is not available")
+            return
+        }
+    }
+    bus.CallWith(accountsName(), accountsPath(), accountsName(), "FindUserByName",
+        sinty.VariantTuple1(sinty.VariantText(userName)), callNone(), 5000,
+        fn(reply Option<sinty.Variant>, failure String) void capture(bus, $owned, bedtime, start, end) {
+            const path = match reply {
+                Some(found): found.At(0).Text()
+                None: {
+                    mirrorFailed(failure)
+                    return
+                }
+            }
+            var filter = sinty.NewVariantBuilder("(bas)")
+            filter.Add(sinty.VariantBool(false))
+            filter.Add(sinty.VariantStrings(owned))
+            const limitType u32 = if bedtime { 1 } else { 0 }
+            var schedule = sinty.NewVariantBuilder("(uu)")
+            schedule.Add(sinty.VariantUint32(daySeconds(end)))
+            schedule.Add(sinty.VariantUint32(daySeconds(start)))
+            const daily = schedule.End()
+            const schedulePath = text.Copy(path)
+            setAccountProperty(bus, path, "com.endlessm.ParentalControls.AppFilter", "AppFilter", filter.End(),
+                fn() void capture(bus, $schedulePath, daily, limitType) {
+                    const typePath = text.Copy(schedulePath)
+                    setAccountProperty(bus, schedulePath, "com.endlessm.ParentalControls.SessionLimits",
+                        "DailySchedule", daily, fn() void capture(bus, $typePath, limitType) {
+                        setAccountProperty(bus, typePath, "com.endlessm.ParentalControls.SessionLimits", "LimitType",
+                            sinty.VariantUint32(limitType), fn() void {})
+                    })
+                })
+        })
+}
+
+// Tells whether AccountsService carries the malcontent interfaces.
+fn MalcontentAvailable() bool {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return false }
+    }
+    if text.Contains(introspect(bus, accountsPath()), "com.endlessm.ParentalControls") return true
+    const user = match bus.CallSyncWith(accountsName(), accountsPath(), accountsName(), "FindUserByName",
+        sinty.VariantTuple1(sinty.VariantText(glib.GetUserName())), callNone(), 2000) {
+        Ok(found): found
+        Err(_): { return false }
+    }
+    text.Contains(introspect(bus, user.At(0).Text()), "com.endlessm.ParentalControls.AppFilter")
+}
+
+// The store policies are read from and saved to.
+struct PolicyStore {
+    Files FilePolicyStore
+    Mirror bool
+
+    // Returns file or malcontent.
+    fn Name(self) String {
+        if self.Mirror return "malcontent"
+        self.Files.Name()
+    }
+
+    // Reads the policy of an account.
+    fn Load(self, userName String) Policy { self.Files.Load(userName) }
+
+    // Saves a policy; the done handler gets an empty text on success or the
+    // reason it failed.
+    fn Save(self, policy Policy, $done fn(String) void) void {
+        if self.Mirror {
+            MalcontentMirrorStore { Files = FilePolicyStore { Directory = text.Copy(self.Files.Directory)
+                Command = text.Copy(self.Files.Command) } }.Save(policy, $done)
+            return
+        }
+        self.Files.Save(policy, $done)
+    }
+
+    // Returns the policy file of an account.
+    fn PathFor(self, userName String) String { self.Files.PathFor(userName) }
+}
+
+// Returns the store policies are kept in, chosen once from the settings.
+fn PolicyStoreDefault() PolicyStore {
+    const state = sinty.MainService("parental-stores")
+    const config = ConfigDefault()
+    const files = FilePolicyStore { Directory = config.PolicyDirectory() Command = "" }
+    if !sinty.ObjectHas(state, "policy-store") {
+        const backend = config.Backend()
+        const mirror = backend == "malcontent" || (backend == "auto" && MalcontentAvailable())
+        sinty.SetObjectText(state, "policy-store", if mirror { "malcontent" } else { "file" })
+    }
+    PolicyStore { Files = files Mirror = sinty.ObjectText(state, "policy-store") == "malcontent" }
+}
+
+// Opens the usage of an account.
+fn UsageStoreFor(userName String, home String) JsonUsageStore {
+    const config = ConfigDefault()
+    NewJsonUsageStore(paths.Join(config.UsageDirectoryFor(userName, home), "usage.json"), config.UsageRetentionDays())
+}
+
+fn webFilterState() *void { sinty.MainService("parental-web-filter") }
+
+fn webFilterLoad(state *void) void {
+    const store = FilePolicyStore { Directory = ConfigDefault().PolicyDirectory() Command = "" }
+    sinty.SetObjectText(state, "policy", store.Load(glib.GetUserName()).ToData())
+}
+
+// Applies the web limits of the signed-in account, following changes to
+// its policy file.
+struct WebFilter {
+    State *void
+
+    fn policy(self) Policy {
+        match PolicyFromData(glib.GetUserName(), sinty.ObjectText(self.State, "policy")) {
+            Ok(policy): policy
+            Err(_): NewPolicy(glib.GetUserName())
+        }
+    }
+
+    // Tells whether websites are filtered.
+    fn Active(self) bool { self.policy().WebFilterEnabled }
+
+    // Tells whether the address may not open.
+    fn Blocks(self, uri String) bool { self.policy().BlocksUri(uri) }
+}
+
+// Returns the web filter of the signed-in account.
+fn WebFilterDefault() WebFilter {
+    const state = webFilterState()
+    if sinty.ObjectHas(state, "started") return WebFilter { State = state }
+    sinty.SetObjectText(state, "started", "1")
+    webFilterLoad(state)
+    const store = FilePolicyStore { Directory = ConfigDefault().PolicyDirectory() Command = "" }
+    const file = store.PathFor(glib.GetUserName())
+    if file != "" {
+        discard sinty.WatchPathOn(state, "monitor", paths.Parent(file), true,
+            fn(name String, other String, event sinty.FileEvent) void capture(state) {
+                discard name
+                discard other
+                discard event
+                webFilterLoad(state)
+            })
+    }
+    WebFilter { State = state }
+}
