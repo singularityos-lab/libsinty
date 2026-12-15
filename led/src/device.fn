@@ -1,0 +1,200 @@
+package sinty.led
+
+import sinty
+import sit.gio
+import sit.gobject
+import std.bytes
+
+// The socket the matrix daemon listens on.
+fn LedDeviceSocketPath() String { "/run/sinty-matrix/socket" }
+
+fn kindHello() u64 { 1 }
+fn kindFrame() u64 { 16 }
+fn kindBrightness() u64 { 17 }
+fn kindClear() u64 { 18 }
+fn kindHold() u64 { 19 }
+fn kindInfo() u64 { 129 }
+
+// A connection to the LED matrix daemon.
+struct LedDevice {
+    socket gio.UnixPacketSocket
+    state gobject.Object
+    Width i32
+    Height i32
+    Levels i32
+    Firmware u32
+
+    // Retains the same connection.
+    fn Clone(self) LedDevice {
+        LedDevice {
+            socket = self.socket.Clone() state = gobject.ObjectFrom(self.state.Pointer(), false)
+            Width = self.Width Height = self.Height Levels = self.Levels Firmware = self.Firmware
+        }
+    }
+
+    // Keeps the connection on a GObject under a key until it is forgotten.
+    //
+    // SAFETY: holder must be a live GObject.
+    fn Keep(self, holder *void, key String) void {
+        sinty.SetObjectReference(holder, key + ".socket", self.socket.Pointer())
+        sinty.SetObjectReference(holder, key + ".state", self.state.Pointer())
+        sinty.SetObjectInt64(holder, key + ".width", i64.From(self.Width))
+        sinty.SetObjectInt64(holder, key + ".height", i64.From(self.Height))
+        sinty.SetObjectInt64(holder, key + ".levels", i64.From(self.Levels))
+        sinty.SetObjectInt64(holder, key + ".firmware", i64.From(self.Firmware))
+    }
+
+    // Calls handler once when the connection breaks.
+    fn ConnectLost(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.state.Pointer(), "lost", $handler)
+    }
+
+    fn send(self, kind u64, payload bytes.Bytes) bool {
+        if self.socket.IsClosed() return false
+        const size = payload.Len() else { return false }
+        const made = bytes.NewBuilder(size + 1) else { return false }
+        var builder = $made
+        builder.WriteByte(kind) else { return false }
+        builder.Write(payload) else { return false }
+        const message = builder.Finish() else { return false }
+        match self.socket.SendPacket(message) {
+            Sent: true
+            WouldBlock: true
+            Failed: {
+                self.Close()
+                sinty.EmitObjectEvent(self.state.Pointer(), "lost")
+                false
+            }
+        }
+    }
+
+    fn sendByte(self, kind u64, value u64) bool {
+        const made = bytes.NewBuilder(1) else { return false }
+        var builder = $made
+        builder.WriteByte(value) else { return false }
+        const payload = builder.Finish() else { return false }
+        self.send(kind, payload)
+    }
+
+    // Shows a frame of one brightness level per pixel.
+    fn Frame(self, pixels bytes.Bytes) bool {
+        const size = pixels.Len() else { return false }
+        const expected = u64.From(self.Width * self.Height) else { return false }
+        if size != expected return false
+        self.send(kindFrame(), pixels)
+    }
+
+    // Sets the brightness, 0 to 7.
+    fn Brightness(self, level i32) bool {
+        var value = level
+        if value < 0 { value = 0 }
+        if value > 7 { value = 7 }
+        const level64 = u64.From(value) else { return false }
+        self.sendByte(kindBrightness(), level64)
+    }
+
+    // Turns every pixel off.
+    fn Clear(self) bool { self.send(kindClear(), bytes.FromText("")) }
+
+    // Keeps the current frame on screen while held.
+    fn Hold(self, held bool) bool { self.sendByte(kindHold(), if held { 1 } else { 0 }) }
+
+    // Closes the connection.
+    fn Close(self) void {
+        if !self.socket.IsClosed() { self.socket.Close() }
+    }
+}
+
+fn replyByte(reply bytes.Bytes, index u64) i32 {
+    const value = reply.At(index) else { return 0 }
+    const narrow = i32.From(value) else { return 0 }
+    narrow
+}
+
+fn replyKind(reply bytes.Bytes) u64 {
+    const value = reply.At(0) else { return 0 }
+    value
+}
+
+// Tells whether the matrix daemon is running.
+fn LedDevicePresent() bool { sinty.FileExists(LedDeviceSocketPath()) }
+
+// Connects to the matrix daemon and asks for the matrix size.
+fn LedDeviceOpen() Option<LedDevice> {
+    if !LedDevicePresent() return .None
+    const socket = match gio.ConnectUnixPacket(LedDeviceSocketPath(), 2) {
+        Some(found): found
+        None: { return .None }
+    }
+    const made = bytes.NewBuilder(1) else { return .None }
+    var hello = $made
+    hello.WriteByte(kindHello()) else { return .None }
+    const greeting = hello.Finish() else { return .None }
+    if !socket.Send(greeting) {
+        socket.Close()
+        return .None
+    }
+    const reply = match socket.Receive(64) {
+        Some(found): found
+        None: {
+            socket.Close()
+            return .None
+        }
+    }
+    const size = match reply.Len() {
+        Ok(found): found
+        Err(_): 0
+    }
+    if size < 7 || replyKind(reply) != kindInfo() {
+        socket.Close()
+        return .None
+    }
+    const width = replyByte(reply, 2)
+    const height = replyByte(reply, 3)
+    const levels = replyByte(reply, 4)
+    const low = u32.From(replyByte(reply, 5)) else { return .None }
+    const high = u32.From(replyByte(reply, 6)) else { return .None }
+    if width <= 0 || height <= 0 {
+        socket.Close()
+        return .None
+    }
+    socket.SetTimeout(0)
+    socket.SetBlocking(false)
+    .Some(LedDevice {
+        socket = socket state = sinty.NewStateObject() Width = width Height = height
+        Levels = levels Firmware = low | (high << 8)
+    })
+}
+
+fn keptInt(holder *void, key String, fallback i32) i32 {
+    match i32.From(sinty.ObjectInt64(holder, key, i64.From(fallback))) {
+        Ok(found): found
+        Err(_): fallback
+    }
+}
+
+// Returns the connection kept on a GObject under a key.
+//
+// SAFETY: holder must be a live GObject.
+fn LedDeviceKept(holder *void, key String) Option<LedDevice> {
+    const socket = sinty.ObjectPointer(holder, key + ".socket")
+    const state = sinty.ObjectPointer(holder, key + ".state")
+    if isNull(socket) || isNull(state) return .None
+    const firmware = match u32.From(sinty.ObjectInt64(holder, key + ".firmware", 0)) {
+        Ok(found): found
+        Err(_): 0
+    }
+    .Some(LedDevice {
+        socket = gio.UnixPacketSocketFrom(socket, false) state = gobject.ObjectFrom(state, false)
+        Width = keptInt(holder, key + ".width", 13) Height = keptInt(holder, key + ".height", 8)
+        Levels = keptInt(holder, key + ".levels", 8) Firmware = firmware
+    })
+}
+
+// Drops the connection kept on a GObject under a key.
+//
+// SAFETY: holder must be a live GObject.
+fn LedDeviceForget(holder *void, key String) void {
+    sinty.ForgetObjectData(holder, key + ".socket")
+    sinty.ForgetObjectData(holder, key + ".state")
+}

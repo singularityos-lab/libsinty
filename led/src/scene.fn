@@ -1,0 +1,841 @@
+package sinty.led
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit.glib
+import sit.gobject
+import std.bytes
+import std.fs
+import std.json as json
+import std.parse
+import std.path as paths
+import std.text
+import texts
+
+// What a layer draws.
+enum LedLayerKind {
+    Text
+    Bitmap
+    Bar
+}
+
+// The identifier of a layer kind in a scene file.
+fn LedLayerKindId(kind LedLayerKind) String {
+    match kind {
+        Text: "text"
+        Bitmap: "bitmap"
+        Bar: "bar"
+    }
+}
+
+// Reads a layer kind from its identifier; unknown identifiers are text.
+fn LedLayerKindFrom(id String) LedLayerKind {
+    if id == "bitmap" return .Bitmap
+    if id == "bar" return .Bar
+    .Text
+}
+
+// How a text layer moves.
+enum LedScroll {
+    Never
+    Auto
+    Always
+}
+
+// The identifier of a scroll mode in a scene file.
+fn LedScrollId(scroll LedScroll) String {
+    match scroll {
+        Auto: "auto"
+        Always: "always"
+        Never: "none"
+    }
+}
+
+// Reads a scroll mode from its identifier; unknown identifiers never scroll.
+fn LedScrollFrom(id String) LedScroll {
+    if id == "auto" return .Auto
+    if id == "always" return .Always
+    .Never
+}
+
+// One frame of a bitmap layer, one brightness level per pixel.
+struct LedFrame implements col.Cloner<LedFrame> {
+    DurationMs i32
+    Pixels col.Vec<i32>
+
+    // Returns an independent copy.
+    fn Clone(self) LedFrame { self.Copy() }
+
+    // Returns an independent copy.
+    fn Copy(self) LedFrame {
+        LedFrame { DurationMs = self.DurationMs Pixels = col.CloneInts(self.Pixels) }
+    }
+}
+
+// Returns a dark frame of the given size lasting 100 ms.
+fn NewLedFrame(width i32, height i32) LedFrame {
+    var pixels = col.NewVec<i32>()
+    var index = 0
+    while index < width * height {
+        pixels.Push(0)
+        index += 1
+    }
+    LedFrame { DurationMs = 100 Pixels = pixels }
+}
+
+// One drawing step of a scene.
+struct LedLayer implements col.Cloner<LedLayer> {
+    Kind LedLayerKind
+    Name String
+    X i32
+    Y i32
+    Width i32
+    Height i32
+    Level i32
+    When String
+    BlinkMs i32
+    Visible bool
+    Text String
+    Scroll LedScroll
+    Speed i32
+    Gap i32
+    Tracking i32
+    AlternateLevel i32
+    Source String
+    Vertical bool
+    Frames col.Vec<LedFrame>
+
+    // Returns an independent copy.
+    fn Clone(self) LedLayer { self.Copy() }
+
+    // Returns the length of one animation cycle in milliseconds.
+    fn TotalMs(self) i32 {
+        var total = 0
+        var index = 0
+        while index < self.Frames.Len() {
+            total += maxOf(col.At(self.Frames, index).DurationMs, 1)
+            index += 1
+        }
+        total
+    }
+
+    // Returns the frame shown at a time, or nothing without frames.
+    fn FrameAt(self, ms i64) Option<LedFrame> {
+        if self.Frames.Len() == 0 return .None
+        const total = i64.From(self.TotalMs())
+        var at = ms % total
+        var index = 0
+        while index < self.Frames.Len() {
+            const frame = col.At(self.Frames, index)
+            const span = i64.From(maxOf(frame.DurationMs, 1))
+            if at < span return .Some(frame)
+            at -= span
+            index += 1
+        }
+        .Some(col.At(self.Frames, self.Frames.Len() - 1))
+    }
+
+    // Returns an independent copy.
+    fn Copy(self) LedLayer {
+        LedLayer {
+            Kind = self.Kind Name = text.Copy(self.Name) X = self.X Y = self.Y
+            Width = self.Width Height = self.Height Level = self.Level
+            When = text.Copy(self.When) BlinkMs = self.BlinkMs Visible = self.Visible
+            Text = text.Copy(self.Text) Scroll = self.Scroll Speed = self.Speed
+            Gap = self.Gap Tracking = self.Tracking AlternateLevel = self.AlternateLevel
+            Source = text.Copy(self.Source) Vertical = self.Vertical
+            Frames = col.CloneVec(self.Frames)
+        }
+    }
+}
+
+// Returns a text layer with the default settings.
+fn NewLedLayer() LedLayer {
+    LedLayer {
+        Kind = .Text Name = "" X = 0 Y = 0 Width = 0 Height = 0 Level = 7 When = ""
+        BlinkMs = 0 Visible = true Text = "" Scroll = .Auto Speed = 12 Gap = 4
+        Tracking = 1 AlternateLevel = -1 Source = "" Vertical = false
+        Frames = col.NewVec<LedFrame>()
+    }
+}
+
+// Returns a text layer showing a template.
+fn NewLedTextLayer(template String) LedLayer {
+    var layer = NewLedLayer()
+    layer.Kind = .Text
+    layer.Text = text.Copy(template)
+    layer
+}
+
+// The file format identifier of a scene.
+fn LedSceneFormat() String { "sinty-led-scene" }
+
+// The newest scene file version this code reads.
+fn LedSceneVersion() i32 { 1 }
+
+// A picture or animation for the matrix, drawn layer by layer.
+struct LedScene {
+    Name String
+    Width i32
+    Height i32
+    Layers col.Vec<LedLayer>
+
+    // Returns an independent copy.
+    fn Copy(self) LedScene {
+        LedScene {
+            Name = text.Copy(self.Name) Width = self.Width Height = self.Height
+            Layers = col.CloneVec(self.Layers)
+        }
+    }
+
+    // Returns the scene as an indented scene file.
+    fn ToJson(self) String {
+        var writer = sjson.NewWriter(true)
+        writer.BeginObject()
+        writer.SetMemberName("format")
+        writer.AddStringValue(LedSceneFormat())
+        writer.SetMemberName("version")
+        writer.AddIntValue(i64.From(LedSceneVersion()))
+        writer.SetMemberName("name")
+        writer.AddStringValue(self.Name)
+        writer.SetMemberName("width")
+        writer.AddIntValue(i64.From(self.Width))
+        writer.SetMemberName("height")
+        writer.AddIntValue(i64.From(self.Height))
+        writer.SetMemberName("layers")
+        writer.BeginArray()
+        var index = 0
+        while index < self.Layers.Len() {
+            writeLayer(&writer, col.At(self.Layers, index), self.Width, self.Height)
+            index += 1
+        }
+        writer.EndArray()
+        writer.EndObject()
+        writer.Text()
+    }
+
+    // Writes the scene file, creating its folder.
+    fn Save(self, file String) Result<void, String> {
+        discard glib.MkdirWithParents(paths.Parent(file), 493)
+        const content = bytes.FromText(self.ToJson())
+        match glib.FileSetContents(file, content, glib.FileSetContentsFlagsConsistent(), 420) {
+            Ok: { return .Ok }
+            Err(_): { return .Err("cannot write " + file) }
+        }
+    }
+}
+
+// Returns an empty scene.
+fn NewLedScene(name String, width i32, height i32) LedScene {
+    LedScene { Name = text.Copy(name) Width = width Height = height Layers = col.NewVec<LedLayer>() }
+}
+
+fn maxOf(left i32, right i32) i32 { if left > right { left } else { right } }
+
+fn minOf(left i32, right i32) i32 { if left < right { left } else { right } }
+
+fn clampOf(value i64, low i64, high i64) i32 {
+    var result = value
+    if result < low { result = low }
+    if result > high { result = high }
+    const narrow = i32.From(result) else { return 0 }
+    narrow
+}
+
+fn levelChar(value i32) String {
+    const digits = "01234567"
+    const at = u64.From(minOf(value, 7)) else { return "0" }
+    texts.Slice(digits, at, at + 1)
+}
+
+fn charLevel(code u64) i32 {
+    if code >= 48 && code <= 55 {
+        const level = i32.From(code - 48) else { return 0 }
+        return level
+    }
+    if code == 35 return 7
+    0
+}
+
+fn writeLayer(&writer sjson.Writer, layer LedLayer, width i32, height i32) void {
+    writer.BeginObject()
+    writer.SetMemberName("type")
+    writer.AddStringValue(LedLayerKindId(layer.Kind))
+    if layer.Name != "" {
+        writer.SetMemberName("name")
+        writer.AddStringValue(layer.Name)
+    }
+    writer.SetMemberName("x")
+    writer.AddIntValue(i64.From(layer.X))
+    writer.SetMemberName("y")
+    writer.AddIntValue(i64.From(layer.Y))
+    if layer.Width > 0 {
+        writer.SetMemberName("w")
+        writer.AddIntValue(i64.From(layer.Width))
+    }
+    if layer.Height > 0 {
+        writer.SetMemberName("h")
+        writer.AddIntValue(i64.From(layer.Height))
+    }
+    writer.SetMemberName("level")
+    writer.AddIntValue(i64.From(layer.Level))
+    if layer.When != "" {
+        writer.SetMemberName("when")
+        writer.AddStringValue(layer.When)
+    }
+    if layer.BlinkMs > 0 {
+        writer.SetMemberName("blink_ms")
+        writer.AddIntValue(i64.From(layer.BlinkMs))
+    }
+    if !layer.Visible {
+        writer.SetMemberName("visible")
+        writer.AddBooleanValue(false)
+    }
+    match layer.Kind {
+        Text: { writeTextLayer(&writer, layer) }
+        Bar: {
+            writer.SetMemberName("source")
+            writer.AddStringValue(layer.Source)
+            writer.SetMemberName("vertical")
+            writer.AddBooleanValue(layer.Vertical)
+        }
+        Bitmap: { writeFrames(&writer, layer, width, height) }
+    }
+    writer.EndObject()
+}
+
+fn writeTextLayer(&writer sjson.Writer, layer LedLayer) void {
+    writer.SetMemberName("text")
+    writer.AddStringValue(layer.Text)
+    writer.SetMemberName("scroll")
+    writer.AddStringValue(LedScrollId(layer.Scroll))
+    writer.SetMemberName("speed")
+    writer.AddIntValue(i64.From(layer.Speed))
+    writer.SetMemberName("gap")
+    writer.AddIntValue(i64.From(layer.Gap))
+    if layer.Tracking != 1 {
+        writer.SetMemberName("tracking")
+        writer.AddIntValue(i64.From(layer.Tracking))
+    }
+    if layer.AlternateLevel >= 0 {
+        writer.SetMemberName("alternate_level")
+        writer.AddIntValue(i64.From(layer.AlternateLevel))
+    }
+}
+
+fn writeFrames(&writer sjson.Writer, layer LedLayer, width i32, height i32) void {
+    writer.SetMemberName("frames")
+    writer.BeginArray()
+    const frameWidth = if layer.Width > 0 { layer.Width } else { width }
+    const frameHeight = if layer.Height > 0 { layer.Height } else { height }
+    var index = 0
+    while index < layer.Frames.Len() {
+        const frame = col.At(layer.Frames, index)
+        writer.BeginObject()
+        writer.SetMemberName("ms")
+        writer.AddIntValue(i64.From(frame.DurationMs))
+        writer.SetMemberName("rows")
+        writer.BeginArray()
+        var row = 0
+        while row < frameHeight {
+            var line = ""
+            var column = 0
+            while column < frameWidth {
+                const at = row * frameWidth + column
+                const value = if at < frame.Pixels.Len() { col.IntAt(frame.Pixels, at) } else { 0 }
+                line += levelChar(value)
+                column += 1
+            }
+            writer.AddStringValue(line)
+            row += 1
+        }
+        writer.EndArray()
+        writer.EndObject()
+        index += 1
+    }
+    writer.EndArray()
+}
+
+fn takeText(&object json.Object, key String, fallback String) String {
+    sjson.TakeText(&object, key, fallback)
+}
+
+fn takeInt(&object json.Object, key String, fallback i64) i64 {
+    sjson.TakeInt(&object, key, fallback)
+}
+
+// Reads a scene file.
+fn LedSceneFromJson(data String) Result<LedScene, String> {
+    const root = json.Parse(data) else { return .Err("not a scene") }
+    var object = match root {
+        Object(fields): fields
+        _: { return .Err("not a scene") }
+    }
+    if takeText(&object, "format", "") != LedSceneFormat() return .Err("not a Sinty LED scene")
+    if takeInt(&object, "version", 0) > i64.From(LedSceneVersion()) {
+        return .Err("made by a newer version")
+    }
+    const width = clampOf(takeInt(&object, "width", 13), -2147483648, 2147483647)
+    const height = clampOf(takeInt(&object, "height", 8), -2147483648, 2147483647)
+    if width < 1 || height < 1 || i64.From(width) * i64.From(height) > 4096 return .Err("bad size")
+    var scene = NewLedScene(takeText(&object, "name", ""), width, height)
+    var layers = match sjson.TakeArray(&object, "layers") {
+        Some(found): found
+        None: { return .Ok(scene) }
+    }
+    while true {
+        const node = match layers.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match node {
+            Object(fields): {
+                var layerObject = fields
+                scene.Layers.Push(readLayer(&layerObject, width, height))
+            }
+            _: {}
+        }
+    }
+    .Ok(scene)
+}
+
+fn readLayer(&object json.Object, width i32, height i32) LedLayer {
+    var layer = NewLedLayer()
+    layer.Kind = LedLayerKindFrom(takeText(&object, "type", "text"))
+    layer.Name = takeText(&object, "name", "")
+    layer.X = clampOf(takeInt(&object, "x", 0), -2147483648, 2147483647)
+    layer.Y = clampOf(takeInt(&object, "y", 0), -2147483648, 2147483647)
+    layer.Width = clampOf(takeInt(&object, "w", 0), -2147483648, 2147483647)
+    layer.Height = clampOf(takeInt(&object, "h", 0), -2147483648, 2147483647)
+    layer.Level = clampOf(takeInt(&object, "level", 7), 0, 7)
+    layer.When = takeText(&object, "when", "")
+    layer.BlinkMs = clampOf(takeInt(&object, "blink_ms", 0), -2147483648, 2147483647)
+    layer.Visible = sjson.TakeBool(&object, "visible", true)
+    layer.Text = takeText(&object, "text", "")
+    layer.Scroll = LedScrollFrom(takeText(&object, "scroll", "auto"))
+    layer.Speed = clampOf(takeInt(&object, "speed", 12), 1, 200)
+    layer.Gap = clampOf(takeInt(&object, "gap", 4), 0, 64)
+    layer.Tracking = clampOf(takeInt(&object, "tracking", 1), 0, 4)
+    layer.AlternateLevel = clampOf(takeInt(&object, "alternate_level", -1), -1, 7)
+    layer.Source = takeText(&object, "source", "")
+    layer.Vertical = sjson.TakeBool(&object, "vertical", false)
+    if LedLayerKindId(layer.Kind) != "bitmap" return layer
+    var frames = match sjson.TakeArray(&object, "frames") {
+        Some(found): found
+        None: { return layer }
+    }
+    const frameWidth = if layer.Width > 0 { layer.Width } else { width }
+    const frameHeight = if layer.Height > 0 { layer.Height } else { height }
+    while true {
+        const node = match frames.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match node {
+            Object(fields): {
+                var frameObject = fields
+                layer.Frames.Push(readFrame(&frameObject, frameWidth, frameHeight))
+            }
+            _: {}
+        }
+    }
+    layer
+}
+
+fn putRow(&frame LedFrame, row i32, width i32, line String) void {
+    var column = 0
+    while column < width {
+        const at = u64.From(column) else { return }
+        if at >= text.ByteLen(line) return
+        const code = text.ByteAt(line, at) else { return }
+        frame.Pixels.Put(row * width + column, charLevel(code))
+        column += 1
+    }
+}
+
+fn readFrame(&object json.Object, width i32, height i32) LedFrame {
+    var frame = NewLedFrame(width, height)
+    frame.DurationMs = clampOf(takeInt(&object, "ms", 100), 10, 60000)
+    var rows = match sjson.TakeArray(&object, "rows") {
+        Some(found): found
+        None: { return frame }
+    }
+    var row = 0
+    while row < height {
+        const node = match rows.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        const line = match sjson.TextOf(node) {
+            Some(found): found
+            None: ""
+        }
+        putRow(&frame, row, width, line)
+        row += 1
+    }
+    frame
+}
+
+// Reads a scene file from disk.
+fn LedSceneLoad(file String) Result<LedScene, String> {
+    const content = match fs.ReadTextSync(file, 16777216) {
+        Ok(found): found
+        Err(_): { return .Err("cannot read " + file) }
+    }
+    LedSceneFromJson(content)
+}
+
+// The folder holding the user's own scenes.
+fn LedSceneUserDir() String {
+    paths.Join(paths.Join(glib.GetUserDataDir(), "sinty"), "led-scenes")
+}
+
+fn bitmapLayer(x i32, y i32, width i32, height i32, rows texts.List, level i32) LedLayer {
+    var layer = NewLedLayer()
+    layer.Kind = .Bitmap
+    layer.X = x
+    layer.Y = y
+    layer.Width = width
+    layer.Height = height
+    layer.Level = level
+    var frame = NewLedFrame(width, height)
+    frame.DurationMs = 1000
+    var row = 0
+    while row < height && row < rows.Len() {
+        const line = rows.At(row)
+        putRow(&frame, row, width, line)
+        row += 1
+    }
+    layer.Frames.Push($frame)
+    layer
+}
+
+// The identifiers of the scenes that come with the system.
+fn LedSceneBuiltinIds() texts.List {
+    var ids = texts.NewList()
+    ids.Append("clock")
+    ids.Append("now-playing")
+    ids.Append("notifications")
+    ids.Append("system")
+    ids.Append("battery")
+    ids
+}
+
+// Returns a scene that comes with the system; unknown identifiers give the
+// clock.
+fn LedSceneBuiltin(id String, width i32, height i32) LedScene {
+    var scene = NewLedScene(id, width, height)
+    const top = maxOf((height - LedFontHeight()) / 2, 0)
+    if id == "now-playing" {
+        scene.Layers.Push(bitmapLayer(0, top, 3, 5, texts.Split("#.. ##. ### ##. #..", 32), 7))
+        var title = NewLedTextLayer("{media}")
+        title.X = 4
+        title.Y = top
+        title.Scroll = .Always
+        title.Speed = 10
+        scene.Layers.Push($title)
+        var progress = NewLedLayer()
+        progress.Kind = .Bar
+        progress.Source = "{media_progress}"
+        progress.X = 0
+        progress.Y = height - 1
+        progress.Height = 1
+        progress.Level = 2
+        scene.Layers.Push($progress)
+        return scene
+    }
+    if id == "notifications" {
+        scene.Layers.Push(bitmapLayer(0, top, 5, 5, texts.Split("..#.. .###. .###. ##### ..#..", 32), 7))
+        var summary = NewLedTextLayer("{notifications}")
+        summary.X = 7
+        summary.Y = top
+        summary.Scroll = .Auto
+        scene.Layers.Push($summary)
+        return scene
+    }
+    if id == "system" {
+        const labels = texts.Split("C M", 32)
+        const sources = texts.Split("{cpu} {memory}", 32)
+        var index = 0
+        while index < 2 {
+            const row = index * 4
+            var label = NewLedTextLayer(labels.At(index))
+            label.Y = if row == 0 { 0 } else { height - LedFontHeight() }
+            label.Scroll = .Never
+            label.Level = 3
+            var bar = NewLedLayer()
+            bar.Kind = .Bar
+            bar.Source = text.Copy(sources.At(index))
+            bar.X = 4
+            bar.Y = if index == 0 { 1 } else { height - 4 }
+            bar.Height = 3
+            scene.Layers.Push($label)
+            scene.Layers.Push($bar)
+            index += 1
+        }
+        return scene
+    }
+    if id == "battery" {
+        scene.Layers.Push(bitmapLayer(0, top, 13, 5, texts.Split("##########... #........#... #........##.. #........#... ##########...", 32), 4))
+        var level = NewLedLayer()
+        level.Kind = .Bar
+        level.Source = "{battery}"
+        level.X = 1
+        level.Y = top + 1
+        level.Width = 8
+        level.Height = 3
+        scene.Layers.Push($level)
+        var charging = bitmapLayer(11, top, 2, 5, texts.Split(".# #. ## .# #.", 32), 7)
+        charging.When = "{charging}"
+        charging.BlinkMs = 700
+        scene.Layers.Push($charging)
+        return scene
+    }
+    var clock = NewLedTextLayer("{time}")
+    clock.Y = top
+    clock.Scroll = .Auto
+    clock.Speed = 8
+    clock.Tracking = 0
+    clock.AlternateLevel = 3
+    scene.Layers.Push($clock)
+    scene
+}
+
+// Named values that scene templates refer to as {name}.
+struct LedContext {
+    object gobject.Object
+
+    fn state(self) *void { self.object.Pointer() }
+
+    // Returns the state object, for LedContextFrom.
+    fn Pointer(self) *void { self.object.Pointer() }
+
+    // Sets a value and tells listeners when it changed.
+    fn SetValue(self, key String, value String) void {
+        const slot = "value\t" + key
+        if sinty.ObjectHas(self.state(), slot) && sinty.ObjectText(self.state(), slot) == value return
+        if !sinty.ObjectHas(self.state(), slot) {
+            const known = sinty.ObjectText(self.state(), "keys")
+            sinty.SetObjectText(self.state(), "keys", if known == "" { text.Copy(key) } else { known + "\n" + key })
+        }
+        sinty.SetObjectText(self.state(), slot, value)
+        sinty.EmitObjectText(self.state(), "changed", key)
+    }
+
+    // Returns a value, or "" when it was never set.
+    fn Value(self, key String) String { sinty.ObjectText(self.state(), "value\t" + key) }
+
+    // Returns the names of the values set so far.
+    fn Keys(self) texts.List {
+        var keys = texts.NewList()
+        const known = sinty.ObjectText(self.state(), "keys")
+        if known == "" return keys
+        const lines = texts.Lines(known)
+        var index = 0
+        while index < lines.Len() {
+            keys.Append(lines.At(index))
+            index += 1
+        }
+        keys
+    }
+
+    // Replaces every {name} in a template with its value.
+    fn Expand(self, template String) String {
+        if !text.Contains(template, "{") return text.Copy(template)
+        var result = ""
+        var at u64 = 0
+        const size = text.ByteLen(template)
+        while at < size {
+            if texts.ByteAt(template, at) == 123 {
+                var end = at + 1
+                while end < size && texts.ByteAt(template, end) != 125 { end += 1 }
+                if end < size {
+                    result += self.Value(texts.Slice(template, at + 1, end))
+                    at = end + 1
+                    continue
+                }
+            }
+            result += texts.Slice(template, at, at + 1)
+            at += 1
+        }
+        result
+    }
+
+    // Tells whether a condition holds: empty, or expanding to something
+    // other than "", "0" or "false".
+    fn Truthy(self, expression String) bool {
+        if expression == "" return true
+        const value = texts.Trim(self.Expand(expression))
+        value != "" && value != "0" && value != "false"
+    }
+
+    // Calls handler with the name of every value that changes.
+    fn ConnectChanged(self, $handler fn(String) void) i32 {
+        sinty.ConnectObjectText(self.state(), "changed", $handler)
+    }
+
+    // Removes a handler added with ConnectChanged.
+    fn DisconnectChanged(self, id i32) void { sinty.DisconnectObjectText(self.state(), "changed", id) }
+}
+
+// Returns an empty context.
+fn NewLedContext() LedContext { LedContext { object = sinty.NewStateObject() } }
+
+// Wraps the context whose state object is pointer, adding a reference.
+//
+// SAFETY: pointer must be the state of a live context.
+fn LedContextFrom(pointer *void) LedContext { LedContext { object = gobject.ObjectFrom(pointer, false) } }
+
+fn layerVisible(layer LedLayer, context LedContext) bool {
+    layer.Visible && context.Truthy(layer.When)
+}
+
+// Tells whether a scene changes over time and needs frequent redraws.
+fn LedAnimated(scene LedScene, context LedContext) bool {
+    var index = 0
+    while index < scene.Layers.Len() {
+        const layer = col.At(scene.Layers, index)
+        index += 1
+        if !layerVisible(layer, context) continue
+        if layer.BlinkMs > 0 return true
+        if LedLayerKindId(layer.Kind) == "bitmap" && layer.Frames.Len() > 1 return true
+        if LedLayerKindId(layer.Kind) == "text" {
+            const area = if layer.Width > 0 { layer.Width } else { scene.Width - layer.X }
+            if LedScrollId(layer.Scroll) == "always" return true
+            if LedScrollId(layer.Scroll) == "auto" && LedTextWidth(context.Expand(layer.Text), layer.Tracking) > area return true
+        }
+    }
+    false
+}
+
+// Draws a scene at a time, returning one brightness level per pixel.
+fn LedRender(scene LedScene, context LedContext, ms i64) col.Vec<i32> {
+    const width = scene.Width
+    const height = scene.Height
+    var output = col.NewVec<i32>()
+    var fill = 0
+    while fill < width * height {
+        output.Push(0)
+        fill += 1
+    }
+    var index = 0
+    while index < scene.Layers.Len() {
+        const layer = col.At(scene.Layers, index)
+        index += 1
+        if !layerVisible(layer, context) continue
+        if layer.BlinkMs > 0 && (ms / i64.From(layer.BlinkMs)) % 2 == 1 continue
+        renderLayer(&output, scene, layer, context, ms)
+    }
+    output
+}
+
+fn renderLayer(&output col.Vec<i32>, scene LedScene, layer LedLayer, context LedContext, ms i64) void {
+    const width = scene.Width
+    const height = scene.Height
+    const level = clampOf(i64.From(layer.Level), 0, 7)
+    const areaX = layer.X
+    const areaY = layer.Y
+    const areaWidth = if layer.Width > 0 { layer.Width } else { width - layer.X }
+    const areaHeight = if layer.Height > 0 { layer.Height } else { height - layer.Y }
+    const alternateLevel = if layer.AlternateLevel >= 0 { layer.AlternateLevel } else { level }
+    if LedLayerKindId(layer.Kind) == "bitmap" {
+        renderBitmap(&output, layer, areaX, areaY, width, height, level, ms)
+        return
+    }
+    const plot = fn(x i32, y i32, alternate bool) void capture(&output, areaX, areaY, areaWidth, areaHeight, width, height,
+        alternateLevel, level) {
+        if x < areaX || y < areaY || x >= areaX + areaWidth || y >= areaY + areaHeight return
+        if x < 0 || y < 0 || x >= width || y >= height return
+        const at = y * width + x
+        const value = if alternate { alternateLevel } else { level }
+        if value > col.IntAt(output, at) { output.Put(at, value) }
+    }
+    match layer.Kind {
+        Text: {
+            const value = context.Expand(layer.Text)
+            const textWidth = LedTextWidth(value, layer.Tracking)
+            const moving = LedScrollId(layer.Scroll) == "always" || (LedScrollId(layer.Scroll) == "auto" && textWidth > areaWidth)
+            if !moving {
+                LedDrawText(value, areaX, areaY, plot, layer.Tracking)
+                return
+            }
+            var span = textWidth + layer.Gap
+            if LedScrollId(layer.Scroll) == "always" { span = maxOf(span, areaWidth) }
+            const offset = i32.From((ms * i64.From(layer.Speed) / 1000) % i64.From(span)) else { return }
+            var position = areaX - offset
+            while position < areaX + areaWidth {
+                LedDrawText(value, position, areaY, plot, layer.Tracking)
+                position += span
+            }
+        }
+        Bitmap: {}
+        Bar: {
+            const reading = match parse.F64(texts.Trim(context.Expand(layer.Source))) {
+                Ok(found): found
+                Err(_): 0.0
+            }
+            var percent = reading
+            if percent < 0.0 { percent = 0.0 }
+            if percent > 100.0 { percent = 100.0 }
+            const extent = if layer.Vertical { areaHeight } else { areaWidth }
+            const filled = sinty.RoundToInt(f64.From(extent) * percent / 100.0)
+            var row = 0
+            while row < areaHeight {
+                var column = 0
+                while column < areaWidth {
+                    const on = if layer.Vertical { (areaHeight - 1 - row) < filled } else { column < filled }
+                    if on { plot(areaX + column, areaY + row, false) }
+                    column += 1
+                }
+                row += 1
+            }
+        }
+    }
+}
+
+fn renderBitmap(&output col.Vec<i32>, layer LedLayer, areaX i32, areaY i32, width i32, height i32, level i32, ms i64) void {
+    const frame = match layer.FrameAt(ms) {
+        Some(found): found
+        None: { return }
+    }
+    const frameWidth = if layer.Width > 0 { layer.Width } else { width }
+    const frameHeight = if layer.Height > 0 { layer.Height } else { height }
+    var row = 0
+    while row < frameHeight {
+        var column = 0
+        while column < frameWidth {
+            const at = row * frameWidth + column
+            column += 1
+            if at >= frame.Pixels.Len() || col.IntAt(frame.Pixels, at) == 0 continue
+            const x = areaX + column - 1
+            const y = areaY + row
+            if x < 0 || y < 0 || x >= width || y >= height continue
+            const value = minOf(col.IntAt(frame.Pixels, at), level)
+            const target = y * width + x
+            if value > col.IntAt(output, target) { output.Put(target, value) }
+        }
+        row += 1
+    }
+}
+
+// Packs rendered levels into bytes for the matrix.
+fn LedPixelBytes(pixels col.Vec<i32>) own bytes.Bytes {
+    const capacity = u64.From(maxOf(pixels.Len(), 1)) else { return bytes.FromText("") }
+    const made = bytes.NewBuilder(capacity) else { return bytes.FromText("") }
+    var builder = $made
+    var index = 0
+    while index < pixels.Len() {
+        const value = match u64.From(col.IntAt(pixels, index)) {
+            Ok(found): found
+            Err(_): 0
+        }
+        match builder.WriteByte(value) {
+            Ok: {}
+            Err(_): { break }
+        }
+        index += 1
+    }
+    const packed = builder.Finish() else { return bytes.FromText("") }
+    packed
+}
