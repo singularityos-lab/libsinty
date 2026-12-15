@@ -1,0 +1,206 @@
+package sinty.services
+
+import reals
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sinty.system as system
+import sit.glib
+import std.fs
+import std.json as tree
+import std.text
+import xdg
+
+// How long an app keeps a permission it was granted.
+enum LeaseKind {
+    Once
+    Hour
+    WhileOpen
+    Always
+}
+
+// Returns the stored name of a lease kind.
+fn LeaseKindToId(kind LeaseKind) String {
+    match kind {
+        Once: "once"
+        Hour: "hour"
+        WhileOpen: "open"
+        Always: "always"
+    }
+}
+
+// Reads a stored lease kind name.
+fn LeaseKindFromId(id String) LeaseKind {
+    if id == "once" return .Once
+    if id == "hour" return .Hour
+    if id == "open" return .WhileOpen
+    .Always
+}
+
+// Names a lease kind for people.
+fn LeaseKindLabel(kind LeaseKind) String {
+    match kind {
+        Once: i18n.Tr("Only This Time")
+        Hour: i18n.Tr("For One Hour")
+        WhileOpen: i18n.Tr("While the App Is Open")
+        Always: i18n.Tr("Always")
+    }
+}
+
+// A permission granted for a limited time.
+struct PrivacyLease implements col.Cloner<PrivacyLease> {
+    AppId String
+    Category String
+    Kind LeaseKind
+    Granted i64
+    Until i64
+    Used bool
+
+    fn Clone(self) PrivacyLease {
+        PrivacyLease {
+            AppId = text.Copy(self.AppId)
+            Category = text.Copy(self.Category)
+            Kind = self.Kind
+            Granted = self.Granted
+            Until = self.Until
+            Used = self.Used
+        }
+    }
+
+    // Describes how long the permission lasts.
+    fn Detail(self) String {
+        match self.Kind {
+            Once: i18n.Tr("Allowed only this time")
+            WhileOpen: i18n.Tr("Allowed while the app is open")
+            Hour: i18n.Fill1(i18n.Tr("Allowed until %s"),
+                glib.FormatUtcAsLocal(1970, 1, 1, reals.Of(self.Until / 1000000), "%H:%M"))
+            Always: i18n.Tr("Allowed")
+        }
+    }
+}
+
+// The permission store table and id behind a privacy category.
+struct LeaseTable {
+    Table String
+    Id String
+}
+
+// Returns where the leases are stored.
+fn PrivacyLeasesPath() String {
+    xdg.StateHome() + "/singularity/privacy-leases.json"
+}
+
+// Returns the privacy category of a permission store entry, or "".
+fn PrivacyLeasesCategoryFor(table String, id String) String {
+    if table == "devices" && (id == "camera" || id == "microphone") return text.Copy(id)
+    if table == "location" return "location"
+    ""
+}
+
+// Returns the permission store table and id of a privacy category.
+fn PrivacyLeasesTableFor(category String) Option<LeaseTable> {
+    if category == "camera" || category == "microphone" {
+        return .Some(LeaseTable { Table = "devices" Id = text.Copy(category) })
+    }
+    if category == "location" return .Some(LeaseTable { Table = "location" Id = "location" })
+    .None
+}
+
+// Reads the stored leases.
+fn PrivacyLeasesLoad() col.Vec<PrivacyLease> {
+    var list = col.NewVec<PrivacyLease>()
+    const data = fs.ReadTextSync(PrivacyLeasesPath(), 8388608) else { return list }
+    const parsed = tree.Parse(data) else { return list }
+    var items = match parsed {
+        Array(values): $values
+        _: { return list }
+    }
+    while true {
+        const item = match items.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        var o = match item {
+            Object(fields): $fields
+            _: { continue }
+        }
+        const lease = PrivacyLease {
+            AppId = sjson.TakeText(&o, "app", "")
+            Category = sjson.TakeText(&o, "category", "")
+            Kind = LeaseKindFromId(sjson.TakeText(&o, "kind", ""))
+            Granted = sjson.TakeInt(&o, "granted", 0)
+            Until = sjson.TakeInt(&o, "until", 0)
+            Used = sjson.TakeBool(&o, "used", false)
+        }
+        const always = match lease.Kind {
+            Always: true
+            _: false
+        }
+        if lease.AppId != "" && lease.Category != "" && !always { list.Push($lease) }
+    }
+    list
+}
+
+// Stores the leases.
+fn PrivacyLeasesSave(leases col.Vec<PrivacyLease>) void {
+    var b = sjson.NewWriter(true)
+    b.BeginArray()
+    var index = 0
+    while index < leases.Len() {
+        const lease = col.At(leases, index)
+        index += 1
+        b.BeginObject()
+        b.SetMemberName("app")
+        b.AddStringValue(lease.AppId)
+        b.SetMemberName("category")
+        b.AddStringValue(lease.Category)
+        b.SetMemberName("kind")
+        b.AddStringValue(LeaseKindToId(lease.Kind))
+        b.SetMemberName("granted")
+        b.AddIntValue(lease.Granted)
+        b.SetMemberName("until")
+        b.AddIntValue(lease.Until)
+        b.SetMemberName("used")
+        b.AddBooleanValue(lease.Used)
+        b.EndObject()
+    }
+    b.EndArray()
+    const path = PrivacyLeasesPath()
+    discard system.EnsureDirectory(system.ParentPath(path))
+    fs.WriteTextAtomic(path, b.Text(), 16777216) else {
+        glib.Warning("Singularity", "privacy leases: cannot write " + path)
+        return
+    }
+}
+
+// Replaces the lease of an app for a category; Always drops it.
+fn PrivacyLeasesGrant(appId String, category String, kind LeaseKind) void {
+    const list = PrivacyLeasesLoad()
+    var kept = col.NewVec<PrivacyLease>()
+    var index = 0
+    while index < list.Len() {
+        const l = col.At(list, index)
+        index += 1
+        if l.AppId != appId || l.Category != category { kept.Push($l) }
+    }
+    const always = match kind {
+        Always: true
+        _: false
+    }
+    if !always {
+        const granted = glib.GetRealTime()
+        const hour = match kind {
+            Hour: true
+            _: false
+        }
+        kept.Push(PrivacyLease {
+            AppId = text.Copy(appId)
+            Category = text.Copy(category)
+            Kind = kind
+            Granted = granted
+            Until = if hour { granted + 3600000000 } else { 0 }
+            Used = false
+        })
+    }
+    PrivacyLeasesSave(kept)
+}
