@@ -1,0 +1,155 @@
+package sinty
+
+import sit.display
+import sit.gio as gio
+import sit.glib
+import std.text
+import texts
+
+fn appActionArguments(actionName String, parameter Option<Variant>) Variant {
+    var values = NewVariantBuilder("av")
+    match parameter {
+        Some(value): values.Add(VariantBoxed(value))
+        None: {}
+    }
+    var platform = NewVariantBuilder("a{sv}")
+    VariantTuple3(VariantText(actionName), values.End(), platform.End())
+}
+
+fn appActionPath(appId String) String {
+    "/" + texts.Replace(texts.Replace(appId, ".", "/"), "-", "_")
+}
+
+fn appActionErrorName(message String) String {
+    if !text.StartsWith(message, "GDBus.Error:") return ""
+    const rest = texts.Slice(message, 12, text.ByteLen(message))
+    text.Copy(texts.Cut(rest, ":").Before)
+}
+
+fn appActionWarn(message String) void {
+    glib.Warning("Singularity", message)
+}
+
+fn appActionCall(owner *void, flags u32, $done fn(Option<Variant>, String) void) void {
+    const bus = match SessionBus() {
+        Some(found): found
+        None: {
+            done(.None, "no session bus")
+            return
+        }
+    }
+    const args = match ObjectVariant(owner, "args") {
+        Some(found): found
+        None: {
+            done(.None, "no arguments")
+            return
+        }
+    }
+    bus.CallWith(ObjectText(owner, "app-id"), ObjectText(owner, "path"), "org.freedesktop.Application",
+        "ActivateAction", args, flags, 5000, $done)
+}
+
+// Activates an action an application exports through
+// org.freedesktop.Application, launching the application first when it
+// is not running and start is set.
+fn ActivateAppAction(appId String, actionName String, parameter Option<Variant>, start bool) void {
+    const state = NewStateObject()
+    const owner = state.Pointer()
+    SetObjectText(owner, "app-id", appId)
+    SetObjectText(owner, "action", actionName)
+    SetObjectText(owner, "path", appActionPath(appId))
+    SetObjectVariant(owner, "args", appActionArguments(actionName, parameter))
+    const key = "app-action:" + appId + ":" + actionName + ":" + glib.UuidStringRandom()
+    SetObjectText(owner, "key", key)
+    SetObjectReference(MainState(), key, owner)
+    var flags u32 = 0
+    if !start { flags = BusCallNoAutoStart() }
+    appActionCall(owner, flags, fn(reply Option<Variant>, problem String) void capture(owner, start) {
+        match reply {
+            Some(_): {
+                appActionRelease(owner)
+                return
+            }
+            None: {}
+        }
+        const error = appActionErrorName(problem)
+        if error != "org.freedesktop.DBus.Error.ServiceUnknown" &&
+            error != "org.freedesktop.DBus.Error.NameHasNoOwner" {
+            appActionWarn(ObjectText(owner, "app-id") + "." + ObjectText(owner, "action") + " failed: " + problem)
+            appActionRelease(owner)
+            return
+        }
+        if !start {
+            appActionRelease(owner)
+            return
+        }
+        launchForAppAction(owner)
+    })
+}
+
+fn appActionRelease(owner *void) void {
+    ForgetObjectData(MainState(), ObjectText(owner, "key"))
+}
+
+fn launchForAppAction(owner *void) void {
+    const appId = ObjectText(owner, "app-id")
+    const info = match AppLookupFind(appId) {
+        Some(found): found
+        None: {
+            appActionWarn(appId + " is not running and has no desktop entry")
+            appActionRelease(owner)
+            return
+        }
+    }
+    const bus = match SessionBus() {
+        Some(found): found
+        None: {
+            appActionRelease(owner)
+            return
+        }
+    }
+    const watch = bus.WatchName(appId, fn(present bool) void capture(owner) {
+        if !present || ObjectHas(owner, "resumed") return
+        SetObjectText(owner, "resumed", "1")
+        finishAppActionLaunch(owner, true)
+    })
+    SetObjectNumber(owner, "watch", FloatOfUnsigned(watch))
+    const timeoutId = glib.TimeoutAddSecondsFull(0, 15, fn() bool capture(owner) {
+        SetObjectNumber(owner, "timeout", 0.0)
+        if !ObjectHas(owner, "resumed") {
+            SetObjectText(owner, "resumed", "1")
+            finishAppActionLaunch(owner, false)
+        }
+        false
+    })
+    SetObjectNumber(owner, "timeout", FloatOfUnsigned(timeoutId))
+    const context = match display.DisplayGetDefault() {
+        Some(current): gio.AppLaunchContextFrom(current.GetAppLaunchContext().Pointer(), false)
+        None: gio.NewAppLaunchContext()
+    }
+    match gio.AppInfoLaunch(info, context) {
+        Ok(_): {}
+        Err(problem): appActionWarn(appId + "." + ObjectText(owner, "action") + " failed: " + problem.Message)
+    }
+}
+
+fn finishAppActionLaunch(owner *void, appeared bool) void {
+    match SessionBus() {
+        Some(bus): bus.Unsubscribe(RoundToUnsigned(ObjectNumber(owner, "watch", 0.0)))
+        None: {}
+    }
+    if !appeared {
+        appActionWarn(ObjectText(owner, "app-id") + " did not start")
+        appActionRelease(owner)
+        return
+    }
+    const timeoutId = RoundToUnsigned(ObjectNumber(owner, "timeout", 0.0))
+    if timeoutId != 0 { discard glib.SourceRemove(timeoutId) }
+    appActionCall(owner, 0, fn(reply Option<Variant>, problem String) void capture(owner) {
+        match reply {
+            Some(_): {}
+            None: appActionWarn(ObjectText(owner, "app-id") + "." + ObjectText(owner, "action") + " failed: " + problem)
+        }
+        appActionRelease(owner)
+    })
+}
