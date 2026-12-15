@@ -1,0 +1,434 @@
+package sinty.services
+
+import sinty.collections as col
+import sit.glib
+import std.text
+import texts
+
+// One content line of an iCalendar (RFC 5545) or vCard (RFC 6350) object:
+// NAME;PARAM=VALUE:value.
+struct ContentLine implements col.Cloner<ContentLine> {
+    // Upper case property name, without any group prefix.
+    Name String
+    // Raw value, still escaped.
+    Value String
+    // Group prefix of vCard lines (item1.EMAIL), or an empty text.
+    Group String
+    // Parameter names, upper case, in the order they were set.
+    Keys col.Vec<String>
+    // Parameter values, matching Keys.
+    Values col.Vec<String>
+
+    fn Clone(self) ContentLine {
+        ContentLine {
+            Name = text.Copy(self.Name)
+            Value = text.Copy(self.Value)
+            Group = text.Copy(self.Group)
+            Keys = col.CloneTexts(self.Keys)
+            Values = col.CloneTexts(self.Values)
+        }
+    }
+
+    // The value with TEXT escaping removed.
+    fn Text(self) String { ContentLineUnescapeText(self.Value) }
+
+    // Returns a parameter, or none.
+    fn Param(self, key String) Option<String> {
+        const wanted = glib.Utf8Strup(key, -1)
+        var index = 0
+        while index < self.Keys.Len() {
+            if col.TextAt(self.Keys, index) == wanted return .Some(col.TextAt(self.Values, index))
+            index += 1
+        }
+        .None
+    }
+
+    // Sets a parameter, replacing one with the same name.
+    fn SetParam(&self, key String, value String) void {
+        const wanted = glib.Utf8Strup(key, -1)
+        var index = 0
+        while index < self.Keys.Len() {
+            if col.TextAt(self.Keys, index) == wanted {
+                self.Values.Put(index, text.Copy(value))
+                return
+            }
+            index += 1
+        }
+        self.Keys.Push($wanted)
+        self.Values.Push(text.Copy(value))
+    }
+
+    // Serialises the line, folded at 75 octets.
+    fn ToText(self) String {
+        var built = ""
+        if self.Group != "" {
+            built = self.Group + "."
+        }
+        built = built + self.Name
+        var index = 0
+        while index < self.Keys.Len() {
+            const key = col.TextAt(self.Keys, index)
+            var value = col.TextAt(self.Values, index)
+            index += 1
+            if (text.Contains(value, ":") || text.Contains(value, ";") || text.Contains(value, ",")) && key != "TYPE" {
+                value = "\"" + value + "\""
+            }
+            built = built + ";" + key + "=" + value
+        }
+        ContentLineFold(built + ":" + self.Value)
+    }
+}
+
+// Makes a line with an upper case name.
+fn NewContentLine(name String, value String) ContentLine {
+    ContentLine { Name = glib.Utf8Strup(name, -1) Value = text.Copy(value) Group = "" Keys = col.NewVec<String>() Values = col.NewVec<String>() }
+}
+
+fn contentSplitParams(head String) texts.List {
+    var parts = texts.NewList()
+    var start u64 = 0
+    var quoted = false
+    const size = text.ByteLen(head)
+    var index u64 = 0
+    while index < size {
+        const byte = texts.ByteAt(head, index)
+        if byte == 34 {
+            quoted = !quoted
+        }
+        if byte == 59 && !quoted {
+            parts.Append(texts.Slice(head, start, index))
+            start = index + 1
+        }
+        index += 1
+    }
+    parts.Append(texts.Slice(head, start, size))
+    parts
+}
+
+// Parses one unfolded line, or returns none when it has no colon.
+fn ContentLineParse(line String) Option<ContentLine> {
+    var colon u64 = 0
+    var found = false
+    var quoted = false
+    const size = text.ByteLen(line)
+    var index u64 = 0
+    while index < size && !found {
+        const byte = texts.ByteAt(line, index)
+        if byte == 34 {
+            quoted = !quoted
+        }
+        if byte == 58 && !quoted {
+            colon = index
+            found = true
+        }
+        index += 1
+    }
+    if !found || colon == 0 return .None
+    var result = NewContentLine("X", texts.Slice(line, colon + 1, size))
+    const parts = contentSplitParams(texts.Slice(line, 0, colon))
+    var full = parts.At(0)
+    match text.Find(full, ".") {
+        Some(dot): {
+            if dot > 0 {
+                result.Group = texts.Slice(full, 0, dot)
+                full = texts.Slice(full, dot + 1, text.ByteLen(full))
+            }
+        }
+        None: {}
+    }
+    result.Name = glib.Utf8Strup(full, -1)
+    var at = 1
+    while at < parts.Len() {
+        const part = parts.At(at)
+        at += 1
+        const equals = match text.Find(part, "=") {
+            Some(position): position
+            None: 0
+        }
+        if equals == 0 {
+            result.SetParam("TYPE", part)
+            continue
+        }
+        var value = texts.Slice(part, equals + 1, text.ByteLen(part))
+        if text.StartsWith(value, "\"") && text.EndsWith(value, "\"") && text.ByteLen(value) >= 2 {
+            value = texts.Slice(value, 1, text.ByteLen(value) - 1)
+        }
+        result.SetParam(texts.Slice(part, 0, equals), value)
+    }
+    .Some(result)
+}
+
+// Folds a line at 75 octets without splitting UTF-8 sequences.
+fn ContentLineFold(line String) String {
+    const size = text.ByteLen(line)
+    if size <= 75 return line + "\r\n"
+    var built = ""
+    var count u64 = 0
+    var index u64 = 0
+    while index < size {
+        var next = index + 1
+        while next < size && (texts.ByteAt(line, next) & 192) == 128 {
+            next += 1
+        }
+        const width = next - index
+        if count + width > 75 {
+            built = built + "\r\n "
+            count = 1
+        }
+        built = built + texts.Slice(line, index, next)
+        count += width
+        index = next
+    }
+    built + "\r\n"
+}
+
+// Escapes TEXT values (backslash, comma, semicolon, newline).
+fn ContentLineEscapeText(value String) String {
+    const slashes = texts.Replace(value, "\\", "\\\\")
+    const separators = texts.Replace(texts.Replace(slashes, ";", "\\;"), ",", "\\,")
+    texts.Replace(texts.Replace(separators, "\r\n", "\\n"), "\n", "\\n")
+}
+
+// Removes TEXT escaping.
+fn ContentLineUnescapeText(value String) String {
+    var built = ""
+    var start u64 = 0
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        if texts.ByteAt(value, index) == 92 && index + 1 < size {
+            built = built + texts.Slice(value, start, index)
+            const next = texts.ByteAt(value, index + 1)
+            if next == 110 || next == 78 {
+                built = built + "\n"
+            }
+            if next != 110 && next != 78 {
+                built = built + texts.Slice(value, index + 1, index + 2)
+            }
+            index += 2
+            start = index
+            continue
+        }
+        index += 1
+    }
+    built + texts.Slice(value, start, size)
+}
+
+// An iCalendar or vCard component (VCALENDAR, VEVENT, VTODO, VCARD...) with
+// its lines and nested components, keeping unknown properties.
+struct Component implements col.Cloner<Component> {
+    // Upper case component name.
+    Name String
+    // Lines in document order.
+    Lines col.Vec<ContentLine>
+    // Nested components.
+    Children col.Vec<Component>
+
+    fn Clone(self) Component {
+        Component { Name = text.Copy(self.Name) Lines = col.CloneVec(self.Lines) Children = col.CloneVec(self.Children) }
+    }
+
+    // Returns the first line with a name.
+    fn GetLine(self, lineName String) Option<ContentLine> {
+        const wanted = glib.Utf8Strup(lineName, -1)
+        var index = 0
+        while index < self.Lines.Len() {
+            const line = col.At(self.Lines, index)
+            index += 1
+            if line.Name == wanted return .Some(line)
+        }
+        .None
+    }
+
+    // Returns every line with a name.
+    fn GetLines(self, lineName String) col.Vec<ContentLine> {
+        const wanted = glib.Utf8Strup(lineName, -1)
+        var result = col.NewVec<ContentLine>()
+        var index = 0
+        while index < self.Lines.Len() {
+            const line = col.At(self.Lines, index)
+            index += 1
+            if line.Name == wanted {
+                result.Push($line)
+            }
+        }
+        result
+    }
+
+    // Returns the unescaped text of the first line with a name, or an
+    // empty text.
+    fn GetText(self, lineName String) String {
+        match self.GetLine(lineName) {
+            Some(line): line.Text()
+            None: ""
+        }
+    }
+
+    // Returns the raw value of the first line with a name, or an empty text.
+    fn GetValue(self, lineName String) String {
+        match self.GetLine(lineName) {
+            Some(line): text.Copy(line.Value)
+            None: ""
+        }
+    }
+
+    // Removes every line with a name.
+    fn Remove(&self, lineName String) void {
+        const wanted = glib.Utf8Strup(lineName, -1)
+        var keep = col.NewVec<ContentLine>()
+        var index = 0
+        while index < self.Lines.Len() {
+            const line = col.At(self.Lines, index)
+            index += 1
+            if line.Name != wanted {
+                keep.Push($line)
+            }
+        }
+        self.Lines = keep
+    }
+
+    // Replaces every line with a name by one raw value.
+    fn SetValue(&self, lineName String, rawValue String) void {
+        self.Remove(lineName)
+        self.Lines.Push(NewContentLine(lineName, rawValue))
+    }
+
+    // Replaces every line with a name by one escaped text value.
+    fn SetText(&self, lineName String, value String) void { self.SetValue(lineName, ContentLineEscapeText(value)) }
+
+    // Adds a line without removing others.
+    fn AddValue(&self, lineName String, rawValue String) void { self.Lines.Push(NewContentLine(lineName, rawValue)) }
+
+    // Returns the first nested component with a name.
+    fn GetChild(self, childName String) Option<Component> {
+        const wanted = glib.Utf8Strup(childName, -1)
+        var index = 0
+        while index < self.Children.Len() {
+            const child = col.At(self.Children, index)
+            index += 1
+            if child.Name == wanted return .Some(child)
+        }
+        .None
+    }
+
+    // Serialises the component with CRLF line endings.
+    fn ToText(self) String {
+        var built = "BEGIN:" + self.Name + "\r\n"
+        var index = 0
+        while index < self.Lines.Len() {
+            built = built + col.At(self.Lines, index).ToText()
+            index += 1
+        }
+        index = 0
+        while index < self.Children.Len() {
+            built = built + col.At(self.Children, index).ToText()
+            index += 1
+        }
+        built + "END:" + self.Name + "\r\n"
+    }
+}
+
+// Makes an empty component with an upper case name.
+fn NewComponent(name String) Component {
+    Component { Name = glib.Utf8Strup(name, -1) Lines = col.NewVec<ContentLine>() Children = col.NewVec<Component>() }
+}
+
+// Joins folded lines (RFC 5545 section 3.1).
+fn ComponentUnfold(source String) texts.List {
+    var lines = texts.NewList()
+    var current = ""
+    var started = false
+    const raw = texts.Split(texts.Replace(texts.Replace(source, "\r\n", "\n"), "\r", "\n"), 10)
+    var index = 0
+    while index < raw.Len() {
+        const line = raw.At(index)
+        index += 1
+        if (text.StartsWith(line, " ") || text.StartsWith(line, "\t")) && started {
+            current = current + texts.Slice(line, 1, text.ByteLen(line))
+            continue
+        }
+        if started {
+            lines.Append($current)
+        }
+        current = line
+        started = true
+    }
+    if started && current != "" {
+        lines.Append($current)
+    }
+    lines
+}
+
+// Parses every top-level component of a text.
+fn ComponentParseAll(source String) col.Vec<Component> {
+    var result = col.NewVec<Component>()
+    var stack = col.NewVec<Component>()
+    const lines = ComponentUnfold(source)
+    var index = 0
+    while index < lines.Len() {
+        const parsed = ContentLineParse(lines.At(index))
+        index += 1
+        const line = match parsed {
+            Some(found): found
+            None: { continue }
+        }
+        if line.Name == "BEGIN" {
+            stack.Push(NewComponent(texts.Trim(line.Value)))
+            continue
+        }
+        if line.Name == "END" {
+            const closed = match stack.Pop() {
+                Some(found): found
+                None: { continue }
+            }
+            match stack.Pop() {
+                Some(parent): {
+                    var holder = parent
+                    holder.Children.Push($closed)
+                    stack.Push($holder)
+                }
+                None: result.Push($closed)
+            }
+            continue
+        }
+        match stack.Pop() {
+            Some(top): {
+                var holder = top
+                holder.Lines.Push($line)
+                stack.Push($holder)
+            }
+            None: {}
+        }
+    }
+    result
+}
+
+// Parses the first top-level component of a text.
+fn ComponentParse(source String) Option<Component> {
+    const all = ComponentParseAll(source)
+    if all.Len() == 0 return .None
+    .Some(col.At(all, 0))
+}
+
+// Returns the UID of the first VEVENT, VTODO or VJOURNAL inside a VCALENDAR,
+// or of a VCARD, or an empty text.
+fn ComponentFindUid(source String) String {
+    const root = match ComponentParse(source) {
+        Some(found): found
+        None: { return "" }
+    }
+    if root.Name == "VCARD" return root.GetText("UID")
+    var index = 0
+    while index < root.Children.Len() {
+        const child = col.At(root.Children, index)
+        index += 1
+        if child.Name == "VEVENT" || child.Name == "VTODO" || child.Name == "VJOURNAL" {
+            const uid = child.GetText("UID")
+            if uid != "" return uid
+        }
+    }
+    root.GetText("UID")
+}
+
+// Formats a time as an iCalendar UTC date-time.
+fn IcalUtc(moment glib.LocalTime) String { glib.FormatUtcTime(moment, "%Y%m%dT%H%M%SZ") }
