@@ -1,0 +1,202 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.system as system
+import sit.gobject
+import std.collections
+import std.format
+import std.text
+import texts
+
+// Holds the charge end threshold the desktop sets when limiting charge.
+fn BatteryManagerLimitPercent() i32 { system.ChargeLimitPercent() }
+
+// Keeps the system batteries and their charge limit, shared by the process.
+struct BatteryManager {
+    // Holds the state object.
+    State *void
+
+    // Returns the power_supply directory the batteries are read from.
+    fn SysfsRoot(self) String { sinty.ObjectText(self.State, "sysfs-root") }
+
+    // Names the charge limit backend, or "" when charge limits are turned off.
+    fn ChargeLimitBackend(self) String { sinty.ObjectText(self.State, "charge-limit-backend") }
+
+    // Calls handler after the batteries are read again.
+    fn ConnectChanged(self, $handler fn() void) i32 { sinty.ConnectObjectEvent(self.State, "changed", $handler) }
+
+    // Disconnects a handler ConnectChanged returned.
+    fn DisconnectChanged(self, id i32) void { sinty.DisconnectObjectEvent(self.State, "changed", id) }
+
+    // Returns how many batteries were found.
+    fn BatteryCount(self) i32 { sinty.TruncateToInt(sinty.ObjectNumber(self.State, "count", 0.0)) }
+
+    // Returns the battery at index, in name order.
+    fn Battery(self, index i32) system.BatteryHealth {
+        const key = "battery." + format.I32(index) + "."
+        system.BatteryHealth {
+            Name = sinty.ObjectText(self.State, key + "name")
+            Path = sinty.ObjectText(self.State, key + "path")
+            Model = sinty.ObjectText(self.State, key + "model")
+            Status = sinty.ObjectText(self.State, key + "status")
+            Level = sinty.TruncateToInt(sinty.ObjectNumber(self.State, key + "level", -1.0))
+            Full = sinty.ObjectNumber(self.State, key + "full", 0.0)
+            Design = sinty.ObjectNumber(self.State, key + "design", 0.0)
+            Cycles = sinty.TruncateToInt(sinty.ObjectNumber(self.State, key + "cycles", -1.0))
+            ChargeLimit = sinty.TruncateToInt(sinty.ObjectNumber(self.State, key + "charge-limit", -1.0))
+        }
+    }
+
+    // Returns the first battery, or nothing when the machine has none.
+    fn Primary(self) Option<system.BatteryHealth> {
+        if self.BatteryCount() == 0 return .None
+        .Some(self.Battery(0))
+    }
+
+    // Reads the batteries again and reports the change.
+    fn Refresh(self) void {
+        var found = system.ScanBatteries(self.SysfsRoot())
+        var count = 0
+        while true {
+            match found.Dequeue() {
+                Some(battery): {
+                    self.store(count, battery)
+                    count += 1
+                }
+                None: { break }
+            }
+        }
+        sinty.SetObjectNumber(self.State, "count", f64.From(count))
+        sinty.EmitObjectEvent(self.State, "changed")
+    }
+
+    fn store(self, index i32, battery system.BatteryHealth) void {
+        const key = "battery." + format.I32(index) + "."
+        sinty.SetObjectText(self.State, key + "name", battery.Name)
+        sinty.SetObjectText(self.State, key + "path", battery.Path)
+        sinty.SetObjectText(self.State, key + "model", battery.Model)
+        sinty.SetObjectText(self.State, key + "status", battery.Status)
+        sinty.SetObjectNumber(self.State, key + "level", f64.From(battery.Level))
+        sinty.SetObjectNumber(self.State, key + "full", battery.Full)
+        sinty.SetObjectNumber(self.State, key + "design", battery.Design)
+        sinty.SetObjectNumber(self.State, key + "cycles", f64.From(battery.Cycles))
+        sinty.SetObjectNumber(self.State, key + "charge-limit", f64.From(battery.ChargeLimit))
+    }
+
+    // Tells whether a battery takes a charge limit the backend can set.
+    fn ChargeLimitAvailable(self) bool {
+        if self.ChargeLimitBackend() == "" return false
+        var index = 0
+        while index < self.BatteryCount() {
+            if self.Battery(index).LimitSupported() return true
+            index += 1
+        }
+        false
+    }
+
+    // Tells whether a battery stops charging at the limit.
+    fn ChargeLimitActive(self) bool {
+        var index = 0
+        while index < self.BatteryCount() {
+            if system.ChargeLimitActive(self.Battery(index)) return true
+            index += 1
+        }
+        false
+    }
+
+    // Reads the charge history of a battery, oldest first.
+    fn History(self, batteryName String, seconds u32, points u32, $done fn(col.Vec<HistoryPoint>) void) void {
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: {
+                done(col.NewVec<HistoryPoint>())
+                return
+            }
+        }
+        BatteryHistory(bus, batteryName, seconds, points,
+            fn($reply Option<own collections.Queue<HistoryPoint>>) void capture($done) {
+                var listed = col.NewVec<HistoryPoint>()
+                match $reply {
+                    Some(found): {
+                        var history = found
+                        while true {
+                            match history.Dequeue() {
+                                Some(point): listed.Push($point)
+                                None: { break }
+                            }
+                        }
+                    }
+                    None: {}
+                }
+                done(listed)
+            })
+        gobject.Unref(bus.Pointer())
+    }
+
+    // Limits every battery that takes it to the charge limit, or lifts the
+    // limit, then reads the batteries again; done gets "" or the last error.
+    fn SetChargeLimited(self, limited bool, $done fn(String) void) void {
+        if self.ChargeLimitBackend() == "" {
+            done(i18n.Tr("Charge limits are turned off on this system"))
+            return
+        }
+        var names = texts.NewList()
+        var index = 0
+        while index < self.BatteryCount() {
+            const battery = self.Battery(index)
+            if battery.LimitSupported() { names.Append(text.Copy(battery.Name)) }
+            index += 1
+        }
+        const state = self.State
+        const queued = sinty.RunWithResult<String>(
+            fn() String capture($names, limited) { batteryManagerSetLimits(names, limited) },
+            fn(problem String) void capture(state, $done) {
+                BatteryManager { State = state }.Refresh()
+                done(problem)
+            })
+        if !queued {
+            self.Refresh()
+            done(i18n.Tr("Could not start the operation."))
+        }
+    }
+}
+
+fn batteryManagerSetLimits(names texts.List, limited bool) String {
+    const bus = match sinty.SystemBus() {
+        Some(found): found
+        None: { return i18n.Tr("The system bus is not available") }
+    }
+    var failure = ""
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const device = UPowerDeviceFor(bus, name, false)
+        if device == "" {
+            failure = i18n.Fill1(i18n.Tr("The battery %s is not known to the power service"), name)
+            continue
+        }
+        const result = bus.CallSync("org.freedesktop.UPower", device, "org.freedesktop.UPower.Device",
+            "EnableChargeThreshold", sinty.VariantTuple1(sinty.VariantBool(limited)), 10000)
+        match result {
+            Ok(reply): { discard reply }
+            Err(problem): { failure = text.Copy(problem) }
+        }
+    }
+    gobject.Unref(bus.Pointer())
+    failure
+}
+
+// Returns the shared battery manager, reading the batteries on first use.
+fn BatteryManagerDefault() BatteryManager {
+    const state = sinty.MainService("battery-manager")
+    const manager = BatteryManager { State = state }
+    if sinty.ObjectHas(state, "made") return manager
+    sinty.SetObjectText(state, "made", "1")
+    sinty.SetObjectText(state, "sysfs-root", BatterySysfsPath())
+    if ChargeLimitAllowed() { sinty.SetObjectText(state, "charge-limit-backend", "upower") }
+    manager.Refresh()
+    manager
+}
