@@ -1,0 +1,175 @@
+package sinty.services
+
+import sinty
+import sinty.i18n as i18n
+import sinty.system as system
+import sit.glib
+import sit.gobject
+import std.collections
+import std.text
+
+export c var colorProfilesState usize as sinty_color_profiles = 0
+
+// The result of an import: the profile, or the reason it was refused.
+struct ColorProfileImport {
+    Profile Option<system.ColorProfile>
+    Problem String
+}
+
+// The color profiles of the displays and where they are kept, shared by
+// the process.
+struct ColorProfiles {
+    pointer *void
+
+    // Names the backend in use: files or colord.
+    fn BackendName(self) String { sinty.ObjectText(self.pointer, "backend-name") }
+
+    // Returns the calibration command, or an empty text when none is installed.
+    fn CalibrateCommand(self) String { sinty.ObjectText(self.pointer, "calibrate-command") }
+
+    fn colord(self) bool { self.BackendName() == "colord" }
+
+    // Calls handler after a profile was imported or assigned; returns an id for DisconnectChanged.
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.pointer, "changed", $handler)
+    }
+
+    // Removes a handler added with ConnectChanged.
+    fn DisconnectChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.pointer, "changed", id)
+    }
+
+    // Lists the display profiles off the main thread, sorted by title.
+    fn ListProfiles(self, $done fn(own collections.Queue<system.ColorProfile>) void) void {
+        const colord = self.colord()
+        discard sinty.RunWithResult<own collections.Queue<system.ColorProfile>>(
+            fn() own collections.Queue<system.ColorProfile> capture(colord) {
+                if !colord return system.ScanColorProfiles(system.ProfileDirectories())
+                match sinty.SystemBus() {
+                    Some(bus): {
+                        const found = ListColorProfiles(bus, .Colord)
+                        gobject.Unref(bus.Pointer())
+                        found
+                    }
+                    None: system.ScanColorProfiles(system.ProfileDirectories())
+                }
+            },
+            $done
+        )
+    }
+
+    // Reports the profile assigned to a display, or an empty text.
+    fn GetAssigned(self, displayKey String, $done fn(String) void) void {
+        const colord = self.colord()
+        const key = text.Copy(displayKey)
+        discard sinty.RunWithResult<String>(
+            fn() String capture(colord, $key) {
+                if !colord return StoredColorProfile(key)
+                match sinty.SystemBus() {
+                    Some(bus): {
+                        const found = AssignedColorProfile(bus, .Colord, key)
+                        gobject.Unref(bus.Pointer())
+                        found
+                    }
+                    None: StoredColorProfile(key)
+                }
+            },
+            $done
+        )
+    }
+
+    // Assigns a profile to a display, an empty path removing it, and
+    // reports an empty text or the error.
+    fn Assign(self, displayKey String, vendor String, model String, serial String, path String, $done fn(String) void) void {
+        const colord = self.colord()
+        const key = text.Copy(displayKey)
+        const make = text.Copy(vendor)
+        const product = text.Copy(model)
+        const number = text.Copy(serial)
+        const file = text.Copy(path)
+        const owner = self.pointer
+        discard sinty.RunWithResult<String>(
+            fn() String capture(colord, $key, $make, $product, $number, $file) {
+                if !colord {
+                    StoreColorProfile(key, file)
+                    return ""
+                }
+                match sinty.SystemBus() {
+                    Some(bus): {
+                        const problem = AssignColorProfile(bus, .Colord, key, make, product, number, file)
+                        gobject.Unref(bus.Pointer())
+                        problem
+                    }
+                    None: "the system bus is unavailable"
+                }
+            },
+            fn(problem String) void capture(owner, $done) {
+                if problem == "" { sinty.EmitObjectEvent(owner, "changed") }
+                done(problem)
+            }
+        )
+    }
+
+    // Copies a profile into the user directory and registers it.
+    fn ImportProfile(self, source String, $done fn(ColorProfileImport) void) void {
+        const colord = self.colord()
+        const file = text.Copy(source)
+        const owner = self.pointer
+        discard sinty.RunWithResult<ColorProfileImport>(
+            fn() ColorProfileImport capture(colord, $file) {
+                var imported Option<system.ColorProfile> = .None
+                if colord {
+                    match sinty.SystemBus() {
+                        Some(bus): {
+                            imported = ImportColorProfile(bus, .Colord, file)
+                            gobject.Unref(bus.Pointer())
+                        }
+                        None: { imported = system.ImportColorProfile(file) }
+                    }
+                } else {
+                    imported = system.ImportColorProfile(file)
+                }
+                if !sinty.IsPresent(imported) {
+                    return ColorProfileImport { Profile = .None Problem = i18n.Tr("This file is not a display color profile") }
+                }
+                ColorProfileImport { Profile = imported Problem = "" }
+            },
+            fn(result ColorProfileImport) void capture(owner, $done) {
+                if result.Problem == "" { sinty.EmitObjectEvent(owner, "changed") }
+                done(result)
+            }
+        )
+    }
+}
+
+fn colorProfilesObject() *void {
+    // SAFETY: a process-wide variable on the main thread.
+    unsafe {
+        return sinty.SharedStateObject(addressOf(colorProfilesState))
+    }
+}
+
+// Returns the color profiles of the process, choosing the backend on first use.
+fn ColorProfilesDefault() ColorProfiles {
+    const pointer = colorProfilesObject()
+    const profiles = ColorProfiles { pointer = pointer }
+    if sinty.ObjectHas(pointer, "backend-name") return profiles
+    var name = "files"
+    if system.ColorConfigValue("Profiles", "Backend", "auto") != "files" {
+        match sinty.SystemBus() {
+            Some(bus): {
+                match ChooseColorBackend(bus) {
+                    Colord: { name = "colord" }
+                    Files: {}
+                }
+                gobject.Unref(bus.Pointer())
+            }
+            None: {}
+        }
+    }
+    sinty.SetObjectText(pointer, "backend-name", name)
+    const command = CalibrateCommand()
+    sinty.SetObjectText(pointer, "calibrate-command", command)
+    glib.Message("", "ColorProfiles: backend " + name + ", calibration " + (if command != "" { command } else { "none" }))
+    profiles
+}
