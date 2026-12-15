@@ -1,0 +1,197 @@
+package sinty.services
+
+import sinty
+import sit.gobject
+import sinty.collections as col
+import std.text
+import texts
+
+// Tells whether a voice call is up: oFono calls on phones, otherwise a
+// Bluetooth hands-free input.
+struct CallMonitor {
+    // Holds the state object.
+    State *void
+
+    // Tells whether a call is active.
+    fn VoiceActive(self) bool { sinty.ObjectHas(self.State, "voice-active") }
+
+    // Calls handler when VoiceActive changes.
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        sinty.ConnectObjectEvent(self.State, "changed", $handler)
+    }
+
+    // Disconnects a handler ConnectChanged returned.
+    fn DisconnectChanged(self, id i32) void {
+        sinty.DisconnectObjectEvent(self.State, "changed", id)
+    }
+
+    // Returns the audio manager the fallback reads.
+    fn AudioManager(self) AudioManager { AudioManagerDefault() }
+
+    fn setup(self) void {
+        const state = self.State
+        const bus = match sinty.SystemBus() {
+            Some(found): found
+            None: {
+                self.wireHfpFallback()
+                return
+            }
+        }
+        callMonitorOfonoHasModems(bus, fn(present bool) void capture(state, bus) {
+            const monitor = CallMonitor { State = state }
+            if !present {
+                sinty.ForgetObjectData(state, "use-ofono")
+                monitor.wireHfpFallback()
+                return
+            }
+            sinty.SetObjectText(state, "use-ofono", "1")
+            monitor.subscribeOfono(bus)
+            monitor.refreshOfonoCalls(bus)
+        })
+    }
+
+    fn subscribeOfono(self, bus sinty.Bus) void {
+        const state = self.State
+        discard bus.Subscribe("org.ofono", "org.ofono.VoiceCallManager", "CallAdded", "", "",
+            fn(sender String, parameters sinty.Variant) void capture(state) {
+                discard sender
+                CallMonitor { State = state }.addCall(parameters.At(0).Text())
+            })
+        discard bus.Subscribe("org.ofono", "org.ofono.VoiceCallManager", "CallRemoved", "", "",
+            fn(sender String, parameters sinty.Variant) void capture(state) {
+                discard sender
+                CallMonitor { State = state }.removeCall(parameters.At(0).Text())
+            })
+    }
+
+    fn refreshOfonoCalls(self, bus sinty.Bus) void {
+        const state = self.State
+        CallMethod(bus, NewRemote("org.ofono", "/", "org.ofono.Manager"), "GetModems",
+            sinty.VariantTuple0(), fn(reply Option<sinty.Variant>, failure String) void capture(state, bus) {
+                discard failure
+                const monitor = CallMonitor { State = state }
+                const modems = match reply {
+                    Some(found): found.At(0)
+                    None: {
+                        monitor.recomputeOfono()
+                        return
+                    }
+                }
+                var index = 0
+                while index < modems.Len() {
+                    const modemPath = modems.At(index).At(0).Text()
+                    CallMethod(bus, NewRemote("org.ofono", modemPath, "org.ofono.VoiceCallManager"), "GetCalls",
+                        sinty.VariantTuple0(), fn(calls Option<sinty.Variant>, problem String) void capture(state) {
+                            discard problem
+                            const current = CallMonitor { State = state }
+                            match calls {
+                                Some(found): {
+                                    const list = found.At(0)
+                                    var at = 0
+                                    while at < list.Len() {
+                                        current.addCall(list.At(at).At(0).Text())
+                                        at = at + 1
+                                    }
+                                }
+                                None: {}
+                            }
+                            current.recomputeOfono()
+                        })
+                    index = index + 1
+                }
+                monitor.recomputeOfono()
+            })
+    }
+
+    fn callPaths(self) texts.List {
+        const raw = sinty.ObjectText(self.State, "call-paths")
+        if raw == "" return texts.NewList()
+        texts.Split(raw, 10)
+    }
+
+    fn storeCalls(self, paths texts.List) void {
+        sinty.SetObjectText(self.State, "call-paths", texts.Join(paths, "\n"))
+        sinty.SetObjectNumber(self.State, "call-count", f64.From(paths.Len()))
+    }
+
+    fn addCall(self, path String) void {
+        var paths = self.callPaths()
+        if paths.Contains(path) return
+        paths.Append(text.Copy(path))
+        self.storeCalls(paths)
+        self.recomputeOfono()
+    }
+
+    fn removeCall(self, path String) void {
+        const paths = self.callPaths()
+        var kept = texts.NewList()
+        var removed = false
+        var index = 0
+        while index < paths.Len() {
+            const existing = paths.At(index)
+            index = index + 1
+            if !removed && existing == path {
+                removed = true
+                continue
+            }
+            kept.Append(text.Copy(existing))
+        }
+        self.storeCalls(kept)
+        self.recomputeOfono()
+    }
+
+    fn recomputeOfono(self) void {
+        self.setActive(sinty.ObjectNumber(self.State, "call-count", 0.0) > 0.0)
+    }
+
+    fn wireHfpFallback(self) void {
+        const state = self.State
+        AudioManagerDefault().OnDevicesChanged(fn() void capture(state) {
+            CallMonitor { State = state }.recomputeHfp()
+        })
+        self.recomputeHfp()
+    }
+
+    fn recomputeHfp(self) void {
+        var active = false
+        const sources = AudioManagerDefault().Sources()
+        var index = 0
+        while index < sources.Len() {
+            if text.StartsWith(col.At(sources, index).Name, "bluez_input") {
+                active = true
+                break
+            }
+            index = index + 1
+        }
+        self.setActive(active)
+    }
+
+    fn setActive(self, value bool) void {
+        if value == self.VoiceActive() return
+        if value {
+            sinty.SetObjectText(self.State, "voice-active", "1")
+        } else {
+            sinty.ForgetObjectData(self.State, "voice-active")
+        }
+        sinty.EmitObjectEvent(self.State, "changed")
+    }
+}
+
+fn callMonitorOfonoHasModems(bus sinty.Bus, $done fn(bool) void) void {
+    CallMethod(bus, NewRemote("org.ofono", "/", "org.ofono.Manager"), "GetModems",
+        sinty.VariantTuple0(), fn(reply Option<sinty.Variant>, failure String) void capture($done) {
+            discard failure
+            match reply {
+                Some(found): done(found.At(0).Len() > 0)
+                None: done(false)
+            }
+        })
+}
+
+// Returns a call monitor; without oFono modems it follows the audio inputs.
+fn NewCallMonitor() CallMonitor {
+    const created = sinty.NewStateObject()
+    const monitor = CallMonitor { State = gobject.Ref(created.Pointer()) }
+    monitor.setup()
+    monitor
+}
