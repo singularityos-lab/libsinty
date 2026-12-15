@@ -1,0 +1,182 @@
+package sinty.services
+
+import sinty
+import sinty.i18n
+import sinty.system as system
+import sit.glib
+import std.format
+
+fn resourceCheckIntervalSec() u32 { 5 }
+
+fn resourceCooldownSec() u32 { 120 }
+
+fn resourceMemWarningPct() f64 { 0.85 }
+
+fn resourceMemCriticalPct() f64 { 0.95 }
+
+fn resourceCpuSpikePct() f64 { 90.0 }
+
+fn resourceCpuSpikeSamples() i32 { 12 }
+
+// Watches memory and processor use and raises an alert when either stays
+// high.
+struct ResourceMonitor {
+    State *void
+
+    fn number(self, key String) f64 { sinty.ObjectNumber(self.State, key, 0.0) }
+
+    fn setNumber(self, key String, value f64) void { sinty.SetObjectNumber(self.State, key, value) }
+
+    fn source(self, key String) u32 { sinty.RoundToUnsigned(self.number(key)) }
+
+    fn flag(self, key String) bool { sinty.ObjectText(self.State, key) == "1" }
+
+    fn setFlag(self, key String, value bool) void { sinty.SetObjectText(self.State, key, if value { "1" } else { "" }) }
+
+    fn streak(self) i32 { sinty.RoundToInt(self.number("cpu-spike-streak")) }
+
+    fn setStreak(self, value i32) void { self.setNumber("cpu-spike-streak", f64.From(value)) }
+
+    // Starts checking every few seconds.
+    fn Start(self) void {
+        if self.source("timer-id") != 0 return
+        self.setNumber("prev-idle", 0.0)
+        self.setNumber("prev-total", 0.0)
+        const state = self.State
+        const timer = glib.TimeoutAddSecondsFull(0, resourceCheckIntervalSec(), fn() bool capture(state) {
+            ResourceMonitor { State = state }.checkResources()
+        })
+        self.setNumber("timer-id", sinty.FloatOfUnsigned(timer))
+        discard self.checkResources()
+    }
+
+    // Stops checking.
+    fn Stop(self) void {
+        const timer = self.source("timer-id")
+        if timer == 0 return
+        discard glib.SourceRemove(timer)
+        self.setNumber("timer-id", 0.0)
+    }
+
+    // Calls a handler with the summary, body and icon of each alert.
+    fn ConnectAlert(self, $handler fn(String, String, String) void) i32 {
+        sinty.ConnectObjectVariant(self.State, "alert", fn(value sinty.Variant) void capture($handler) {
+            handler(value.At(0).Text(), value.At(1).Text(), value.At(2).Text())
+        })
+    }
+
+    // Removes a handler added with ConnectAlert.
+    fn DisconnectAlert(self, id i32) void { sinty.DisconnectObjectVariant(self.State, "alert", id) }
+
+    fn checkResources(self) bool {
+        self.checkMemory()
+        self.checkCpu()
+        true
+    }
+
+    fn checkMemory(self) void {
+        const readings = system.MemoryKilobytes(system.WholeFile("/proc/meminfo"))
+        if readings[0] == 0 return
+        const total = f64.From(readings[0]) else { return }
+        const available = f64.From(readings[1]) else { return }
+        const usedPct = 1.0 - available / total
+        if self.flag("mem-alert-active") return
+        const percent = format.I32(sinty.RoundToInt(usedPct * 100.0))
+        if usedPct >= resourceMemCriticalPct() {
+            self.setFlag("mem-alert-active", true)
+            self.sendAlert("Critical Memory Usage",
+                i18n.Fill1("Memory at %.0f%% used. Applications may become unstable.", percent), "dialog-warning")
+            self.startMemCooldown()
+            return
+        }
+        if usedPct >= resourceMemWarningPct() {
+            self.setFlag("mem-alert-active", true)
+            self.sendAlert("High Memory Usage",
+                i18n.Fill1("Memory at %.0f%% used. Consider closing unused applications.", percent), "dialog-information")
+            self.startMemCooldown()
+        }
+    }
+
+    fn checkCpu(self) void {
+        const ticks = system.ProcessorTicks(system.WholeFile("/proc/stat"))
+        if ticks[0] == 0 && ticks[1] == 0 return
+        const busy = f64.From(ticks[0]) else { return }
+        const idle = f64.From(ticks[1]) else { return }
+        if self.number("prev-total") == 0.0 {
+            self.setNumber("prev-idle", idle)
+            self.setNumber("prev-total", busy)
+            return
+        }
+        const deltaBusy = busy - self.number("prev-total")
+        const deltaIdle = idle - self.number("prev-idle")
+        self.setNumber("prev-idle", idle)
+        self.setNumber("prev-total", busy)
+        if deltaBusy < 0.0 || deltaIdle < 0.0 || deltaBusy + deltaIdle <= 0.0 {
+            self.setStreak(0)
+            return
+        }
+        const cpuPct = deltaBusy / (deltaBusy + deltaIdle) * 100.0
+        if cpuPct >= resourceCpuSpikePct() {
+            self.setStreak(self.streak() + 1)
+        } else {
+            self.setStreak(0)
+        }
+        if self.streak() < resourceCpuSpikeSamples() || self.flag("cpu-alert-active") return
+        self.setFlag("cpu-alert-active", true)
+        self.startCpuCooldown()
+        const before = system.ProcessTimes("/proc")
+        const state = self.State
+        discard glib.TimeoutAddSecondsFull(0, 2, fn() bool capture(state, $before) {
+            const monitor = ResourceMonitor { State = state }
+            if monitor.streak() < resourceCpuSpikeSamples() {
+                monitor.setFlag("cpu-alert-active", false)
+                return false
+            }
+            const top = system.TopProcess(before, system.ProcessTimes("/proc"), 2.0)
+            if top.Name != "" {
+                monitor.sendAlert(i18n.Tr("High CPU Usage"),
+                    i18n.Fill2(i18n.Tr("%s has been using %.0f%% of a processor core for over a minute."), top.Name,
+                        format.I32(sinty.RoundToInt(top.Share))),
+                    "dialog-information")
+                return false
+            }
+            monitor.sendAlert(i18n.Tr("High CPU Usage"), i18n.Tr("The processor has been busy for over a minute."),
+                "dialog-information")
+            false
+        })
+    }
+
+    fn sendAlert(self, summary String, body String, icon String) void {
+        sinty.EmitObjectVariant(self.State, "alert",
+            sinty.VariantTuple3(sinty.VariantText(summary), sinty.VariantText(body), sinty.VariantText(icon)))
+    }
+
+    fn startMemCooldown(self) void {
+        const previous = self.source("cooldown-id")
+        if previous != 0 { discard glib.SourceRemove(previous) }
+        const state = self.State
+        const source = glib.TimeoutAddSecondsFull(0, resourceCooldownSec(), fn() bool capture(state) {
+            const monitor = ResourceMonitor { State = state }
+            monitor.setNumber("cooldown-id", 0.0)
+            monitor.setFlag("mem-alert-active", false)
+            false
+        })
+        self.setNumber("cooldown-id", sinty.FloatOfUnsigned(source))
+    }
+
+    fn startCpuCooldown(self) void {
+        const previous = self.source("cpu-cooldown-id")
+        if previous != 0 { discard glib.SourceRemove(previous) }
+        const state = self.State
+        const source = glib.TimeoutAddSecondsFull(0, resourceCooldownSec(), fn() bool capture(state) {
+            const monitor = ResourceMonitor { State = state }
+            monitor.setNumber("cpu-cooldown-id", 0.0)
+            monitor.setFlag("cpu-alert-active", false)
+            false
+        })
+        self.setNumber("cpu-cooldown-id", sinty.FloatOfUnsigned(source))
+    }
+}
+
+// Returns the shared resource monitor.
+fn ResourceMonitorDefault() ResourceMonitor { ResourceMonitor { State = sinty.MainService("resource-monitor") } }
