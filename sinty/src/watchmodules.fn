@@ -1,237 +1,199 @@
 package sinty
 
+import reals
 import sinty.collections as col
 import sit
-import sit.glib
-import sit.gobject
 import std.text
-import texts
 
-extern c fn watchModuleOpen(name *const u8, flags i32) *void as g_module_open
-extern c fn watchModuleResident(module *void) void as g_module_make_resident
-extern c fn watchModuleClose(module *void) i32 as g_module_close
-
-fn watchSymbol(name String) usize {
-    glib.ProgramSymbol("singularity_watch_face_" + name)
+/// Determines which clock changes cause a custom face to redraw.
+enum WatchFaceRefresh {
+    Minute
+    Second
+    Continuous
 }
 
-fn watchHasManifest(path String) bool {
-    if !IsFolder(path) return false
-    const names = FolderNames(path)
+/// The local time, geometry and current inputs for a Foundation watch face.
+struct WatchFaceFrame {
+    Width i32
+    Height i32
+    Year i32
+    Month i32
+    Day i32
+    Hour i32
+    Minute i32
+    Seconds f64
+    UnixTime i64
+    Elapsed f64
+    Battery f64
+    Charging bool
+    Notifications u32
+    Wallpaper Option<sit.Texture>
+    owner sit.WidgetRef
+
+    fn Value(self, key String, fallback String) String {
+        const name = "watch-configuration:" + widgetText(self.owner, "watch-provider") + "/" + key
+        if !widgetHas(self.owner, name) return text.Copy(fallback)
+        widgetText(self.owner, name)
+    }
+
+    fn Flag(self, key String, fallback bool) bool {
+        self.Value(key, if fallback { "true" } else { "false" }) == "true"
+    }
+
+    fn ColorValue(self, key String, fallback Color) Color {
+        const value = self.Value(key, "")
+        ParseColor(value) else { fallback }
+    }
+}
+
+struct registeredWatchFace {
+    face WatchFaceProvider
+    refresh Option<fn(WatchFaceFrame) WatchFaceRefresh>
+    draw Option<fn(sit.Canvas, WatchFaceFrame) void>
+}
+
+@threadlocal
+var foundationWatchFaces col.Map<registeredWatchFace> = col.NewMap<registeredWatchFace>()
+
+@threadlocal
+var watchWallpapers col.Map<sit.Texture> = col.NewMap<sit.Texture>()
+
+/// Registers a Foundation provider and its rendering functions for this UI loop.
+fn RegisterWatchFace(
+    $face WatchFaceProvider,
+    $refresh fn(WatchFaceFrame) WatchFaceRefresh,
+    $draw fn(sit.Canvas, WatchFaceFrame) void
+) bool {
+    if face.Id == "" return false
+    const available = WatchFaces()
     var index = 0
-    while index < names.Len() {
-        if text.EndsWith(names.At(index), ".watchface") return true
+    while index < available.Len() {
+        if col.At(available, index).Id == face.Id return false
         index += 1
     }
-    false
-}
-
-fn watchLoadModule() bool {
-    if watchSymbol("registry_get_default") != 0 return true
-    const dirs = SystemDataDirs()
-    const suffix = "/singularity/watchfaces"
-    var needed = watchHasManifest(userDataDir() + suffix) ||
-        watchHasManifest("/opt/local/share" + suffix)
-    var i = 0
-    while !needed && i < dirs.Len() {
-        needed = watchHasManifest(dirs.At(i) + suffix)
-        i += 1
-    }
-    if !needed return false
-    const name = newNativeText("libsingularity.so.0")
-    // SAFETY: provider types remain registered after the registry is released.
-    unsafe {
-        const module = watchModuleOpen(name.Pointer(), 1)
-        if isNull(module) return false
-        watchModuleResident(module)
-        discard watchModuleClose(module)
-    }
-    watchSymbol("registry_get_default") != 0
-}
-
-fn watchInstance(name String) Option<gobject.Object> {
-    const address = watchSymbol(name)
-    if address == 0 return .None
-    // SAFETY: the registry and store getters return owned singleton references.
-    unsafe {
-        const get = pointerFromAddress<extern c fn() *void>(address)
-        return .Some(gobject.ObjectFrom(get(), true))
-    }
-}
-
-fn watchString(object *void, name String) String {
-    const address = watchSymbol(name)
-    if address == 0 return ""
-    // SAFETY: these getters borrow strings from a live provider or option.
-    unsafe {
-        const get = pointerFromAddress<extern c fn(*void) *const u8>(address)
-        return textFromNative(get(object))
-    }
-}
-
-fn watchChoices(option *void, name String) texts.List {
-    const address = watchSymbol(name)
-    var result = texts.NewList()
-    if address == 0 return result
-    // SAFETY: Vala returns count owned strings and an owned array.
-    unsafe {
-        const get = pointerFromAddress<extern c fn(*void, *i32) **u8>(address)
-        var count = 0
-        const strings = get(option, addressOf(count))
-        if isNull(pointerCast<*void>(strings)) return result
-        var i = 0
-        while i < count {
-            const offset = usize.From(i) else { break }
-            result.Append(glib.TextFromFull(*(strings + offset)))
-            i += 1
+    const id = text.Copy(face.Id)
+    var entry Option<registeredWatchFace> = .Some(registeredWatchFace {
+        face = WatchFaceProvider {
+            Id = text.Copy(face.Id)
+            Name = text.Copy(face.Name)
+            Options = col.CloneVec(face.Options)
+            External = true
         }
-        releaseMemory(pointerCast<*void>(strings))
-    }
-    result
-}
-
-fn watchOptionKind(option *void) String {
-    const address = watchSymbol("option_get_kind")
-    if address == 0 return "choice"
-    // SAFETY: option_get_kind returns the provider's gint enum.
-    unsafe {
-        const get = pointerFromAddress<extern c fn(*void) i32>(address)
-        const kind = get(option)
-        if kind == 2 return "toggle"
-        if kind == 1 return "color"
-    }
-    "choice"
-}
-
-fn watchEachObject(
-    object *void,
-    name String,
-    visit fn(*void) void
-) void {
-    const address = watchSymbol(name)
-    if address == 0 return
-    // SAFETY: the visitor borrows each owned GObject before its release.
-    unsafe {
-        const get = pointerFromAddress<extern c fn(*void, *i32) **void>(address)
-        var count = 0
-        const entries = get(object, addressOf(count))
-        if isNull(pointerCast<*void>(entries)) return
-        var i = 0
-        while i < count {
-            const offset = usize.From(i) else { break }
-            const entry = *(entries + offset)
-            if !isNull(entry) {
-                visit(entry)
-                gobject.Unref(entry)
-            }
-            i += 1
-        }
-        releaseMemory(pointerCast<*void>(entries))
-    }
-}
-
-fn watchExternalOptions(provider *void) col.Vec<WatchFaceOption> {
-    var options = col.NewVec<WatchFaceOption>()
-    watchEachObject(provider, "provider_get_options",
-        fn(option *void) void capture(&options) {
-            options.Push($WatchFaceOption {
-                Key = watchString(option, "option_get_key")
-                Label = watchString(option, "option_get_label")
-                Kind = watchOptionKind(option)
-                DefaultValue = watchString(option, "option_get_default_value")
-                Values = watchChoices(option, "option_get_values")
-                Labels = watchChoices(option, "option_get_labels")
-            })
-        })
-    $options
+        refresh = .Some($refresh)
+        draw = .Some($draw)
+    })
+    foundationWatchFaces.Edit(fn(&faces col.Map<registeredWatchFace>) bool capture(id, &entry) {
+        if faces.Has(id) return false
+        const created = replace entry with .None else { return false }
+        faces.Set(id, $created)
+        true
+    })
 }
 
 fn watchExternalFaces(&faces col.Vec<WatchFaceProvider>) void {
-    if !watchLoadModule() return
-    const registry = match watchInstance("registry_get_default") {
-        Some(found): found
-        None: { return }
-    }
-    const address = watchSymbol("registry_load_manifests")
-    if address == 0 || watchSymbol("view_new") == 0 return
-    // SAFETY: the registry owns modules loaded from the watch face paths.
-    unsafe {
-        const load = pointerFromAddress<extern c fn(*void) void>(address)
-        load(registry.Pointer())
-    }
-    watchEachObject(registry.Pointer(), "registry_list",
-        fn(provider *void) void capture(&faces) {
-            const id = watchString(provider, "provider_get_id")
-            if id == "" return
-            var i = 0
-            while i < faces.Len() {
-                if col.At(faces, i).Id == id return
-                i += 1
-            }
-            faces.Push($WatchFaceProvider {
-                Id = id Name = watchString(provider, "provider_get_name")
-                Options = watchExternalOptions(provider) External = true
-            })
+    foundationWatchFaces.Edit(fn(&providers col.Map<registeredWatchFace>) void capture(&faces) {
+        providers.Each(fn(id String, provider registeredWatchFace) void capture(&faces) {
+            discard id
+            faces.Push(provider.face.Clone())
         })
+    })
 }
 
-fn watchNativeSelect(id String) bool {
-    const store = match watchInstance("store_get_default") {
-        Some(found): found
-        None: { return false }
-    }
-    const address = watchSymbol("store_set_current")
-    if address == 0 return false
-    const face = newNativeText(id)
-    // SAFETY: the store copies the selected face id before returning.
-    unsafe {
-        const setCurrent = pointerFromAddress<
-            extern c fn(*void, *const u8) void
-        >(address)
-        setCurrent(store.Pointer(), face.Pointer())
-    }
-    true
+fn watchExternalFace(id String) Option<WatchFaceProvider> {
+    foundationWatchFaces.Edit(fn(&faces col.Map<registeredWatchFace>) Option<WatchFaceProvider> capture(id) {
+        var found Option<WatchFaceProvider> = .None
+        discard faces.Visit(id, fn(provider registeredWatchFace) void capture(&found) {
+            found = .Some(provider.face.Clone())
+        })
+        replace found with .None
+    })
 }
 
-fn watchNativeOption(id String, key String, value String) bool {
-    const registry = match watchInstance("registry_get_default") {
-        Some(found): found
-        None: { return false }
+fn watchViewFrame(owner sit.WidgetRef, width i32, height i32) WatchFaceFrame {
+    const stamp = realtimeMicros()
+    const time = localTimeAt(stamp / 1000000)
+    const fraction = reals.Of(stamp % 1000000) / 1000000.0
+    const clock = reals.Of(monotonicMicros()) / 1000000.0
+    const notifications = u32.From(reals.Whole(widgetNumber(owner, "notifications", 0.0))) else { 0 }
+    const key = widgetKey(owner)
+    const wallpaper = watchWallpapers.Edit(fn(&images col.Map<sit.Texture>) Option<sit.Texture> capture(key) {
+        var result Option<sit.Texture> = .None
+        discard images.Visit(key, fn(texture sit.Texture) void capture(&result) {
+            result = .Some(texture)
+        })
+        result
+    })
+    WatchFaceFrame {
+        Width = width Height = height Year = time.year + 1900 Month = time.month + 1 Day = time.day
+        Hour = time.hour Minute = time.minutes Seconds = f64.From(time.seconds) + fraction
+        UnixTime = stamp / 1000000 Elapsed = clock - widgetNumber(owner, "watch-start", clock)
+        Battery = widgetNumber(owner, "battery", -1.0)
+        Charging = widgetNumber(owner, "charging", 0.0) != 0.0
+        Notifications = notifications Wallpaper = wallpaper owner = owner
     }
-    const store = match watchInstance("store_get_default") {
-        Some(found): found
-        None: { return false }
-    }
-    const findAddress = watchSymbol("registry_find")
-    const address = watchSymbol("store_set_value")
-    if findAddress == 0 || address == 0 return false
-    const face = newNativeText(id)
-    const option = newNativeText(key)
-    const choice = newNativeText(value)
-    // SAFETY: the store copies both strings before provider unref.
-    unsafe {
-        const find = pointerFromAddress<
-            extern c fn(*void, *const u8) *void
-        >(findAddress)
-        const provider = find(registry.Pointer(), face.Pointer())
-        if isNull(provider) return false
-        const write = pointerFromAddress<
-            extern c fn(*void, *void, *const u8, *const u8) void
-        >(address)
-        write(store.Pointer(), provider, option.Pointer(), choice.Pointer())
-        gobject.Unref(provider)
-    }
-    true
 }
 
-// Constructs a view owned by a provider from a watch face manifest.
-fn ExternalWatchFace(id String) Option<sit.WidgetRef> {
-    const address = watchSymbol("view_new")
-    if address == 0 return .None
-    const name = newNativeText(id)
-    // SAFETY: the Vala constructor returns a new floating Sit widget.
-    unsafe {
-        const create = pointerFromAddress<extern c fn(*const u8) *void>(address)
-        return sit.WidgetFromOptional(create(name.Pointer()), true)
-    }
+fn watchProviderDraw(id String, owner sit.WidgetRef, canvas sit.Canvas, width i32, height i32) void {
+    var callback Option<fn(sit.Canvas, WatchFaceFrame) void> = .None
+    foundationWatchFaces.Edit(fn(&faces col.Map<registeredWatchFace>) void capture(id, &callback) {
+        discard faces.Edit(id, fn(&provider registeredWatchFace) void capture(&callback) {
+            callback = replace provider.draw with .None
+        })
+    })
+    const draw = replace callback with .None else { return }
+    const frame = watchViewFrame(owner, width, height)
+    canvas.Save()
+    draw(canvas, frame)
+    canvas.Restore()
+    callback = .Some($draw)
+    foundationWatchFaces.Edit(fn(&faces col.Map<registeredWatchFace>) void capture(id, &callback) {
+        discard faces.Edit(id, fn(&provider registeredWatchFace) void capture(&callback) {
+            provider.draw = replace callback with .None
+        })
+    })
+}
+
+fn watchProviderRefresh(widget sit.Widget) WatchFaceRefresh {
+    const id = widgetText(widget, "watch-provider")
+    var callback Option<fn(WatchFaceFrame) WatchFaceRefresh> = .None
+    foundationWatchFaces.Edit(fn(&faces col.Map<registeredWatchFace>) void capture(id, &callback) {
+        discard faces.Edit(id, fn(&provider registeredWatchFace) void capture(&callback) {
+            callback = replace provider.refresh with .None
+        })
+    })
+    const refresh = replace callback with .None else { return .Minute }
+    const frame = watchViewFrame(widget.AsWidget(), widget.GetWidth(), widget.GetHeight())
+    const result = refresh(frame)
+    callback = .Some($refresh)
+    foundationWatchFaces.Edit(fn(&faces col.Map<registeredWatchFace>) void capture(id, &callback) {
+        discard faces.Edit(id, fn(&provider registeredWatchFace) void capture(&callback) {
+            provider.refresh = replace callback with .None
+        })
+    })
+    result
+}
+
+fn forgetWatchWallpaper(widget sit.Widget) void {
+    const key = widgetKey(widget)
+    watchWallpapers.Edit(fn(&images col.Map<sit.Texture>) void capture(key) {
+        discard images.Remove(key)
+    })
+}
+
+/// Updates the battery, notification count and wallpaper shown by a watch face.
+fn SetWatchFaceInputs(
+    widget sit.Widget, battery f64, charging bool, notifications u32, wallpaper Option<sit.Texture>
+) void {
+    if !widget.IsAlive() return
+    setWidgetNumber(widget, "battery", battery)
+    setWidgetNumber(widget, "charging", if charging { 1.0 } else { 0.0 })
+    setWidgetNumber(widget, "notifications", f64.From(notifications))
+    const key = widgetKey(widget)
+    watchWallpapers.Edit(fn(&images col.Map<sit.Texture>) void capture(key, wallpaper) {
+        match wallpaper {
+            Some(texture): images.Set(key, texture)
+            None: { discard images.Remove(key) }
+        }
+    })
+    watchRestart(widget)
 }

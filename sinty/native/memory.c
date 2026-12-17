@@ -4,6 +4,8 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdint.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -150,4 +152,54 @@ failed:
 	while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
 		;
 	return -1;
+}
+
+int sinty_file_stamp(const char *path, int64_t *size, int64_t *seconds,
+                    int32_t *micros)
+{
+    struct stat status;
+    if (stat(path, &status) != 0)
+        return errno;
+
+    *size = status.st_size;
+    *seconds = status.st_mtim.tv_sec;
+    *micros = status.st_mtim.tv_nsec / 1000;
+    return 0;
+}
+
+int64_t sinty_realtime_micros(void)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_REALTIME, &time) != 0)
+        return 0;
+    return time.tv_sec * INT64_C(1000000) + time.tv_nsec / 1000;
+}
+
+void sinty_local_time(int64_t epoch, int32_t *parts)
+{
+    time_t time = epoch;
+    struct tm local;
+    if (!localtime_r(&time, &local))
+        return;
+
+    parts[0] = local.tm_sec;
+    parts[1] = local.tm_min;
+    parts[2] = local.tm_hour;
+    parts[3] = local.tm_mday;
+    parts[4] = local.tm_mon;
+    parts[5] = local.tm_year;
+    parts[6] = local.tm_wday;
+}
+
+int sinty_local_date_stamp(int year, int month, int day, int hour, int64_t *stamp)
+{
+    struct tm local = {
+        .tm_year = year - 1900,
+        .tm_mon = month - 1,
+        .tm_mday = day,
+        .tm_hour = hour,
+        .tm_isdst = -1,
+    };
+    *stamp = mktime(&local);
+    return local.tm_year == year - 1900 && local.tm_mon == month - 1 && local.tm_mday == day;
 }

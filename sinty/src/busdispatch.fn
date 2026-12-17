@@ -1,0 +1,436 @@
+package sinty
+
+import dbus
+import sinty.collections as col
+import sinty.xml as xml
+import std.format
+import std.text
+import texts
+
+struct busSignal {
+    rule String
+    sender String
+    iface String
+    member String
+    path String
+    first String
+    namespace bool
+    callback Option<fn(String, $Variant) void>
+}
+
+struct busExport {
+    path String
+    iface String
+    xmlText String
+    signatures col.Map<String>
+    properties col.Map<String>
+    callback Option<fn(Invocation, $Variant) void>
+}
+
+struct busNameLease {
+    connection BusConnection
+    name String
+    watch u32
+    lost fn() void
+}
+
+@threadlocal
+var busNames col.Map<busNameLease> = col.NewMap<busNameLease>()
+
+@threadlocal
+var nextBusResource u32 = 0
+
+fn busResourceId() u32 {
+    nextBusResource.Edit(fn(&id u32) u32 {
+        const next = id + 1
+        id = next
+        next
+    })
+}
+
+fn busResourceKey(id u32) String { format.U64(u64.From(id)) }
+
+fn busSignalMatch(rule String, field String, value String) String {
+    if value == "" return text.Copy(rule)
+    rule + "," + field + "='" + texts.Replace(value, "'", "'\\''") + "'"
+}
+
+fn busServiceCall(connection BusConnection, method String, body Variant, $done fn(Option<Variant>, String) void) void {
+    const bus = Bus { Connection = connection }
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method, body, 2000, $done)
+}
+
+fn busSubscribe(
+    connection BusConnection, sender String, iface String, member String, path String,
+    first String, flags u32, $handler fn(String, Variant) void
+) u32 {
+    const namespace = (flags & BusMatchArgumentNamespace()) != 0
+    var rule = "type='signal'"
+    rule = busSignalMatch(rule, "sender", sender)
+    rule = busSignalMatch(rule, "interface", iface)
+    rule = busSignalMatch(rule, "member", member)
+    rule = busSignalMatch(rule, "path", path)
+    rule = busSignalMatch(rule, if namespace { "arg0namespace" } else { "arg0" }, first)
+    const id = busResourceId()
+    const key = busResourceKey(id)
+    var pending Option<busSignal> = .Some(busSignal {
+        rule = text.Copy(rule)
+        sender = text.Copy(sender)
+        iface = text.Copy(iface)
+        member = text.Copy(member)
+        path = text.Copy(path)
+        first = text.Copy(first)
+        namespace = namespace
+        callback = .Some(fn(origin String, $parameters Variant) void capture($handler) {
+            handler(origin, parameters)
+        })
+    })
+    withBus(connection, fn(&state busState) void capture(key, &pending) {
+        const signal = replace pending with .None else { return }
+        state.signals.Set(key, $signal)
+    })
+    if isPresent(pending) return 0
+    if sender != "" && sender != "org.freedesktop.DBus" && !text.StartsWith(sender, ":") {
+        const wellKnown = text.Copy(sender)
+        busServiceCall(connection, "GetNameOwner", VariantTuple1(VariantText(sender)),
+            fn(result Option<Variant>, problem String) void capture(connection, $wellKnown) {
+                discard problem
+                const reply = copyBusReply(result) else { return }
+                setBusOwner(connection, wellKnown, reply.At(0).Text())
+            })
+    }
+    busServiceCall(connection, "AddMatch", VariantTuple1(VariantText(rule)),
+        fn(reply Option<Variant>, problem String) void capture(connection, $key) {
+            discard problem
+            if isPresent(reply) return
+            withBus(connection, fn(&state busState) void capture(key) {
+                discard state.signals.Remove(key)
+            })
+        })
+    id
+}
+
+fn busUnsubscribe(connection BusConnection, id u32) void {
+    const key = busResourceKey(id)
+    var rule = ""
+    withBus(connection, fn(&state busState) void capture(key, &rule) {
+        const removed = state.signals.Remove(key) else { return }
+        rule = text.Copy(removed.rule)
+    })
+    if rule == "" return
+    busServiceCall(connection, "RemoveMatch", VariantTuple1(VariantText(rule)),
+        fn(reply Option<Variant>, error String) void {
+            discard reply
+            discard error
+        })
+}
+
+fn setBusOwner(connection BusConnection, name String, unique String) void {
+    withBus(connection, fn(&state busState) void capture(name, unique) {
+        if text.IsEmpty(unique) {
+            discard state.owners.Remove(name)
+            return
+        }
+        state.owners.Set(name, text.Copy(unique))
+    })
+}
+
+fn dispatchBusSignal(connection BusConnection, message dbus.Message, body Variant) void {
+    if message.Sender == "org.freedesktop.DBus" && message.Interface == "org.freedesktop.DBus" &&
+        message.Member == "NameOwnerChanged" && body.Is("(sss)") {
+        setBusOwner(connection, body.At(0).Text(), body.At(2).Text())
+    }
+    var matches = texts.NewList()
+    withBus(connection, fn(&state busState) void capture(message, body, &matches) {
+        state.signals.Each(fn(key String, signal busSignal) void capture(&state, message, body, &matches) {
+            if signal.iface != "" && signal.iface != message.Interface return
+            if signal.member != "" && signal.member != message.Member return
+            if signal.path != "" && signal.path != message.Path return
+            if signal.sender != "" && signal.sender != message.Sender {
+                var same = false
+                discard state.owners.Visit(signal.sender, fn(owner String) void capture(message, &same) {
+                    same = owner == message.Sender
+                })
+                if !same return
+            }
+            if signal.first != "" {
+                const first = body.At(0).Text()
+                if first != signal.first {
+                    if !signal.namespace || !text.StartsWith(first, signal.first + ".") return
+                }
+            }
+            matches.Append(text.Copy(key))
+        })
+    })
+    var index = 0
+    while index < matches.Len() {
+        const key = matches.At(index)
+        index += 1
+        var pending Option<fn(String, $Variant) void> = .None
+        withBus(connection, fn(&state busState) void capture(key, &pending) {
+            discard state.signals.Edit(key, fn(&signal busSignal) void capture(&pending) {
+                pending = replace signal.callback with .None
+            })
+        })
+        const callback = replace pending with .None else { continue }
+        const payload = body.Copy()
+        callback(message.Sender, $payload)
+        pending = .Some($callback)
+        withBus(connection, fn(&state busState) void capture(key, &pending) {
+            discard state.signals.Edit(key, fn(&signal busSignal) void capture(&pending) {
+                signal.callback = replace pending with .None
+            })
+        })
+    }
+}
+
+fn busExportObject(
+    connection BusConnection, path String, definition String, iface String,
+    $handler fn(Invocation, Variant) void
+) Result<u32, String> {
+    if !dbus.ValidObjectPath(path) || !dbus.ValidInterface(iface) {
+        return .Err("Invalid D-Bus interface or object path")
+    }
+    const tree = xml.ParseStrict(definition) else { return .Err("Invalid introspection XML") }
+    const root = tree.Root
+    var entry = tree.First(root)
+    var signatures = col.NewMap<String>()
+    var properties = col.NewMap<String>()
+    var xmlText = ""
+    while entry >= 0 {
+        if tree.Name(entry) == "interface" && tree.Attr(entry, "name") == iface {
+            xmlText = tree.ToXml(entry, false)
+            var method = tree.First(entry)
+            while method >= 0 {
+                if tree.Name(method) == "method" {
+                    var signature = "("
+                    var arg = tree.First(method)
+                    while arg >= 0 {
+                        if tree.Name(arg) == "arg" && tree.Attr(arg, "direction") != "out" {
+                            signature = signature + tree.Attr(arg, "type")
+                        }
+                        arg = tree.Next(arg)
+                    }
+                    signatures.Set(tree.Attr(method, "name"), signature + ")")
+                }
+                if tree.Name(method) == "property" {
+                    properties.Set(tree.Attr(method, "name"), tree.Attr(method, "access"))
+                }
+                method = tree.Next(method)
+            }
+            break
+        }
+        entry = tree.Next(entry)
+    }
+    if xmlText == "" return .Err("Interface not found in introspection XML")
+    const id = busResourceId()
+    const key = busResourceKey(id)
+    var pending Option<busExport> = .Some(busExport {
+        path = text.Copy(path)
+        iface = text.Copy(iface)
+        xmlText = xmlText
+        signatures = $signatures
+        properties = $properties
+        callback = .Some(fn(call Invocation, $parameters Variant) void capture($handler) {
+            handler(call, parameters)
+        })
+    })
+    withBus(connection, fn(&state busState) void capture(key, path, iface, &pending) {
+        var duplicate = false
+        state.exports.Each(fn(id String, current busExport) void capture(path, iface, &duplicate) {
+            discard id
+            if current.path == text.Copy(path) && current.iface == text.Copy(iface) { duplicate = true }
+        })
+        if duplicate return
+        const resource = replace pending with .None else { return }
+        state.exports.Set(key, $resource)
+    })
+    if isPresent(pending) return .Err("Cannot export D-Bus interface")
+    .Ok(id)
+}
+
+fn busUnexport(connection BusConnection, id u32) void {
+    const key = busResourceKey(id)
+    withBus(connection, fn(&state busState) void capture(key) {
+        discard state.exports.Remove(key)
+    })
+}
+
+fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant) void {
+    const call = invocationFor(connection, message)
+    const properties = message.Interface == "org.freedesktop.DBus.Properties"
+    const wanted = if properties { body.At(0).Text() } else { text.Copy(message.Interface) }
+    var exported = ""
+    var node = ""
+    var signature = ""
+    var knownInterface = false
+    var access = ""
+    var readable = false
+    withBus(connection, fn(&state busState) void capture(message, body, properties, wanted, &exported, &node, &signature, &knownInterface, &access, &readable) {
+        state.exports.Each(fn(key String, entry busExport) void capture(message, body, properties, wanted, &exported, &node, &signature, &knownInterface, &access, &readable) {
+            if entry.path != message.Path return
+            node = node + entry.xmlText
+            if entry.iface != wanted && wanted != "" return
+            knownInterface = true
+            if exported != "" return
+            if properties {
+                exported = text.Copy(key)
+                if message.Member == "GetAll" {
+                    signature = "(s)"
+                    entry.properties.Each(fn(name String, mode String) void capture(&readable) {
+                        discard name
+                        if mode != "write" { readable = true }
+                    })
+                }
+                if message.Member == "Get" { signature = "(ss)" }
+                if message.Member == "Set" { signature = "(ssv)" }
+                if message.Member == "Get" || message.Member == "Set" {
+                    discard entry.properties.Visit(body.At(1).Text(), fn(mode String) void capture(&access) {
+                        access = text.Copy(mode)
+                    })
+                }
+                return
+            }
+            const method = entry.signatures.Visit(message.Member, fn(kind String) void capture(&signature) {
+                signature = text.Copy(kind)
+            })
+            if method { exported = text.Copy(key) }
+        })
+    })
+    if node != "" {
+        if message.Interface == "org.freedesktop.DBus.Introspectable" && message.Member == "Introspect" && body.Is("()") {
+            call.Return(VariantTuple1(VariantText("<node>" + node + "</node>")))
+            return
+        }
+        if message.Interface == "org.freedesktop.DBus.Peer" && body.Is("()") {
+            if message.Member == "Ping" {
+                call.ReturnEmpty()
+                return
+            }
+            if message.Member == "GetMachineId" {
+                const machine = texts.Trim(ReadTextFile("/etc/machine-id"))
+                if machine == "" {
+                    call.Fail(BusErrorFailed(), "Machine ID unavailable")
+                    return
+                }
+                call.Return(VariantTuple1(VariantText(machine)))
+                return
+            }
+        }
+    }
+    if properties && !knownInterface {
+        call.Fail("org.freedesktop.DBus.Error.UnknownInterface", "Unknown interface")
+        return
+    }
+    if exported == "" || signature == "" {
+        call.Fail(BusErrorUnknownMethod(), "Unknown method")
+        return
+    }
+    if !body.Is(signature) {
+        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Unexpected method arguments")
+        return
+    }
+    if properties {
+        if message.Member == "GetAll" && !readable {
+            var empty = NewVariantBuilder("a{sv}")
+            call.Return(VariantTuple1(empty.End()))
+            return
+        }
+        if message.Member != "GetAll" {
+            if access == "" || (message.Member == "Get" && access == "write") {
+                call.Fail("org.freedesktop.DBus.Error.UnknownProperty", "Unknown property")
+                return
+            }
+            if message.Member == "Set" && access == "read" {
+                call.Fail("org.freedesktop.DBus.Error.PropertyReadOnly", "Property is read only")
+                return
+            }
+        }
+    }
+    var pending Option<fn(Invocation, $Variant) void> = .None
+    withBus(connection, fn(&state busState) void capture(exported, &pending) {
+        discard state.exports.Edit(exported, fn(&entry busExport) void capture(&pending) {
+            pending = replace entry.callback with .None
+        })
+    })
+    const callback = replace pending with .None else {
+        call.Fail(BusErrorFailed(), "Method handler is already running")
+        return
+    }
+    const payload = body.Copy()
+    callback(call, $payload)
+    pending = .Some($callback)
+    withBus(connection, fn(&state busState) void capture(exported, &pending) {
+        discard state.exports.Edit(exported, fn(&entry busExport) void capture(&pending) {
+            entry.callback = replace pending with .None
+        })
+    })
+}
+
+fn busOwnName(connection BusConnection, name String, flags u32, $lost fn() void) u32 {
+    const id = busResourceId()
+    const key = busResourceKey(id)
+    const watch = busSubscribe(connection, "org.freedesktop.DBus", "org.freedesktop.DBus",
+        "NameLost", "/org/freedesktop/DBus", name, 0,
+        fn(sender String, body Variant) void capture(id) {
+            discard sender
+            discard body
+            finishBusName(id, false)
+        })
+    var pending Option<busNameLease> = .Some(busNameLease {
+        connection = connection name = text.Copy(name) watch = watch lost = $lost
+    })
+    busNames.Edit(fn(&leases col.Map<busNameLease>) void capture(key, &pending) {
+        const lease = replace pending with .None else { return }
+        leases.Set(key, $lease)
+    })
+    busServiceCall(connection, "RequestName", VariantTuple2(VariantText(name), VariantUint32(flags)),
+        fn(result Option<Variant>, problem String) void capture(id) {
+            discard problem
+            const reply = copyBusReply(result) else {
+                finishBusName(id, false)
+                return
+            }
+            const code = reply.At(0).Uint32()
+            if code != 1 && code != 2 && code != 4 { finishBusName(id, false) }
+        })
+    id
+}
+
+fn finishBusName(id u32, releaseName bool) void {
+    const key = busResourceKey(id)
+    const lease = busNames.Edit(fn(&leases col.Map<busNameLease>) Option<busNameLease> capture(key) {
+        leases.Remove(key)
+    }) else { return }
+    busUnsubscribe(lease.connection, lease.watch)
+    if releaseName {
+        busServiceCall(lease.connection, "ReleaseName", VariantTuple1(VariantText(lease.name)),
+            fn(reply Option<Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+        return
+    }
+    const busNameLease { connection name watch lost } = lease
+    discard connection
+    discard name
+    discard watch
+    lost()
+}
+
+fn busNotifyClosed(connection BusConnection) void {
+    var names = texts.NewList()
+    busNames.Edit(fn(&leases col.Map<busNameLease>) void capture(connection, &names) {
+        leases.Each(fn(key String, lease busNameLease) void capture(connection, &names) {
+            if lease.connection.id == connection.id { names.Append(text.Copy(key)) }
+        })
+    })
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const id = texts.ParseUnsigned(name, 10, 32) else { continue }
+        const narrowed = u32.From(id) else { continue }
+        finishBusName(narrowed, false)
+    }
+}

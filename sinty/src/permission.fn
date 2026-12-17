@@ -1,42 +1,262 @@
 package sinty
 
-import sit
-import sit.gio as gio
+import linux
+import sinty.collections as col
+import std.text
+import texts
 
-/// Holds a permission for the calling desktop process.
-struct DesktopPermission {
-    permission gio.Permission
+extern c fn permissionPid() i32 as getpid
 
-    /// Watches changes to the current authorization decision.
-    fn OnAllowedChanged(self, $handler fn() void) sit.Subscription {
-        self.permission.OnAllowedChanged($handler)
-    }
+struct permissionListener {
+    callback Option<fn() void>
+}
 
-    /// Reads the current decision from the permission provider.
-    fn Allowed(self) bool {
-        self.permission.GetAllowed()
-    }
+struct permissionState {
+    actionName String
+    subject Variant
+    allowed bool
+    temporary String
+    authority u32
+    listeners col.Map<permissionListener>
+}
 
-    /// Requests or releases authorization through the permission provider.
-    fn Request(self, acquire bool, $done fn(bool, String) void) void {
-        const finish = fn(result Result<void, gio.GioError>) void capture($done) {
-            match result {
-                Ok: done(true, "")
-                Err(error): done(false, error.Message)
-            }
-        }
-        if acquire {
-            self.permission.AcquireAsync($finish)
-            return
-        }
-        self.permission.ReleaseAsync($finish)
+@threadlocal
+var desktopPermissions col.Map<permissionState> = col.NewMap<permissionState>()
+
+fn permissionBusName() String { "org.freedesktop.PolicyKit1" }
+fn permissionPath() String { "/org/freedesktop/PolicyKit1/Authority" }
+fn permissionInterface() String { "org.freedesktop.PolicyKit1.Authority" }
+
+/// Unregisters a desktop permission change handler.
+struct PermissionSubscription {
+    key String
+    id String
+
+    fn Cancel(self) void {
+        const key = text.Copy(self.key)
+        const id = text.Copy(self.id)
+        desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, id) {
+            discard permissions.Edit(key, fn(&state permissionState) void capture(id) {
+                discard state.listeners.Remove(id)
+            })
+        })
     }
 }
 
-/// Creates a PolicyKit permission for the calling desktop process.
-fn NewDesktopPermission(name String) Result<DesktopPermission, String> {
-    const permission = gio.NewPolkitPermission(name) else error {
-        return .Err(error.Message)
+/// Holds a PolicyKit permission for the calling desktop process.
+struct DesktopPermission {
+    bus Bus
+    key String
+
+    fn OnAllowedChanged(self, $handler fn() void) PermissionSubscription {
+        const key = text.Copy(self.key)
+        const id = busResourceKey(busResourceId())
+        var pending Option<fn() void> = .Some($handler)
+        desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, id, &pending) {
+            discard permissions.Edit(key, fn(&state permissionState) void capture(id, &pending) {
+                const callback = replace pending with .None else { return }
+                state.listeners.Set(id, permissionListener { callback = .Some($callback) })
+            })
+        })
+        PermissionSubscription { key = text.Copy(key) id = id }
     }
-    .Ok(DesktopPermission { permission = permission })
+
+    fn Allowed(self) bool {
+        const key = text.Copy(self.key)
+        desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) bool capture(key) {
+            var allowed = false
+            discard permissions.Visit(key, fn(state permissionState) void capture(&allowed) {
+                allowed = state.allowed
+            })
+            allowed
+        })
+    }
+
+    fn Request(self, acquire bool, $done fn(bool, String) void) void {
+        const key = text.Copy(self.key)
+        const bus = self.bus
+        if acquire {
+            checkPermission(bus, key, true, fn(allowed bool, problem String) void capture($done) {
+                if !allowed && problem == "" {
+                    done(false, "Not authorized")
+                    return
+                }
+                done(allowed, problem)
+            })
+            return
+        }
+        const temporary = desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) String capture(key) {
+            var result = ""
+            discard permissions.Visit(key, fn(state permissionState) void capture(&result) {
+                result = text.Copy(state.temporary)
+            })
+            result
+        })
+        if temporary == "" {
+            done(false, "No temporary authorization to revoke")
+            return
+        }
+        const permissionKey = text.Copy(key)
+        bus.Call(permissionBusName(), permissionPath(), permissionInterface(),
+            "RevokeTemporaryAuthorizationById", VariantTuple1(VariantText(temporary)), -1,
+            fn(reply Option<Variant>, problem String) void capture(bus, $permissionKey, $done) {
+                if !isPresent(reply) {
+                    done(false, problem)
+                    return
+                }
+                checkPermission(bus, permissionKey, false, fn(ok bool, updateError String) void capture($done) {
+                    if !ok && updateError != "" {
+                        done(false, updateError)
+                        return
+                    }
+                    done(true, "")
+                })
+            })
+    }
+
+    fn drop(&self) void {
+        const key = text.Copy(self.key)
+        const state = desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) Option<permissionState> capture(key) {
+            permissions.Remove(key)
+        }) else { return }
+        self.bus.Unsubscribe(state.authority)
+    }
+}
+
+fn permissionSubject() Result<Variant, String> {
+    const status = ReadTextFile("/proc/self/stat")
+    const segments = texts.Split(status, 41)
+    const last = segments.Len() - 1
+    if last < 1 return .Err("Cannot read the process start time")
+    const tail = segments.At(last)
+    const fields = texts.Split(texts.Trim(tail), 32)
+    if fields.Len() <= 19 return .Err("Cannot read the process start time")
+    const start = texts.ParseUnsigned(fields.At(19), 10, 64) else {
+        return .Err("Invalid process start time")
+    }
+    const pid = u32.From(permissionPid()) else { return .Err("Invalid process identifier") }
+    const uid = i32.From(linux.UserId()) else { return .Err("Invalid user identifier") }
+    var details = NewVariantBuilder("a{sv}")
+    details.AddEntry("pid", VariantUint32(pid))
+    details.AddEntry("start-time", VariantUint64(start))
+    details.AddEntry("uid", VariantInt32(uid))
+    .Ok(VariantTuple2(VariantText("unix-process"), details.End()))
+}
+
+fn checkPermission(bus Bus, key String, interact bool, $done fn(bool, String) void) void {
+    var actionName = ""
+    var subject = VariantTuple0()
+    desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, &actionName, &subject) {
+        discard permissions.Visit(key, fn(state permissionState) void capture(&actionName, &subject) {
+            actionName = text.Copy(state.actionName)
+            subject = state.subject.Copy()
+        })
+    })
+    if actionName == "" {
+        done(false, "Permission is closed")
+        return
+    }
+    var details = NewVariantBuilder("a{ss}")
+    var call = NewVariantBuilder("((sa{sv})sa{ss}us)")
+    call.Add(subject)
+    call.Add(VariantText(actionName))
+    call.Add(details.End())
+    call.Add(VariantUint32(if interact { 1 } else { 0 }))
+    call.Add(VariantText(""))
+    const permissionKey = text.Copy(key)
+    bus.Call(permissionBusName(), permissionPath(), permissionInterface(), "CheckAuthorization",
+        call.End(), -1, fn(reply Option<Variant>, problem String) void capture($permissionKey, $done) {
+            const found = copyBusReply(reply) else {
+                done(false, problem)
+                return
+            }
+            if !found.Is("((bba{ss}))") {
+                done(false, "Unexpected PolicyKit response")
+                return
+            }
+            const result = found.At(0)
+            const allowed = result.At(0).Bool()
+            const properties = result.At(2)
+            const id = properties.LookupText("polkit.temporary_authorization_id", "")
+            updatePermission(permissionKey, allowed, id)
+            done(allowed, "")
+        })
+}
+
+fn updatePermission(key String, allowed bool, temporary String) void {
+    var listeners = texts.NewList()
+    const token = text.Copy(temporary)
+    desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, allowed, token, &listeners) {
+        discard permissions.Edit(key, fn(&state permissionState) void capture(allowed, token, &listeners) {
+            state.temporary = text.Copy(token)
+            if state.allowed == allowed return
+            state.allowed = allowed
+            state.listeners.Each(fn(id String, listener permissionListener) void capture(&listeners) {
+                discard listener
+                listeners.Append(text.Copy(id))
+            })
+        })
+    })
+    var index = 0
+    while index < listeners.Len() {
+        const id = listeners.At(index)
+        index += 1
+        var pending Option<fn() void> = .None
+        desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, id, &pending) {
+            discard permissions.Edit(key, fn(&state permissionState) void capture(id, &pending) {
+                discard state.listeners.Edit(id, fn(&listener permissionListener) void capture(&pending) {
+                    pending = replace listener.callback with .None
+                })
+            })
+        })
+        const callback = replace pending with .None else { continue }
+        callback()
+        pending = .Some($callback)
+        desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, id, &pending) {
+            discard permissions.Edit(key, fn(&state permissionState) void capture(id, &pending) {
+                discard state.listeners.Edit(id, fn(&listener permissionListener) void capture(&pending) {
+                    listener.callback = replace pending with .None
+                })
+            })
+        })
+    }
+}
+
+/// Creates a permission for the calling process and begins watching authority changes.
+fn NewDesktopPermission(name String) Result<own DesktopPermission, String> {
+    if name == "" return .Err("Empty PolicyKit action name")
+    const bus = SystemBus() else { return .Err("No system bus") }
+    const subject = permissionSubject() else problem { return .Err(problem) }
+    const key = busResourceKey(busResourceId())
+    var pending Option<permissionState> = .Some(permissionState {
+        actionName = text.Copy(name)
+        subject = $subject
+        allowed = false
+        temporary = ""
+        authority = 0
+        listeners = col.NewMap<permissionListener>()
+    })
+    desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, &pending) {
+        const state = replace pending with .None else { return }
+        permissions.Set(key, $state)
+    })
+    const watchKey = text.Copy(key)
+    const authority = bus.Subscribe(permissionBusName(), permissionInterface(), "Changed", permissionPath(), "",
+        fn(sender String, arguments Variant) void capture(bus, $watchKey) {
+            discard sender
+            discard arguments
+            checkPermission(bus, watchKey, false, discardPermissionResult)
+        })
+    desktopPermissions.Edit(fn(&permissions col.Map<permissionState>) void capture(key, authority) {
+        discard permissions.Edit(key, fn(&state permissionState) void capture(authority) {
+            state.authority = authority
+        })
+    })
+    checkPermission(bus, key, false, discardPermissionResult)
+    .Ok(own DesktopPermission { bus = bus key = $key })
+}
+
+fn discardPermissionResult(allowed bool, problem String) void {
+    discard allowed
+    discard problem
 }

@@ -1,7 +1,10 @@
 package sinty
 
+import dbus
 import gvariant
-import sit.gio
+import linux
+import std.concurrent
+import std.env
 import std.text
 import texts
 
@@ -11,45 +14,81 @@ extern c fn release(memory *void) void as free
 
 /// A D-Bus call that can receive one reply.
 struct Invocation {
-    native gio.DBusInvocation
+    connection BusConnection
+    token u32
+    serial u32
     Sender String
     Path String
     Interface String
     Method String
 
     fn Return(self, results Variant) void {
-        self.native.Return(results.value)
+        if !claimInvocation(self) return
+        const message = buildBusMessage($dbus.NewReturnFor(self.Sender, self.serial), results.value) else problem {
+            discard sendBus(self.connection, $dbus.NewFailureFor(self.Sender, self.serial, BusErrorFailed(), problem))
+            return
+        }
+        discard sendBus(self.connection, $message)
     }
 
     fn DeferFailure(self) fn(String, String) void {
-        const pending = self.native
-        fn(name String, message String) void capture(pending) {
-            pending.Fail(name, message)
+        const call = copyInvocation(self)
+        fn(name String, message String) void capture($call) {
+            call.Fail(name, message)
         }
     }
 
     fn DeferReply(self) fn(Result<Variant, String>) void {
-        const pending = self.native
-        fn(result Result<Variant, String>) void capture(pending) {
+        const call = copyInvocation(self)
+        fn(result Result<Variant, String>) void capture($call) {
             match result {
-                Ok(results): pending.Return(results.value)
-                Err(problem): pending.Fail(BusErrorFailed(), problem)
+                Ok(results): call.Return(results)
+                Err(problem): call.Fail(BusErrorFailed(), problem)
             }
         }
     }
 
-    fn ReturnEmpty(self) void {
-        self.native.Return(gvariant.Unit())
-    }
+    fn ReturnEmpty(self) void { self.Return(VariantTuple0()) }
 
     fn Fail(self, name String, message String) void {
-        self.native.Fail(name, message)
+        if !claimInvocation(self) return
+        discard sendBus(self.connection, $dbus.NewFailureFor(self.Sender, self.serial, name, message))
     }
+}
+
+fn invocationFor(connection BusConnection, message dbus.Message) Invocation {
+    var id u32 = 0
+    if !message.NoReply {
+        id = busResourceId()
+        const key = busResourceKey(id)
+        withBus(connection, fn(&state busState) void capture(key) {
+            state.invocations.Set(key, true)
+        })
+    }
+    Invocation {
+        connection = connection
+        token = id
+        serial = message.Serial
+        Sender = text.Copy(message.Sender)
+        Path = text.Copy(message.Path)
+        Interface = text.Copy(message.Interface)
+        Method = text.Copy(message.Member)
+    }
+}
+
+fn claimInvocation(call Invocation) bool {
+    if call.token == 0 return false
+    const key = busResourceKey(call.token)
+    var claimed = false
+    withBus(call.connection, fn(&state busState) void capture(key, &claimed) {
+        claimed = isPresent(state.invocations.Remove(key))
+    })
+    claimed
 }
 
 /// A connection to a D-Bus message bus.
 struct Bus {
-    Connection gio.DBusConnection
+    Connection BusConnection
 
     fn Call(
         self, name String, path String, iface String, method String, parameters Variant,
@@ -62,22 +101,34 @@ struct Bus {
         self, name String, path String, iface String, method String, parameters Variant,
         flags u32, limit i32, $done fn(Option<Variant>, String) void
     ) void {
-        self.Connection.Call(name, path, iface, method, parameters.value, flags, limit, .None, busReply($done))
+        callBus(self.Connection, name, path, iface, method, parameters, flags, limit, .None, $done)
     }
 
     fn CallTakingFile(
         self, name String, path String, iface String, method String, parameters Variant,
         limit i32, $done fn(Option<Variant>, i32, String) void
     ) void {
-        self.Connection.CallTakingFile(
-            name, path, iface, method, parameters.value, limit,
-            fn(reply Result<gio.DBusFileReply, String>) void capture($done) {
-                match reply {
-                    Ok(found): done(.Some(variantValue(found.Body)), found.Descriptor, "")
-                    Err(problem): done(.None, -1, problem)
+        const message = callBusMessage(name, path, iface, method, parameters, 0) else problem {
+            done(.None, -1, problem)
+            return
+        }
+        scheduleBusCall(self.Connection, $message, limit, .None,
+            fn($reply Result<own dbus.Message, String>) void capture($done) {
+                const received = reply else problem {
+                    done(.None, -1, problem)
+                    return
                 }
-            }
-        )
+                var answer = received
+                const value = busArguments(answer)
+                const first = value.At(0)
+                var descriptor = -1
+                if first.Is("h") {
+                    const index = u32.From(first.value.Signed()) else { 4294967295 }
+                    const passed = answer.TakeDescriptor(index) else { -1 }
+                    descriptor = passed
+                }
+                done(.Some(value), descriptor, "")
+            })
     }
 
     fn CallSync(
@@ -91,19 +142,26 @@ struct Bus {
         self, name String, path String, iface String, method String, parameters Variant,
         flags u32, limit i32
     ) Result<Variant, String> {
-        const reply = self.Connection.CallSync(name, path, iface, method, parameters.value, flags, limit) else problem {
+        const message = callBusMessage(name, path, iface, method, parameters, flags) else problem {
             return .Err(problem)
         }
-        .Ok(variantValue($reply))
+        synchronousBusCall(self.Connection, $message, limit)
     }
 
     fn Emit(self, path String, iface String, event String, parameters Variant) void {
-        self.Connection.Emit("", path, iface, event, parameters.value)
+        self.sendSignal("", path, iface, event, parameters)
     }
 
     fn EmitTo(self, peer String, path String, iface String, event String, parameters Variant) void {
         if peer == "" return
-        self.Connection.Emit(peer, path, iface, event, parameters.value)
+        self.sendSignal(peer, path, iface, event, parameters)
+    }
+
+    fn sendSignal(self, peer String, path String, iface String, event String, parameters Variant) void {
+        var signal = dbus.NewSignal(path, iface, event)
+        signal.Destination = text.Copy(peer)
+        const message = buildBusMessage($signal, parameters.value) else { return }
+        discard sendBus(self.Connection, $message)
     }
 
     fn Subscribe(
@@ -117,10 +175,7 @@ struct Bus {
         self, sender String, iface String, member String, path String, first String, flags u32,
         $handler fn(String, Variant) void
     ) u32 {
-        self.Connection.Subscribe(sender, iface, member, path, first, flags,
-            fn(origin String, parameters gvariant.Variant) void capture($handler) {
-                handler(origin, variantValue($parameters))
-            })
+        busSubscribe(self.Connection, sender, iface, member, path, first, flags, $handler)
     }
 
     fn UniqueName(self) String {
@@ -128,7 +183,7 @@ struct Bus {
     }
 
     fn Unsubscribe(self, id u32) void {
-        if id != 0 { self.Connection.Unsubscribe(id) }
+        if id != 0 { busUnsubscribe(self.Connection, id) }
     }
 
     fn HasOwner(self, name String) bool {
@@ -153,7 +208,7 @@ struct Bus {
     }
 
     fn OwnNameWith(self, name String, flags u32, $lost fn() void) u32 {
-        self.Connection.OwnName(name, flags, $lost)
+        busOwnName(self.Connection, name, flags, $lost)
     }
 
     fn NameOwner(self, name String) String {
@@ -168,16 +223,9 @@ struct Bus {
         self, path String, xml String, iface String,
         $handler fn(Invocation, Variant) void
     ) Result<own Export, String> {
-        const id = self.Connection.Export(path, xml, iface,
-            fn(call gio.DBusInvocation, parameters gvariant.Variant) void capture($handler) {
-                handler(Invocation {
-                    native = call
-                    Sender = call.Sender()
-                    Path = call.Path()
-                    Interface = call.Interface()
-                    Method = call.Method()
-                }, variantValue($parameters))
-            }) else problem { return .Err(problem) }
+        const id = busExportObject(self.Connection, path, xml, iface, $handler) else problem {
+            return .Err(problem)
+        }
         .Ok(own Export { connection = self.Connection id = id })
     }
 
@@ -185,14 +233,40 @@ struct Bus {
         self, name String, path String, iface String, method String, parameters Variant,
         file String, flags u32, limit i32, $done fn(Option<Variant>, String) void
     ) void {
-        self.Connection.CallWritingFile(name, path, iface, method, parameters.value, file, flags, limit, busReply($done))
+        const message = callBusMessage(name, path, iface, method, parameters, flags) else problem {
+            done(.None, problem)
+            return
+        }
+        const descriptor = linux.OpenFile(file, linux.WriteOnlyFlag() | linux.CreateFlag() | linux.TruncateFlag(), 384) else problem {
+            done(.None, linux.Describe(problem))
+            return
+        }
+        var outgoing = message
+        const appended = outgoing.AddDescriptor(descriptor)
+        linux.CloseDescriptor(descriptor)
+        if !appended {
+            done(.None, "Cannot attach D-Bus file descriptor")
+            return
+        }
+        scheduleBusCall(self.Connection, $outgoing, limit, .None, busReply($done))
     }
 }
 
-fn busReply($done fn(Option<Variant>, String) void) fn(Result<gvariant.Variant, String>) void {
-    fn(result Result<gvariant.Variant, String>) void capture($done) {
+fn callBus(
+    connection BusConnection, name String, path String, iface String, method String, parameters Variant,
+    flags u32, limit i32, $cancel Option<concurrent.Cancellation>, $done fn(Option<Variant>, String) void
+) void {
+    const message = callBusMessage(name, path, iface, method, parameters, flags) else problem {
+        done(.None, problem)
+        return
+    }
+    scheduleBusCall(connection, $message, limit, $cancel, busReply($done))
+}
+
+fn busReply($done fn(Option<Variant>, String) void) fn($Result<own dbus.Message, String>) void {
+    fn($result Result<own dbus.Message, String>) void capture($done) {
         match result {
-            Ok(reply): done(.Some(variantValue($reply)), "")
+            Ok(reply): done(.Some(busArguments(reply)), "")
             Err(problem): done(.None, problem)
         }
     }
@@ -200,26 +274,86 @@ fn busReply($done fn(Option<Variant>, String) void) fn(Result<gvariant.Variant, 
 
 /// Keeps a D-Bus object exported until dropped.
 struct Export {
-    connection gio.DBusConnection
+    connection BusConnection
     id u32
 
     fn drop(&self) void {
-        if self.id != 0 { self.connection.Unexport(self.id) }
+        if self.id != 0 { busUnexport(self.connection, self.id) }
+    }
+}
+
+@threadlocal
+var sessionConnection u64 = 0
+
+@threadlocal
+var systemConnection u64 = 0
+
+fn busAvailable(connection BusConnection) bool {
+    connection.UniqueName() != ""
+}
+
+fn copyInvocation(call Invocation) Invocation {
+    Invocation {
+        connection = BusConnection { id = call.connection.id }
+        token = call.token serial = call.serial Sender = text.Copy(call.Sender)
+        Path = text.Copy(call.Path) Interface = text.Copy(call.Interface) Method = text.Copy(call.Method)
+    }
+}
+
+fn copyBusReply(reply Option<Variant>) Option<Variant> {
+    match reply {
+        Some(value): .Some(value.Copy())
+        None: .None
     }
 }
 
 fn SessionBus() Option<Bus> {
-    const connection = gio.SessionBus() else { return .None }
+    const stored = sessionConnection.With(fn(id u64) u64 { id })
+    if stored != 0 {
+        const connection = BusConnection { id = stored }
+        if busAvailable(connection) return .Some(Bus { Connection = connection })
+    }
+    const address = env.Get("DBUS_SESSION_BUS_ADDRESS") else { .None }
+    const connection = match address {
+        Some(value): {
+            const connected = connectBusAddress(value) else { return .None }
+            connected
+        }
+        None: {
+            const path = dbus.SessionBusPath() else { return .None }
+            const connected = connectBus(path) else { return .None }
+            connected
+        }
+    }
+    const id = connection.id
+    sessionConnection.Edit(fn(&saved u64) void capture(id) { saved = id })
     .Some(Bus { Connection = connection })
 }
 
 fn SystemBus() Option<Bus> {
-    const connection = gio.SystemBus() else { return .None }
+    const stored = systemConnection.With(fn(id u64) u64 { id })
+    if stored != 0 {
+        const connection = BusConnection { id = stored }
+        if busAvailable(connection) return .Some(Bus { Connection = connection })
+    }
+    const address = env.Get("DBUS_SYSTEM_BUS_ADDRESS") else { .None }
+    const connection = match address {
+        Some(value): {
+            const connected = connectBusAddress(value) else { return .None }
+            connected
+        }
+        None: {
+            const connected = connectBus(dbus.SystemBusPath()) else { return .None }
+            connected
+        }
+    }
+    const id = connection.id
+    systemConnection.Edit(fn(&saved u64) void capture(id) { saved = id })
     .Some(Bus { Connection = connection })
 }
 
 fn UnownBusName(id u32) void {
-    if id != 0 { gio.UnownDBusName(id) }
+    if id != 0 { finishBusName(id, true) }
 }
 
 fn BusErrorFailed() String {

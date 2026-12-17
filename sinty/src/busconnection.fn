@@ -1,0 +1,377 @@
+package sinty
+
+import dbus
+import gvariant
+import sinty.collections as col
+import sit
+import std.concurrent
+import std.format
+import std.text
+
+/// Identifies a D-Bus connection owned by this UI loop.
+struct BusConnection {
+    id u64
+
+    fn UniqueName(self) String {
+        var name = ""
+        withBus(BusConnection { id = self.id }, fn(&state busState) void capture(&name) {
+            name = text.Copy(state.name)
+        })
+        name
+    }
+
+    fn Close(self) void {
+        closeBus(BusConnection { id = self.id }, "D-Bus connection closed")
+    }
+}
+
+struct busPending {
+    timer u32
+    callback fn($Result<own dbus.Message, String>) void
+}
+
+struct busState {
+    name String
+    input Option<Receiver<busPacket>>
+    deferred col.Vec<busPacket>
+    output Option<own dbus.Outbound>
+    control own dbus.Control
+    pending col.Map<busPending>
+    signals col.Map<busSignal>
+    exports col.Map<busExport>
+    owners col.Map<String>
+    invocations col.Map<bool>
+}
+
+@threadlocal
+var openBuses col.Map<busState> = col.NewMap<busState>()
+
+@threadlocal
+var nextBusId u64 = 0
+
+fn withBus(connection BusConnection, visit fn(&busState) void) void {
+    const key = format.U64(connection.id)
+    openBuses.Edit(fn(&connections col.Map<busState>) void capture(key, visit) {
+        discard connections.Edit(key, visit)
+    })
+}
+
+fn closeBus(connection BusConnection, problem String) void {
+    const key = format.U64(connection.id)
+    const retired = openBuses.Edit(fn(&connections col.Map<busState>) Option<busState> capture(key) {
+        connections.Remove(key)
+    }) else { return }
+    const busState { name input deferred output control pending signals exports owners invocations } = retired
+    discard name
+    discard input
+    discard deferred
+    discard output
+    discard signals
+    discard exports
+    discard owners
+    discard invocations
+    var live = control
+    discard live.Abort()
+    var waiting = pending
+    while waiting.Len() > 0 {
+        const request = waiting.Remove(waiting.KeyAt(0)) else { break }
+        const busPending { timer callback } = request
+        discard sit.RemoveSource(timer)
+        callback(.Err(text.Copy(problem)))
+    }
+    busNotifyClosed(connection)
+}
+
+fn busErrorText(error dbus.Error) String {
+    match error {
+        Io: "D-Bus I/O failed"
+        Closed: "D-Bus connection closed"
+        Rejected: "D-Bus authentication rejected"
+        Protocol: "Invalid D-Bus message"
+        Invalid: "Cannot encode D-Bus message"
+    }
+}
+
+fn connectBus(path String) Result<BusConnection, String> {
+    const connecting = spawn dbus.Connect(text.Copy(path))
+    const result = $connecting.wait()
+    const connected = result else error { return .Err(busErrorText(error)) }
+    .Ok(installBus($connected))
+}
+
+fn connectBusAddress(address String) Result<BusConnection, String> {
+    const connecting = spawn dbus.ConnectAddress(text.Copy(address))
+    const result = $connecting.wait()
+    const connected = result else error { return .Err(busErrorText(error)) }
+    .Ok(installBus($connected))
+}
+
+fn installBus($connected own dbus.Connection) BusConnection {
+    const dbus.Halves { Inbound Outbound Control Name ServerID } = dbus.Split($connected)
+    discard ServerID
+    const id = nextBusId.Edit(fn(&next u64) u64 {
+        const id = next + 1
+        next = id
+        id
+    })
+    const key = format.U64(id)
+    const Channel { sender receiver } = channel<busPacket>(64)
+    var pending Option<busState> = .Some(busState {
+        name = Name
+        input = .Some(receiver)
+        deferred = col.NewVec<busPacket>()
+        output = .Some(Outbound)
+        control = Control
+        pending = col.NewMap<busPending>()
+        signals = col.NewMap<busSignal>()
+        exports = col.NewMap<busExport>()
+        owners = col.NewMap<String>()
+        invocations = col.NewMap<bool>()
+    })
+    openBuses.Edit(fn(&connections col.Map<busState>) void capture(key, &pending) {
+        const state = replace pending with .None else { return }
+        connections.Set(key, $state)
+    })
+    const connection = BusConnection { id = id }
+    const dispatcher = sit.GetUiDispatcher()
+    startUiTask(spawn readBus(id, $Inbound, $sender, $dispatcher))
+    const rule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'"
+    discard sendBus(connection, $dbus.NewAddMatch(rule))
+    connection
+}
+
+enum busPacket {
+    Packet(own dbus.Message)
+    Disconnected(String)
+}
+
+struct busRead {
+    input Receiver<busPacket>
+    packet Option<busPacket>
+}
+
+task readBus(id u64, $inbound own dbus.Inbound, $outbox Sender<busPacket>, $dispatcher sit.UiDispatcher) void {
+    var reader = inbound
+    while true {
+        const receiving = spawn dbus.ReceiveOn($reader)
+        const completed = $receiving.wait()
+        const dbus.InboundOutcome { Inbound as restored Value } = completed
+        const message = Value else error {
+            outbox.send(.Disconnected(busErrorText(error))) else { return }
+            dispatcher.Post(fn() void capture(id) { drainBus(BusConnection { id = id }) })
+            return
+        }
+        outbox.send(.Packet($message)) else { return }
+        dispatcher.Post(fn() void capture(id) { drainBus(BusConnection { id = id }) })
+        const live = restored else { break }
+        reader = live
+    }
+    outbox.send(.Disconnected("D-Bus connection closed")) else { return }
+    dispatcher.Post(fn() void capture(id) { drainBus(BusConnection { id = id }) })
+}
+
+task receiveBusPacket($input Receiver<busPacket>, waitNs u64) busRead {
+    var ready Option<busPacket> = .None
+    select {
+        const got = input.receive(): { ready = .Some($got) }
+        timeout waitNs: {}
+        else error: {
+            discard error
+            ready = .Some(.Disconnected("D-Bus connection closed"))
+        }
+    }
+    busRead { input = $input packet = $ready }
+}
+
+fn nextBusPacket(connection BusConnection, waitNs u64) Option<busPacket> {
+    var detached Option<Receiver<busPacket>> = .None
+    withBus(connection, fn(&state busState) void capture(&detached) {
+        detached = replace state.input with .None
+    })
+    const input = replace detached with .None else { return .None }
+    const receiving = spawn receiveBusPacket($input, waitNs)
+    const received = $receiving.wait()
+    const busRead { input as restored packet } = received
+    detached = .Some($restored)
+    withBus(connection, fn(&state busState) void capture(&detached) {
+        state.input = replace detached with .None
+    })
+    packet
+}
+
+fn drainBus(connection BusConnection) void {
+    while true {
+        var queued Option<busPacket> = .None
+        withBus(connection, fn(&state busState) void capture(&queued) {
+            if state.deferred.Len() > 0 { queued = .Some(state.deferred.RemoveAt(0)) }
+        })
+        const ready = replace queued with .None
+        const packet Option<busPacket> = match ready {
+            Some(found): .Some($found)
+            None: nextBusPacket(connection, 0)
+        }
+        const incoming = packet else { return }
+        match incoming {
+            Packet(message): dispatchBus(connection, $message)
+            Disconnected(problem): {
+                closeBus(connection, problem)
+                return
+            }
+        }
+    }
+}
+
+fn deferBusPacket(connection BusConnection, $packet busPacket) void {
+    var pending Option<busPacket> = .Some($packet)
+    withBus(connection, fn(&state busState) void capture(&pending) {
+        const queued = replace pending with .None else { return }
+        state.deferred.Push($queued)
+    })
+}
+
+fn synchronousBusCall(connection BusConnection, $message own dbus.Message, limit i32) Result<Variant, String> {
+    const serial = sendBus(connection, $message) else problem { return .Err(problem) }
+    const delay = if limit < 0 { 25000 } else { limit }
+    const deadline = monotonicMicros() + i64.From(delay) * 1000
+    while true {
+        const left = deadline - monotonicMicros()
+        const duration = u64.From(left) else { 0 }
+        const packet = nextBusPacket(connection, duration * 1000) else {
+            return .Err("D-Bus call timed out")
+        }
+        match packet {
+            Disconnected(problem): {
+                closeBus(connection, problem)
+                return .Err(text.Copy(problem))
+            }
+            Packet(reply): {
+                if reply.ReplySerial == serial {
+                    if reply.IsFailure() return .Err(busFailure(reply))
+                    if reply.IsReturn() return .Ok(busArguments(reply))
+                }
+                deferBusPacket(connection, .Packet($reply))
+                if monotonicMicros() >= deadline return .Err("D-Bus call timed out")
+            }
+        }
+    }
+    .Err("D-Bus connection closed")
+}
+
+fn sendBus(connection BusConnection, $message own dbus.Message) Result<u32, String> {
+    var outbound Option<own dbus.Outbound> = .None
+    withBus(connection, fn(&state busState) void capture(&outbound) {
+        outbound = replace state.output with .None
+    })
+    const writer = outbound else { return .Err("D-Bus connection closed") }
+    const sending = spawn dbus.SendOn($writer, $message)
+    const completed = $sending.wait()
+    const dbus.OutboundOutcome { Outbound as restored Value } = completed
+    var output = restored
+    withBus(connection, fn(&state busState) void capture(&output) {
+        state.output = replace output with .None
+    })
+    const serial = Value else error { return .Err(busErrorText(error)) }
+    .Ok(serial)
+}
+
+fn buildBusMessage($message own dbus.Message, arguments gvariant.Variant) Result<own dbus.Message, String> {
+    var result = message
+    if arguments.Is("()") return .Ok($result)
+    const builder = dbus.NewEncoder() else { return .Err("Cannot encode D-Bus message") }
+    var encoder = builder
+    const signature = dbus.EncodeArguments(&encoder, arguments)
+    if signature == "" || !result.SetArguments(signature, $encoder) {
+        return .Err("Cannot encode D-Bus arguments")
+    }
+    .Ok($result)
+}
+
+fn busArguments(message dbus.Message) Variant {
+    const opened = message.Arguments() else { return VariantTuple0() }
+    var decoder = opened
+    const arguments = dbus.DecodeArguments(&decoder, message.Signature)
+    variantValue($arguments)
+}
+
+fn takeBusPending(connection BusConnection, serial u32) Option<busPending> {
+    const key = format.U64(u64.From(serial))
+    var found Option<busPending> = .None
+    withBus(connection, fn(&state busState) void capture(key, &found) {
+        found = state.pending.Remove(key)
+    })
+    replace found with .None
+}
+
+fn busFailure(message dbus.Message) String {
+    const reason = busArguments(message).At(0).Text()
+    "GDBus.Error:" + message.ErrorName + ": " + reason
+}
+
+fn dispatchBus(connection BusConnection, $message own dbus.Message) void {
+    if message.IsReturn() || message.IsFailure() {
+        const waiting = takeBusPending(connection, message.ReplySerial) else { return }
+        const busPending { timer callback } = waiting
+        discard sit.RemoveSource(timer)
+        if message.IsFailure() {
+            callback(.Err(busFailure(message)))
+            return
+        }
+        callback(.Ok($message))
+        return
+    }
+    if message.IsSignal() {
+        dispatchBusSignal(connection, message, busArguments(message))
+        return
+    }
+    if message.IsCall() { dispatchBusCall(connection, message, busArguments(message)) }
+}
+
+fn scheduleBusCall(
+    connection BusConnection, $message own dbus.Message, limit i32,
+    $cancel Option<concurrent.Cancellation>, $done fn($Result<own dbus.Message, String>) void
+) void {
+    if commandStopped(cancel) {
+        done(.Err("Operation was cancelled"))
+        return
+    }
+    const sent = sendBus(connection, $message) else problem {
+        done(.Err(problem))
+        return
+    }
+    const delay = if limit < 0 { 25000 } else { limit }
+    const deadline = monotonicMicros() + i64.From(delay) * 1000
+    const initialInterval = u32.From(delay) else { 25000 }
+    var interval = initialInterval
+    if isPresent(cancel) && interval > 20 { interval = 20 }
+    const timer = sit.AddTimeout(0, interval, fn() bool capture(connection, sent, deadline, $cancel) {
+        const cancelled = commandStopped(cancel)
+        if !cancelled && monotonicMicros() < deadline return true
+        const expired = takeBusPending(connection, sent) else { return false }
+        const busPending { timer callback } = expired
+        discard timer
+        callback(.Err(if cancelled { "Operation was cancelled" } else { "D-Bus call timed out" }))
+        false
+    })
+    const key = format.U64(u64.From(sent))
+    var pending Option<busPending> = .Some(busPending { timer = timer callback = $done })
+    withBus(connection, fn(&state busState) void capture(key, &pending) {
+        const request = replace pending with .None else { return }
+        state.pending.Set(key, $request)
+    })
+    const leftover = replace pending with .None
+    match leftover {
+        Some(request): {
+            const busPending { timer callback } = request
+            discard sit.RemoveSource(timer)
+            callback(.Err("D-Bus connection closed"))
+        }
+        None: {}
+    }
+}
+
+fn callBusMessage(name String, path String, iface String, method String, arguments Variant, flags u32) Result<own dbus.Message, String> {
+    var request = dbus.NewMethodCall(name, path, iface, method)
+    request.NoAutoStart = (flags & BusCallNoAutoStart()) != 0
+    request.AllowInteractiveAuthorization = (flags & 2) != 0
+    buildBusMessage($request, arguments.value)
+}
