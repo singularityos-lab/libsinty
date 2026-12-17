@@ -5,9 +5,6 @@ import sinty.collections as col
 import sinty.i18n
 import sinty.numeric as numeric
 import sit
-import sit.display
-import sit.glib
-import sit.gobject
 import std.text
 import texts
 
@@ -146,7 +143,7 @@ fn dropSource(owner *void, key String) void {
     const id = takeSignal(owner, key)
     if id == 0 return
     const small = u32.From(id) else { return }
-    discard glib.SourceRemove(small)
+    discard sit.RemoveSource(small)
 }
 
 fn storeSource(owner *void, key String, id u32) void {
@@ -157,23 +154,105 @@ fn sourceActive(owner *void, key String) bool {
     ObjectNumber(owner, key, 0.0) > 0.0
 }
 
-fn widgetIs(widget sit.IsWidget, kind usize) bool {
-    gobject.InstanceIsA(widget.Pointer(), kind)
-}
-
-fn ancestorOfType(widget sit.IsWidget, kind usize) Option<sit.Widget> {
-    sit.WidgetFrom(widget.Pointer(), false).GetAncestor(kind)
-}
-
 // Follows the form factor of the output a window is on and drives the TV
 // mode of the window: fullscreen, dark look, a header with the sidebar
 // pages as tabs, spatial focus moved by the arrows, OK and Back keys, and
 // a pointer for applications that are not made for TV.
+struct windowFormState {
+    entered col.Vec<sit.Monitor>
+    monitor Option<sit.Monitor>
+    subscriptions col.Map<sit.Subscription>
+    sources col.Map<u32>
+    keys Option<sit.EventControllerKey>
+    textKeys TvTextKeys
+    changed i32
+    outputs i32
+    darkHeld bool
+}
+
+@threadlocal
+var windowForms col.Map<windowFormState> = col.NewMap<windowFormState>()
+
 struct WindowForm {
-    window *void
+    window sit.Window
 
     fn win(self) sit.Window {
-        sit.WindowFrom(self.window, false)
+        self.window
+    }
+
+    fn textKeys(self) TvTextKeys {
+        const keys = self.read<Option<TvTextKeys>>(.None, fn(state windowFormState) Option<TvTextKeys> {
+            .Some(state.textKeys)
+        })
+        const found = keys else { panic("TV keyboard is unavailable") }
+        found
+    }
+
+    fn edit(self, change fn(&windowFormState) void) bool {
+        const key = widgetKey(self.window)
+        windowForms.Edit(fn(&forms col.Map<windowFormState>) bool capture(key, change) {
+            forms.Edit(key, change)
+        })
+    }
+
+    fn read<T>(self, $fallback T, visit fn(windowFormState) T) T {
+        const key = widgetKey(self.window)
+        var result = fallback
+        windowForms.Edit(fn(&forms col.Map<windowFormState>) void capture(key, visit, &result) {
+            discard forms.Visit(key, fn(state windowFormState) void capture(visit, &result) {
+                result = visit(state)
+            })
+        })
+        result
+    }
+
+    fn storeSource(self, name String, id u32) void {
+        if id == 0 return
+        if !self.edit(fn(&state windowFormState) void capture(name, id) {
+            state.sources.Set(name, id)
+        }) { discard sit.RemoveSource(id) }
+    }
+
+    fn dropSource(self, name String) void {
+        var id Option<u32> = .None
+        discard self.edit(fn(&state windowFormState) void capture(name, &id) {
+            id = state.sources.Remove(name)
+        })
+        const found = id else { return }
+        discard sit.RemoveSource(found)
+    }
+
+    fn clearSource(self, name String) void {
+        discard self.edit(fn(&state windowFormState) void capture(name) {
+            discard state.sources.Remove(name)
+        })
+    }
+
+    fn sourceActive(self, name String) bool {
+        self.read<bool>(false, fn(state windowFormState) bool capture(name) {
+            state.sources.Has(name)
+        })
+    }
+
+    fn watch(self, key String, subscription sit.Subscription) void {
+        if !self.edit(fn(&state windowFormState) void capture(key, subscription) {
+            state.subscriptions.Set(key, subscription)
+        }) { subscription.Cancel() }
+    }
+
+    fn watching(self, key String) bool {
+        self.read<bool>(false, fn(state windowFormState) bool capture(key) {
+            state.subscriptions.Has(key)
+        })
+    }
+
+    fn disconnectWindow(self, key String) void {
+        var subscription Option<sit.Subscription> = .None
+        discard self.edit(fn(&state windowFormState) void capture(key, &subscription) {
+            subscription = state.subscriptions.Remove(key)
+        })
+        const found = subscription else { return }
+        found.Cancel()
     }
 
     fn app(self) AppWindow {
@@ -182,7 +261,7 @@ struct WindowForm {
 
     // Returns the form factor of the output the window is on.
     fn Kind(self) FormFactorKind {
-        match FormFactorKindParse(ObjectText(self.window, "form-kind")) {
+        match FormFactorKindParse(widgetText(self.window, "form-kind")) {
             Some(kind): kind
             None: .Desktop
         }
@@ -191,7 +270,7 @@ struct WindowForm {
     // Tells whether the window is on a TV and its application is not
     // made for TV.
     fn Compat(self) bool {
-        ObjectNumber(self.window, "form-compat", 0.0) > 0.0
+        widgetNumber(self.window, "form-compat", 0.0) > 0.0
     }
 
     // Tells whether the TV mode keeps the window fullscreen.
@@ -209,7 +288,7 @@ struct WindowForm {
 
     // Runs a handler with the previous form factor when it changes.
     fn OnChanged(self, $handler fn(FormFactorKind) void) void {
-        OnObjectText(self.window, "form-changed", fn(previous String) void
+        onWidgetText(self.window, "form-changed", fn(previous String) void
             capture($handler) {
                 const kind = match FormFactorKindParse(previous) {
                     Some(present): present
@@ -224,114 +303,98 @@ struct WindowForm {
 
     // Stops following the form factor.
     fn Release(self) void {
+        const key = widgetKey(self.window)
+        const found = windowForms.Edit(fn(&forms col.Map<windowFormState>) Option<windowFormState> capture(key) {
+            forms.Remove(key)
+        })
+        const state = found else { return }
         const form = FormFactorDefault()
-        const changed = TruncateToInt(ObjectNumber(self.window, "form-ff-id", -1.0))
-        if changed >= 0 { form.DisconnectChanged(changed) }
-        const outputs = TruncateToInt(ObjectNumber(self.window, "form-outputs-id", -1.0))
-        if outputs >= 0 { form.DisconnectOutputsChanged(outputs) }
-        SetObjectNumber(self.window, "form-ff-id", -1.0)
-        SetObjectNumber(self.window, "form-outputs-id", -1.0)
-        self.untrackSurface()
-        dropSource(self.window, "form-rebuild-source")
-        dropSource(self.window, "form-ok-source")
-        dropSource(self.window, "form-restore-source")
-        self.disconnectWindow("form-visible-id")
-        self.disconnectWindow("form-focus-id")
-        self.disconnectWindow("form-fullscreen-id")
-    }
-
-    fn disconnectWindow(self, key String) void {
-        const id = takeSignal(self.window, key)
-        if id != 0 { gobject.Disconnect(self.window, id) }
-    }
-
-    fn trackSurface(self) void {
-        const surface = self.win().GetSurface()
-        const current = ObjectPointer(self.window, "form-surface")
-        const next = match surface {
-            Some(found): found.Pointer()
-            None: noPointer()
+        form.DisconnectChanged(state.changed)
+        form.DisconnectOutputsChanged(state.outputs)
+        state.subscriptions.Each(fn(name String, subscription sit.Subscription) void {
+            discard name
+            subscription.Cancel()
+        })
+        state.sources.Each(fn(name String, id u32) void {
+            discard name
+            discard sit.RemoveSource(id)
+        })
+        if state.darkHeld { HoldTvDark(false) }
+        state.textKeys.Dispose()
+        match state.keys {
+            Some(keys): {
+                if self.window.IsAlive() { self.window.RemoveController(keys) }
+            }
+            None: {}
         }
-        if next == current return
-        self.untrackSurface()
-        if isNull(next) return
-        SetObjectPointer(self.window, "form-surface", gobject.Ref(next))
-        const window = self.window
-        const shown = display.SurfaceFrom(next, false)
-        storeSignal(window, "form-enter-id", shown.ConnectEnterMonitor(
-                fn(monitor display.Monitor) void capture(window) {
-                const form = WindowForm { window = window }
-                const pointer = monitor.Pointer()
-                if pointerListHas(window, "form-entered", pointer) return
-                pointerListAdd(window, "form-entered", gobject.Ref(pointer))
-                if ObjectNumber(window, "form-we-fullscreened", 0.0) > 0.0 {
-                    SetObjectPointer(window, "form-monitor", pointer)
+    }
+
+    fn enteredMonitor(self, monitor sit.Monitor) void {
+        const replaceSelected = widgetNumber(self.window, "form-we-fullscreened", 0.0) > 0.0
+        discard self.edit(fn(&state windowFormState) void capture(monitor, replaceSelected) {
+            var index = 0
+            while index < state.entered.Len() {
+                if sameFormMonitor(formMonitorAt(state.entered, index), monitor) return
+                index += 1
+            }
+            state.entered.Push(monitor)
+            if replaceSelected { state.monitor = .Some(monitor) }
+        })
+        self.update()
+    }
+
+    fn leftMonitor(self, monitor sit.Monitor) void {
+        discard self.edit(fn(&state windowFormState) void capture(monitor) {
+            var index = 0
+            while index < state.entered.Len() {
+                if sameFormMonitor(formMonitorAt(state.entered, index), monitor) {
+                    discard state.entered.RemoveAt(index)
+                    return
                 }
-                form.update()
-            }))
-        storeSignal(window, "form-leave-id", shown.ConnectLeaveMonitor(
-                fn(monitor display.Monitor) void capture(window) {
-                const form = WindowForm { window = window }
-                const pointer = monitor.Pointer()
-                if pointerListHas(window, "form-entered", pointer) {
-                    pointerListRemove(window, "form-entered", pointer)
-                    gobject.Unref(pointer)
+                index += 1
+            }
+        })
+        self.update()
+    }
+
+    fn pickMonitor(self) Option<sit.Monitor> {
+        const picked = self.read<Option<sit.Monitor>>(.None, fn(state windowFormState) Option<sit.Monitor> {
+            match state.monitor {
+                Some(selected): {
+                    var index = 0
+                    while index < state.entered.Len() {
+                        if sameFormMonitor(formMonitorAt(state.entered, index), selected) {
+                            return .Some(selected)
+                        }
+                        index += 1
+                    }
                 }
-                form.update()
-            }))
-    }
-
-    fn untrackSurface(self) void {
-        const surface = ObjectPointer(self.window, "form-surface")
-        if !isNull(surface) {
-            const enter = takeSignal(self.window, "form-enter-id")
-            if enter != 0 { gobject.Disconnect(surface, enter) }
-            const leave = takeSignal(self.window, "form-leave-id")
-            if leave != 0 { gobject.Disconnect(surface, leave) }
-            gobject.Unref(surface)
-        }
-        ForgetObjectData(self.window, "form-surface")
-        const count = pointerListLen(self.window, "form-entered")
-        var index = 0
-        while index < count {
-            gobject.Unref(pointerListAt(self.window, "form-entered", index))
-            index += 1
-        }
-        pointerListClear(self.window, "form-entered")
-    }
-
-    fn pickMonitor(self) Option<display.Monitor> {
-        const chosen = ObjectPointer(self.window, "form-monitor")
-        if !isNull(chosen) && pointerListHas(self.window, "form-entered", chosen) {
-            return .Some(display.MonitorFrom(chosen, false))
-        }
-        if pointerListLen(self.window, "form-entered") > 0 {
-            return .Some(display.MonitorFrom(pointerListAt(self.window,
-                        "form-entered", 0), false))
-        }
-        FormFactorMonitorOf(self.win())
+                None: {}
+            }
+            if state.entered.Len() > 0 { return .Some(formMonitorAt(state.entered, 0)) }
+            .None
+        })
+        if isPresent(picked) return picked
+        FormFactorMonitorOf(self.window)
     }
 
     fn update(self) void {
         const monitor = self.pickMonitor()
         const next = FormFactorAt(monitor)
-        SetObjectPointer(self.window, "form-monitor", match monitor {
-            Some(found): found.Pointer()
-            None: noPointer()
+        discard self.edit(fn(&state windowFormState) void capture(monitor) {
+            state.monitor = monitor
         })
-        const application = match self.win().GetApplication() {
-            Some(found): found.Pointer()
-            None: noPointer()
-        }
-        const nextCompat = FormFactorKindEquals(next, .Tv) && !FormFactorsSupport(ApplicationFormFactors(application), .Tv)
+        const application = self.window.GetApplication()
+        const nextCompat = FormFactorKindEquals(next, .Tv) &&
+            !FormFactorsSupport(ApplicationFormFactors(application), .Tv)
         const kind = self.Kind()
         if FormFactorKindEquals(next, kind) && nextCompat == self.Compat() {
             if self.isTv() { self.applyScale() }
             return
         }
         const wasTv = self.isTv()
-        SetObjectText(self.window, "form-kind", FormFactorKindId(next))
-        SetObjectNumber(self.window, "form-compat", if nextCompat { 1.0 } else {
+        setWidgetText(self.window, "form-kind", FormFactorKindId(next))
+        setWidgetNumber(self.window, "form-compat", if nextCompat { 1.0 } else {
             0.0 })
         const shown = self.win()
         var index = 0
@@ -347,145 +410,156 @@ struct WindowForm {
         }
         if wasTv { self.leaveTv() }
         if self.isTv() { self.enterTv() }
-        EmitObjectText(self.window, "form-changed", FormFactorKindId(kind))
+        emitWidgetText(self.window, "form-changed", FormFactorKindId(kind))
+    }
+
+    fn scaleBin(self) Option<ScaleBin> {
+        const window = self.win()
+        if !isPresent(AppWindowOf(window)) return .None
+        .Some(readWindowLayout<ScaleBin>(window, fn(layout appWindowLayout) ScaleBin { layout.scale }))
     }
 
     fn applyScale(self) void {
-        const bin = ObjectPointer(self.window, "app-scale-bin")
-        if isNull(bin) return
-        const monitor = ObjectPointer(self.window, "form-monitor")
-        if !self.isTv() || isNull(monitor) || ObjectNumber(self.window,
-            "tv-scale-disabled", 0.0) > 0.0 {
-            SetScaleFactorOf(bin, 1.0)
+        const bin = self.scaleBin() else { return }
+        const monitor = self.read<Option<sit.Monitor>>(.None, fn(state windowFormState) Option<sit.Monitor> {
+            state.monitor
+        })
+        const disabled = widgetNumber(self.window, "tv-scale-disabled", 0.0) > 0.0
+        if !self.isTv() || disabled {
+            bin.SetFactor(1.0)
             return
         }
-        const width = display.MonitorFrom(monitor, false).GetGeometry().Width
-        SetScaleFactorOf(bin, numeric.Clamp(f64.From(width) / tvLogicalWidth(),
-                1.0, 3.0))
+        const found = monitor else {
+            bin.SetFactor(1.0)
+            return
+        }
+        const width = found.GetGeometry().Width
+        bin.SetFactor(numeric.Clamp(f64.From(width) / tvLogicalWidth(), 1.0, 3.0))
     }
 
     fn enterTv(self) void {
         const window = self.window
         const shown = self.win()
         if !shown.IsFullscreen() {
-            SetObjectNumber(window, "form-we-fullscreened", 1.0)
+            setWidgetNumber(window, "form-we-fullscreened", 1.0)
             shown.Fullscreen()
         }
-        if ObjectNumber(window, "form-fullscreen-id", 0.0) == 0.0 {
-            storeSignal(window, "form-fullscreen-id", gobject.ConnectNotice(
-                    window, "notify::fullscreened", fn() void capture(window) {
-                    const form = WindowForm { window = window }
-                    if form.win().IsFullscreen() || !form.isTv() return
-                    SetObjectNumber(window, "form-we-fullscreened", 1.0)
-                    form.win().Fullscreen()
-                }))
+        if !self.watching("fullscreen") {
+            self.watch("fullscreen", shown.OnNotify("fullscreened", fn() void capture(self) {
+                if self.window.IsFullscreen() || !self.isTv() return
+                setWidgetNumber(self.window, "form-we-fullscreened", 1.0)
+                self.window.Fullscreen()
+            }))
         }
         self.applyScale()
         self.holdDark(true)
         shown.SetFocusVisible(true)
-        if ObjectNumber(window, "form-visible-id", 0.0) == 0.0 {
-            storeSignal(window, "form-visible-id", gobject.ConnectNotice(
-                    window, "notify::focus-visible", fn() void capture(window) {
-                    const form = WindowForm { window = window }
-                    if !form.win().GetFocusVisible() && form.tvNative() {
-                        form.win().SetFocusVisible(true)
-                    }
-                }))
+        if !self.watching("focus-visible") {
+            self.watch("focus-visible", shown.OnNotify("focus-visible", fn() void capture(self) {
+                if !self.window.GetFocusVisible() && self.tvNative() {
+                    self.window.SetFocusVisible(true)
+                }
+            }))
         }
-        if ObjectNumber(window, "form-focus-id", 0.0) == 0.0 {
-            storeSignal(window, "form-focus-id", gobject.ConnectNotice(
-                    window, "notify::focus-widget", fn() void capture(window) {
-                    const form = WindowForm { window = window }
-                    if !form.tvNative() || !form.focusIsLabel() return
-                    discard glib.IdleAddFull(200, fn() bool capture(window) {
-                            const later = WindowForm { window = window }
-                            if later.focusIsLabel() { later.focusStart(false) }
-                            false
-                        })
-                }))
+        if !self.watching("focus-widget") {
+            self.watch("focus-widget", shown.OnNotify("focus-widget", fn() void capture(self) {
+                if !self.tvNative() || !self.focusIsLabel() return
+                discard sit.AddIdle(200, fn() bool capture(self) {
+                    if self.window.IsAlive() && self.focusIsLabel() { self.focusStart(false) }
+                    false
+                })
+            }))
         }
-        if isNull(ObjectPointer(window, "form-keys")) {
+        const hasKeys = self.read<bool>(false, fn(state windowFormState) bool { isPresent(state.keys) })
+        if !hasKeys {
             const keys = sit.NewEventControllerKey()
             keys.SetPropagationPhase(.Capture)
-            discard keys.ConnectKeyPressed(fn(keyval u32, code u32, state u32)
-                bool capture(window) {
-                    discard code
-                    WindowForm { window = window }.onKey(keyval, state)
-                })
-            discard keys.ConnectKeyReleased(fn(keyval u32, code u32, state u32)
-                void capture(window) {
-                    discard code
-                    discard state
-                    WindowForm { window = window }.onKeyUp(keyval)
-                })
+            discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(self) {
+                discard code
+                self.onKey(keyval, state)
+            })
+            discard keys.OnKeyReleased(fn(keyval u32, code u32, state u32) void capture(self) {
+                discard code
+                discard state
+                self.onKeyUp(keyval)
+            })
             shown.AddController(keys)
-            SetObjectPointer(window, "form-keys", keys.Pointer())
+            discard self.edit(fn(&state windowFormState) void capture(keys) { state.keys = .Some(keys) })
         }
         if self.Compat() {
             self.showPointer()
-            if !ObjectHas(window, "form-hinted") {
-                SetObjectText(window, "form-hinted", "1")
+            if !widgetHas(window, "form-hinted") {
+                setWidgetText(window, "form-hinted", "1")
                 self.app().AddToast(NewToast(i18n.Tr(
                             "Not made for TV. Use the arrows to move the pointer and OK to click.")))
             }
             return
         }
         self.app().setTvSidebarHidden(true)
-        if ObjectNumber(window, "tv-head-hidden", 0.0) == 0.0 { self.buildHead() }
+        if widgetNumber(self.win(), "tv-head-hidden", 0.0) == 0.0 { self.buildHead() }
         self.scheduleRebuild()
-        SetObjectNumber(window, "form-user-moved", 0.0)
-        SetObjectNumber(window, "form-start-tries", 0.0)
-        discard glib.TimeoutAddFull(200, 200, fn() bool capture(window) {
+        setWidgetNumber(window, "form-user-moved", 0.0)
+        setWidgetNumber(window, "form-start-tries", 0.0)
+        discard sit.AddTimeout(200, 200, fn() bool capture(window) {
             WindowForm { window = window }.focusStart(true)
             false
         })
     }
 
     fn focusIsLabel(self) bool {
-        const focus = match sit.WindowFocus(self.win()) {
+        const focus = match self.win().GetFocus() {
             Some(present): present
             None: { return false }
         }
-        widgetIs(focus, sit.LabelType())
+        focus.IsA(.Label)
     }
 
     fn leaveTv(self) void {
         const window = self.window
-        dropSource(window, "form-ok-source")
-        ForgetObjectData(window, "form-ok-target")
-        self.disconnectWindow("form-visible-id")
-        self.disconnectWindow("form-fullscreen-id")
-        self.disconnectWindow("form-focus-id")
-        const keys = ObjectPointer(window, "form-keys")
-        if !isNull(keys) {
-            self.win().RemoveController(sit.EventControllerKeyFrom(keys, false))
-            ForgetObjectData(window, "form-keys")
+        self.dropSource("form-ok-source")
+        forgetWidgetValue(window, "form-ok-target")
+        self.disconnectWindow("focus-visible")
+        self.disconnectWindow("fullscreen")
+        self.disconnectWindow("focus-widget")
+        var keys Option<sit.EventControllerKey> = .None
+        discard self.edit(fn(&state windowFormState) void capture(&keys) {
+            keys = replace state.keys with .None
+        })
+        match keys {
+            Some(found): self.window.RemoveController(found)
+            None: {}
         }
+        self.textKeys().Release()
         self.hidePointer()
         self.holdDark(false)
         self.dropHead()
         self.app().setTvSidebarHidden(false)
-        const bin = ObjectPointer(window, "app-scale-bin")
-        if !isNull(bin) { SetScaleFactorOf(bin, 1.0) }
-        if ObjectNumber(window, "form-we-fullscreened", 0.0) > 0.0 {
-            SetObjectNumber(window, "form-we-fullscreened", 0.0)
+        match self.scaleBin() {
+            Some(bin): bin.SetFactor(1.0)
+            None: {}
+        }
+        if widgetNumber(window, "form-we-fullscreened", 0.0) > 0.0 {
+            setWidgetNumber(window, "form-we-fullscreened", 0.0)
             self.win().Unfullscreen()
         }
     }
 
     fn holdDark(self, on bool) void {
-        const held = ObjectNumber(self.window, "form-dark-held", 0.0) > 0.0
-        if held == on return
-        SetObjectNumber(self.window, "form-dark-held", if on { 1.0 } else { 0.0 })
-        HoldTvDark(on)
+        var changed = false
+        discard self.edit(fn(&state windowFormState) void capture(on, &changed) {
+            if state.darkHeld == on return
+            state.darkHeld = on
+            changed = true
+        })
+        if changed { HoldTvDark(on) }
     }
 
     fn scheduleRebuild(self) void {
-        dropSource(self.window, "form-rebuild-source")
+        self.dropSource("form-rebuild-source")
         const window = self.window
-        storeSource(window, "form-rebuild-source", glib.TimeoutAddFull(200,
+        self.storeSource("form-rebuild-source", sit.AddTimeout(200,
                 600, fn() bool capture(window) {
-                SetObjectNumber(window, "form-rebuild-source", 0.0)
+                WindowForm { window = window }.clearSource("form-rebuild-source")
                 const form = WindowForm { window = window }
                 if form.tvNative() { form.fillTabs() }
                 false
@@ -493,44 +567,49 @@ struct WindowForm {
     }
 
     fn syncHead(self) void {
-        if ObjectNumber(self.window, "tv-head-hidden", 0.0) > 0.0 {
+        if widgetNumber(self.win(), "tv-head-hidden", 0.0) > 0.0 {
             self.dropHead()
             return
         }
         if self.tvNative() { self.buildHead() }
     }
 
+    fn boxPart(self, name String) Option<sit.Box> {
+        const view = widgetReference(self.win(), name) else { return .None }
+        view.AsBox()
+    }
+
     fn head(self) Option<sit.Box> {
-        const pointer = ObjectPointer(self.window, "form-head")
-        if isNull(pointer) return .None
-        .Some(sit.BoxFrom(pointer, false))
+        self.boxPart("form-head")
     }
 
     fn dropHead(self) void {
-        ForgetObjectData(self.window, "form-actions-hooked")
-        const head = match self.head() {
-            Some(present): present
-            None: { return }
+        const head = self.head() else { return }
+        clearWidgetSubscriptions(head)
+        match self.boxPart("form-tabs") {
+            Some(tabs): clearWidgetSubscriptions(tabs)
+            None: {}
+        }
+        match self.boxPart("form-actions") {
+            Some(actions): clearWidgetSubscriptions(actions)
+            None: {}
         }
         head.Unparent()
-        ForgetObjectData(self.window, "form-head")
-        ForgetObjectData(self.window, "form-tabs")
-        ForgetObjectData(self.window, "form-actions")
-        ForgetObjectData(self.window, "form-search-entry")
-        ForgetObjectData(self.window, "form-search-tab")
+        for name in ["form-head", "form-tabs", "form-actions", "form-search-entry", "form-search-tab"] {
+            forgetWidgetValue(self.win(), name)
+        }
     }
 
     fn buildHead(self) void {
         if isPresent(self.head()) return
-        const window = self.window
+        const window = self.win()
         const head = sit.NewBox(.Horizontal, 24)
         head.AddCssClass("tv-app-head")
         var icon = ""
-        match self.win().GetApplication() {
+        match window.GetApplication() {
             Some(application): {
-                icon = gobject.GetStringProperty(application.Pointer(),
-                    "application-id")
-                const about = ApplicationAboutIcon(application.Pointer())
+                icon = application.GetApplicationId()
+                const about = ApplicationAboutIcon(.Some(application))
                 if about != "" { icon = about }
             }
             None: {}
@@ -540,9 +619,11 @@ struct WindowForm {
             image.SetPixelSize(32)
             head.Append(image)
         }
-        const title = sit.NewLabel(self.win().GetTitle())
+        const title = sit.NewLabel(window.GetTitle())
         title.AddCssClass("tv-app-title")
-        gobject.BindProperty(window, "title", title.Pointer(), "label", .Default)
+        trackWidgetSubscription(head, window.OnNotify("title", fn() void capture(window, title) {
+            title.SetLabel(window.GetTitle())
+        }))
         head.Append(title)
         const tabs = sit.NewBox(.Horizontal, 8)
         tabs.AddCssClass("tv-app-tabs")
@@ -552,26 +633,27 @@ struct WindowForm {
         actions.SetHexpand(true)
         actions.SetHalign(.End)
         head.Append(actions)
-        SetObjectPointer(window, "form-head", head.Pointer())
-        SetObjectPointer(window, "form-tabs", tabs.Pointer())
-        SetObjectPointer(window, "form-actions", actions.Pointer())
-        if !ObjectHas(window, "form-actions-listener") {
-            SetObjectText(window, "form-actions-listener", "1")
-            OnObjectEvent(window, "action-bubbles-changed", fn() void capture(window) {
-                WindowForm { window = window }.fillActions()
+        setWidgetReference(window, "form-head", head)
+        setWidgetReference(window, "form-tabs", tabs)
+        setWidgetReference(window, "form-actions", actions)
+        if !widgetHas(window, "form-actions-listener") {
+            setWidgetText(window, "form-actions-listener", "1")
+            onWidgetEvent(window, "action-bubbles-changed", fn() void capture(self) {
+                self.fillActions()
             })
         }
         self.fillActions()
         const main = self.app().MainContainer()
         match main.GetParent() {
             Some(outer): {
-                if outer.GetCssName() == "box" {
-                    match main.GetPrevSibling() {
-                        Some(previous): {
-                            sit.BoxFrom(outer.Pointer(), false).InsertChildAfter(head, previous)
+                match outer.AsBox() {
+                    Some(box): {
+                        match main.GetPrevSibling() {
+                            Some(previous): box.InsertChildAfter(head, previous)
+                            None: box.Prepend(head)
                         }
-                        None: { sit.BoxFrom(outer.Pointer(), false).Prepend(head) }
                     }
+                    None: {}
                 }
             }
             None: {}
@@ -580,21 +662,53 @@ struct WindowForm {
     }
 
     fn fillTabs(self) void {
-        const tabsPointer = ObjectPointer(self.window, "form-tabs")
-        if isNull(tabsPointer) return
-        const window = self.window
-        const tabs = sit.BoxFrom(tabsPointer, false)
+        const tabs = self.boxPart("form-tabs") else { return }
+        clearWidgetSubscriptions(tabs)
         ClearBox(tabs)
-        var rows = col.NewVec<*void>()
+        const window = self.win()
+        var rows = col.NewVec<sit.WidgetRef>()
         collectSidebarRows(self.app().SidebarArea(), &rows)
-        const search = findSearchBubble(self.win())
+        const search = findSearchBubble(window)
         const searchable = isPresent(search)
-        SetObjectPointer(window, "form-search-target", match search {
-            Some(found): found.Root.Pointer()
-            None: noPointer()
-        })
+        match search {
+            Some(found): setWidgetReference(window, "form-search-target", found.Root)
+            None: forgetWidgetValue(window, "form-search-target")
+        }
         tabs.SetVisible(rows.Len() > 0 || searchable)
-        ForgetObjectData(window, "form-search-tab")
+        forgetWidgetValue(window, "form-search-tab")
+        var more Option<tvOverflowTabs> = .None
+        const count = rows.Len()
+        var index = 0
+        while index < count {
+            const at = index
+            index += 1
+            const row = SidebarRowOf(rows.Take(at)) else { continue }
+            const original = row.Button
+            const tab = sit.NewButtonWithLabel(row.Text())
+            tab.AddCssClass("tv-app-tab")
+            syncTab(tab, original)
+            trackWidgetSubscription(tabs, original.OnNotify("css-classes", fn() void capture(tab, original) {
+                syncTab(tab, original)
+            }))
+            discard tab.OnClicked(fn() void capture(original) {
+                if original.IsAlive() { original.Click() }
+            })
+            if at < tvMaxTabs() - 1 || count <= tvMaxTabs() {
+                tabs.Append(tab)
+                continue
+            }
+            const overflow = match more {
+                Some(found): found
+                None: {
+                    const made = newTvOverflowTabs(tabs)
+                    more = .Some(made)
+                    made
+                }
+            }
+            const popover = overflow.popover
+            discard tab.OnClicked(fn() void capture(popover) { popover.Popdown() })
+            overflow.rows.Append(tab)
+        }
         if searchable {
             const tab = sit.NewButton()
             const line = sit.NewBox(.Horizontal, 8)
@@ -603,146 +717,102 @@ struct WindowForm {
             tab.SetChild(line)
             tab.AddCssClass("tv-app-tab")
             tab.AddCssClass("tv-app-search")
-            discard tab.ConnectClicked(fn() void capture(window) {
-                WindowForm { window = window }.openTvSearch()
-            })
-            SetObjectPointer(window, "form-search-tab", tab.Pointer())
+            discard tab.OnClicked(fn() void capture(self) { self.openTvSearch() })
+            setWidgetReference(window, "form-search-tab", tab)
+            tabs.Append(tab)
         }
-        var more = noPointer()
-        const count = rows.Len()
-        var index = 0
-        while index < count {
-            const rowPointer = pointerIn(rows, index)
-            const row = match SidebarRowOf(sit.WidgetFrom(rowPointer, false)) {
-                Some(present): present
-                None: {
-                    index += 1
-                    continue
-                }
-            }
-            const tab = sit.NewButtonWithLabel(row.Text())
-            tab.AddCssClass("tv-app-tab")
-            const tabPointer = tab.Pointer()
-            syncTab(tabPointer, rowPointer)
-            discard gobject.ConnectNotice(rowPointer, "notify::css-classes",
-                fn() void capture(tabPointer, rowPointer) {
-                    syncTab(tabPointer, rowPointer)
-                })
-            discard tab.ConnectClicked(fn() void capture(rowPointer) {
-                discard gobject.EmitSignal(rowPointer, "clicked")
-            })
-            if index < tvMaxTabs() - 1 || count <= tvMaxTabs() {
-                tabs.Append(tab)
-                index += 1
-                continue
-            }
-            if isNull(more) {
-                const box = sit.NewBox(.Vertical, 4)
-                const popover = sit.NewPopover()
-                popover.SetChild(box)
-                const button = sit.NewMenuButton()
-                button.SetLabel(i18n.Tr("More"))
-                button.SetPopover(popover)
-                button.AddCssClass("tv-app-tab")
-                tabs.Append(button)
-                more = box.Pointer()
-            }
-            const box = more
-            discard tab.ConnectClicked(fn() void capture(box) {
-                match sit.WidgetFrom(box, false).GetAncestor(sit.PopoverType()) {
-                    Some(found): sit.PopoverFrom(found.Pointer(), false).Popdown()
-                    None: {}
-                }
-            })
-            sit.BoxFrom(more, false).Append(tab)
-            index += 1
-        }
-        const searchTab = ObjectPointer(window, "form-search-tab")
-        if !isNull(searchTab) { tabs.Append(sit.WidgetFrom(searchTab, false)) }
-        const head = self.head()
-        if isNull(ObjectPointer(window, "form-search-entry")) && isPresent(head) {
-            const entry = sit.NewSearchEntry()
-            entry.AddCssClass("tv-app-search-entry")
-            entry.SetHexpand(true)
-            entry.SetVisible(false)
-            const entryPointer = entry.Pointer()
-            discard entry.ConnectSearchChanged(fn() void capture(window, entryPointer) {
-                const target = ObjectPointer(window, "form-search-target")
-                if isNull(target) return
-                SearchBubbleOf(sit.WidgetFrom(target, false)).SetText(
-                    gobject.GetStringProperty(entryPointer, "text"))
-            })
-            discard entry.ConnectStopSearch(fn() void capture(window) {
-                discard WindowForm { window = window }.closeTvSearch()
-            })
-            match head {
-                Some(shown): shown.InsertChildAfter(entry, tabs)
-                None: {}
-            }
-            SetObjectPointer(window, "form-search-entry", entryPointer)
-        }
-        const entryPointer = ObjectPointer(window, "form-search-entry")
-        const target = ObjectPointer(window, "form-search-target")
-        if !isNull(entryPointer) && !isNull(target) {
-            sit.SearchEntryFrom(entryPointer, false).SetPlaceholderText(
-                SearchBubbleOf(sit.WidgetFrom(target, false)).Placeholder())
+        const entry = self.searchEntry(tabs) else { return }
+        match search {
+            Some(target): entry.SetPlaceholderText(target.Placeholder())
+            None: {}
         }
     }
 
     fn fillActions(self) void {
-        const actionsPointer = ObjectPointer(self.window, "form-actions")
-        if isNull(actionsPointer) return
-        const actions = sit.BoxFrom(actionsPointer, false)
+        const actions = self.boxPart("form-actions") else { return }
+        clearWidgetSubscriptions(actions)
         ClearBox(actions)
-        const count = pointerListLen(self.window, "action-bubbles")
+        const app = self.app()
+        const count = app.count("action-bubbles-count")
         var index = 0
         while index < count {
-            const source = pointerListAt(self.window, "action-bubbles", index)
+            const key = "action-bubbles:" + indexText(index)
             index += 1
+            const widget = widgetReference(app.Window, key) else { continue }
+            const source = widget.AsButton() else { continue }
             const button = sit.NewButton()
             button.AddCssClass("tv-app-tab")
-            if sit.WidgetFrom(source, false).HasCssClass("suggested-action") {
+            if source.HasCssClass("suggested-action") {
                 button.AddCssClass("tv-app-action-suggested")
             }
-            const target = button.Pointer()
-            gobject.BindProperty(source, "use-underline", target, "use-underline", .SyncCreate)
-            gobject.BindProperty(source, "label", target, "label", .SyncCreate)
-            gobject.BindProperty(source, "visible", target, "visible", .SyncCreate)
-            gobject.BindProperty(source, "sensitive", target, "sensitive", .SyncCreate)
-            discard button.ConnectClicked(fn() void capture(source) {
-                discard gobject.EmitSignal(source, "clicked")
+            syncTvAction(button, source)
+            for property in ["use-underline", "label", "visible", "sensitive"] {
+                trackWidgetSubscription(actions, source.OnNotify(property, fn() void capture(button, source) {
+                    syncTvAction(button, source)
+                }))
+            }
+            discard button.OnClicked(fn() void capture(source) {
+                if source.IsAlive() { source.Click() }
             })
             actions.Append(button)
         }
     }
 
+    fn tvSearch(self) Option<sit.SearchEntry> {
+        const widget = widgetReference(self.win(), "form-search-entry") else { return .None }
+        widget.AsSearchEntry()
+    }
+
+    fn searchEntry(self, tabs sit.Box) Option<sit.SearchEntry> {
+        const window = self.win()
+        match self.tvSearch() {
+            Some(entry): { return .Some(entry) }
+            None: {}
+        }
+        const head = self.head() else { return .None }
+        const entry = sit.NewSearchEntry()
+        entry.AddCssClass("tv-app-search-entry")
+        entry.SetHexpand(true)
+        entry.SetVisible(false)
+        discard entry.OnSearchChanged(fn() void capture(window, entry) {
+            const target = widgetReference(window, "form-search-target") else { return }
+            SearchBubbleOf(target).SetText(entry.GetText())
+        })
+        discard entry.OnStopSearch(fn() void capture(self) { discard self.closeTvSearch() })
+        head.InsertChildAfter(entry, tabs)
+        setWidgetReference(window, "form-search-entry", entry)
+        .Some(entry)
+    }
+
     fn openTvSearch(self) void {
-        const entryPointer = ObjectPointer(self.window, "form-search-entry")
-        const target = ObjectPointer(self.window, "form-search-target")
-        if isNull(entryPointer) || isNull(target) return
-        const entry = sit.SearchEntryFrom(entryPointer, false)
-        gobject.SetStringProperty(entryPointer, "text",
-            SearchBubbleOf(sit.WidgetFrom(target, false)).Text())
+        const entry = self.tvSearch() else { return }
+        const window = self.win()
+        const target = widgetReference(window, "form-search-target") else { return }
+        entry.SetText(SearchBubbleOf(target).Text())
         entry.SetVisible(true)
-        const tab = ObjectPointer(self.window, "form-search-tab")
-        if !isNull(tab) { sit.WidgetFrom(tab, false).SetVisible(false) }
+        match widgetReference(window, "form-search-tab") {
+            Some(tab): tab.SetVisible(false)
+            None: {}
+        }
         discard entry.GrabFocus()
     }
 
     fn closeTvSearch(self) bool {
-        const entryPointer = ObjectPointer(self.window, "form-search-entry")
-        if isNull(entryPointer) return false
-        const entry = sit.SearchEntryFrom(entryPointer, false)
+        const entry = self.tvSearch() else { return false }
         if !entry.GetVisible() return false
         entry.SetVisible(false)
-        gobject.SetStringProperty(entryPointer, "text", "")
-        const target = ObjectPointer(self.window, "form-search-target")
-        if !isNull(target) { SearchBubbleOf(sit.WidgetFrom(target, false)).SetText("") }
-        const tab = ObjectPointer(self.window, "form-search-tab")
-        if !isNull(tab) {
-            const shown = sit.WidgetFrom(tab, false)
-            shown.SetVisible(true)
-            discard shown.GrabFocus()
+        entry.SetText("")
+        const window = self.win()
+        match widgetReference(window, "form-search-target") {
+            Some(target): SearchBubbleOf(target).SetText("")
+            None: {}
+        }
+        match widgetReference(window, "form-search-tab") {
+            Some(tab): {
+                tab.SetVisible(true)
+                discard tab.GrabFocus()
+            }
+            None: {}
         }
         true
     }
@@ -750,20 +820,20 @@ struct WindowForm {
     fn focusStart(self, force bool) void {
         const window = self.window
         const root = self.win()
-        match sit.WindowFocus(root) {
+        match root.GetFocus() {
             Some(current): {
                 if !force && self.isCandidate(current) && !self.inHead(current) && !inChrome(current) && !isBack(current) return
             }
             None: {}
         }
-        var all = col.NewVec<*void>()
+        var all = col.NewVec<sit.WidgetRef>()
         self.collectFocusable(root, &all)
-        var best = noPointer()
+        var best Option<sit.WidgetRef> = .None
         var bestY = 0.0
         var bestX = 0.0
         var index = 0
         while index < all.Len() {
-            const candidate = sit.WidgetFrom(pointerIn(all, index), false)
+            const candidate = formWidgetAt(all, index)
             index += 1
             if self.inHead(candidate) || inChrome(candidate) || isBack(candidate) continue
             const bounds = match WidgetBounds(candidate, root) {
@@ -771,47 +841,52 @@ struct WindowForm {
                 None: { continue }
             }
             const primary = FocusIsPrimary(candidate)
-            if !isNull(best) && !primary {
-                if FocusIsPrimary(sit.WidgetFrom(best, false)) continue
-                if bounds.Y > bestY + 4.0 continue
-                if numeric.Abs(bounds.Y - bestY) <= 4.0 && bounds.X >= bestX continue
+            if !primary {
+                match best {
+                    Some(previous): {
+                        if FocusIsPrimary(previous) continue
+                        if bounds.Y > bestY + 4.0 continue
+                        if numeric.Abs(bounds.Y - bestY) <= 4.0 && bounds.X >= bestX continue
+                    }
+                    None: {}
+                }
             }
-            best = candidate.Pointer()
+            best = .Some(candidate)
             bestY = bounds.Y
             bestX = bounds.X
             if primary break
         }
-        const tries = TruncateToInt(ObjectNumber(window, "form-start-tries", 0.0))
-        const moved = ObjectNumber(window, "form-user-moved", 0.0) > 0.0
-        if isNull(best) && force && !moved && tries < 20 {
-            SetObjectNumber(window, "form-start-tries", f64.From(tries + 1))
-            discard glib.TimeoutAddFull(200, 500, fn() bool capture(window) {
+        const tries = TruncateToInt(widgetNumber(window, "form-start-tries", 0.0))
+        const moved = widgetNumber(window, "form-user-moved", 0.0) > 0.0
+        if !isPresent(best) && force && !moved && tries < 20 {
+            setWidgetNumber(window, "form-start-tries", f64.From(tries + 1))
+            discard sit.AddTimeout(200, 500, fn() bool capture(window) {
                 const later = WindowForm { window = window }
-                if ObjectNumber(window, "form-user-moved", 0.0) == 0.0 && later.tvNative() {
+                if widgetNumber(window, "form-user-moved", 0.0) == 0.0 && later.tvNative() {
                     later.focusStart(true)
                 }
                 false
             })
             return
         }
-        if isNull(best) && all.Len() > 0 { best = pointerIn(all, 0) }
-        if isNull(best) return
-        discard sit.WidgetFrom(best, false).GrabFocus()
+        if !isPresent(best) && all.Len() > 0 { best = .Some(formWidgetAt(all, 0)) }
+        const target = best else { return }
+        discard target.GrabFocus()
         root.SetFocusVisible(true)
     }
 
-    fn inHead(self, widget sit.IsWidget) bool {
+    fn inHead(self, widget sit.Widget) bool {
         const head = match self.head() {
             Some(present): present
             None: { return false }
         }
-        sit.WidgetFrom(widget.Pointer(), false).IsAncestor(head)
+        widget.AsWidget().IsAncestor(head)
     }
 
-    fn isCandidate(self, widget sit.IsWidget) bool {
-        const shown = sit.WidgetFrom(widget.Pointer(), false)
+    fn isCandidate(self, widget sit.Widget) bool {
+        const shown = widget.AsWidget()
         if !shown.GetMapped() || !shown.GetFocusable() || !shown.GetCanFocus() || !shown.IsSensitive() return false
-        if widgetIs(shown, sit.WindowType()) || widgetIs(shown, sit.LabelType()) return false
+        if isPresent(shown.AsWindow()) || isPresent(shown.AsLabel()) return false
         const bounds = match WidgetBounds(shown, self.win()) {
             Some(present): present
             None: { return false }
@@ -820,8 +895,8 @@ struct WindowForm {
         !FocusIsCovered(shown, self.win())
     }
 
-    fn collectFocusable(self, root sit.IsWidget, &found col.Vec<*void>) void {
-        var child = sit.WidgetFrom(root.Pointer(), false).GetFirstChild()
+    fn collectFocusable(self, root sit.Widget, &found col.Vec<sit.WidgetRef>) void {
+        var child = root.AsWidget().GetFirstChild()
         while true {
             const current = match child {
                 Some(present): present
@@ -829,14 +904,14 @@ struct WindowForm {
             }
             child = current.GetNextSibling()
             if !current.GetMapped() || !current.GetCanFocus() continue
-            var inner = col.NewVec<*void>()
+            var inner = col.NewVec<sit.WidgetRef>()
             self.collectFocusable(current, &inner)
             if self.isCandidate(current) && (inner.Len() == 0 || isTarget(current)) {
-                found.Push(current.Pointer())
+                found.Push(current)
             }
             var index = 0
             while index < inner.Len() {
-                found.Push(pointerIn(inner, index))
+                found.Push(inner.Take(index))
                 index += 1
             }
         }
@@ -847,43 +922,39 @@ struct WindowForm {
         if (state & heldModifiers()) != 0 return false
         if self.Compat() return self.pointerKey(keyval)
         const nav = isArrow(keyval) || isOk(keyval) || keyval == escapeKey() || keyval == keyBackSpace()
-        if nav { dropSource(window, "form-restore-source") }
+        if nav { self.dropSource("form-restore-source") }
         const root = self.win()
         if isArrow(keyval) {
             root.SetFocusVisible(true)
-            SetObjectNumber(window, "form-user-moved", 1.0)
-            SetObjectNumber(window, "form-moves", ObjectNumber(window, "form-moves",
+            setWidgetNumber(window, "form-user-moved", 1.0)
+            setWidgetNumber(window, "form-moves", widgetNumber(window, "form-moves",
                     0.0) + 1.0)
         }
-        const focusPointer = match sit.WindowFocus(root) {
-            Some(found): found.Pointer()
-            None: noPointer()
+        const focus = root.GetFocus()
+        const editable = match focus {
+            Some(found): editableOf(found)
+            None: .None
         }
-        var editable = noPointer()
-        match optionalWidget(focusPointer) {
-            Some(found): {
-                editable = editablePointerOf(found)
+        const editing = isPresent(editable)
+        var atStart = false
+        var atEnd = false
+        match editable {
+            Some(field): {
+                const position = field.GetPosition()
+                atStart = position <= 0
+                atEnd = i64.From(position) >= i64.From(formRuneCount(field.GetText()))
+                if self.textKeys().Key(root, keyval) return true
             }
             None: {}
         }
-        const editing = !isNull(editable)
-        var atStart = false
-        var atEnd = false
-        if editing {
-            const field = sit.EditableFrom(editable, false)
-            const position = field.GetPosition()
-            atStart = position <= 0
-            atEnd = i64.From(position) >= glib.Utf8Strlen(field.GetText(), -1)
-            if tvTextKeysOf(window).Key(root, keyval) return true
-        }
-        const custom = match optionalWidget(focusPointer) {
+        const custom = match focus {
             Some(found): !editing && !isTarget(found) && !self.inHead(found) && !inChrome(found) && self.isCandidate(found)
             None: false
         }
         if custom && isArrow(keyval) {
-            match optionalWidget(focusPointer) {
+            match focus {
                 Some(found): {
-                    if widgetIs(found, sit.ScrolledWindowType()) {
+                    if found.IsA(.ScrolledWindow) {
                         const sdx = if keyval == keyLeft() { -1 } else {
                             if keyval == keyRight() { 1 } else { 0 } }
                         const sdy = if keyval == keyUp() { -1 } else {
@@ -914,18 +985,18 @@ struct WindowForm {
         if keyval == keyMenu() return self.app().PopupAppMenu()
         if isOk(keyval) {
             if editing return false
-            return self.okDown(optionalWidget(focusPointer))
+            return self.okDown(focus)
         }
         false
     }
 
     fn settleFocus(self) void {
         const window = self.window
-        SetObjectNumber(window, "form-settle-ticks", 0.0)
-        discard glib.TimeoutAddFull(200, 100, fn() bool capture(window) {
+        setWidgetNumber(window, "form-settle-ticks", 0.0)
+        discard sit.AddTimeout(200, 100, fn() bool capture(window) {
             const form = WindowForm { window = window }
             if !form.tvNative() return false
-            match sit.WindowFocus(form.win()) {
+            match form.win().GetFocus() {
                 Some(found): {
                     if !form.isCandidate(found) {
                         form.focusStart(false)
@@ -937,85 +1008,90 @@ struct WindowForm {
                     return false
                 }
             }
-            const ticks = ObjectNumber(window, "form-settle-ticks", 0.0) + 1.0
-            SetObjectNumber(window, "form-settle-ticks", ticks)
+            const ticks = widgetNumber(window, "form-settle-ticks", 0.0) + 1.0
+            setWidgetNumber(window, "form-settle-ticks", ticks)
             ticks < 15.0
         })
     }
 
     fn originCount(self) i32 {
-        TruncateToInt(ObjectNumber(self.window, "form-origins", 0.0))
+        const key = appWindowKey(self.win())
+        windowOrigins.Edit(fn(&records col.Map<col.Vec<FocusOrigin>>) i32 capture(key) {
+            var count = 0
+            discard records.Visit(key, fn(origins col.Vec<FocusOrigin>) void capture(&count) { count = origins.Len() })
+            count
+        })
     }
 
     fn originAt(self, index i32) FocusOrigin {
-        const key = "form-origin:" + indexText(index)
-        const path = texts.Split(ObjectText(self.window, key + ":path"), 44)
-        var steps = col.NewVec<i32>()
-        var step = 0
-        while step < path.Len() {
-            const value = path.At(step)
-            step += 1
-            if value == "" continue
-            const step = match i32.From(parseWhole(value)) {
-                Ok(present): present
-                Err(_): 0
-            }
-            steps.Push(step)
-        }
-        FocusOrigin {
-            slot = ObjectPointer(self.window, key + ":slot")
-            Key = if ObjectHas(self.window, key + ":key") {
-                .Some(ObjectText(self.window, key + ":key")) } else {.None }
-            Path = steps
-        }
+        const key = appWindowKey(self.win())
+        var result = FocusOrigin { target = .None Key = .None Path = col.NewVec<i32>() }
+        windowOrigins.Edit(fn(&records col.Map<col.Vec<FocusOrigin>>) void capture(key, index, &result) {
+            discard records.Visit(key, fn(origins col.Vec<FocusOrigin>) void capture(index, &result) {
+                if index < 0 || index >= origins.Len() return
+                origins.Visit(index, fn(origin FocusOrigin) void capture(&result) { result = origin.Clone() })
+            })
+        })
+        result
     }
 
-    fn storeOrigin(self, index i32, origin FocusOrigin) void {
-        const key = "form-origin:" + indexText(index)
-        SetObjectPointer(self.window, key + ":slot", origin.slot)
-        match keyText(origin.Key) {
-            Some(found): SetObjectText(self.window, key + ":key", found)
-            None: ForgetObjectData(self.window, key + ":key")
+    fn storeOrigin(self, $origin FocusOrigin) void {
+        const window = self.win()
+        const key = appWindowKey(window)
+        var pending = Option<FocusOrigin>.Some(origin)
+        const added = windowOrigins.Edit(fn(&records col.Map<col.Vec<FocusOrigin>>) bool capture(key, &pending) {
+            const exists = records.Has(key)
+            if !exists { records.Set(key, col.NewVec<FocusOrigin>()) }
+            discard records.Edit(key, fn(&origins col.Vec<FocusOrigin>) void capture(&pending) {
+                const moved = replace pending with .None
+                const item = moved else { return }
+                origins.Push($item)
+            })
+            !exists
+        })
+        if added {
+            discard window.OnDestroy(fn() void capture(window) {
+                const key = appWindowKey(window)
+                windowOrigins.Edit(fn(&records col.Map<col.Vec<FocusOrigin>>) void capture(key) {
+                    discard records.Remove(key)
+                })
+            })
         }
-        var parts = texts.NewList()
-        var step = 0
-        while step < origin.Path.Len() {
-            parts.Append(indexText(col.IntAt(origin.Path, step)))
-            step += 1
-        }
-        SetObjectText(self.window, key + ":path", texts.Join(parts, ","))
     }
 
     fn dropOrigin(self, index i32) void {
-        const count = self.originCount()
-        if index < 0 || index >= count return
-        releaseOriginSlot(ObjectPointer(self.window, "form-origin:" +
-                indexText(index) + ":slot"))
-        var current = index
-        while current + 1 < count {
-            self.storeOrigin(current, self.originAt(current + 1))
-            current += 1
-        }
-        const last = "form-origin:" + indexText(count - 1)
-        ForgetObjectData(self.window, last + ":slot")
-        ForgetObjectData(self.window, last + ":key")
-        ForgetObjectData(self.window, last + ":path")
-        SetObjectNumber(self.window, "form-origins", f64.From(count - 1))
+        const key = appWindowKey(self.win())
+        windowOrigins.Edit(fn(&records col.Map<col.Vec<FocusOrigin>>) void capture(key, index) {
+            discard records.Edit(key, fn(&origins col.Vec<FocusOrigin>) void capture(index) {
+                if index >= 0 && index < origins.Len() { discard origins.RemoveAt(index) }
+            })
+        })
     }
 
-    fn rememberOrigin(self, target sit.IsWidget) void {
+    fn clearOriginTarget(self, index i32) void {
+        const key = appWindowKey(self.win())
+        windowOrigins.Edit(fn(&records col.Map<col.Vec<FocusOrigin>>) void capture(key, index) {
+            discard records.Edit(key, fn(&origins col.Vec<FocusOrigin>) void capture(index) {
+                if index < 0 || index >= origins.Len() return
+                origins.Edit(index, fn(&origin FocusOrigin) void { origin.target = .None })
+            })
+        })
+    }
+
+    fn rememberOrigin(self, target sit.Widget) void {
         if self.inHead(target) || inChrome(target) return
         const count = self.originCount()
         if count > 0 {
             match self.originAt(count - 1).Widget() {
                 Some(found): {
-                    if found.Pointer() == target.Pointer() return
+                    const a = found.Id()
+                    const b = target.Id()
+                    if a.Slot == b.Slot && a.Generation == b.Generation return
                 }
                 None: {}
             }
         }
-        self.storeOrigin(count, NewFocusOrigin(target, self.win()))
-        SetObjectNumber(self.window, "form-origins", f64.From(count + 1))
+        self.storeOrigin(NewFocusOrigin(target, self.win()))
         if count + 1 > 16 { self.dropOrigin(0) }
     }
 
@@ -1028,7 +1104,8 @@ struct WindowForm {
             }
             match found.GetRoot() {
                 Some(root): {
-                    if root.Pointer() != self.window return
+                    const window = root.AsWindow() else { return }
+                    if !sameWidget(window, self.window) return
                 }
                 None: {
                     return
@@ -1039,12 +1116,12 @@ struct WindowForm {
         }
     }
 
-    fn okDown(self, focus Option<sit.Widget>) bool {
+    fn okDown(self, focus Option<sit.WidgetRef>) bool {
         const window = self.window
-        if !isNull(ObjectPointer(window, "form-ok-target")) return true
+        if isPresent(widgetReference(window, "form-ok-target")) return true
         match focus {
             Some(target): {
-                const activatable = widgetIs(target, sit.ButtonType()) || widgetIs(target, sit.ListBoxRowType()) || widgetIs(target, sit.FlowBoxChildType())
+                const activatable = target.IsA(.Button) || target.IsA(.ListBoxRow) || target.IsA(.FlowBoxChild)
                 if !activatable {
                     if isTarget(target) {
                         self.rememberOrigin(target)
@@ -1052,16 +1129,19 @@ struct WindowForm {
                     }
                     return false
                 }
-                SetObjectPointer(window, "form-ok-target", target.Pointer())
-                SetObjectNumber(window, "form-ok-long", 0.0)
-                storeSource(window, "form-ok-source", glib.TimeoutAddFull(200, 600,
+                setWidgetReference(window, "form-ok-target", target)
+                setWidgetNumber(window, "form-ok-long", 0.0)
+                self.storeSource("form-ok-source", sit.AddTimeout(200, 600,
                         fn() bool capture(window) {
-                        SetObjectNumber(window, "form-ok-source", 0.0)
-                        SetObjectNumber(window, "form-ok-long", 1.0)
-                        const pressed = ObjectPointer(window, "form-ok-target")
-                        if !isNull(pressed) && !sit.WidgetActivateAction(
-                            sit.WidgetFrom(pressed, false), "menu.popup") {
-                            discard WindowForm { window = window }.app().PopupAppMenu()
+                        WindowForm { window = window }.clearSource("form-ok-source")
+                        setWidgetNumber(window, "form-ok-long", 1.0)
+                        match widgetReference(window, "form-ok-target") {
+                            Some(pressed): {
+                                if !pressed.ActivateActionVariant("menu.popup", .None) {
+                                    discard WindowForm { window = window }.app().PopupAppMenu()
+                                }
+                            }
+                            None: {}
                         }
                         false
                     }))
@@ -1074,39 +1154,39 @@ struct WindowForm {
     fn onKeyUp(self, keyval u32) void {
         if !isOk(keyval) return
         const window = self.window
-        const pressed = ObjectPointer(window, "form-ok-target")
-        ForgetObjectData(window, "form-ok-target")
-        dropSource(window, "form-ok-source")
-        if isNull(pressed) || ObjectNumber(window, "form-ok-long", 0.0) > 0.0 return
-        const target = sit.WidgetFrom(pressed, false)
+        const pressed = widgetReference(window, "form-ok-target")
+        forgetWidgetValue(window, "form-ok-target")
+        self.dropSource("form-ok-source")
+        if widgetNumber(window, "form-ok-long", 0.0) > 0.0 return
+        const target = pressed else { return }
         if !target.GetMapped() return
         const content = !self.inHead(target) && !inChrome(target)
         if content { self.rememberOrigin(target) }
-        const moves = ObjectNumber(window, "form-moves", 0.0)
+        const moves = widgetNumber(window, "form-moves", 0.0)
         discard target.Activate()
         self.settleFocus()
         if !content return
-        discard glib.TimeoutAddFull(200, 300, fn() bool capture(window, pressed, moves) {
+        discard sit.AddTimeout(200, 300, fn() bool capture(window, target, moves) {
             const form = WindowForm { window = window }
-            if !form.tvNative() || ObjectNumber(window, "form-moves", 0.0) != moves {
+            if !form.tvNative() || widgetNumber(window, "form-moves", 0.0) != moves {
                 return false
             }
-            const shown = sit.WidgetFrom(pressed, false)
+            const shown = target
             const rooted = match shown.GetRoot() {
-                Some(root): root.Pointer() == window
+                Some(root): optionalWindowIs(root.AsWindow(), window)
                 None: false
             }
             const gone = !rooted || !form.isCandidate(shown)
-            form.focusStart(gone && !sourceActive(window, "form-restore-source"))
+            form.focusStart(gone && !form.sourceActive("form-restore-source"))
             false
         })
     }
 
     fn move(self, dx i32, dy i32) bool {
         const root = self.win()
-        var all = col.NewVec<*void>()
+        var all = col.NewVec<sit.WidgetRef>()
         self.collectFocusable(root, &all)
-        const focus = match sit.WindowFocus(root) {
+        const focus = match root.GetFocus() {
             Some(found): found
             None: {
                 self.focusStart(false)
@@ -1125,13 +1205,13 @@ struct WindowForm {
         }
         const acx = a.X + a.Width / 2.0
         const acy = a.Y + a.Height / 2.0
-        var best = noPointer()
+        var best Option<sit.WidgetRef> = .None
         var bestScore = 1.0e30
         const fromHead = self.inHead(focus)
-        var scroller = noPointer()
+        var scroller Option<sit.ScrolledWindow> = .None
         var stay = false
-        var climb = if fromHead { Option<sit.Widget>.None } else {
-            ancestorOfType(focus, sit.ScrolledWindowType()) }
+        var climb = if fromHead { Option<sit.ScrolledWindow>.None } else {
+            scrollAncestor(focus) }
         while !stay {
             const sc = match climb {
                 Some(present): present
@@ -1139,9 +1219,9 @@ struct WindowForm {
             }
             var index = 0
             while index < all.Len() {
-                const candidate = sit.WidgetFrom(pointerIn(all, index), false)
+                const candidate = formWidgetAt(all, index)
                 index += 1
-                if candidate.Pointer() == focus.Pointer() || !candidate.IsAncestor(sc) || focus.IsAncestor(candidate) || candidate.IsAncestor(focus) continue
+                if sameWidget(candidate, focus) || !candidate.IsAncestor(sc) || focus.IsAncestor(candidate) || candidate.IsAncestor(focus) continue
                 const c = match WidgetBounds(candidate, root) {
                     Some(present): present
                     None: { continue }
@@ -1151,22 +1231,27 @@ struct WindowForm {
                     (c.X + c.Width / 2.0 - acx) * f64.From(dx) }
                 if distance > 1.0 {
                     stay = true
-                    scroller = sc.Pointer()
+                    scroller = .Some(sc)
                     break
                 }
             }
             climb = match sc.GetParent() {
-                Some(up): ancestorOfType(up, sit.ScrolledWindowType())
+                Some(up): scrollAncestor(up)
                 None: .None
             }
         }
         var index = 0
         while index < all.Len() {
-            const candidate = sit.WidgetFrom(pointerIn(all, index), false)
+            const candidate = formWidgetAt(all, index)
             index += 1
-            if candidate.Pointer() == focus.Pointer() || focus.IsAncestor(candidate) || candidate.IsAncestor(focus) continue
+            if sameWidget(candidate, focus) || focus.IsAncestor(candidate) || candidate.IsAncestor(focus) continue
             if fromHead && dy > 0 && inChrome(candidate) continue
-            if stay && !candidate.IsAncestor(sit.WidgetFrom(scroller, false)) continue
+            match scroller {
+                Some(container): {
+                    if !candidate.IsAncestor(container) continue
+                }
+                None: {}
+            }
             const b = match WidgetBounds(candidate, root) {
                 Some(present): present
                 None: { continue }
@@ -1197,19 +1282,22 @@ struct WindowForm {
             const score = along + across * 2.0
             if score < bestScore {
                 bestScore = score
-                best = candidate.Pointer()
+                best = .Some(candidate)
             }
         }
-        if !isNull(best) {
-            discard sit.WidgetFrom(best, false).GrabFocus()
-            return true
+        match best {
+            Some(target): {
+                discard target.GrabFocus()
+                return true
+            }
+            None: {}
         }
         if !fromHead { self.scrollContent(.Some(focus), dx, dy) }
         true
     }
 
     fn scrollIfUnfocused(self, dx i32, dy i32) void {
-        match sit.WindowFocus(self.win()) {
+        match self.win().GetFocus() {
             Some(now): {
                 if self.isCandidate(now) return
             }
@@ -1218,23 +1306,19 @@ struct WindowForm {
         self.scrollContent(.None, dx, dy)
     }
 
-    fn scrollContent(self, from Option<sit.Widget>, dx i32, dy i32) void {
+    fn scrollContent(self, from Option<sit.WidgetRef>, dx i32, dy i32) void {
         var scrolled = match from {
-            Some(start): {
-                match ancestorOfType(start, sit.ScrolledWindowType()) {
-                    Some(found): found.Pointer()
-                    None: noPointer()
-                }
+            Some(start): scrollAncestor(start)
+            None: .None
+        }
+        match scrolled {
+            Some(found): {
+                if self.inHead(found) || inChrome(found) { scrolled = .None }
             }
-            None: noPointer()
+            None: {}
         }
-        if !isNull(scrolled) {
-            const found = sit.WidgetFrom(scrolled, false)
-            if self.inHead(found) || inChrome(found) { scrolled = noPointer() }
-        }
-        if isNull(scrolled) { scrolled = self.largestScroll(self.win(), noPointer()) }
-        if isNull(scrolled) return
-        const window = sit.ScrolledWindowFrom(scrolled, false)
+        if !isPresent(scrolled) { scrolled = self.largestScroll(self.win(), .None) }
+        const window = scrolled else { return }
         const adjustment = if dy != 0 { window.GetVadjustment() } else {
             window.GetHadjustment() }
         const direction = if dy != 0 { dy } else { dx }
@@ -1246,23 +1330,22 @@ struct WindowForm {
             DurationMs(.Small), .Standard)
     }
 
-    fn largestScroll(self, root sit.IsWidget, seed *void) *void {
+    fn largestScroll(self, root sit.Widget, seed Option<sit.ScrolledWindow>) Option<sit.ScrolledWindow> {
         var best = seed
-        var child = sit.WidgetFrom(root.Pointer(), false).GetFirstChild()
+        var child = root.GetFirstChild()
         while true {
-            const current = match child {
-                Some(present): present
-                None: { return best }
-            }
+            const current = child else { return best }
             child = current.GetNextSibling()
             if !current.GetMapped() || self.inHead(current) || inChrome(current) continue
-            if widgetIs(current, sit.ScrolledWindowType()) {
-                var larger = true
-                if !isNull(best) {
-                    const found = sit.WidgetFrom(best, false)
-                    larger = current.GetWidth() * current.GetHeight() > found.GetWidth() * found.GetHeight()
+            match current.AsScrolledWindow() {
+                Some(scrolled): {
+                    const larger = match best {
+                        Some(found): scrolled.GetWidth() * scrolled.GetHeight() > found.GetWidth() * found.GetHeight()
+                        None: true
+                    }
+                    if larger { best = .Some(scrolled) }
                 }
-                if larger { best = current.Pointer() }
+                None: {}
             }
             best = self.largestScroll(current, best)
         }
@@ -1277,7 +1360,10 @@ struct WindowForm {
         match back {
             Some(found): {
                 self.pruneOrigins()
-                discard gobject.EmitSignal(found.Pointer(), "clicked")
+                match found.AsButton() {
+                    Some(button): button.Click()
+                    None: {}
+                }
                 self.restoreOrigin()
                 return true
             }
@@ -1285,15 +1371,18 @@ struct WindowForm {
         }
         match findCancel(root) {
             Some(cancel): {
-                discard gobject.EmitSignal(cancel.Pointer(), "clicked")
+                match cancel.AsButton() {
+                    Some(button): button.Click()
+                    None: {}
+                }
                 return true
             }
             None: {}
         }
-        const tabsPointer = ObjectPointer(self.window, "form-tabs")
-        if !isNull(tabsPointer) {
-            const tabs = sit.BoxFrom(tabsPointer, false)
-            const outside = match sit.WindowFocus(root) {
+        const tabsFound = self.boxPart("form-tabs")
+        if isPresent(tabsFound) {
+            const tabs = tabsFound else { return false }
+            const outside = match root.GetFocus() {
                 Some(found): !self.inHead(found)
                 None: true
             }
@@ -1328,43 +1417,42 @@ struct WindowForm {
     fn Retarget(self, key String) void {
         const count = self.originCount()
         if count == 0 return
-        const last = "form-origin:" + indexText(count - 1)
-        clearOriginSlot(ObjectPointer(self.window, last + ":slot"))
-        SetObjectText(self.window, last + ":key", key)
+        self.clearOriginTarget(count - 1)
+        setWidgetText(self.window, last + ":key", key)
     }
 
     fn restoreOrigin(self) void {
         const window = self.window
-        dropSource(window, "form-restore-source")
-        SetObjectNumber(window, "form-restore-tries", 0.0)
-        storeSource(window, "form-restore-source", glib.TimeoutAddFull(200, 50,
+        self.dropSource("form-restore-source")
+        setWidgetNumber(window, "form-restore-tries", 0.0)
+        self.storeSource("form-restore-source", sit.AddTimeout(200, 50,
                 fn() bool capture(window) {
                 const form = WindowForm { window = window }
-                const tries = TruncateToInt(ObjectNumber(window, "form-restore-tries",
+                const tries = TruncateToInt(widgetNumber(window, "form-restore-tries",
                         0.0)) + 1
-                SetObjectNumber(window, "form-restore-tries", f64.From(tries))
+                setWidgetNumber(window, "form-restore-tries", f64.From(tries))
                 if form.returnToOrigin(tries) {
-                    SetObjectNumber(window, "form-restore-source", 0.0)
+                    WindowForm { window = window }.clearSource("form-restore-source")
                     return false
                 }
                 if tries < 60 return true
-                SetObjectNumber(window, "form-restore-source", 0.0)
+                WindowForm { window = window }.clearSource("form-restore-source")
                 form.focusStart(false)
                 false
             }))
     }
 
-    fn contentCandidate(self, node Option<sit.Widget>) Option<sit.Widget> {
+    fn contentCandidate(self, node Option<sit.WidgetRef>) Option<sit.WidgetRef> {
         match node {
             Some(start): {
                 if self.isCandidate(start) && !self.inHead(start) && !inChrome(start) {
-                    return .Some(sit.WidgetFrom(start.Pointer(), false))
+                    return .Some(start.AsWidget())
                 }
-                var all = col.NewVec<*void>()
+                var all = col.NewVec<sit.WidgetRef>()
                 self.collectFocusable(start, &all)
                 var index = 0
                 while index < all.Len() {
-                    const candidate = sit.WidgetFrom(pointerIn(all, index), false)
+                    const candidate = formWidgetAt(all, index)
                     index += 1
                     if !self.inHead(candidate) && !inChrome(candidate) return .Some(candidate)
                 }
@@ -1379,11 +1467,11 @@ struct WindowForm {
         const count = self.originCount()
         if count == 0 return false
         const origin = self.originAt(count - 1)
-        var found Option<sit.Widget> = .None
+        var found Option<sit.WidgetRef> = .None
         match origin.Widget() {
             Some(same): {
                 const rooted = match same.GetRoot() {
-                    Some(root): root.Pointer() == self.window
+                    Some(root): optionalWindowIs(root.AsWindow(), self.window)
                     None: false
                 }
                 if rooted && self.isCandidate(same) && !self.inHead(same) && !inChrome(same) {
@@ -1399,7 +1487,7 @@ struct WindowForm {
             match keyed {
                 Some(node): {
                     const parent = node.GetParent()
-                    found = self.contentCandidate(.Some(sit.WidgetFrom(node.Pointer(), false)))
+                    found = self.contentCandidate(.Some(node))
                     if !isPresent(found) { found = self.contentCandidate(parent) }
                 }
                 None: {}
@@ -1419,59 +1507,54 @@ struct WindowForm {
     }
 
     fn rootOverlay(self) Option<sit.Overlay> {
-        const pointer = ObjectPointer(self.window, "app-root-overlay")
-        if isNull(pointer) return .None
-        .Some(sit.OverlayFrom(pointer, false))
+        const window = self.win()
+        if !isPresent(AppWindowOf(window)) return .None
+        .Some(readWindowLayout<sit.Overlay>(window, fn(layout appWindowLayout) sit.Overlay { layout.overlay }))
     }
 
     fn showPointer(self) void {
-        if !isNull(ObjectPointer(self.window, "form-pointer-layer")) return
-        const overlay = match self.rootOverlay() {
-            Some(present): present
-            None: { return }
-        }
+        const window = self.window
+        if isPresent(widgetReference(window, "form-pointer-layer")) return
+        const overlay = self.rootOverlay() else { return }
         const layer = sit.NewFixed()
         layer.SetCanTarget(false)
         const pointer = sit.NewBox(.Vertical, 0)
         pointer.AddCssClass("tv-pointer")
         pointer.SetSizeRequest(pointerSize(), pointerSize())
-        layer.Put(pointer, ObjectNumber(self.window, "form-px", 200.0),
-            ObjectNumber(self.window, "form-py", 200.0))
+        layer.Put(pointer, widgetNumber(window, "form-px", 200.0),
+            widgetNumber(window, "form-py", 200.0))
         overlay.AddOverlay(layer)
-        SetObjectPointer(self.window, "form-pointer-layer", layer.Pointer())
-        SetObjectPointer(self.window, "form-pointer", pointer.Pointer())
+        setWidgetReference(window, "form-pointer-layer", layer)
+        setWidgetReference(window, "form-pointer", pointer)
         self.placePointer()
     }
 
     fn hidePointer(self) void {
-        const layer = ObjectPointer(self.window, "form-pointer-layer")
-        if isNull(layer) return
+        const window = self.window
+        const layer = widgetReference(window, "form-pointer-layer") else { return }
         match self.rootOverlay() {
-            Some(overlay): overlay.RemoveOverlay(sit.WidgetFrom(layer, false))
+            Some(overlay): overlay.RemoveOverlay(layer)
             None: {}
         }
-        ForgetObjectData(self.window, "form-pointer-layer")
-        ForgetObjectData(self.window, "form-pointer")
+        forgetWidgetValue(window, "form-pointer-layer")
+        forgetWidgetValue(window, "form-pointer")
     }
 
     fn placePointer(self) void {
-        const overlay = match self.rootOverlay() {
-            Some(present): present
-            None: { return }
-        }
-        const layer = ObjectPointer(self.window, "form-pointer-layer")
-        if isNull(layer) return
+        const window = self.window
+        const overlay = self.rootOverlay() else { return }
+        const widget = widgetReference(window, "form-pointer-layer") else { return }
+        const layer = widget.AsFixed() else { return }
+        const pointer = widgetReference(window, "form-pointer") else { return }
         const width = overlay.GetWidth()
         const height = overlay.GetHeight()
-        var x = TruncateToInt(ObjectNumber(self.window, "form-px", 200.0))
-        var y = TruncateToInt(ObjectNumber(self.window, "form-py", 200.0))
+        var x = TruncateToInt(widgetNumber(window, "form-px", 200.0))
+        var y = TruncateToInt(widgetNumber(window, "form-py", 200.0))
         if width > 0 { x = numeric.ClampInt(x, 0, width - 1) }
         if height > 0 { y = numeric.ClampInt(y, 0, height - 1) }
-        SetObjectNumber(self.window, "form-px", f64.From(x))
-        SetObjectNumber(self.window, "form-py", f64.From(y))
-        sit.FixedFrom(layer, false).Move(sit.WidgetFrom(ObjectPointer(self.window,
-                    "form-pointer"), false), f64.From(x - pointerSize() / 2),
-            f64.From(y - pointerSize() / 2))
+        setWidgetNumber(window, "form-px", f64.From(x))
+        setWidgetNumber(window, "form-py", f64.From(y))
+        layer.Move(pointer, f64.From(x - pointerSize() / 2), f64.From(y - pointerSize() / 2))
     }
 
     fn pointerKey(self, keyval u32) bool {
@@ -1491,129 +1574,161 @@ struct WindowForm {
             return true
         }
         if dx == 0 && dy == 0 {
-            SetObjectNumber(window, "form-step", f64.From(pointerStep()))
+            setWidgetNumber(window, "form-step", f64.From(pointerStep()))
             return false
         }
-        const now = reals.Of(glib.GetMonotonicTime())
-        const last = ObjectNumber(window, "form-last-press", 0.0)
-        var step = TruncateToInt(ObjectNumber(window, "form-step", f64.From(pointerStep())))
+        const now = reals.Of(monotonicMicros())
+        const last = widgetNumber(window, "form-last-press", 0.0)
+        var step = TruncateToInt(widgetNumber(window, "form-step", f64.From(pointerStep())))
         if now - last > 250000.0 { step = pointerStep() }
-        SetObjectNumber(window, "form-last-press", now)
-        SetObjectNumber(window, "form-px", ObjectNumber(window, "form-px", 200.0) +
+        setWidgetNumber(window, "form-last-press", now)
+        setWidgetNumber(window, "form-px", widgetNumber(window, "form-px", 200.0) +
             f64.From(dx * step))
-        SetObjectNumber(window, "form-py", ObjectNumber(window, "form-py", 200.0) +
+        setWidgetNumber(window, "form-py", widgetNumber(window, "form-py", 200.0) +
             f64.From(dy * step))
-        SetObjectNumber(window, "form-step", f64.From(numeric.MinInt(step + 12,
+        setWidgetNumber(window, "form-step", f64.From(numeric.MinInt(step + 12,
                     pointerStepMax())))
         self.placePointer()
         true
     }
 
     fn clickAtPointer(self) void {
-        SetObjectNumber(self.window, "form-step", f64.From(pointerStep()))
-        const overlay = match self.rootOverlay() {
-            Some(present): present
-            None: { return }
-        }
-        const origin = match sit.WidgetOrigin(overlay, self.win()) {
-            Some(present): present
-            None: { return }
-        }
-        const x = f64.From(origin.X) + ObjectNumber(self.window, "form-px", 200.0)
-        const y = f64.From(origin.Y) + ObjectNumber(self.window, "form-py", 200.0)
-        var hit = self.win().Pick(x, y, 0)
+        setWidgetNumber(self.window, "form-step", f64.From(pointerStep()))
+        const overlay = self.rootOverlay() else { return }
+        const origin = overlay.ComputeBounds(self.window) else { return }
+        const x = origin.X + widgetNumber(self.window, "form-px", 200.0)
+        const y = origin.Y + widgetNumber(self.window, "form-py", 200.0)
+        var hit = self.window.Pick(x, y, 0)
         while true {
-            const widget = match hit {
-                Some(present): present
-                None: { return }
-            }
+            const widget = hit else { return }
+            if pressTvPointerTarget(widget) return
             hit = widget.GetParent()
-            if widgetIs(widget, sit.MenuButtonType()) {
-                sit.MenuButtonFrom(widget.Pointer(), false).Popup()
-                return
-            }
-            if widgetIs(widget, sit.ButtonType()) && !widgetIs(widget,
-                sit.CheckButtonType()) {
-                discard gobject.EmitSignal(widget.Pointer(), "clicked")
-                return
-            }
-            if widgetIs(widget, sit.ListBoxRowType()) || widgetIs(widget,
-                sit.FlowBoxChildType()) {
-                discard widget.Activate()
-                return
-            }
-            if widgetIs(widget, sit.CheckButtonType()) {
-                const check = sit.CheckButtonFrom(widget.Pointer(), false)
-                check.SetActive(!check.GetActive())
-                return
-            }
-            if widgetIs(widget, sit.SwitchType()) {
-                const toggle = sit.SwitchFrom(widget.Pointer(), false)
-                toggle.SetActive(!toggle.GetActive())
-                return
-            }
-            if widget.GetFocusable() {
-                discard widget.GrabFocus()
-                return
-            }
         }
     }
+
 }
 
-fn tvTextKeysOf(window *void) TvTextKeys {
-    const stored = ObjectPointer(window, "form-text-keys")
-    if !isNull(stored) return TvTextKeys { pointer = stored }
-    const keys = NewTvTextKeys()
-    SetObjectPointer(window, "form-text-keys", keys.pointer)
-    keys
-}
-
-fn releaseOriginSlot(slot *void) void {
-    if isNull(slot) return
-    // SAFETY: the slot holds one GWeakRef allocated by NewFocusOrigin.
-    unsafe {
-        weakClear(slot)
-        weakFree(slot)
+fn pressTvPointerTarget(widget sit.Widget) bool {
+    match widget.AsMenuButton() {
+        Some(menu): {
+            menu.Popup()
+            return true
+        }
+        None: {}
     }
-}
-
-fn clearOriginSlot(slot *void) void {
-    if isNull(slot) return
-    // SAFETY: the slot holds one GWeakRef; it stays valid, pointing at none.
-    unsafe {
-        weakClear(slot)
-        weakInit(slot, noPointer())
+    match widget.AsCheckButton() {
+        Some(check): {
+            check.SetActive(!check.GetActive())
+            return true
+        }
+        None: {}
     }
+    match widget.AsButton() {
+        Some(button): {
+            button.Click()
+            return true
+        }
+        None: {}
+    }
+    if widget.IsA(.ListBoxRow) || widget.IsA(.FlowBoxChild) {
+        discard widget.Activate()
+        return true
+    }
+    match widget.AsSwitch() {
+        Some(toggle): {
+            toggle.SetActive(!toggle.GetActive())
+            return true
+        }
+        None: {}
+    }
+    if widget.GetFocusable() {
+        discard widget.GrabFocus()
+        return true
+    }
+    false
 }
 
-fn syncTab(tab *void, row *void) void {
-    const shown = sit.WidgetFrom(tab, false)
-    if sit.WidgetFrom(row, false).HasCssClass("sidebar-nav-active") {
-        shown.AddCssClass("active")
+fn formRuneCount(value String) u64 {
+    const size = text.ByteLen(value)
+    var offset u64 = 0
+    var count u64 = 0
+    while offset < size {
+        const rune = texts.RuneAt(value, offset)
+        offset += rune.Width
+        count += 1
+    }
+    count
+}
+
+fn formMonitorAt(list col.Vec<sit.Monitor>, index i32) sit.Monitor {
+    var monitor Option<sit.Monitor> = .None
+    list.Visit(index, fn(found sit.Monitor) void capture(&monitor) {
+        monitor = .Some(found)
+    })
+    const found = monitor else { panic("monitor is unavailable") }
+    found
+}
+
+fn sameFormMonitor(first sit.Monitor, second sit.Monitor) bool {
+    first.Id() == second.Id()
+}
+
+fn optionalWindowIs(found Option<sit.Window>, expected sit.Window) bool {
+    const window = found else { return false }
+    sameWidget(window, expected)
+}
+
+@threadlocal
+var windowOrigins col.Map<col.Vec<FocusOrigin>> = col.NewMap<col.Vec<FocusOrigin>>()
+
+struct tvOverflowTabs {
+    rows sit.Box
+    popover sit.Popover
+}
+
+fn newTvOverflowTabs(tabs sit.Box) tvOverflowTabs {
+    const rows = sit.NewBox(.Vertical, 4)
+    const popover = sit.NewPopover()
+    popover.SetChild(rows)
+    const button = sit.NewMenuButton()
+    button.SetLabel(i18n.Tr("More"))
+    button.SetPopover(popover)
+    button.AddCssClass("tv-app-tab")
+    tabs.Append(button)
+    tvOverflowTabs { rows = rows popover = popover }
+}
+
+fn syncTab(tab sit.Button, row sit.Button) void {
+    if row.HasCssClass("sidebar-nav-active") {
+        tab.AddCssClass("active")
         return
     }
-    shown.RemoveCssClass("active")
+    tab.RemoveCssClass("active")
 }
 
-fn collectSidebarRows(root sit.IsWidget, &rows col.Vec<*void>) void {
-    var child = sit.WidgetFrom(root.Pointer(), false).GetFirstChild()
+fn syncTvAction(target sit.Button, source sit.Button) void {
+    target.SetUseUnderline(source.GetUseUnderline())
+    target.SetLabel(source.GetLabel())
+    target.SetVisible(source.GetVisible())
+    target.SetSensitive(source.GetSensitive())
+}
+
+fn collectSidebarRows(root sit.Widget, &rows col.Vec<sit.WidgetRef>) void {
+    var child = root.GetFirstChild()
     while true {
-        const current = match child {
-            Some(present): present
-            None: { return }
-        }
+        const current = child else { return }
         child = current.GetNextSibling()
         if !current.GetVisible() continue
         if isPresent(SidebarRowOf(current)) {
-            rows.Push(current.Pointer())
+            rows.Push(current)
             continue
         }
         collectSidebarRows(current, &rows)
     }
 }
 
-fn findSearchBubble(root sit.IsWidget) Option<SearchBubble> {
-    const shown = sit.WidgetFrom(root.Pointer(), false)
+fn findSearchBubble(root sit.Widget) Option<SearchBubble> {
+    const shown = root.AsWidget()
     if IsSearchBubble(shown) return .Some(SearchBubbleOf(shown))
     var child = shown.GetFirstChild()
     while true {
@@ -1632,15 +1747,15 @@ fn findSearchBubble(root sit.IsWidget) Option<SearchBubble> {
     .None
 }
 
-fn findCancel(root sit.IsWidget) Option<sit.Widget> {
-    var child = sit.WidgetFrom(root.Pointer(), false).GetFirstChild()
+fn findCancel(root sit.Widget) Option<sit.WidgetRef> {
+    var child = root.AsWidget().GetFirstChild()
     while true {
         const current = match child {
             Some(present): present
             None: { return .None }
         }
         child = current.GetNextSibling()
-        if widgetIs(current, sit.ButtonType()) && FocusIsCancel(current) && current.GetVisible() && current.IsSensitive() return .Some(current)
+        if current.IsA(.Button) && FocusIsCancel(current) && current.GetVisible() && current.IsSensitive() return .Some(current)
         match findCancel(current) {
             Some(found): {
                 return .Some(found)
@@ -1651,13 +1766,13 @@ fn findCancel(root sit.IsWidget) Option<sit.Widget> {
     .None
 }
 
-fn isBack(widget sit.IsWidget) bool {
-    if !widgetIs(widget, sit.ButtonType()) return false
-    sit.ButtonFrom(widget.Pointer(), false).GetIconName() == "go-previous-symbolic"
+fn isBack(widget sit.Widget) bool {
+    const button = widget.AsButton() else { return false }
+    button.GetIconName() == "go-previous-symbolic"
 }
 
-fn inChrome(widget sit.IsWidget) bool {
-    const shown = sit.WidgetFrom(widget.Pointer(), false)
+fn inChrome(widget sit.Widget) bool {
+    const shown = widget.AsWidget()
     if shown.HasCssClass("singularity-hover-btn") return true
     var parent = shown.GetParent()
     while true {
@@ -1671,8 +1786,8 @@ fn inChrome(widget sit.IsWidget) bool {
     false
 }
 
-fn inControls(widget sit.IsWidget) bool {
-    var parent = sit.WidgetFrom(widget.Pointer(), false).GetParent()
+fn inControls(widget sit.Widget) bool {
+    var parent = widget.AsWidget().GetParent()
     while true {
         const current = match parent {
             Some(present): present
@@ -1684,8 +1799,8 @@ fn inControls(widget sit.IsWidget) bool {
     false
 }
 
-fn findBack(root sit.IsWidget, controls bool) Option<sit.Widget> {
-    var child = sit.WidgetFrom(root.Pointer(), false).GetFirstChild()
+fn findBack(root sit.Widget, controls bool) Option<sit.WidgetRef> {
+    var child = root.AsWidget().GetFirstChild()
     while true {
         const current = match child {
             Some(present): present
@@ -1707,67 +1822,75 @@ fn findBack(root sit.IsWidget, controls bool) Option<sit.Widget> {
     .None
 }
 
-fn isTarget(widget sit.IsWidget) bool {
-    if widgetIs(widget, sit.ButtonType()) || widgetIs(widget, sit.MenuButtonType()) || widgetIs(widget, sit.ListBoxRowType()) || widgetIs(widget, sit.FlowBoxChildType()) || widgetIs(widget, sit.EditableType()) || widgetIs(widget, sit.SwitchType()) || widgetIs(widget, sit.CheckButtonType()) || widgetIs(widget, sit.ScaleType()) || widgetIs(widget, sit.DropDownType()) return true
-    const parent = match sit.WidgetFrom(widget.Pointer(), false).GetParent() {
+fn isTarget(widget sit.Widget) bool {
+    if widget.IsA(.Button) || widget.IsA(.MenuButton) || widget.IsA(.ListBoxRow) || widget.IsA(.FlowBoxChild) || widget.IsA(.Editable) || widget.IsA(.Switch) || widget.IsA(.CheckButton) || widget.IsA(.Scale) || widget.IsA(.DropDown) return true
+    const parent = match widget.AsWidget().GetParent() {
         Some(present): present
         None: {
             return false
         }
     }
-    widgetIs(parent, sit.GridViewType()) || widgetIs(parent, sit.ListViewType())
+    parent.IsA(.GridView) || parent.IsA(.ListView)
 }
 
 // Starts following the form factor of a window.
-fn NewWindowForm(window sit.IsWidget) WindowForm {
-    const pointer = window.Pointer()
-    const form = WindowForm { window = pointer }
-    SetObjectText(pointer, "form-kind", "desktop")
+fn NewWindowForm(window sit.IsWindow) WindowForm {
+    const native = window.AsWindow()
+    const form = WindowForm { window = native }
     const factor = FormFactorDefault()
-    SetObjectNumber(pointer, "form-ff-id", f64.From(factor.OnChanged(
-                fn(kind FormFactorKind) void capture(pointer) {
-            discard kind
-            WindowForm { window = pointer }.update()
-        })))
-    SetObjectNumber(pointer, "form-outputs-id", f64.From(factor.OnOutputsChanged(
-                fn() void capture(pointer) {
-            WindowForm { window = pointer }.update()
-        })))
-    discard gobject.ConnectBareAfter(pointer, "realize", fn() void capture(pointer) {
-        WindowForm { window = pointer }.trackSurface()
+    const changed = factor.OnChanged(fn(kind FormFactorKind) void capture(form) {
+        discard kind
+        form.update()
     })
-    discard gobject.ConnectBareAfter(pointer, "map", fn() void capture(pointer) {
-        WindowForm { window = pointer }.update()
+    const outputs = factor.OnOutputsChanged(fn() void capture(form) { form.update() })
+    const key = widgetKey(native)
+    const textKeys = NewTvTextKeys()
+    windowForms.Edit(fn(&forms col.Map<windowFormState>) void capture(key, changed, outputs, textKeys) {
+        forms.Set(key, windowFormState {
+            entered = col.NewVec<sit.Monitor>() monitor = .None
+            subscriptions = col.NewMap<sit.Subscription>() sources = col.NewMap<u32>()
+            keys = .None textKeys = textKeys changed = changed outputs = outputs darkHeld = false
+        })
     })
-    discard gobject.ConnectNotice(pointer, "notify::application", fn() void capture(pointer) {
-        WindowForm { window = pointer }.update()
-    })
-    OnObjectEvent(pointer, "tv-head-hidden", fn() void capture(pointer) {
-        WindowForm { window = pointer }.syncHead()
-    })
-    OnObjectEvent(pointer, "tv-scale-disabled", fn() void capture(pointer) {
-        WindowForm { window = pointer }.applyScale()
-    })
+    setWidgetText(native, "form-kind", "desktop")
+    discard native.OnDestroy(fn() void capture(form) { form.Release() })
+    form.watch("enter-monitor", native.OnEnterMonitor(fn(monitor sit.Monitor) void capture(form) {
+        form.enteredMonitor(monitor)
+    }))
+    form.watch("leave-monitor", native.OnLeaveMonitor(fn(monitor sit.Monitor) void capture(form) {
+        form.leftMonitor(monitor)
+    }))
+    form.watch("unrealize", native.OnUnrealize(fn() void capture(form) {
+        discard form.edit(fn(&state windowFormState) void {
+            state.entered.Clear()
+            state.monitor = .None
+        })
+    }))
+    form.watch("map", native.OnMap(fn() void capture(form) { form.update() }))
+    form.watch("application", native.OnNotify("application", fn() void capture(form) { form.update() }))
+    onWidgetEvent(native, "tv-head-hidden", fn() void capture(form) { form.syncHead() })
+    onWidgetEvent(native, "tv-scale-disabled", fn() void capture(form) { form.applyScale() })
     form
 }
 
-fn editablePointerOf(found sit.Widget) *void {
-    if widgetIs(found, sit.EditableType()) return found.Pointer()
-    match ancestorOfType(found, sit.EditableType()) {
-        Some(owner): owner.Pointer()
-        None: noPointer()
-    }
-}
-
-fn pointerIn(list col.Vec<*void>, index i32) *void {
-    var found = noPointer()
-    list.Visit(index, fn(value *void) void capture(&found) {
-        found = value
+fn formWidgetAt(list col.Vec<sit.WidgetRef>, index i32) sit.WidgetRef {
+    var found Option<sit.WidgetRef> = .None
+    list.Visit(index, fn(widget sit.WidgetRef) void capture(&found) {
+        found = .Some(widget)
     })
-    found
+    const widget = found else { panic("focus candidate is unavailable") }
+    widget
 }
 
-fn optionalWidget(pointer *void) Option<sit.Widget> {
-    if isNull(pointer) return .None
-    .Some(sit.WidgetFrom(pointer, false))
+fn scrollAncestor(widget sit.Widget) Option<sit.ScrolledWindow> {
+    var node Option<sit.WidgetRef> = .Some(widget.AsWidget())
+    while true {
+        const current = node else { return .None }
+        match current.AsScrolledWindow() {
+            Some(scrolled): { return .Some(scrolled) }
+            None: {}
+        }
+        node = current.GetParent()
+    }
+    .None
 }

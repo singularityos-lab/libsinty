@@ -2,8 +2,6 @@ package sinty
 
 import sit
 import sit.gio
-import sit.glib
-import sit.gobject
 
 // Holds the glass tuning the user picks in Settings, each from 0 to 1.
 struct GlassTuning {
@@ -23,105 +21,68 @@ fn tuningFraction(settings gio.Settings, key String) f64 {
     clampNumber(FloatOfInt(settings.GetInt(key)), 0.0, 100.0) / 100.0
 }
 
-export c var tuningReady u32 as sinty_glass_tuning_ready = 0
+@threadlocal
+var tuningReady bool = false
 
-export c var tuningSettings usize as sinty_glass_settings = 0
+@threadlocal
+var tuningSettings Option<gio.Settings> = .None
 
-export c var tuningVibrancy f64 as sinty_glass_vibrancy = 0.5
+@threadlocal
+var tuningValues [3]f64 = [0.5, 0.5, 0.5]
 
-export c var tuningRefraction f64 as sinty_glass_refraction = 0.5
-
-export c var tuningHighlight f64 as sinty_glass_highlight = 0.5
-
-fn readTuning() void {
-    const found = SafeSettings(desktopSchema())
-    // SAFETY: main thread only.
-    unsafe {
-        match found {
-            Some(settings): {
-                tuningVibrancy = tuningFraction(settings, "glass-vibrancy")
-                tuningRefraction = tuningFraction(settings, "liquid-refraction")
-                tuningHighlight = tuningFraction(settings, "liquid-highlight")
-            }
-            None: {}
-        }
-    }
-}
-
-extern c fn tuningChanged(
-    settings *void,
-    key *const u8,
-    data *void
-) void as sinty_glass_tuning_changed {
-    discard settings
-    discard data
-    if tuningKey(glib.TextFromPointer(key)) {
-        readTuning()
-    }
-}
-
-fn tuningChangedPointer() extern c fn(*void, *const u8, *void) void {
-    tuningChanged
+fn readTuning(settings gio.Settings) void {
+    const values = [tuningFraction(settings, "glass-vibrancy"),
+        tuningFraction(settings, "liquid-refraction"),
+        tuningFraction(settings, "liquid-highlight")]
+    tuningValues.Edit(fn(&stored [3]f64) void capture(values) { stored = values })
 }
 
 fn ensureTuning() void {
-    // SAFETY: main thread only; the settings live for the process.
-    unsafe {
-        if tuningReady != 0 return
-        tuningReady = 1
-        readTuning()
-        const found = SafeSettings(desktopSchema())
-        match found {
-            Some(settings): {
-                const kept = gobject.Ref(settings.Pointer())
-                tuningSettings = pointerAddress(kept)
-                discard gobject.Connect(
-                    kept,
-                    "changed",
-                    pointerAddress(tuningChangedPointer()),
-                    null<*void>(),
-                    0
-                )
-            }
-            None: {}
-        }
-    }
+    const done = tuningReady.Edit(fn(&ready bool) bool {
+        if ready return true
+        ready = true
+        false
+    })
+    if done return
+    const settings = SafeSettings(desktopSchema()) else { return }
+    tuningSettings.Edit(fn(&stored Option<gio.Settings>) void capture(settings) { stored = .Some(settings) })
+    readTuning(settings)
+    discard settings.OnChanged("", fn(key String) void capture(settings) {
+        if tuningKey(key) { readTuning(settings) }
+    })
 }
 
-// Reads the glass tuning; without the desktop schema every value is 0.5.
-fn CurrentGlassTuning() GlassTuning {
+fn glassTuningSettings() Option<gio.Settings> {
     ensureTuning()
-    // SAFETY: main thread only.
-    unsafe {
-        return GlassTuning {
-            Vibrancy = tuningVibrancy
-            Refraction = tuningRefraction
-            Highlight = tuningHighlight
-            Mode = BackgroundEffect()
+    tuningSettings.Edit(fn(&stored Option<gio.Settings>) Option<gio.Settings> {
+        match stored {
+            Some(settings): .Some(settings)
+            None: .None
         }
-    }
+    })
+}
+
+fn CurrentGlassTuning() GlassTuning {
+    const values = tuningNumbers()
+    GlassTuning { Vibrancy = values[0] Refraction = values[1] Highlight = values[2] Mode = BackgroundEffect() }
 }
 
 fn tuningNumbers() [3]f64 {
     ensureTuning()
-    // SAFETY: main thread only.
-    unsafe {
-        return [tuningVibrancy, tuningRefraction, tuningHighlight]
-    }
+    tuningValues.Edit(fn(&stored [3]f64) [3]f64 { stored })
 }
 
-// Holds a watch on the glass tuning; dropping it stops the handler.
 struct GlassTuningWatch {
-    settings usize
+    settings Option<gio.Settings>
     handler u64
 
     fn drop(&self) void {
-        if self.settings == 0 return
-        // SAFETY: the watch owns one reference on the settings object.
-        unsafe {
-            const settings = pointerFromAddress<*void>(self.settings)
-            gobject.Disconnect(settings, self.handler)
-            gobject.Unref(settings)
+        match self.settings {
+            Some(settings): {
+                settings.Disconnect(self.handler)
+                settings.Close()
+            }
+            None: {}
         }
     }
 }
@@ -130,41 +91,14 @@ fn tuningKey(key String) bool {
     key == "background-effect" || key == "glass-vibrancy" || key == "liquid-refraction" || key == "liquid-highlight" || key == "dink"
 }
 
-// Runs a handler whenever the glass tuning changes, while the returned
-// watch lives.
 fn OnGlassTuningChanged($handler fn() void) GlassTuningWatch {
-    const found = SafeSettings(desktopSchema())
-    match found {
-        Some(settings): {
-            const callback = cCallback<
-            extern c fn(*void, *const u8, *void) void
-            >(
-                fn(source *void, key *const u8) void capture($handler) {
-                    discard source
-                    if tuningKey(glib.TextFromPointer(key)) {
-                        handler()
-                    }
-                },
-                userData = 3
-            )
-            const native = $callback.IntoNative()
-            const id = gobject.Connect(
-                settings.Pointer(),
-                "changed",
-                pointerAddress(native.Function),
-                native.Data,
-                pointerAddress(native.Destroy)
-            )
-            const kept = gobject.Ref(settings.Pointer())
-            return GlassTuningWatch {
-                settings = pointerAddress(kept)
-                handler = id
-            }
-        }
-        None: {
-            return GlassTuningWatch { settings = 0 handler = 0 }
-        }
+    const settings = SafeSettings(desktopSchema()) else {
+        return GlassTuningWatch { settings = .None handler = 0 }
     }
+    const id = settings.OnChanged("", fn(key String) void capture($handler) {
+        if tuningKey(key) { handler() }
+    })
+    GlassTuningWatch { settings = .Some(settings) handler = id }
 }
 
 // Names how a glass surface looks.
@@ -204,54 +138,19 @@ struct Glass {
 
     // Puts this glass behind a widget and tells whether native glass is
     // available; zero opacity removes it.
-    fn Apply(self, widget sit.IsWidget) bool {
+    fn Apply(self, widget sit.Widget) bool {
         if !sit.GlassSupported() return false
-        if self.Opacity <= 0.0 {
-            // SAFETY: the widget is live; null removes the glass.
-            unsafe {
-                return sit.SetWidgetGlass(widget.Pointer(), null<*const f32>())
-            }
-        }
-        const values = self.values()
-        // SAFETY: the widget is live and the array holds six floats.
-        unsafe {
-            return sit.SetWidgetGlass(widget.Pointer(), addressOf(values[0]))
-        }
+        if self.Opacity <= 0.0 { return widget.SetGlass(.None) }
+        widget.SetGlass(.Some(self.values()))
     }
 
-    // Draws this glass inside a rounded rectangle of a snapshot and tells
-    // whether native glass drew it.
-    fn Append(
-        self,
-        snapshot Snapshot,
-        x f64,
-        y f64,
-        width f64,
-        height f64,
-        radius f64
-    ) bool {
+    fn Append(self, snapshot Snapshot, x f64, y f64, width f64, height f64, radius f64) bool {
         if !sit.GlassSupported() || self.Opacity <= 0.0 return false
-        const shape = roundedOf(x, y, width, height, radius)
-        const values = self.values()
-        // SAFETY: the snapshot is live; the arrays have the native layout.
-        unsafe {
-            return sit.SnapshotAppendGlass(
-                snapshot.Pointer(),
-                addressOf(shape[0]),
-                addressOf(values[0])
-            )
-        }
+        snapshot.Native.AppendGlass(x, y, width, height, radius, self.values())
     }
 
-    fn values(self) [6]f32 {
-        [
-            narrowFloat(self.Blur),
-            narrowFloat(self.Refraction),
-            narrowFloat(self.Bezel),
-            narrowFloat(self.Zoom),
-            narrowFloat(self.Saturation),
-            narrowFloat(self.Opacity)
-        ]
+    fn values(self) [6]f64 {
+        [self.Blur, self.Refraction, self.Bezel, self.Zoom, self.Saturation, self.Opacity]
     }
 }
 
@@ -294,26 +193,16 @@ fn GlassOf(material GlassMaterial) Glass {
 }
 
 // Removes the glass behind a widget.
-fn RemoveGlass(widget sit.IsWidget) void {
-    if !sit.GlassSupported() return
-    // SAFETY: the widget is live; null removes the glass.
-    unsafe {
-        discard sit.SetWidgetGlass(widget.Pointer(), null<*const f32>())
-    }
+fn RemoveGlass(widget sit.Widget) void {
+    if sit.GlassSupported() { discard widget.SetGlass(.None) }
 }
 
-// Tells whether the running toolkit can draw native glass.
 fn GlassSupported() bool {
     sit.GlassSupported()
 }
 
-// Tells whether glass under a widget is drawn by the GPU.
-fn GlassAccelerated(widget sit.IsWidget) bool {
-    if !sit.GlassSupported() return false
-    // SAFETY: the widget is live.
-    unsafe {
-        return sit.GlassAccelerated(widget.Pointer())
-    }
+fn GlassAccelerated(widget sit.Widget) bool {
+    sit.GlassSupported() && widget.GlassAccelerated()
 }
 
 // Holds the corners of the border box of a widget.
@@ -332,54 +221,16 @@ struct BorderBox {
 
 // Returns the border box of a widget with its CSS radii, when the
 // toolkit can tell.
-fn WidgetBorderBox(widget sit.IsWidget) Option<BorderBox> {
-    var box [12]f32 = roundedOf(0.0, 0.0, 0.0, 0.0, 0.0)
-    // SAFETY: the widget is live and the array is a SitRoundedRect.
-    unsafe {
-        if !sit.BorderBox(widget.Pointer(), addressOf(box[0])) return .None
-    }
-    .Some(
-        BorderBox {
-        Box = Bounds {
-            X = f64.From(box[0])
-            Y = f64.From(box[1])
-            Width = f64.From(box[2])
-            Height = f64.From(box[3])
-        }
-        TopLeft = f64.From(box[4])
-        TopRight = f64.From(box[6])
-        BottomRight = f64.From(box[8])
-        BottomLeft = f64.From(box[10])
-    }
-    )
+fn WidgetBorderBox(widget sit.Widget) Option<BorderBox> {
+    const area = widget.GetBorderBox() else { return .None }
+    .Some(BorderBox {
+        Box = Bounds { X = area.X Y = area.Y Width = area.Width Height = area.Height }
+        TopLeft = area.CornerWidths[0] TopRight = area.CornerWidths[1]
+        BottomRight = area.CornerWidths[2] BottomLeft = area.CornerWidths[3]
+    })
 }
 
-fn tuningSource() usize {
-    ensureTuning()
-    // SAFETY: main thread only.
-    unsafe {
-        return tuningSettings
-    }
-}
-
-// Clips what follows to a border box with its own corner radii, until Pop.
 fn PushBorderClip(snapshot Snapshot, box BorderBox) void {
-    const rounded [12]f32 = [
-        narrowFloat(box.Box.X),
-        narrowFloat(box.Box.Y),
-        narrowFloat(box.Box.Width),
-        narrowFloat(box.Box.Height),
-        narrowFloat(box.TopLeft),
-        narrowFloat(box.TopLeft),
-        narrowFloat(box.TopRight),
-        narrowFloat(box.TopRight),
-        narrowFloat(box.BottomRight),
-        narrowFloat(box.BottomRight),
-        narrowFloat(box.BottomLeft),
-        narrowFloat(box.BottomLeft)
-    ]
-    // SAFETY: a live snapshot; the array is a SitRoundedRect.
-    unsafe {
-        sit.SnapshotPushRoundedClip(snapshot.handle, addressOf(rounded[0]))
-    }
+    const radii = [box.TopLeft, box.TopRight, box.BottomRight, box.BottomLeft]
+    snapshot.Native.PushRoundedClipCorners(box.Box.X, box.Box.Y, box.Box.Width, box.Box.Height, radii, radii)
 }

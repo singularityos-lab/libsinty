@@ -1,6 +1,8 @@
 package sinty
 
 import reals
+import sinty.collections as col
+import std.format
 import sit
 import sit.gio
 import sit.glib
@@ -264,7 +266,8 @@ export c var motionManualTime f64 as sinty_motion_manual_time = 0.0
 
 export c var motionSettings usize as sinty_motion_settings = 0
 
-export c var motionProvider usize as sinty_motion_provider = 0
+@threadlocal
+var motionProvider Option<sit.CssProvider> = .None
 
 export c var motionHandlers usize as sinty_motion_handlers = 0
 
@@ -321,7 +324,7 @@ fn ensureMotion() void {
     unsafe {
         if motionReady != 0 return
         motionReady = 1
-        if glib.Getenv("SINGULARITY_MOTION_CLOCK") == "manual" {
+        if environmentText("SINGULARITY_MOTION_CLOCK") == "manual" {
             motionManual = 1
             motionManualTime = 0.0
         }
@@ -439,10 +442,10 @@ fn OnMotionChanged($handler fn() void) MotionWatch {
 
 // Runs a handler whenever the Motion settings change, for as long as a
 // widget lives.
-fn OnMotionChangedFor(widget sit.IsWidget, $handler fn() void) void {
+fn OnMotionChangedFor(widget sit.Widget, $handler fn() void) void {
     const index = addMotionHandler($handler)
     if index >= handlerSlots() return
-    discard sit.WidgetFrom(widget.Pointer(), false).ConnectDestroy(
+    discard widget.AsWidget().OnDestroy(
         fn() void capture(index) {
             removeMotionHandler(index)
         })
@@ -451,21 +454,8 @@ fn OnMotionChangedFor(widget sit.IsWidget, $handler fn() void) void {
 // Tells whether the toolkit runs animations at all.
 fn AnimationsEnabled() bool {
     ensureMotion()
-    // SAFETY: Sit owns the settings; the value is unset here.
-    unsafe {
-        const settings = sit.DefaultSettings()
-        if isNull(settings) return true
-        var holder = gobject.Value { A = 0 B = 0 C = 0 }
-        discard valueInit(addressOf(holder), 20)
-        gobject.ReadProperty(
-            settings,
-            cString("sit-enable-animations"),
-            addressOf(holder)
-        )
-        const enabled = gobject.ValueBool(addressOf(holder))
-        valueUnset(addressOf(holder))
-        return enabled
-    }
+    const settings = sit.SettingsGetDefault() else { return true }
+    settings.GetBool("sit-enable-animations")
 }
 
 // Tells whether motion should be reduced: the user asked for it, the
@@ -693,275 +683,196 @@ fn MotionCss() String {
 
 // Tells whether the toolkit understands CSS variables.
 fn MotionCssVariablesSupported() bool {
-    // SAFETY: the version getters have no preconditions.
-    unsafe {
-        return sit.MajorVersion() > 4 || sit.MinorVersion() >= 16
-    }
+    true
 }
 
-// Installs the motion CSS variables for the display and keeps them
-// current.
+/// Installs and keeps the motion CSS variables in sync.
 fn InstallMotionCss() void {
     ensureMotion()
-    if !MotionCssVariablesSupported() return
-    // SAFETY: the provider pointer is kept for the process.
-    unsafe {
-        if motionProvider == 0 {
-            motionProvider = pointerAddress(newProvider(600))
+    const existing = motionProvider.Edit(fn(&stored Option<sit.CssProvider>) Option<sit.CssProvider> {
+        stored
+    })
+    const provider = match existing {
+        Some(found): found
+        None: {
+            const made = newProvider(600)
+            motionProvider.Edit(fn(&stored Option<sit.CssProvider>) void capture(made) {
+                stored = .Some(made)
+            })
+            made
         }
-        loadInto(pointerFromAddress<*void>(motionProvider), MotionCss())
     }
+    loadInto(provider, MotionCss())
 }
 
 fn refreshMotionCss() void {
-    // SAFETY: the provider pointer is kept for the process.
-    unsafe {
-        if motionProvider == 0 return
-        loadInto(pointerFromAddress<*void>(motionProvider), MotionCss())
-    }
+    const provider = motionProvider.Edit(fn(&stored Option<sit.CssProvider>) Option<sit.CssProvider> {
+        stored
+    }) else { return }
+    loadInto(provider, MotionCss())
 }
 
-// Reads and writes numbers an animation can drive, such as a property of
-// an object or a transform of a MotionBin.
+/// Reads and writes numbers driven by an animation.
 contract Animatable {
-    // Returns the object the animation of a property is remembered on.
-    fn AnimatedObject(self) *void
-
-    // Returns the widget whose frame clock drives the animation, or null.
-    fn ClockWidget(self) *void
-
-    // Reads a property as a number.
+    fn MotionKey(self) String
+    fn ClockWidget(self) Option<sit.WidgetRef>
     fn ReadNumber(self, property String) f64
-
-    // Writes a property from a number.
     fn WriteNumber(self, property String, value f64) void
 }
 
-// Animates numeric properties of a GObject, such as the opacity of a
-// widget.
+struct WidgetNumbers implements Animatable {
+    widget sit.WidgetRef
+
+    fn MotionKey(self) String { widgetKey(self.widget) }
+
+    fn ClockWidget(self) Option<sit.WidgetRef> { .Some(self.widget) }
+
+    fn ReadNumber(self, property String) f64 {
+        readProperty(self.widget, property)
+    }
+
+    fn WriteNumber(self, property String, value f64) void {
+        writeProperty(self.widget, property, value)
+    }
+}
+
 struct ObjectProperties implements Animatable {
-    object gobject.Object
-    widget bool
+    adjustment sit.Adjustment
 
-    // Returns the object the animation of a property is remembered on.
-    //
-    // SAFETY: the pointer is valid while the wrapped object is alive.
-    fn AnimatedObject(self) *void {
-        self.object.Pointer()
-    }
+    fn MotionKey(self) String { "adjustment-" + format.U64(self.adjustment.Id()) }
 
-    // Returns the widget whose frame clock drives the animation, or null.
-    //
-    // SAFETY: the pointer is valid while the wrapped object is alive.
-    fn ClockWidget(self) *void {
-        if self.widget return self.object.Pointer()
-        nullPointer()
-    }
+    fn ClockWidget(self) Option<sit.WidgetRef> { .None }
 
-    // Reads a property as a number.
     fn ReadNumber(self, property String) f64 {
-        readProperty(self.object.Pointer(), property)
+        self.adjustment.GetNumericProperty(property)
     }
 
-    // Writes a property from a number.
     fn WriteNumber(self, property String, value f64) void {
-        writeProperty(self.object.Pointer(), property, value)
+        self.adjustment.SetNumericProperty(property, value)
     }
 }
 
-// Animates numbers kept on a widget with SetObjectNumber, redrawing it
-// on every frame, for custom drawn widgets.
 struct DrawnNumbers implements Animatable {
-    owner *void
+    owner sit.WidgetRef
 
-    // Returns the widget the numbers live on.
-    fn AnimatedObject(self) *void {
-        self.owner
-    }
+    fn MotionKey(self) String { widgetKey(self.owner) }
 
-    // Returns the widget whose frame clock drives the animation.
-    fn ClockWidget(self) *void {
-        self.owner
-    }
+    fn ClockWidget(self) Option<sit.WidgetRef> { .Some(self.owner) }
 
-    // Reads a number.
     fn ReadNumber(self, property String) f64 {
-        ObjectNumber(self.owner, property, 0.0)
+        widgetNumber(self.owner, property, 0.0)
     }
 
-    // Writes a number and redraws the widget.
     fn WriteNumber(self, property String, value f64) void {
-        SetObjectNumber(self.owner, property, value)
-        sit.WidgetFrom(self.owner, false).QueueDraw()
+        setWidgetNumber(self.owner, property, value)
+        self.owner.QueueDraw()
     }
 }
 
-// Animates the numbers a custom drawn widget keeps with SetObjectNumber.
-fn DrawnNumbersOf(widget sit.IsWidget) DrawnNumbers {
-    DrawnNumbers { owner = widget.Pointer() }
+/// Animates custom numbers stored by a drawn widget.
+fn DrawnNumbersOf(widget sit.Widget) DrawnNumbers {
+    DrawnNumbers { owner = widget.AsWidget() }
 }
 
-// Animates the numeric properties of a widget.
-fn WidgetProperties(widget sit.IsWidget) ObjectProperties {
-    ObjectProperties { object = gobject.ObjectFrom(
-            widget.Pointer(),
-            false
-        ) widget = true }
+/// Animates numeric properties of a widget.
+fn WidgetProperties(widget sit.Widget) WidgetNumbers {
+    WidgetNumbers { widget = widget.AsWidget() }
 }
 
-// Animates the numeric properties of an object that is not a widget.
-fn ObjectPropertiesOf(object gobject.IsObject) ObjectProperties {
-    ObjectProperties { object = gobject.ObjectFrom(
-            object.Pointer(),
-            false
-        ) widget = false }
+/// Animates numeric properties of an adjustment.
+fn ObjectPropertiesOf(object sit.Adjustment) ObjectProperties {
+    ObjectProperties { adjustment = object }
 }
 
-fn propertyType(instance *void, property String) usize {
-    const name = glib.NewCText(property)
-    // SAFETY: a live instance; the spec keeps its type in word 3.
-    unsafe {
-        const klass = pointerFromAddress<*void>(*pointerCast<*usize>(instance))
-        const spec = gobject.ClassFindProperty(klass, name.Pointer())
-        if isNull(spec) return 0
-        return *(pointerCast<*usize>(spec) + 3)
+fn readProperty(widget sit.Widget, property String) f64 {
+    if property == "opacity" return widget.GetOpacity()
+    widget.GetNumericProperty(property)
+}
+
+fn writeProperty(widget sit.Widget, property String, number f64) void {
+    if property == "opacity" {
+        widget.SetOpacity(number)
+        return
     }
+    widget.SetNumericProperty(property, number)
 }
 
-fn doubleType() usize {
-    60
+@threadlocal
+var runningAnimations col.Map<Animation> = col.NewMap<Animation>()
+
+fn runningOn(key String) Option<Animation> {
+    runningAnimations.Edit(fn(&animations col.Map<Animation>) Option<Animation> capture(key) {
+        var running Option<Animation> = .None
+        discard animations.Visit(key, fn(animation Animation) void capture(&running) {
+            running = .Some(animation.Share())
+        })
+        running
+    })
 }
 
-fn floatType() usize {
-    56
+fn rememberMotion(key String, animation Animation) void {
+    var pending Option<Animation> = .Some(animation.Share())
+    runningAnimations.Edit(fn(&animations col.Map<Animation>) void capture(key, &pending) {
+        const moved = replace pending with .None
+        const held = moved else { return }
+        animations.Set(key, $held)
+    })
 }
 
-fn intType() usize {
-    24
-}
-
-fn readProperty(instance *void, property String) f64 {
-    const kind = propertyType(instance, property)
-    if kind == 0 return 0.0
-    const name = glib.NewCText(property)
-    var holder = gobject.Value { A = 0 B = 0 C = 0 }
-    // SAFETY: the value is initialised, read and unset here.
-    unsafe {
-        discard valueInit(addressOf(holder), kind)
-        gobject.ReadProperty(instance, name.Pointer(), addressOf(holder))
-        var number = 0.0
-        if kind == doubleType() {
-            number = gobject.ValueDouble(addressOf(holder))
-        }
-        if kind == floatType() {
-            number = f64.From(gobject.ValueFloat(addressOf(holder)))
-        }
-        if kind == intType() {
-            number = f64.From(gobject.ValueInt(addressOf(holder)))
-        }
-        valueUnset(addressOf(holder))
-        return number
-    }
-}
-
-fn writeProperty(instance *void, property String, number f64) void {
-    const kind = propertyType(instance, property)
-    if kind == 0 return
-    const name = glib.NewCText(property)
-    var holder = gobject.Value { A = 0 B = 0 C = 0 }
-    // SAFETY: the value is initialised, written and unset here.
-    unsafe {
-        discard valueInit(addressOf(holder), kind)
-        if kind == doubleType() {
-            gobject.SetValueDouble(addressOf(holder), number)
-        }
-        if kind == floatType() {
-            gobject.SetValueFloat(addressOf(holder), narrowFloat(number))
-        }
-        if kind == intType() {
-            gobject.SetValueInt(addressOf(holder), RoundToInt(number))
-        }
-        gobject.WriteProperty(instance, name.Pointer(), addressOf(holder))
-        valueUnset(addressOf(holder))
-    }
-}
-
-fn propertyKey(property String) String {
-    "singularity-motion-" + property
-}
-
-fn runningOn(instance *void, property String) *f64 {
-    const key = glib.NewCText(propertyKey(property))
-    // SAFETY: the data, when set, is a core this file stored with a reference.
-    unsafe {
-        return pointerCast<*f64>(
-            pointerCast<*void>(objectData(instance, key.Pointer()))
-        )
-    }
-}
-
-extern c fn coreDataReleased(
-    data *void
-) void as sinty_motion_core_released {
-    releaseCore(asCore(data))
-}
-
-fn coreDataReleasedPointer() extern c fn(*void) void {
-    coreDataReleased
-}
-
-fn rememberOn(instance *void, property String, core *f64) void {
-    const key = glib.NewCText(propertyKey(property))
-    retainCore(core)
-    // SAFETY: the object data owns the reference taken above.
-    unsafe {
-        setObjectData(
-            instance,
-            key.Pointer(),
-            pointerCast<*void>(core),
-            coreDataReleasedPointer()
-        )
-    }
-}
-
-fn forgetOn(instance *void, property String) void {
-    const key = glib.NewCText(propertyKey(property))
-    // SAFETY: clearing the data runs its destroy notify once.
-    unsafe {
-        gobject.SetPlainData(instance, key.Pointer(), null<*void>())
-    }
+fn forgetMotion(key String) Option<Animation> {
+    runningAnimations.Edit(fn(&animations col.Map<Animation>) Option<Animation> capture(key) {
+        animations.Remove(key)
+    })
 }
 
 fn asCore(data *void) *f64 {
-    // SAFETY: callers pass pointers that were stored from a core.
-    unsafe {
-        return pointerCast<*f64>(data)
-    }
+    unsafe { return pointerCast<*f64>(data) }
 }
 
-// Tells whether an animation is playing on a property of an object.
+fn motionKey<T Animatable>(target T, property String) String {
+    target.MotionKey() + ":motion:" + property
+}
+
 fn MotionRunning<T Animatable>(target T, property String) bool {
-    const running = runningOn(target.AnimatedObject(), property)
-    !isNull(running) && wordAt(running, slotState()) == statePlaying()
+    const running = runningOn(motionKey(target, property)) else { return false }
+    wordAt(running.core, slotState()) == statePlaying()
 }
 
-// Stops the animation running on a property of an object.
 fn CancelMotion<T Animatable>(target T, property String) void {
-    cancelOn(target.AnimatedObject(), property)
+    cancelOn(motionKey(target, property))
 }
 
-fn cancelOn(instance *void, property String) void {
-    const running = runningOn(instance, property)
-    if isNull(running) return
-    retainCore(running)
-    forgetOn(instance, property)
-    resetCore(running)
-    releaseCore(running)
+fn cancelOn(key String) void {
+    const running = forgetMotion(key) else { return }
+    running.Reset()
 }
 
-// Animates a property to a value along a curve, replacing an animation
-// already running on it. Opacity shortens under reduced motion; other
-// properties jump.
+fn bindMotion<T Animatable>($target T, property String, animation Animation) void {
+    const key = motionKey(target, property)
+    match target.ClockWidget() {
+        Some(widget): {
+            animation.Drive(widget)
+            if !widgetHas(widget, key) {
+                setWidgetText(widget, key, "1")
+                discard widget.OnDestroy(fn() void capture(key) { cancelOn(key) })
+            }
+        }
+        None: {}
+    }
+    rememberMotion(key, animation)
+    const core = animation.core
+    const name = text.Copy(property)
+    animation.OnValue(fn(value f64) void capture($target, $name, key, core) {
+        target.WriteNumber(name, value)
+        if wordAt(core, slotState()) != stateFinished() return
+        const current = runningOn(key) else { return }
+        if pointerAddress(current.core) == pointerAddress(core) {
+            discard forgetMotion(key)
+        }
+    })
+}
+
+/// Replaces the animation of a property with a tween to a new value.
 fn Tween<T Animatable>(
     $target T,
     property String,
@@ -970,31 +881,15 @@ fn Tween<T Animatable>(
     curve Curve
 ) Animation {
     const from = target.ReadNumber(property)
-    cancelOn(target.AnimatedObject(), property)
+    CancelMotion(target, property)
     const animation = NewCurveAnimation(from, to, milliseconds, curve)
-    if property == "opacity" {
-        animation.SetReducedMode(.Shorten)
-    }
-    driveFor(animation, target.ClockWidget())
-    const instance = target.AnimatedObject()
-    rememberOn(instance, property, animation.core)
-    const core = animation.core
-    const name = text.Copy(property)
-    animation.OnValue(fn(value f64) void capture($target, $name, core) {
-        target.WriteNumber(name, value)
-        if wordAt(core, slotState()) == stateFinished() {
-            const current = runningOn(target.AnimatedObject(), name)
-            if pointerAddress(current) == pointerAddress(core) {
-                forgetOn(target.AnimatedObject(), name)
-            }
-        }
-    })
+    if property == "opacity" { animation.SetReducedMode(.Shorten) }
+    bindMotion($target, property, animation)
     animation.Play()
     animation
 }
 
-// Sends a property towards a value with a spring, keeping the velocity of
-// an animation already running on it.
+/// Retargets a running spring or starts a new one for the property.
 fn SpringTo<T Animatable>(
     $target T,
     property String,
@@ -1002,59 +897,41 @@ fn SpringTo<T Animatable>(
     spring Spring,
     velocity Option<f64>
 ) Animation {
-    const instance = target.AnimatedObject()
-    const running = runningOn(instance, property)
-    if !isNull(running) && wordAt(running, slotKind()) == kindSpring() &&
-        wordAt(running, slotState()) == statePlaying() {
-        retainCore(running)
-        const existing = Animation { core = running }
-        existing.SetCurrent(target.ReadNumber(property))
-        match velocity {
-            Some(speed): existing.OverrideVelocity(speed)
-            None: {}
-        }
-        existing.Retarget(to)
-        return existing
-    }
-    const from = target.ReadNumber(property)
-    var start = 0.0
-    if !isNull(running) && wordAt(running, slotState()) == statePlaying() {
-        start = numberAt(running, slotVelocity())
-    }
-    match velocity {
-        Some(speed): {
-            start = speed
+    const running = runningOn(motionKey(target, property))
+    var initial = 0.0
+    match running {
+        Some(existing): {
+            if wordAt(existing.core, slotState()) == statePlaying() {
+                if wordAt(existing.core, slotKind()) == kindSpring() {
+                    existing.SetCurrent(target.ReadNumber(property))
+                    match velocity {
+                        Some(speed): existing.OverrideVelocity(speed)
+                        None: {}
+                    }
+                    existing.Retarget(to)
+                    return existing
+                }
+                initial = numberAt(existing.core, slotVelocity())
+            }
         }
         None: {}
     }
-    cancelOn(target.AnimatedObject(), property)
+    const from = target.ReadNumber(property)
+    match velocity {
+        Some(speed): { initial = speed }
+        None: {}
+    }
+    CancelMotion(target, property)
     const animation = NewSpringAnimation(from, to, spring)
-    animation.SetInitialVelocity(start)
-    driveFor(animation, target.ClockWidget())
-    rememberOn(instance, property, animation.core)
-    const core = animation.core
-    const name = text.Copy(property)
-    animation.OnValue(fn(value f64) void capture($target, $name, core) {
-        target.WriteNumber(name, value)
-        if wordAt(core, slotState()) == stateFinished() {
-            const current = runningOn(target.AnimatedObject(), name)
-            if pointerAddress(current) == pointerAddress(core) {
-                forgetOn(target.AnimatedObject(), name)
-            }
-        }
-    })
+    animation.SetInitialVelocity(initial)
+    bindMotion($target, property, animation)
     animation.Play()
     animation
 }
 
-fn driveFor(animation Animation, widget *void) void {
-    if isNull(widget) return
-    animation.Drive(sit.WidgetFrom(widget, false))
-}
-
 // Animates between two colours, handing each mixed colour to a closure.
 fn TweenColor(
-    widget sit.IsWidget,
+    widget sit.Widget,
     from Color,
     to Color,
     $apply fn(Color) void,
@@ -1063,7 +940,7 @@ fn TweenColor(
 ) Animation {
     const animation = NewCurveAnimation(0.0, 1.0, milliseconds, curve)
     animation.SetReducedMode(.Shorten)
-    animation.Drive(sit.WidgetFrom(widget.Pointer(), false))
+    animation.Drive(widget.AsWidget())
     animation.OnValue(fn(value f64) void capture(from, to, $apply) {
         apply(MixColor(from, to, value))
     })
@@ -1074,16 +951,16 @@ fn TweenColor(
 // Animates the size request of a widget; a negative target leaves that
 // direction free.
 fn TweenSize(
-    widget sit.IsWidget,
+    widget sit.Widget,
     width i32,
     height i32,
     milliseconds u32,
     curve Curve
 ) Animation {
-    const pointer = widget.Pointer()
-    const request = sizeRequest(pointer)
-    var fromWidth = request.Minimum
-    var fromHeight = request.Natural
+    const shown = widget.AsWidget()
+    const request = shown.GetSizeRequest()
+    var fromWidth = request[0]
+    var fromHeight = request[1]
     if fromWidth < 0 {
         fromWidth = widget.GetWidth()
     }
@@ -1091,10 +968,10 @@ fn TweenSize(
         fromHeight = widget.GetHeight()
     }
     const animation = NewCurveAnimation(0.0, 1.0, milliseconds, curve)
-    animation.Drive(sit.WidgetFrom(widget.Pointer(), false))
+    animation.Drive(widget.AsWidget())
     animation.OnValue(
         fn(progress f64) void capture(
-            pointer,
+            shown,
             fromWidth,
             fromHeight,
             width,
@@ -1114,20 +991,10 @@ fn TweenSize(
                     ) + FloatOfInt(height - fromHeight) * progress
                 )
             }
-            sit.WidgetFrom(pointer, false).SetSizeRequest(nextWidth, nextHeight)
+            shown.SetSizeRequest(nextWidth, nextHeight)
         })
     animation.Play()
     animation
-}
-
-fn sizeRequest(widget *void) Measure {
-    var width = -1
-    var height = -1
-    // SAFETY: the widget is live and the out pointers are locals.
-    unsafe {
-        sit.SizeRequest(widget, addressOf(width), addressOf(height))
-    }
-    Measure { Minimum = width Natural = height }
 }
 
 fn setObjectDataPlain(instance *void, key *const u8, data *void) void {

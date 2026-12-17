@@ -1,15 +1,9 @@
 package sinty
 
 import reals
+import sinty.collections as col
 import sit
-import sit.display as display
-import sit.glib as glib
 import sit.gobject as gobject
-
-extern c fn sintyWidgetMapHook(
-    callback extern c fn(*void, *void) void,
-    data *void
-) u64 as sinty_widget_map_hook
 
 fn ctKey(name String) String {
     "child-transform-" + name
@@ -66,33 +60,26 @@ struct ChildPlacement {
 // for motion that must not change the layout around it.
 struct ChildTransform implements Animatable {
     // Holds the child.
-    Child sit.Widget
-
-    fn pointer(self) *void {
-        self.Child.Pointer()
-    }
+    Child sit.WidgetRef
 
     // Returns the child the motion is remembered on.
-    fn AnimatedObject(self) *void {
-        self.pointer()
+    fn MotionKey(self) String {
+        widgetKey(self.Child)
     }
 
-    // Returns the child whose frame clock drives the motion.
-    fn ClockWidget(self) *void {
-        self.pointer()
+    fn ClockWidget(self) Option<sit.WidgetRef> {
+        .Some(self.Child.AsWidget())
     }
 
-    // Reads translate-x, translate-y, scale-x, scale-y, origin-x or
-    // origin-y.
     fn ReadNumber(self, property String) f64 {
-        ObjectNumber(self.pointer(), ctKey(property), ctDefault(property))
+        widgetNumber(self.Child, ctKey(property), ctDefault(property))
     }
 
     // Writes one of the numbers ReadNumber reads and lays the child out
     // again.
     fn WriteNumber(self, property String, value f64) void {
-        SetObjectNumber(self.pointer(), ctKey(property), value)
-        ctUpdate(self.pointer())
+        setWidgetNumber(self.Child, ctKey(property), value)
+        ctUpdate(self.Child)
     }
 
     // Returns the horizontal shift.
@@ -158,7 +145,7 @@ struct ChildTransform implements Animatable {
     // Tells whether the child stays laid out by the transform even at
     // rest.
     fn Hold(self) bool {
-        ObjectText(self.pointer(), ctKey("hold")) == "1"
+        widgetText(self.Child, ctKey("hold")) == "1"
     }
 
     // Keeps the child laid out by the transform even at rest.
@@ -167,8 +154,8 @@ struct ChildTransform implements Animatable {
         if hold {
             value = "1"
         }
-        SetObjectText(self.pointer(), ctKey("hold"), value)
-        ctUpdate(self.pointer())
+        setWidgetText(self.Child, ctKey("hold"), value)
+        ctUpdate(self.Child)
     }
 
     // Tells whether the transform leaves the child untouched.
@@ -179,136 +166,144 @@ struct ChildTransform implements Animatable {
 
     // Puts the child back where its parent places it.
     fn ResetTransform(self) void {
-        const pointer = self.pointer()
-        SetObjectNumber(pointer, ctKey("translate-x"), 0.0)
-        SetObjectNumber(pointer, ctKey("translate-y"), 0.0)
-        SetObjectNumber(pointer, ctKey("scale-x"), 1.0)
-        SetObjectNumber(pointer, ctKey("scale-y"), 1.0)
-        ctUpdate(pointer)
+        setWidgetNumber(self.Child, ctKey("translate-x"), 0.0)
+        setWidgetNumber(self.Child, ctKey("translate-y"), 0.0)
+        setWidgetNumber(self.Child, ctKey("scale-x"), 1.0)
+        setWidgetNumber(self.Child, ctKey("scale-y"), 1.0)
+        ctUpdate(self.Child)
     }
 
     // Lays the child out at the size and place a closure returns, instead
     // of filling its parent.
     fn SetPlacement(self, $placement fn() ChildPlacement) void {
-        const state = NewStateObject()
-        const placer = state.Pointer()
-        OnObjectEvent(placer, "place", fn() void capture(placer, $placement) {
-            const place = placement()
-            SetObjectNumber(placer, "width", FloatOfInt(place.Width))
-            SetObjectNumber(placer, "height", FloatOfInt(place.Height))
-            SetObjectNumber(placer, "x", place.X)
-            SetObjectNumber(placer, "y", place.Y)
+        var pending Option<fn() ChildPlacement> = .Some(placement)
+        ctState(self.Child, fn(&state childPlacementState) void capture(&pending) {
+            state.placement = replace pending with .None
         })
-        SetObjectReference(self.pointer(), ctKey("placer"), placer)
     }
 }
 
-fn ctUpdate(child *void) void {
-    const transform = ChildTransform { Child = sit.WidgetFrom(child, false) }
-    const parent = transform.Child.GetParent()
+struct childPlacementState {
+    placement Option<fn() ChildPlacement>
+    layout Option<sit.Subscription>
+    unmap Option<sit.Subscription>
+}
+
+@threadlocal
+var childPlacements col.Map<childPlacementState> = col.NewMap<childPlacementState>()
+
+fn ctState(widget sit.WidgetRef, edit fn(&childPlacementState) void) void {
+    const key = widgetKey(widget)
+    childPlacements.Edit(fn(&states col.Map<childPlacementState>) void capture(key, edit) {
+        discard states.Edit(key, edit)
+    })
+}
+
+fn ctUpdate(widget sit.WidgetRef) void {
+    const transform = ChildTransform { Child = widget }
     if transform.IsIdentity() && !transform.Hold() {
-        ctRelease(child)
-        match parent {
-            Some(found): sit.QueueAllocate(found.Pointer())
-            None: {}
-        }
-        return
+        ctRelease(widget)
+    } else {
+        if !ctHook(widget) return
     }
-    if !ctHook(child) return
-    match parent {
-        Some(found): sit.QueueAllocate(found.Pointer())
-        None: {}
-    }
+    const parent = widget.GetParent() else { return }
+    parent.QueueAllocate()
 }
 
-fn ctHook(child *void) bool {
-    if storedHandler(child, ctKey("layout-id")) != 0 return true
-    if !isPresent(sit.WidgetFrom(child, false).GetParent()) return false
-    const clock = sit.FrameClock(child)
-    if clock == nullPointer() return false
-    SetObjectReference(child, ctKey("clock"), clock)
-    const layout = connectEventAfter(clock, "layout", fn() void capture(child) {
-        ctApply(child)
+fn ctHook(widget sit.WidgetRef) bool {
+    var hooked = false
+    ctState(widget, fn(&state childPlacementState) void capture(&hooked) {
+        hooked = isPresent(state.layout)
     })
-    SetObjectNumber(child, ctKey("layout-id"), reals.OfUnsigned(layout))
-    const unmap = connectEvent(child, "unmap", fn() void capture(child) {
-        ChildTransform { Child = sit.WidgetFrom(child, false) }.ResetTransform()
-        ctRelease(child)
+    if hooked return true
+    if !isPresent(widget.GetParent()) return false
+    const clock = widget.GetFrameClock() else { return false }
+    const layout = clock.OnLayout(fn() void capture(widget) { ctApply(widget) })
+    const unmap = widget.OnUnmap(fn() void capture(widget) {
+        ChildTransform { Child = widget }.ResetTransform()
+        ctRelease(widget)
     })
-    SetObjectNumber(child, ctKey("unmap-id"), reals.OfUnsigned(unmap))
+    ctState(widget, fn(&state childPlacementState) void capture(layout, unmap) {
+        state.layout = .Some(layout)
+        state.unmap = .Some(unmap)
+    })
     true
 }
 
-fn ctRelease(child *void) void {
-    const layout = storedHandler(child, ctKey("layout-id"))
-    const clock = ObjectPointer(child, ctKey("clock"))
-    if layout != 0 && clock != nullPointer() {
-        gobject.Disconnect(clock, layout)
-    }
-    SetObjectNumber(child, ctKey("layout-id"), 0.0)
-    ForgetObjectData(child, ctKey("clock"))
-    const unmap = storedHandler(child, ctKey("unmap-id"))
-    if unmap != 0 {
-        gobject.Disconnect(child, unmap)
-    }
-    SetObjectNumber(child, ctKey("unmap-id"), 0.0)
+fn ctCancel(subscription Option<sit.Subscription>) void {
+    const found = subscription else { return }
+    found.Cancel()
 }
 
-fn ctApply(child *void) void {
-    const widget = sit.WidgetFrom(child, false)
-    const parent = match widget.GetParent() {
-        Some(found): found
-        None: {
-            return
-        }
-    }
+fn ctRelease(widget sit.WidgetRef) void {
+    var layout Option<sit.Subscription> = .None
+    var unmap Option<sit.Subscription> = .None
+    ctState(widget, fn(&state childPlacementState) void capture(&layout, &unmap) {
+        layout = replace state.layout with .None
+        unmap = replace state.unmap with .None
+    })
+    ctCancel(layout)
+    ctCancel(unmap)
+}
+
+fn ctApply(widget sit.WidgetRef) void {
+    const parent = widget.GetParent() else { return }
     if !widget.GetVisible() || !widget.GetMapped() return
-    var width = parent.GetWidth()
-    var height = parent.GetHeight()
-    var x = 0.0
-    var y = 0.0
-    const placer = ObjectPointer(child, ctKey("placer"))
-    if placer != nullPointer() {
-        EmitObjectEvent(placer, "place")
-        width = RoundToInt(ObjectNumber(placer, "width", 0.0))
-        height = RoundToInt(ObjectNumber(placer, "height", 0.0))
-        x = ObjectNumber(placer, "x", 0.0)
-        y = ObjectNumber(placer, "y", 0.0)
-    }
-    if width <= 0 || height <= 0 return
-    const transform = ChildTransform { Child = widget }
-    const wide = FloatOfInt(width)
-    const tall = FloatOfInt(height)
-    const base [2]f32 = [
-        narrowFloat(x + transform.TranslateX() + wide * transform.OriginX()),
-        narrowFloat(y + transform.TranslateY() + tall * transform.OriginY())
-    ]
-    const back [2]f32 = [narrowFloat(0.0 - wide * transform.OriginX()),
-        narrowFloat(0.0 - tall * transform.OriginY())]
-    const scaleX = transform.ScaleX()
-    const scaleY = transform.ScaleY()
-    // SAFETY: the child is live and each transform is handed on.
-    unsafe {
-        var made = sit.TransformTranslate(null<*void>(), addressOf(base[0]))
-        if scaleX != 1.0 || scaleY != 1.0 {
-            made = sit.TransformScale(made, narrowFloat(scaleX),
-                narrowFloat(scaleY))
+    var place = ChildPlacement { Width = parent.GetWidth() Height = parent.GetHeight() X = 0.0 Y = 0.0 }
+    var pending Option<fn() ChildPlacement> = .None
+    ctState(widget, fn(&state childPlacementState) void capture(&pending) {
+        pending = replace state.placement with .None
+    })
+    const moved = replace pending with .None
+    match moved {
+        Some(placement): {
+            place = placement()
+            pending = .Some(placement)
+            ctState(widget, fn(&state childPlacementState) void capture(&pending) {
+                if !isPresent(state.placement) { state.placement = replace pending with .None }
+            })
         }
-        made = sit.TransformTranslate(made, addressOf(back[0]))
-        sit.Allocate(child, width, height, -1, made)
+        None: {}
     }
+    if place.Width <= 0 || place.Height <= 0 return
+    const transform = ChildTransform { Child = widget }
+    const originX = f64.From(place.Width) * transform.OriginX()
+    const originY = f64.From(place.Height) * transform.OriginY()
+    const origin = sit.NewTransform().Translate(place.X + transform.TranslateX() + originX,
+        place.Y + transform.TranslateY() + originY)
+    const scaled = origin.Scale(transform.ScaleX(), transform.ScaleY())
+    widget.Allocate(place.Width, place.Height, -1, scaled.Translate(0.0 - originX, 0.0 - originY))
 }
 
-// Returns the transform of a child, creating it on first use.
-fn ChildTransformOf(child sit.IsWidget) ChildTransform {
-    SetObjectText(child.Pointer(), ctKey("exists"), "1")
-    ChildTransform { Child = sit.WidgetFrom(child.Pointer(), false) }
+/// Returns the transform of a child, creating it on first use.
+fn ChildTransformOf(child sit.Widget) ChildTransform {
+    const widget = child.AsWidget()
+    const key = widgetKey(widget)
+    const inserted = childPlacements.Edit(fn(&states col.Map<childPlacementState>) bool capture(key) {
+        if states.Has(key) return false
+        states.Set(key, childPlacementState { placement = .None layout = .None unmap = .None })
+        true
+    })
+    if inserted {
+        discard widget.OnDestroy(fn() void capture(key) {
+            const found = childPlacements.Edit(fn(&states col.Map<childPlacementState>) Option<childPlacementState> capture(key) {
+                states.Remove(key)
+            })
+            const state = found else { return }
+            ctCancel(state.layout)
+            ctCancel(state.unmap)
+        })
+    }
+    ChildTransform { Child = widget }
 }
 
-// Returns the transform of a child if one was made.
-fn LookupChildTransform(child sit.IsWidget) Option<ChildTransform> {
-    if ObjectText(child.Pointer(), ctKey("exists")) != "1" return .None
-    .Some(ChildTransform { Child = sit.WidgetFrom(child.Pointer(), false) })
+/// Returns the transform of a child if one was made.
+fn LookupChildTransform(child sit.Widget) Option<ChildTransform> {
+    const widget = child.AsWidget()
+    const key = widgetKey(widget)
+    const found = childPlacements.Edit(fn(&states col.Map<childPlacementState>) bool capture(key) { states.Has(key) })
+    if !found return .None
+    .Some(ChildTransform { Child = widget })
 }
 
 // Holds the way a page change moves.
@@ -340,99 +335,71 @@ fn PageTransitionDistance() f64 {
     24.0
 }
 
-// Holds the page motion of a stack: the new page fades in and slides a
-// short way in the direction of travel.
+/// Holds the page motion of a stack.
 struct PageTransition {
-    // Holds the stack.
     Stack sit.Stack
 
-    fn pointer(self) *void {
-        self.Stack.Pointer()
-    }
-
-    // Tells whether page changes move.
     fn Enabled(self) bool {
-        ObjectText(self.pointer(), "page-transition-off") != "1"
+        widgetNumber(self.Stack, "page-transition-off", 0.0) == 0.0
     }
 
-    // Turns page motion on or off.
     fn SetEnabled(self, enabled bool) void {
-        var value = "1"
-        if enabled {
-            value = "0"
-        }
-        SetObjectText(self.pointer(), "page-transition-off", value)
+        setWidgetNumber(self.Stack, "page-transition-off", if enabled { 0.0 } else { 1.0 })
     }
 
-    // Makes the next page change move forward.
     fn Forward(self) void {
-        SetObjectNumber(self.pointer(), "page-transition-next",
-            pageDirectionCode(.Forward))
+        setWidgetNumber(self.Stack, "page-transition-next", pageDirectionCode(.Forward))
     }
 
-    // Makes the next page change move back.
     fn Back(self) void {
-        SetObjectNumber(self.pointer(), "page-transition-next",
-            pageDirectionCode(.Back))
+        setWidgetNumber(self.Stack, "page-transition-next", pageDirectionCode(.Back))
     }
 
-    // Calls a handler with each page that starts moving in and its
-    // direction.
     fn OnStarted(self, $handler fn(sit.Widget, PageDirection) void) void {
-        const pointer = self.pointer()
-        OnObjectPointer(pointer, "page-transition-started",
-            fn(page *void) void capture(pointer, $handler) {
-                handler(sit.WidgetFrom(page, false), pageDirectionOf(
-                        ObjectNumber(pointer, "page-transition-direction", 0.0)))
-            })
+        onWidgetEvent(self.Stack, "page-transition-started", fn() void capture(self, $handler) {
+            const page = widgetReference(self.Stack, "page-transition-animating") else { return }
+            const direction = pageDirectionOf(widgetNumber(self.Stack, "page-transition-direction", 0.0))
+            handler(page, direction)
+        })
     }
 }
 
 fn transformAt(transform ChildTransform) ChildTransform {
-    ChildTransform { Child = sit.WidgetFrom(transform.Child.Pointer(), false) }
+    ChildTransform { Child = transform.Child }
 }
 
 fn binAt(bin MotionBin) MotionBin {
-    MotionBin { Widget = sit.WidgetFrom(bin.Widget.Pointer(), false) }
+    MotionBin { Widget = bin.Widget }
 }
 
-// Returns the page motion of a stack, attaching it on first use; the
-// stack's own transition is turned off.
+/// Returns the page motion of a stack, attaching it on first use.
 fn AttachPageTransition(stack sit.Stack) PageTransition {
-    const pointer = stack.Pointer()
-    const transition = PageTransition { Stack = sit.StackFrom(stack.Pointer(), false) }
-    if ObjectText(pointer, "page-transition") == "1" return transition
-    SetObjectText(pointer, "page-transition", "1")
+    const transition = PageTransition { Stack = stack }
+    if widgetHas(stack, "page-transition") return transition
+    setWidgetNumber(stack, "page-transition", 1.0)
     stack.SetTransitionType(.None)
-    var current = nullPointer()
     match stack.GetVisibleChild() {
-        Some(page): {
-            current = page.Pointer()
-        }
+        Some(page): setWidgetReference(stack, "page-transition-current", page)
         None: {}
     }
-    SetObjectPointer(pointer, "page-transition-current", current)
-    discard gobject.ConnectNotice(pointer, "notify::visible-child",
-        fn() void capture(pointer) {
-            pageTransitionChanged(pointer)
-        })
+    discard stack.OnVisibleChild(fn() void capture(stack) { pageTransitionChanged(stack) })
     transition
 }
 
-// Returns the page motion of a stack if it has one.
+/// Returns the page motion of a stack if it has one.
 fn LookupPageTransition(stack sit.Stack) Option<PageTransition> {
-    if ObjectText(stack.Pointer(), "page-transition") != "1" return .None
-    .Some(PageTransition { Stack = sit.StackFrom(stack.Pointer(), false) })
+    if !widgetHas(stack, "page-transition") return .None
+    .Some(PageTransition { Stack = stack })
 }
 
-// Keeps page motion off a stack.
+/// Keeps page motion off a stack.
 fn ExcludePageTransition(stack sit.Stack) void {
-    SetObjectText(stack.Pointer(), "page-transition-skip", "1")
+    setWidgetNumber(stack, "page-transition-skip", 1.0)
 }
 
-// Tells whether page motion is kept off a stack.
+/// Tells whether page motion is kept off a stack.
 fn PageTransitionExcluded(stack sit.Stack) bool {
-    ObjectText(stack.Pointer(), "page-transition-skip") == "1"
+    widgetHas(stack, "page-transition-skip")
 }
 
 // Tells whether a stack transition moves whole pages sideways or fades
@@ -453,8 +420,7 @@ fn IsPageLikeTransition(kind sit.StackTransitionType) bool {
 }
 
 // Returns the position of a page in a stack, or -1.
-fn PageIndex(stack sit.Stack, page *void) i32 {
-    if page == nullPointer() return -1
+fn PageIndex(stack sit.Stack, page sit.Widget) i32 {
     var index = 0
     var child = stack.GetFirstChild()
     while true {
@@ -464,7 +430,7 @@ fn PageIndex(stack sit.Stack, page *void) i32 {
                 break
             }
         }
-        if current.Pointer() == page return index
+        if sameWidget(current, page) return index
         index = index + 1
         child = current.GetNextSibling()
     }
@@ -478,41 +444,37 @@ fn PageDirectionBetween(from i32, to i32) PageDirection {
     .Back
 }
 
-fn pageTransitionChanged(pointer *void) void {
-    const stack = sit.StackFrom(pointer, false)
-    const previous = ObjectPointer(pointer, "page-transition-current")
-    var page = nullPointer()
-    match stack.GetVisibleChild() {
-        Some(found): {
-            page = found.Pointer()
-        }
-        None: {}
+fn pageTransitionChanged(stack sit.Stack) void {
+    const previous = widgetReference(stack, "page-transition-current")
+    const next = stack.GetVisibleChild()
+    match next {
+        Some(found): setWidgetReference(stack, "page-transition-current", found)
+        None: forgetWidgetValue(stack, "page-transition-current")
     }
-    SetObjectPointer(pointer, "page-transition-current", page)
-    const hint = pageDirectionOf(
-        ObjectNumber(pointer, "page-transition-next", 0.0))
-    SetObjectNumber(pointer, "page-transition-next", 0.0)
-    if page == nullPointer() || page == previous return
-    pageTransitionFinish(pointer)
-    const transition = PageTransition { Stack = sit.StackFrom(stack.Pointer(), false) }
-    if !transition.Enabled() || previous == nullPointer() { return }
-    if !stack.GetMapped() return
+    const hint = pageDirectionOf(widgetNumber(stack, "page-transition-next", 0.0))
+    forgetWidgetValue(stack, "page-transition-next")
+    const page = next else { return }
+    const old = previous else {
+        pageTransitionFinish(stack)
+        return
+    }
+    if sameWidget(page, old) return
+    pageTransitionFinish(stack)
+    const transition = PageTransition { Stack = stack }
+    if !transition.Enabled() || !stack.GetMapped() return
     var direction = hint
     if pageDirectionCode(hint) == 0.0 {
-        direction = PageDirectionBetween(PageIndex(stack, previous),
-            PageIndex(stack, page))
+        direction = PageDirectionBetween(PageIndex(stack, old), PageIndex(stack, page))
     }
-    pageTransitionAnimate(pointer, page, direction)
+    pageTransitionAnimate(stack, page, direction)
 }
 
-fn pageTransitionFinish(pointer *void) void {
-    const page = ObjectPointer(pointer, "page-transition-animating")
-    if page == nullPointer() return
-    SetObjectPointer(pointer, "page-transition-animating", nullPointer())
-    const widget = sit.WidgetFrom(page, false)
-    CancelMotion(WidgetProperties(widget), "opacity")
-    widget.SetOpacity(1.0)
-    match LookupChildTransform(widget) {
+fn pageTransitionFinish(stack sit.Stack) void {
+    const page = widgetReference(stack, "page-transition-animating") else { return }
+    forgetWidgetValue(stack, "page-transition-animating")
+    CancelMotion(WidgetProperties(page), "opacity")
+    page.SetOpacity(1.0)
+    match LookupChildTransform(page) {
         Some(transform): {
             CancelMotion(transform, "translate-x")
             transform.ResetTransform()
@@ -521,41 +483,29 @@ fn pageTransitionFinish(pointer *void) void {
     }
 }
 
-fn pageTransitionAnimate(pointer *void, page *void, direction PageDirection) void {
-    SetObjectPointer(pointer, "page-transition-animating", page)
-    SetObjectNumber(pointer, "page-transition-direction",
-        pageDirectionCode(direction))
-    EmitObjectPointer(pointer, "page-transition-started", page)
-    const widget = sit.WidgetFrom(page, false)
-    widget.SetOpacity(0.0)
-    const fade = Tween(WidgetProperties(widget), "opacity", 1.0,
-        DurationMs(.Medium), .Enter)
-    fade.OnDone(fn() void capture(pointer, page) {
-        if ObjectPointer(pointer, "page-transition-animating") != page return
-        if isPresent(LookupChildTransform(sit.WidgetFrom(page, false))) return
-        SetObjectPointer(pointer, "page-transition-animating", nullPointer())
+fn pageTransitionAnimate(stack sit.Stack, page sit.WidgetRef, direction PageDirection) void {
+    setWidgetReference(stack, "page-transition-animating", page)
+    setWidgetNumber(stack, "page-transition-direction", pageDirectionCode(direction))
+    emitWidgetEvent(stack, "page-transition-started")
+    page.SetOpacity(0.0)
+    const fade = Tween(WidgetProperties(page), "opacity", 1.0, DurationMs(.Medium), .Enter)
+    fade.OnDone(fn() void capture(stack, page) {
+        const active = widgetReference(stack, "page-transition-animating") else { return }
+        if !sameWidget(active, page) || isPresent(LookupChildTransform(page)) return
+        forgetWidgetValue(stack, "page-transition-animating")
     })
     if MotionReduced() return
-    const transform = ChildTransformOf(widget)
-    transform.SetPlacement(fn() ChildPlacement capture(pointer) {
-        const stack = sit.WidgetFrom(pointer, false)
-        ChildPlacement {
-            Width = stack.GetWidth()
-            Height = stack.GetHeight()
-            X = 0.0
-            Y = 0.0
-        }
+    const transform = ChildTransformOf(page)
+    transform.SetPlacement(fn() ChildPlacement capture(stack) {
+        ChildPlacement { Width = stack.GetWidth() Height = stack.GetHeight() X = 0.0 Y = 0.0 }
     })
     var start = PageTransitionDistance()
-    if pageDirectionCode(direction) == 2.0 {
-        start = 0.0 - start
-    }
+    if pageDirectionCode(direction) == 2.0 { start = 0.0 - start }
     transform.SetTranslateX(start)
-    const slide = Tween(transformAt(transform), "translate-x", 0.0, DurationMs(.Page),
-        .Standard)
-    slide.OnDone(fn() void capture(pointer, page) {
-        if ObjectPointer(pointer, "page-transition-animating") != page return
-        SetObjectPointer(pointer, "page-transition-animating", nullPointer())
+    const slide = Tween(transformAt(transform), "translate-x", 0.0, DurationMs(.Page), .Standard)
+    slide.OnDone(fn() void capture(stack, page) {
+        const active = widgetReference(stack, "page-transition-animating") else { return }
+        if sameWidget(active, page) { forgetWidgetValue(stack, "page-transition-animating") }
     })
 }
 
@@ -569,7 +519,7 @@ struct MotionOrigin {
 
 // Keeps the entrance motion off a popover.
 fn ExcludePopoverMotion(popover sit.Popover) void {
-    SetObjectText(popover.Pointer(), "popover-motion-skip", "1")
+    setWidgetNumber(popover, "popover-motion-skip", 1.0)
 }
 
 // Returns the point a popover grows from for the side it opens on: the
@@ -585,8 +535,7 @@ fn PopoverMotionOrigin(position sit.PositionType) MotionOrigin {
 
 // Fades a popover in and grows its content from its anchor.
 fn EnterPopover(popover sit.Popover) void {
-    const pointer = popover.Pointer()
-    if ObjectText(pointer, "popover-motion-skip") == "1" return
+    if widgetHas(popover, "popover-motion-skip") return
     const content = match popover.GetChild() {
         Some(found): found
         None: {
@@ -597,11 +546,9 @@ fn EnterPopover(popover sit.Popover) void {
     discard Tween(WidgetProperties(popover), "opacity", 1.0,
         DurationMs(.Medium), .Enter)
     if MotionReduced() return
-    const inner = content.Pointer()
     const transform = ChildTransformOf(content)
-    transform.SetPlacement(fn() ChildPlacement capture(inner) {
-        const widget = sit.WidgetFrom(inner, false)
-        match widget.GetParent() {
+    transform.SetPlacement(fn() ChildPlacement capture(content) {
+        match content.GetParent() {
             Some(parent): ChildPlacement {
                 Width = parent.GetWidth()
                 Height = parent.GetHeight()
@@ -609,8 +556,8 @@ fn EnterPopover(popover sit.Popover) void {
                 Y = 0.0
             }
             None: ChildPlacement {
-                Width = widget.GetWidth()
-                Height = widget.GetHeight()
+                Width = content.GetWidth()
+                Height = content.GetHeight()
                 X = 0.0
                 Y = 0.0
             }
@@ -646,56 +593,58 @@ fn smKey(name String) String {
 
 // Holds the motion of a switch: the knob follows the finger, springs to
 // its side and swells into a glass lens while held.
+fn switchAnimationKey(target sit.Switch, name String) String {
+    widgetKey(target) + ":" + smKey(name)
+}
+
 struct SwitchMotion {
     // Holds the switch.
     Target sit.Switch
 
-    fn pointer(self) *void {
-        self.Target.Pointer()
-    }
-
     // Returns where the knob is, 0 off and 1 on.
     fn Position(self) f64 {
-        ObjectNumber(self.pointer(), smKey("position"), 0.0)
+        widgetNumber(self.Target, smKey("position"), 0.0)
     }
 
     // Returns how much the lens is shown, from 0 to 1.
     fn Lens(self) f64 {
-        ObjectNumber(self.pointer(), smKey("lens"), 0.0)
+        widgetNumber(self.Target, smKey("lens"), 0.0)
     }
 
     // Swells or settles the knob as a press starts or ends.
     fn Press(self, pressed bool) void {
-        if smFlag(self.pointer(), "pressed") == pressed return
-        smSetFlag(self.pointer(), "pressed", pressed)
-        smUpdateLens(self.pointer())
+        if smFlag(self.Target, "pressed") == pressed return
+        smSetFlag(self.Target, "pressed", pressed)
+        smUpdateLens(self.Target)
     }
 }
 
-fn smFlag(pointer *void, name String) bool {
-    ObjectText(pointer, smKey(name)) == "1"
+fn smFlag(target sit.Switch, name String) bool {
+    widgetText(target, smKey(name)) == "1"
 }
 
-fn smSetFlag(pointer *void, name String, value bool) void {
+fn smSetFlag(target sit.Switch, name String, value bool) void {
     var text = "0"
     if value {
         text = "1"
     }
-    SetObjectText(pointer, smKey(name), text)
+    setWidgetText(target, smKey(name), text)
 }
 
-fn smSlider(pointer *void) Option<sit.Widget> {
-    const kept = ObjectPointer(pointer, smKey("slider"))
-    if kept != nullPointer() {
-        const knob = sit.WidgetFrom(kept, false)
-        match knob.GetParent() {
-            Some(parent): {
-                if parent.Pointer() == pointer return .Some(knob)
+fn smSlider(target sit.Switch) Option<sit.WidgetRef> {
+    const kept = widgetReference(target, smKey("slider"))
+    match kept {
+        Some(knob): {
+            match knob.GetParent() {
+                Some(parent): {
+                    if sameWidget(parent, target) return .Some(knob)
+                }
+                None: {}
             }
-            None: {}
         }
+        None: {}
     }
-    var child = sit.WidgetFrom(pointer, false).GetFirstChild()
+    var child = target.GetFirstChild()
     while true {
         const current = match child {
             Some(found): found
@@ -704,7 +653,7 @@ fn smSlider(pointer *void) Option<sit.Widget> {
             }
         }
         if current.GetCssName() == "slider" {
-            SetObjectPointer(pointer, smKey("slider"), current.Pointer())
+            setWidgetReference(target, smKey("slider"), current)
             return .Some(current)
         }
         child = current.GetNextSibling()
@@ -712,25 +661,23 @@ fn smSlider(pointer *void) Option<sit.Widget> {
     .None
 }
 
-fn smTransform(pointer *void) Option<ChildTransform> {
-    const knob = match smSlider(pointer) {
+fn smTransform(target sit.Switch) Option<ChildTransform> {
+    const knob = match smSlider(target) {
         Some(found): found
         None: {
             return .None
         }
     }
-    const knobPointer = knob.Pointer()
-    const known = ObjectText(pointer, smKey("placed")) == "1"
+    const known = widgetText(target, smKey("placed")) == "1"
     const transform = ChildTransformOf(knob)
     if !known {
-        SetObjectText(pointer, smKey("placed"), "1")
-        transform.SetPlacement(fn() ChildPlacement capture(pointer, knobPointer) {
-            const target = sit.WidgetFrom(pointer, false)
-            const measured = MeasureChild(sit.WidgetFrom(knobPointer, false), 0, -1)
+        setWidgetText(target, smKey("placed"), "1")
+        transform.SetPlacement(fn() ChildPlacement capture(target, knob) {
+            const measured = MeasureChild(knob, 0, -1)
             const width = measured.Minimum
             const travel = FloatOfInt(target.GetWidth() - width)
             const position = reals.Clamped(
-                ObjectNumber(pointer, smKey("position"), 0.0), -0.1, 1.1)
+                widgetNumber(target, smKey("position"), 0.0), -0.1, 1.1)
             ChildPlacement {
                 Width = width
                 Height = target.GetHeight()
@@ -744,8 +691,8 @@ fn smTransform(pointer *void) Option<ChildTransform> {
     .Some(transform)
 }
 
-fn smTravel(pointer *void) f64 {
-    const knob = match smSlider(pointer) {
+fn smTravel(target sit.Switch) f64 {
+    const knob = match smSlider(target) {
         Some(found): found
         None: {
             return 1.0
@@ -753,126 +700,125 @@ fn smTravel(pointer *void) f64 {
     }
     const width = MeasureChild(knob, 0, -1).Minimum
     reals.Larger(1.0,
-        FloatOfInt(sit.WidgetFrom(pointer, false).GetWidth() - width))
+        FloatOfInt(target.GetWidth() - width))
 }
 
-fn smMotion(pointer *void) Animation {
-    match KeptAnimation(pointer, smKey("spring")) {
+fn smMotion(target sit.Switch) Animation {
+    match runningOn(switchAnimationKey(target, "spring")) {
         Some(found): {
             return found
         }
         None: {}
     }
-    const position = ObjectNumber(pointer, smKey("position"), 0.0)
+    const position = widgetNumber(target, smKey("position"), 0.0)
     const spring = NewSpringAnimation(position, position, .Snappy)
-    spring.Drive(sit.WidgetFrom(pointer, false))
+    spring.Drive(target)
     const core = spring.Share()
-    spring.OnValue(fn(value f64) void capture(pointer, core) {
-        SetObjectNumber(pointer, smKey("position"), value)
-        SetObjectNumber(pointer, smKey("velocity"), core.Velocity())
-        smReshape(pointer)
+    spring.OnValue(fn(value f64) void capture(target, core) {
+        setWidgetNumber(target, smKey("position"), value)
+        setWidgetNumber(target, smKey("velocity"), core.Velocity())
+        smReshape(target)
     })
-    spring.OnDone(fn() void capture(pointer) {
-        SetObjectNumber(pointer, smKey("velocity"), 0.0)
-        smSetFlag(pointer, "traveling", false)
-        smUpdateLens(pointer)
-        smReshape(pointer)
+    spring.OnDone(fn() void capture(target) {
+        setWidgetNumber(target, smKey("velocity"), 0.0)
+        smSetFlag(target, "traveling", false)
+        smUpdateLens(target)
+        smReshape(target)
     })
-    KeepAnimation(pointer, smKey("spring"), spring.Share())
+    rememberMotion(switchAnimationKey(target, "spring"), spring)
     spring
 }
 
-fn smActiveChanged(pointer *void) void {
-    const target = sit.SwitchFrom(pointer, false)
+fn smActiveChanged(target sit.Switch) void {
     var to = 0.0
     if target.GetActive() {
         to = 1.0
     }
-    if !target.GetMapped() || !isPresent(smTransform(pointer)) {
-        SetObjectNumber(pointer, smKey("position"), to)
-        match KeptAnimation(pointer, smKey("spring")) {
+    if !target.GetMapped() || !isPresent(smTransform(target)) {
+        setWidgetNumber(target, smKey("position"), to)
+        match runningOn(switchAnimationKey(target, "spring")) {
             Some(found): found.SetCurrent(to)
             None: {}
         }
         return
     }
-    if smFlag(pointer, "dragging") return
-    smSetFlag(pointer, "traveling", true)
-    smUpdateLens(pointer)
-    smMotion(pointer).Retarget(to)
+    if smFlag(target, "dragging") return
+    smSetFlag(target, "traveling", true)
+    smUpdateLens(target)
+    smMotion(target).Retarget(to)
 }
 
-fn smEvent(pointer *void, event display.Event) bool {
+fn smEvent(target sit.Switch, event sit.InputEvent) bool {
     const kind = event.GetEventType()
     const place = event.GetPosition()
     match kind {
         ButtonPress: {
-            smPressStart(pointer, place)
+            smPressStart(target, place)
         }
         TouchBegin: {
-            smPressStart(pointer, place)
+            smPressStart(target, place)
         }
         MotionNotify: {
-            smPressMove(pointer, place)
+            smPressMove(target, place)
         }
         TouchUpdate: {
-            smPressMove(pointer, place)
+            smPressMove(target, place)
         }
         ButtonRelease: {
-            smPressEnd(pointer)
+            smPressEnd(target)
         }
         TouchEnd: {
-            smPressEnd(pointer)
+            smPressEnd(target)
         }
         TouchCancel: {
-            smPressEnd(pointer)
+            smPressEnd(target)
         }
         _: {}
     }
     false
 }
 
-fn smPressStart(pointer *void, place Option<display.EventGetPositionResult>) void {
-    if smFlag(pointer, "pressed") return
+fn smPressStart(target sit.Switch, place Option<sit.EventPosition>) void {
+    if smFlag(target, "pressed") return
     const point = match place {
         Some(found): found
         None: {
             return
         }
     }
-    SetObjectNumber(pointer, smKey("press-x"), point.X)
-    SetObjectNumber(pointer, smKey("drag-start"),
-        ObjectNumber(pointer, smKey("position"), 0.0))
-    SwitchMotion { Target = sit.SwitchFrom(pointer, false) }.Press(true)
+    setWidgetNumber(target, smKey("press-x"), point.X)
+    setWidgetNumber(target, smKey("drag-start"),
+        widgetNumber(target, smKey("position"), 0.0))
+    SwitchMotion { Target = target }.Press(true)
 }
 
-fn smPressMove(pointer *void, place Option<display.EventGetPositionResult>) void {
-    if !smFlag(pointer, "pressed") return
+fn smPressMove(target sit.Switch, place Option<sit.EventPosition>) void {
+    if !smFlag(target, "pressed") return
     const point = match place {
         Some(found): found
         None: {
             return
         }
     }
-    smDrag(pointer, point.X - ObjectNumber(pointer, smKey("press-x"), 0.0))
+    smDrag(target, point.X - widgetNumber(target, smKey("press-x"), 0.0))
 }
 
-fn smPressEnd(pointer *void) void {
-    if !smFlag(pointer, "pressed") return
-    smFinishDrag(pointer)
-    SwitchMotion { Target = sit.SwitchFrom(pointer, false) }.Press(false)
+fn smPressEnd(target sit.Switch) void {
+    if !smFlag(target, "pressed") return
+    smFinishDrag(target)
+    SwitchMotion { Target = target }.Press(false)
 }
 
-fn smDrag(pointer *void, offset f64) void {
-    const dragging = smFlag(pointer, "dragging")
+fn smDrag(target sit.Switch, offset f64) void {
+    const dragging = smFlag(target, "dragging")
     if !dragging && reals.Abs(offset) < 3.0 return
-    if !isPresent(smTransform(pointer)) return
+    if !isPresent(smTransform(target)) return
     if !dragging {
-        smSetFlag(pointer, "dragging", true)
-        smUpdateLens(pointer)
+        smSetFlag(target, "dragging", true)
+        smUpdateLens(target)
     }
-    const raw = ObjectNumber(pointer, smKey("drag-start"), 0.0) +
-        offset / smTravel(pointer)
+    const raw = widgetNumber(target, smKey("drag-start"), 0.0) +
+        offset / smTravel(target)
     var over = 0.0
     if raw < 0.0 {
         over = raw
@@ -880,43 +826,44 @@ fn smDrag(pointer *void, offset f64) void {
     if raw > 1.0 {
         over = raw - 1.0
     }
-    const spring = smMotion(pointer)
+    const spring = smMotion(target)
     spring.Track(reals.Clamped(raw, 0.0, 1.0) + over * 0.3)
-    SetObjectNumber(pointer, smKey("position"), spring.Value())
-    SetObjectNumber(pointer, smKey("velocity"), spring.Velocity())
-    smReshape(pointer)
+    setWidgetNumber(target, smKey("position"), spring.Value())
+    setWidgetNumber(target, smKey("velocity"), spring.Velocity())
+    smReshape(target)
 }
 
-fn smFinishDrag(pointer *void) void {
-    if !smFlag(pointer, "dragging") return
-    discard glib.IdleAddFull(200, fn() bool capture(pointer) {
-        smSetFlag(pointer, "dragging", false)
-        smSetFlag(pointer, "traveling", true)
-        smUpdateLens(pointer)
+fn smFinishDrag(target sit.Switch) void {
+    if !smFlag(target, "dragging") return
+    discard sit.AddIdle(200, fn() bool capture(target) {
+        if !target.IsAlive() return false
+        smSetFlag(target, "dragging", false)
+        smSetFlag(target, "traveling", true)
+        smUpdateLens(target)
         var to = 0.0
-        if sit.SwitchFrom(pointer, false).GetActive() {
+        if target.GetActive() {
             to = 1.0
         }
-        smMotion(pointer).Release(to)
+        smMotion(target).Release(to)
         false
     })
 }
 
-fn smUpdateLens(pointer *void) void {
-    const transform = match smTransform(pointer) {
+fn smUpdateLens(target sit.Switch) void {
+    const transform = match smTransform(target) {
         Some(found): found
         None: {
             return
         }
     }
     var to = 0.0
-    if smFlag(pointer, "pressed") || smFlag(pointer, "dragging") ||
-        smFlag(pointer, "traveling") {
+    if smFlag(target, "pressed") || smFlag(target, "dragging") ||
+        smFlag(target, "traveling") {
         to = 1.0
     }
     if MotionReduced() {
-        SetObjectNumber(pointer, smKey("lens"), 0.0)
-        smReshape(pointer)
+        setWidgetNumber(target, smKey("lens"), 0.0)
+        smReshape(target)
         return
     }
     if to > 0.0 {
@@ -926,41 +873,40 @@ fn smUpdateLens(pointer *void) void {
     if to > 0.0 {
         spring = .Snappy
     }
-    const lens = match KeptAnimation(pointer, smKey("lens-spring")) {
+    const lens = match runningOn(switchAnimationKey(target, "lens-spring")) {
         Some(found): found
         None: {
             const made = NewSpringAnimation(
-                ObjectNumber(pointer, smKey("lens"), 0.0), to, spring)
-            made.Drive(sit.WidgetFrom(pointer, false))
+                widgetNumber(target, smKey("lens"), 0.0), to, spring)
+            made.Drive(target)
             const core = made.Share()
-            made.OnValue(fn(value f64) void capture(pointer) {
-                SetObjectNumber(pointer, smKey("lens"), value)
-                smReshape(pointer)
+            made.OnValue(fn(value f64) void capture(target) {
+                setWidgetNumber(target, smKey("lens"), value)
+                smReshape(target)
             })
-            made.OnDone(fn() void capture(pointer, core) {
-                SetObjectNumber(pointer, smKey("lens"), core.To())
-                smReshape(pointer)
+            made.OnDone(fn() void capture(target, core) {
+                setWidgetNumber(target, smKey("lens"), core.To())
+                smReshape(target)
             })
-            KeepAnimation(pointer, smKey("lens-spring"), made.Share())
+            rememberMotion(switchAnimationKey(target, "lens-spring"), made)
             made
         }
     }
     if lens.To() == to && lens.IsPlaying() return
     lens.UseSpring(spring)
-    lens.SetCurrent(ObjectNumber(pointer, smKey("lens"), 0.0))
+    lens.SetCurrent(widgetNumber(target, smKey("lens"), 0.0))
     lens.Retarget(to)
 }
 
-fn smReshape(pointer *void) void {
-    const transform = match smTransform(pointer) {
+fn smReshape(target sit.Switch) void {
+    const transform = match smTransform(target) {
         Some(found): found
         None: {
             return
         }
     }
-    const knob = sit.WidgetFrom(transform.Child.Pointer(), false)
-    const target = sit.WidgetFrom(pointer, false)
-    const lens = ObjectNumber(pointer, smKey("lens"), 0.0)
+    const knob = transform.Child.AsWidget()
+    const lens = widgetNumber(target, smKey("lens"), 0.0)
     const glassOn = lens > 0.02 && GlassAccelerated(target)
     if glassOn {
         target.AddCssClass("glass-lens")
@@ -971,7 +917,7 @@ fn smReshape(pointer *void) void {
     var stretch = 0.0
     if !MotionReduced() {
         stretch = reals.Clamped(
-            reals.Abs(ObjectNumber(pointer, smKey("velocity"), 0.0)) *
+            reals.Abs(widgetNumber(target, smKey("velocity"), 0.0)) *
             SwitchStretch(), 0.0, SwitchMaxStretch())
     }
     const base = LensGlass()
@@ -988,34 +934,34 @@ fn smReshape(pointer *void) void {
     } else {
         RemoveGlass(knob)
     }
-    SetObjectNumber(knob.Pointer(), ctKey("scale-x"), grow * (1.0 + stretch))
-    SetObjectNumber(knob.Pointer(), ctKey("scale-y"),
+    setWidgetNumber(knob, ctKey("scale-x"), grow * (1.0 + stretch))
+    setWidgetNumber(knob, ctKey("scale-y"),
         grow * (1.0 - stretch * 0.5))
-    const idle = reals.Abs(lens) < 0.001 && !smFlag(pointer, "pressed") &&
-        !smFlag(pointer, "dragging") && !smFlag(pointer, "traveling")
+    const idle = reals.Abs(lens) < 0.001 && !smFlag(target, "pressed") &&
+        !smFlag(target, "dragging") && !smFlag(target, "traveling")
     transform.SetHold(!idle)
-    sit.QueueAllocate(pointer)
+    target.QueueAllocate()
 }
 
 // Returns the motion of a switch, attaching it on first use.
 fn AttachSwitchMotion(target sit.Switch) SwitchMotion {
-    const pointer = target.Pointer()
-    const motion = SwitchMotion { Target = sit.SwitchFrom(target.Pointer(), false) }
-    if smFlag(pointer, "attached") return motion
-    smSetFlag(pointer, "attached", true)
+    const motion = SwitchMotion { Target = target }
+    if smFlag(target, "attached") return motion
+    smSetFlag(target, "attached", true)
     var start = 0.0
     if target.GetActive() {
         start = 1.0
     }
-    SetObjectNumber(pointer, smKey("position"), start)
-    discard gobject.ConnectNotice(pointer, "notify::active",
-        fn() void capture(pointer) {
-            smActiveChanged(pointer)
-        })
+    setWidgetNumber(target, smKey("position"), start)
+    discard target.OnActive(fn() void capture(target) { smActiveChanged(target) })
+    discard target.OnDestroy(fn() void capture(target) {
+        cancelOn(switchAnimationKey(target, "spring"))
+        cancelOn(switchAnimationKey(target, "lens-spring"))
+    })
     const events = sit.NewEventControllerLegacy()
     events.SetPropagationPhase(.Capture)
-    discard events.ConnectEvent(fn(event display.Event) bool capture(pointer) {
-        smEvent(pointer, event)
+    discard events.OnEvent(fn(event sit.InputEvent) bool capture(target) {
+        smEvent(target, event)
     })
     target.AddController(events)
     motion
@@ -1023,74 +969,50 @@ fn AttachSwitchMotion(target sit.Switch) SwitchMotion {
 
 // Returns the motion of a switch if it has one.
 fn LookupSwitchMotion(target sit.Switch) Option<SwitchMotion> {
-    if !smFlag(target.Pointer(), "attached") return .None
-    .Some(SwitchMotion { Target = sit.SwitchFrom(target.Pointer(), false) })
+    if !smFlag(target, "attached") return .None
+    .Some(SwitchMotion { Target = target })
 }
 
-export c var widgetMotionInstalled usize as sinty_widget_motion_installed = 0
+@threadlocal
+var widgetMotionHook Option<sit.Subscription> = .None
 
-fn widgetMotionMapped(pointer *void) void {
-    if gobject.InstanceIsA(pointer, sit.SwitchType()) {
-        discard AttachSwitchMotion(sit.SwitchFrom(pointer, false))
-        return
+fn widgetMotionMapped(widget sit.WidgetRef) void {
+    match sit.SwitchOf(widget) {
+        Some(toggle): {
+            discard AttachSwitchMotion(toggle)
+            return
+        }
+        None: {}
     }
-    if gobject.InstanceIsA(pointer, sit.StackType()) {
-        widgetMotionStack(sit.StackFrom(pointer, false))
-        return
+    match sit.StackOf(widget) {
+        Some(stack): {
+            widgetMotionStack(stack)
+            return
+        }
+        None: {}
     }
-    if gobject.InstanceIsA(pointer, sit.PopoverType()) {
-        EnterPopover(sit.PopoverFrom(pointer, false))
+    match sit.PopoverOf(widget) {
+        Some(popover): EnterPopover(popover)
+        None: {}
     }
 }
 
 fn widgetMotionStack(stack sit.Stack) void {
-    if isPresent(LookupPageTransition(stack)) || PageTransitionExcluded(stack) {
-        return
-    }
+    if isPresent(LookupPageTransition(stack)) || PageTransitionExcluded(stack) return
     if !IsPageLikeTransition(stack.GetTransitionType()) return
-    const root = match stack.GetRoot() {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    const window = match AppWindowOf(sit.WindowFrom(root.Pointer(), false)) {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    match stack.GetNative() {
-        Some(native): {
-            if native.Pointer() != root.Pointer() return
-        }
-        None: {
-            return
-        }
-    }
+    const root = stack.GetRoot() else { return }
+    const rootWindow = root.AsWindow() else { return }
+    const window = AppWindowOf(rootWindow) else { return }
+    const native = stack.GetNative() else { return }
+    if !sameWidget(native, root) return
     if !stack.IsAncestor(window.ContentArea()) return
     discard AttachPageTransition(stack)
 }
 
-// Gives every switch, page stack and popover of the process its motion
-// as it is first shown; later calls do nothing.
+/// Gives each switch, page stack and popover its motion when it maps.
 fn InstallWidgetMotion() void {
-    // SAFETY: main thread only; the hook lives for the process.
-    unsafe {
-        if widgetMotionInstalled != 0 return
-        widgetMotionInstalled = 1
-    }
-    const callback = cCallback<
-    extern c fn(*void, *void) void
-    >(
-        fn(widget *void) void {
-            widgetMotionMapped(widget)
-        },
-        userData = 2
-    )
-    const native = $callback.IntoNative()
-    // SAFETY: the closure is kept for the process with the hook.
-    unsafe {
-        discard sintyWidgetMapHook(native.Function, native.Data)
-    }
+    const installed = widgetMotionHook.Edit(fn(&hook Option<sit.Subscription>) bool { isPresent(hook) })
+    if installed return
+    const hook = sit.OnWidgetMapped(widgetMotionMapped)
+    widgetMotionHook.Edit(fn(&saved Option<sit.Subscription>) void capture(hook) { saved = .Some(hook) })
 }

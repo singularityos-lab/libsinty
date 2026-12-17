@@ -1,8 +1,8 @@
 package sinty
 
 import sit
-import sit.display
-import sit.gobject
+import sinty.collections as col
+import std.format
 
 export c var screenKeyboardBus usize as sinty_screen_keyboard_bus = 0
 
@@ -51,231 +51,171 @@ fn keyboardCall(bus Bus, method String, parameters Variant) bool {
     true
 }
 
-// Lets a remote control type into text fields of a TV window through
-// the on-screen keyboard service.
-struct TvTextKeys {
-    pointer *void
+struct tvKeyboardSession {
+    bus Bus
+    window sit.Window
+    focus sit.WidgetRef
+    editable sit.WidgetRef
+    closed u32
+    changed sit.Subscription
+    cursor sit.Subscription
+    focused sit.Subscription
+}
 
-    // Handles a key press in a window: while the keyboard is open the
-    // arrows, OK and Back drive it; otherwise OK on an untyped text field
-    // opens it. Tells whether the key was used.
+struct tvTextState {
+    typedOn Option<sit.WidgetRef>
+    typed bool
+    session Option<tvKeyboardSession>
+}
+
+@threadlocal
+var tvTextStates col.Map<tvTextState> = col.NewMap<tvTextState>()
+
+@threadlocal
+var nextTvTextState u64 = 0
+
+/// Connects the remote control to the screen keyboard for one window.
+struct TvTextKeys {
+    id u64
+
+    fn edit(self, change fn(&tvTextState) void) bool {
+        const key = format.U64(self.id)
+        tvTextStates.Edit(fn(&states col.Map<tvTextState>) bool capture(key, change) {
+            states.Edit(key, change)
+        })
+    }
+
+    fn session(self) Option<tvKeyboardSession> {
+        const key = format.U64(self.id)
+        tvTextStates.Edit(fn(&states col.Map<tvTextState>) Option<tvKeyboardSession> capture(key) {
+            var result Option<tvKeyboardSession> = .None
+            discard states.Visit(key, fn(state tvTextState) void capture(&result) {
+                result = state.session
+            })
+            result
+        })
+    }
+
     fn Key(self, window sit.IsWindow, keyval u32) bool {
-        if !isNull(ObjectPointer(self.pointer, "keys-editable-pointer")) {
-            return self.remoteKey(keyval)
-        }
-        const focus = match window.WindowGetFocus() {
-            Some(found): found
-            None: {
-                return false
+        if isPresent(self.session()) return self.remoteKey(keyval)
+        const native = window.AsWindow()
+        const focus = native.GetFocus() else { return false }
+        const editable = editableOf(focus) else { return false }
+        const printable = sit.KeyvalToUnicode(keyval) > 31
+        var typed = false
+        discard self.edit(fn(&state tvTextState) void capture(focus, printable, &typed) {
+            if !optionalWidgetIs(state.typedOn, focus) {
+                state.typedOn = .Some(focus)
+                state.typed = false
             }
-        }
-        const editable = match editableOf(focus) {
-            Some(found): found
-            None: {
-                return false
-            }
-        }
-        if focus.Pointer() != ObjectPointer(self.pointer, "keys-typed-on") {
-            SetObjectPointer(self.pointer, "keys-typed-on", focus.Pointer())
-            storeFlag(self.pointer, "keys-typed", false)
-        }
-        if display.KeyvalToUnicode(keyval) > 31 {
-            storeFlag(self.pointer, "keys-typed", true)
-        }
+            if printable { state.typed = true }
+            typed = state.typed
+        })
         if keyval != keyReturn() && keyval != keyPadEnter() return false
-        if storedFlag(self.pointer, "keys-typed") return false
-        self.open(window, focus, editable)
+        if typed return false
+        self.open(native, focus, editable.AsWidget())
     }
 
     fn remoteKey(self, keyval u32) bool {
-        const keyboard = match keyboardBus() {
-            Some(found): found
-            None: {
-                self.Release()
-                return false
-            }
-        }
+        const active = self.session() else { return false }
         const step = remoteAction(keyval)
         if step == "" return false
-        if !sendAction(keyboard, step) {
+        if !sendAction(active.bus, step) {
             self.Release()
             return false
         }
         true
     }
 
-    fn open(
-        self,
-        window sit.IsWindow,
-        focus sit.Widget,
-        editable sit.Editable
-    ) bool {
-        const keyboard = match keyboardBus() {
-            Some(found): found
-            None: {
-                return false
-            }
-        }
-        const opened = keyboardCall(
-            keyboard,
-            "Open",
-            VariantTuple2(
-                VariantText(editable.GetText()),
-                VariantInt32(editable.GetPosition())
-            )
-        )
+    fn open(self, window sit.Window, focus sit.WidgetRef, widget sit.WidgetRef) bool {
+        const keyboard = keyboardBus() else { return false }
+        const editable = widget.AsEditable() else { return false }
+        const opened = keyboardCall(keyboard, "Open", VariantTuple2(
+            VariantText(editable.GetText()), VariantInt32(editable.GetPosition())))
         if !opened return false
-        SetObjectReference(self.pointer, "keys-window", window.Pointer())
-        SetObjectReference(self.pointer, "keys-focus", focus.Pointer())
-        SetObjectReference(self.pointer, "keys-editable", editable.Pointer())
-        SetObjectPointer(self.pointer, "keys-window-pointer", window.Pointer())
-        SetObjectPointer(self.pointer, "keys-focus-pointer", focus.Pointer())
-        SetObjectPointer(
-            self.pointer,
-            "keys-editable-pointer",
-            editable.Pointer()
-        )
-        const keys = TvTextKeys { pointer = self.pointer }
         const closed = keyboard.Subscribe(
-            keyboardName(),
-            keyboardName(),
-            "Closed",
-            keyboardPath(),
-            "",
-            fn(sender String, parameters Variant) void capture(keys) {
+            keyboardName(), keyboardName(), "Closed", keyboardPath(), "",
+            fn(sender String, parameters Variant) void capture(self) {
                 discard sender
-                keys.onClosed(parameters.At(0).Bool())
+                self.onClosed(parameters.At(0).Bool())
             }
         )
-        SetObjectNumber(self.pointer, "keys-closed", f64.From(closed))
-        const changed = editable.ConnectChanged(fn() void capture(keys) {
-            keys.sendText()
-        })
-        setHandlerOf(self.pointer, "keys-changed", changed)
-        const cursor = gobject.ConnectNotice(
-            editable.Pointer(),
-            "notify::cursor-position",
-            fn() void capture(keys) {
-                keys.sendText()
-            }
-        )
-        setHandlerOf(self.pointer, "keys-cursor", cursor)
-        const focused = gobject.ConnectNotice(
-            window.Pointer(),
-            "notify::focus-widget",
-            fn() void capture(keys) {
-                keys.focusMoved()
-            }
-        )
-        setHandlerOf(self.pointer, "keys-focus-handler", focused)
-        true
+        const changed = editable.OnChanged(fn() void capture(self) { self.sendText() })
+        const cursor = widget.OnNotify("cursor-position", fn() void capture(self) { self.sendText() })
+        const focused = window.OnNotify("focus-widget", fn() void capture(self) { self.focusMoved() })
+        const session = tvKeyboardSession {
+            bus = keyboard window = window focus = focus editable = widget
+            closed = closed changed = changed cursor = cursor focused = focused
+        }
+        if self.edit(fn(&state tvTextState) void capture(session) {
+            state.session = .Some(session)
+        }) { return true }
+        releaseTvKeyboard(session)
+        false
     }
 
     fn focusMoved(self) void {
-        const shown = ObjectPointer(self.pointer, "keys-window-pointer")
-        if isNull(shown) return
-        const window = sit.WindowFrom(shown, false)
-        const current = match window.WindowGetFocus() {
-            Some(found): found.Pointer()
-            None: noPointer()
-        }
-        if current == ObjectPointer(self.pointer, "keys-focus-pointer") return
-        const sent = match keyboardBus() {
-            Some(keyboard): keyboardCall(keyboard, "Close", VariantTuple0())
-            None: false
-        }
-        if !sent {
-            self.Release()
-        }
+        const active = self.session() else { return }
+        if optionalWidgetIs(active.window.GetFocus(), active.focus) return
+        if !keyboardCall(active.bus, "Close", VariantTuple0()) { self.Release() }
     }
 
     fn sendText(self) void {
-        const pointer = ObjectPointer(self.pointer, "keys-editable-pointer")
-        if isNull(pointer) return
-        const keyboard = match keyboardBus() {
-            Some(found): found
-            None: {
-                return
-            }
+        const active = self.session() else { return }
+        const editable = active.editable.AsEditable() else {
+            self.Release()
+            return
         }
-        const editable = sit.EditableFrom(pointer, false)
-        const sent = keyboardCall(
-            keyboard,
-            "SetText",
-            VariantTuple2(
-                VariantText(editable.GetText()),
-                VariantInt32(editable.GetPosition())
-            )
-        )
-        if !sent {
+        if !keyboardCall(active.bus, "SetText", VariantTuple2(
+            VariantText(editable.GetText()), VariantInt32(editable.GetPosition()))) {
             self.Release()
         }
     }
 
     fn onClosed(self, accepted bool) void {
-        const pointer = ObjectPointer(self.pointer, "keys-focus-pointer")
-        if isNull(pointer) {
-            self.Release()
-            return
-        }
-        const focus = sit.WidgetFrom(gobject.Ref(pointer), true)
+        const active = self.session() else { return }
         self.Release()
-        if accepted {
-            discard activationTarget(focus).Activate()
+        if accepted && active.focus.IsAlive() {
+            discard activationTarget(active.focus).Activate()
         }
     }
 
-    // Closes the link to the keyboard and forgets the field.
     fn Release(self) void {
-        const stored = ObjectNumber(self.pointer, "keys-closed", 0.0)
-        const closed = RoundToInt(stored)
-        if closed != 0 {
-            match keyboardBus() {
-                Some(keyboard): {
-                    const id = u32.From(closed) else {
-                        return
-                    }
-                    keyboard.Unsubscribe(id)
-                }
-                None: {}
-            }
-        }
-        const editable = ObjectPointer(self.pointer, "keys-editable-pointer")
-        if !isNull(editable) {
-            gobject.Disconnect(
-                editable,
-                handlerOf(self.pointer, "keys-changed")
-            )
-            gobject.Disconnect(editable, handlerOf(self.pointer, "keys-cursor"))
-        }
-        const window = ObjectPointer(self.pointer, "keys-window-pointer")
-        if !isNull(window) {
-            gobject.Disconnect(
-                window,
-                handlerOf(self.pointer, "keys-focus-handler")
-            )
-        }
-        SetObjectNumber(self.pointer, "keys-closed", 0.0)
-        SetObjectNumber(self.pointer, "keys-changed", 0.0)
-        SetObjectNumber(self.pointer, "keys-cursor", 0.0)
-        SetObjectNumber(self.pointer, "keys-focus-handler", 0.0)
-        SetObjectPointer(self.pointer, "keys-window-pointer", noPointer())
-        SetObjectPointer(self.pointer, "keys-focus-pointer", noPointer())
-        SetObjectPointer(self.pointer, "keys-editable-pointer", noPointer())
-        ForgetObjectData(self.pointer, "keys-window")
-        ForgetObjectData(self.pointer, "keys-focus")
-        ForgetObjectData(self.pointer, "keys-editable")
+        var active Option<tvKeyboardSession> = .None
+        discard self.edit(fn(&state tvTextState) void capture(&active) {
+            active = replace state.session with .None
+        })
+        const session = active else { return }
+        releaseTvKeyboard(session)
+    }
+
+    fn Dispose(self) void {
+        self.Release()
+        const key = format.U64(self.id)
+        tvTextStates.Edit(fn(&states col.Map<tvTextState>) void capture(key) {
+            discard states.Remove(key)
+        })
     }
 }
 
-// Makes a remote keyboard link for a window.
+fn releaseTvKeyboard(session tvKeyboardSession) void {
+    if session.closed != 0 { session.bus.Unsubscribe(session.closed) }
+    session.changed.Cancel()
+    session.cursor.Cancel()
+    session.focused.Cancel()
+}
+
+/// Makes a remote keyboard link for a window.
 fn NewTvTextKeys() TvTextKeys {
-    // SAFETY: the holder is a plain GObject owned by the caller.
-    unsafe {
-        return TvTextKeys {
-            pointer = newObject(typeFromName(cString("GObject")), nullPointer())
-        }
-    }
+    const id = nextTvTextState.Edit(fn(&last u64) u64 {
+        last += 1
+        last
+    })
+    const key = format.U64(id)
+    tvTextStates.Edit(fn(&states col.Map<tvTextState>) void capture(key) {
+        states.Set(key, tvTextState { typedOn = .None typed = false session = .None })
+    })
+    TvTextKeys { id = id }
 }
 
 fn sendAction(keyboard Bus, named String) bool {
@@ -306,30 +246,29 @@ fn remoteAction(keyval u32) String {
     ""
 }
 
-fn editableOf(focus sit.Widget) Option<sit.Editable> {
-    if gobject.InstanceIsA(focus.Pointer(), sit.EditableType()) {
-        return .Some(sit.EditableFrom(focus.Pointer(), false))
+fn editableOf(focus sit.Widget) Option<sit.EditableRef> {
+    var node Option<sit.WidgetRef> = .Some(focus.AsWidget())
+    while true {
+        const current = node else { return .None }
+        match current.AsEditable() {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        node = current.GetParent()
     }
-    match focus.GetAncestor(sit.EditableType()) {
-        Some(found): .Some(sit.EditableFrom(found.Pointer(), false))
-        None: .None
-    }
+    .None
 }
 
-fn activationTarget(focus sit.Widget) sit.Widget {
-    match focus.GetAncestor(sit.EntryType()) {
-        Some(found): {
-            return found
+fn activationTarget(focus sit.Widget) sit.WidgetRef {
+    var node = focus.GetParent()
+    while true {
+        const current = node else { return focus.AsWidget() }
+        if isPresent(current.AsEntry()) || isPresent(current.AsSearchEntry()) {
+            return current
         }
-        None: {}
+        node = current.GetParent()
     }
-    match focus.GetAncestor(sit.SearchEntryType()) {
-        Some(found): {
-            return found
-        }
-        None: {}
-    }
-    sit.WidgetFrom(focus.Pointer(), false)
+    focus.AsWidget()
 }
 
 fn setHandlerOf(instance *void, key String, id u64) void {

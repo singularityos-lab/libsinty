@@ -1,12 +1,9 @@
 package sinty
 
 import reals
+import sinty.collections as col
 import sit
-import sit.cairo
-import sit.display
-import sit.gobject as gobject
-import std.text
-import texts
+import std.format
 
 fn tileKey(column i32, row i32) String {
     indexText(column) + "," + indexText(row)
@@ -18,20 +15,9 @@ fn floorInt(value f64) i32 {
 
 // Returns the scale of the surface a widget draws on, such as 2 on a
 // HiDPI output, or its integer scale factor before it is shown.
-fn DeviceScale(widget sit.IsWidget) f64 {
-    const plain = sit.WidgetFrom(widget.Pointer(), false)
-    match plain.GetNative() {
-        Some(native): {
-            match native.GetSurface() {
-                Some(surface): {
-                    return surface.GetScale()
-                }
-                None: {}
-            }
-        }
-        None: {}
-    }
-    FloatOfInt(plain.GetScaleFactor())
+fn DeviceScale(widget sit.Widget) f64 {
+    const native = widget.GetNative() else { return FloatOfInt(widget.GetScaleFactor()) }
+    native.GetSurfaceScale()
 }
 
 // Rounds a length to the device pixel grid of a scale.
@@ -39,176 +25,176 @@ fn SnapToPixels(value f64, scale f64) f64 {
     reals.Rounded(value * scale) / scale
 }
 
-// Holds square tiles of a large drawing rendered once and reused while
-// the view scrolls, so only newly exposed tiles are drawn again.
+struct tileEntry {
+    texture sit.Texture
+    column i32
+    row i32
+    used u64
+    order u64
+}
+
+struct tileCacheState {
+    tiles col.Map<tileEntry>
+    size i32
+    maximum i32
+    scale f64
+    frame u64
+    sequence u64
+    made i32
+    reused i32
+}
+
+@threadlocal
+var tileCaches col.Map<tileCacheState> = col.NewMap<tileCacheState>()
+
+@threadlocal
+var nextTileCache u64 = 0
+
+/// Keeps rendered tiles while the viewport moves.
 struct TileCache {
-    // Holds the object the tiles live on.
-    State gobject.Object
+    id u64
 
-    fn pointer(self) *void {
-        self.State.Pointer()
+    fn edit(self, change fn(&tileCacheState) void) void {
+        const key = format.U64(self.id)
+        tileCaches.Edit(fn(&caches col.Map<tileCacheState>) void capture(key, change) {
+            discard caches.Edit(key, change)
+        })
     }
 
-    fn keys(self) texts.List {
-        const joined = ObjectText(self.pointer(), "tile-keys")
-        if joined == "" return texts.NewList()
-        texts.Split(joined, 124)
+    fn read<T>(self, $fallback T, visit fn(tileCacheState) T) T {
+        const key = format.U64(self.id)
+        var result = fallback
+        tileCaches.Edit(fn(&caches col.Map<tileCacheState>) void capture(key, visit, &result) {
+            discard caches.Visit(key, fn(state tileCacheState) void capture(visit, &result) {
+                result = visit(state)
+            })
+        })
+        result
     }
 
-    fn setKeys(self, keys texts.List) void {
-        SetObjectText(self.pointer(), "tile-keys", texts.Join(keys, "|"))
-    }
-
-    // Returns the side of a tile in content units.
     fn TileSize(self) i32 {
-        RoundToInt(ObjectNumber(self.pointer(), "tile-size", 256.0))
+        self.read<i32>(256, fn(state tileCacheState) i32 { state.size })
     }
 
-    // Returns the most tiles kept.
     fn MaxTiles(self) i32 {
-        RoundToInt(ObjectNumber(self.pointer(), "tile-max", 256.0))
+        self.read<i32>(256, fn(state tileCacheState) i32 { state.maximum })
     }
 
-    // Changes the most tiles kept; the least recently used go first.
     fn SetMaxTiles(self, count i32) void {
-        SetObjectNumber(self.pointer(), "tile-max", FloatOfInt(count))
+        self.edit(fn(&state tileCacheState) void capture(count) { state.maximum = count })
     }
 
-    // Returns how many tiles the last frame had to draw.
     fn RenderedLastFrame(self) i32 {
-        RoundToInt(ObjectNumber(self.pointer(), "tile-made", 0.0))
+        self.read<i32>(0, fn(state tileCacheState) i32 { state.made })
     }
 
-    // Returns how many tiles the last frame reused.
     fn ReusedLastFrame(self) i32 {
-        RoundToInt(ObjectNumber(self.pointer(), "tile-reused", 0.0))
+        self.read<i32>(0, fn(state tileCacheState) i32 { state.reused })
     }
 
-    fn dropTile(self, key String) void {
-        ForgetObjectData(self.pointer(), "tile:" + key)
-        ForgetObjectData(self.pointer(), "tile-used:" + key)
-    }
-
-    // Drops every tile, after the whole drawing changed.
     fn Invalidate(self) void {
-        const keys = self.keys()
-        var index = 0
-        while index < keys.Len() {
-            self.dropTile(keys.At(index))
-            index = index + 1
-        }
-        SetObjectText(self.pointer(), "tile-keys", "")
+        self.edit(fn(&state tileCacheState) void { state.tiles.Clear() })
     }
 
-    // Drops the tiles that touch a rectangle of content, after that part
-    // changed.
     fn InvalidateArea(self, x f64, y f64, width f64, height f64) void {
         const size = FloatOfInt(self.TileSize())
         const left = floorInt(x / size)
         const right = floorInt((x + width) / size)
         const top = floorInt(y / size)
         const bottom = floorInt((y + height) / size)
-        const keys = self.keys()
-        var kept = texts.NewList()
-        var index = 0
-        while index < keys.Len() {
-            const key = keys.At(index)
-            index = index + 1
-            const parts = texts.Split(key, 44)
-            if parts.Len() != 2 {
-                continue
+        self.edit(fn(&state tileCacheState) void capture(left, right, top, bottom) {
+            var index = state.tiles.Len() - 1
+            while index >= 0 {
+                const key = state.tiles.KeyAt(index)
+                var intersects = false
+                state.tiles.VisitAt(index, fn(tile tileEntry) void capture(left, right, top, bottom, &intersects) {
+                    intersects = tile.column >= left && tile.column <= right && tile.row >= top && tile.row <= bottom
+                })
+                if intersects { discard state.tiles.Remove(key) }
+                index -= 1
             }
-            const column = tileCoordinate(parts.At(0))
-            const row = tileCoordinate(parts.At(1))
-            const inside = column >= left && column <= right && row >= top &&
-                row <= bottom
-            if inside {
-                self.dropTile(key)
-                continue
-            }
-            kept.Append(key + "")
-        }
-        self.setKeys(kept)
+        })
     }
 
-    fn render(
-        self,
-        column i32,
-        row i32,
-        scale f64,
-        draw fn(cairo.Context, f64, f64, f64, f64) void
-    ) Option<display.Texture> {
+    fn render(self, column i32, row i32, scale f64, draw fn(sit.Canvas, f64, f64, f64, f64) void) Option<sit.Texture> {
         const size = self.TileSize()
         const side = CeilToInt(FloatOfInt(size) * scale)
-        const surface = cairo.NewImageSurface(side, side)
-        if !surface.IsValid() return .None
-        const context = cairo.NewContext(surface)
+        if side <= 0 return .None
+        const surface = sit.NewImageSurface(side, side)
+        if surface.Status() != 0 return .None
+        const cr = sit.NewCanvas(surface)
         const x = FloatOfInt(column * size)
         const y = FloatOfInt(row * size)
         const length = FloatOfInt(size)
-        context.Scale(scale, scale)
-        context.Translate(0.0 - x, 0.0 - y)
-        context.Rectangle(x, y, length, length)
-        context.Clip()
-        draw(context, x, y, length, length)
-        const texture = display.NewTextureFromSurface(surface) else {
-            return .None
-        }
-        .Some(texture)
+        cr.Scale(scale, scale)
+        cr.Translate(0.0 - x, 0.0 - y)
+        cr.Rectangle(x, y, length, length)
+        cr.Clip()
+        draw(cr, x, y, length, length)
+        .Some(surface.Texture())
     }
 
     fn trim(self) void {
-        const keys = self.keys()
-        const extra = keys.Len() - self.MaxTiles()
-        if extra <= 0 return
-        var dropped = 0
-        var kept = texts.NewList()
-        var index = 0
-        while index < keys.Len() {
-            kept.Append(keys.At(index) + "")
-            index = index + 1
-        }
-        while dropped < extra {
-            var oldest = 0
-            var oldestUsed = -1.0
-            var at = 0
-            while at < kept.Len() {
-                const used = ObjectNumber(self.pointer(),
-                    "tile-used:" + kept.At(at), 0.0)
-                if oldestUsed < 0.0 || used < oldestUsed {
-                    oldest = at
-                    oldestUsed = used
-                }
-                at = at + 1
+        self.edit(fn(&state tileCacheState) void {
+            while state.tiles.Len() > state.maximum && !state.tiles.IsEmpty() {
+                var oldest = ""
+                var frame u64 = 0
+                var order u64 = 0
+                state.tiles.Each(fn(key String, tile tileEntry) void capture(&oldest, &frame, &order) {
+                    if oldest == "" || tile.used < frame || (tile.used == frame && tile.order < order) {
+                        oldest = key + ""
+                        frame = tile.used
+                        order = tile.order
+                    }
+                })
+                discard state.tiles.Remove(oldest)
             }
-            self.dropTile(kept.At(oldest))
-            kept = kept.WithoutAt(oldest)
-            dropped = dropped + 1
-        }
-        self.setKeys(kept)
+        })
     }
 
-    // Draws the part of the content under a viewport, at contentX and
-    // contentY, reusing tiles and calling draw for the missing ones with a
-    // context already placed in content units and the tile's rectangle.
+    fn reuse(self, key String, frame u64) Option<sit.Texture> {
+        var result Option<sit.Texture> = .None
+        self.edit(fn(&state tileCacheState) void capture(key, frame, &result) {
+            discard state.tiles.Edit(key, fn(&tile tileEntry) void capture(frame, &result) {
+                tile.used = frame
+                result = .Some(tile.texture)
+            })
+        })
+        result
+    }
+
+    fn store(self, key String, texture sit.Texture, column i32, row i32, frame u64) void {
+        self.edit(fn(&state tileCacheState) void capture(key, texture, column, row, frame) {
+            state.sequence += 1
+            state.tiles.Set(key, tileEntry {
+                texture = texture column = column row = row used = frame order = state.sequence
+            })
+        })
+    }
+
+    /// Draws the visible rectangle, rendering a tile only when it is missing.
     fn Snapshot(
         self,
         snapshot Snapshot,
-        widget sit.IsWidget,
+        widget sit.Widget,
         viewport Bounds,
         contentX f64,
         contentY f64,
-        draw fn(cairo.Context, f64, f64, f64, f64) void
+        draw fn(sit.Canvas, f64, f64, f64, f64) void
     ) void {
-        const pointer = self.pointer()
         const scale = DeviceScale(widget)
-        if scale != ObjectNumber(pointer, "tile-scale", 0.0) {
-            SetObjectNumber(pointer, "tile-scale", scale)
-            self.Invalidate()
-        }
-        const frame = ObjectNumber(pointer, "tile-frame", 0.0) + 1.0
-        SetObjectNumber(pointer, "tile-frame", frame)
+        if scale <= 0.0 return
+        var frame u64 = 0
+        self.edit(fn(&state tileCacheState) void capture(scale, &frame) {
+            if state.scale != scale {
+                state.scale = scale
+                state.tiles.Clear()
+            }
+            state.frame += 1
+            frame = state.frame
+        })
         const size = self.TileSize()
+        if size <= 0 return
         const length = FloatOfInt(size)
         const vx = SnapToPixels(viewport.X, scale)
         const vy = SnapToPixels(viewport.Y, scale)
@@ -220,70 +206,63 @@ struct TileCache {
         const bottom = floorInt((cy + viewport.Height) / length)
         var made = 0
         var reused = 0
-        var keys = self.keys()
         snapshot.PushClip(vx, vy, viewport.Width, viewport.Height)
         var row = top
         while row <= bottom {
             var column = left
             while column <= right {
                 const key = tileKey(column, row)
-                var texture = ObjectPointer(pointer, "tile:" + key)
-                if texture == nullPointer() {
-                    match self.render(column, row, scale, draw) {
-                        Some(fresh): {
-                            SetObjectReference(pointer, "tile:" + key,
-                                fresh.Pointer())
-                            texture = fresh.Pointer()
-                            keys.Append(key + "")
-                            made = made + 1
+                const x = vx + FloatOfInt(column * size) - cx
+                const y = vy + FloatOfInt(row * size) - cy
+                var texture = self.reuse(key, frame)
+                if isPresent(texture) {
+                    reused += 1
+                } else {
+                    texture = self.render(column, row, scale, draw)
+                    match texture {
+                        Some(found): {
+                            self.store(key, found, column, row, frame)
+                            made += 1
                         }
                         None: {}
                     }
-                } else {
-                    reused = reused + 1
                 }
-                if texture != nullPointer() {
-                    SetObjectNumber(pointer, "tile-used:" + key, frame)
-                    const x = vx + FloatOfInt(column * size) - cx
-                    const y = vy + FloatOfInt(row * size) - cy
-                    const area [4]f32 = [narrowFloat(x), narrowFloat(y),
-                        narrowFloat(length), narrowFloat(length)]
-                    sit.SnapshotAppendScaledTexture(snapshot.Pointer(),
-                        display.TextureFrom(texture, false), .Nearest, area)
+                match texture {
+                    Some(found): snapshot.Native.AppendScaledTexture(found, .Nearest, x, y, length, length)
+                    None: {}
                 }
-                column = column + 1
+                column += 1
             }
-            row = row + 1
+            row += 1
         }
         snapshot.Pop()
-        self.setKeys(keys)
-        SetObjectNumber(pointer, "tile-made", FloatOfInt(made))
-        SetObjectNumber(pointer, "tile-reused", FloatOfInt(reused))
+        self.edit(fn(&state tileCacheState) void capture(made, reused) {
+            state.made = made
+            state.reused = reused
+        })
         self.trim()
     }
+
+    fn drop(&self) void {
+        const key = format.U64(self.id)
+        tileCaches.Edit(fn(&caches col.Map<tileCacheState>) void capture(key) {
+            discard caches.Remove(key)
+        })
+    }
 }
 
-fn tileCoordinate(value String) i32 {
-    var negative = false
-    var digits = value + ""
-    if text.StartsWith(value, "-") {
-        negative = true
-        digits = texts.Slice(value, 1, text.ByteLen(value))
-    }
-    const parsed = texts.ParseUnsigned(digits, 10, 31) else {
-        return 0
-    }
-    const magnitude = i32.From(parsed) else {
-        return 0
-    }
-    if negative return 0 - magnitude
-    magnitude
-}
-
-// Creates an empty cache of tiles of a side in content units.
+/// Creates an empty cache of square tiles.
 fn NewTileCache(tileSize i32) TileCache {
-    const state = NewStateObject()
-    SetObjectNumber(state.Pointer(), "tile-size", FloatOfInt(tileSize))
-    SetObjectNumber(state.Pointer(), "tile-max", 256.0)
-    TileCache { State = state }
+    const id = nextTileCache.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const key = format.U64(id)
+    tileCaches.Edit(fn(&caches col.Map<tileCacheState>) void capture(key, tileSize) {
+        caches.Set(key, tileCacheState {
+            tiles = col.NewMap<tileEntry>() size = tileSize maximum = 256
+            scale = 0.0 frame = 0 sequence = 0 made = 0 reused = 0
+        })
+    })
+    TileCache { id = id }
 }

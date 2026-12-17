@@ -2,15 +2,11 @@ package sinty
 
 import sinty.collections as col
 import sit
-import sit.cairo as cairo
-import sit.display as display
 import sit.gio
-import sit.gobject
-import sit.render as render
 import std.format
-import std.parse
 
-export c var effectSettings usize as sinty_effect_settings = 0
+@threadlocal
+var effectSettings Option<gio.Settings> = .None
 
 // Picks what the compositor draws behind translucent surfaces.
 enum BackgroundEffectMode {
@@ -53,7 +49,7 @@ fn backgroundEffectCode(mode BackgroundEffectMode) u32 {
 }
 
 fn settingsHas(settings gio.Settings, key String) bool {
-    const schema = gobject.GetStringProperty(settings.Pointer(), "schema-id")
+    const schema = settings.GetSchemaId()
     gio.SchemaHasKey(schema, key)
 }
 
@@ -88,22 +84,16 @@ fn ReadBackgroundStrength(settings Option<gio.Settings>) i32 {
 }
 
 fn cachedStrength() i32 {
-    // SAFETY: main thread only; the cached settings live for the process.
-    unsafe {
-        if effectSettings == 0 {
-            match SafeSettings(desktopSchema()) {
-                Some(desktop): {
-                    const kept = gobject.Ref(desktop.Pointer())
-                    effectSettings = pointerAddress(kept)
-                }
-                None: {
-                    return 60
-                }
-            }
-        }
-        const cached = pointerFromAddress<*void>(effectSettings)
-        return strengthOf(gio.SettingsFrom(cached, false))
+    const cached = effectSettings.Edit(fn(&stored Option<gio.Settings>) Option<gio.Settings> { stored })
+    match cached {
+        Some(found): { return strengthOf(found) }
+        None: {}
     }
+    const settings = SafeSettings(desktopSchema()) else { return 60 }
+    effectSettings.Edit(fn(&stored Option<gio.Settings>) void capture(settings) {
+        stored = .Some(settings)
+    })
+    strengthOf(settings)
 }
 
 fn strengthOf(settings gio.Settings) i32 {
@@ -116,10 +106,10 @@ fn strengthOf(settings gio.Settings) i32 {
 
 // Sets the style classes of a widget for a background effect.
 fn UpdateBackgroundEffectClasses(
-    widget sit.IsWidget,
+    widget sit.Widget,
     mode BackgroundEffectMode
 ) void {
-    const target = sit.WidgetFrom(widget.Pointer(), false)
+    const target = widget.AsWidget()
     const code = backgroundEffectCode(mode)
     const glass = code == 1 || code == 3
     if !glass {
@@ -143,23 +133,13 @@ fn UpdateBackgroundEffectClasses(
     }
 }
 
-fn nativeEffectOf(mode BackgroundEffectMode) display.BackgroundEffect {
+fn nativeEffectOf(mode BackgroundEffectMode) sit.BackgroundEffect {
     match mode {
         Disabled: .Disabled
         Glass: .Glass
         Blur: .Blur
         Liquid: .Liquid
     }
-}
-
-fn effectSurface(widget sit.Widget) Option<display.Surface> {
-    const native = match widget.GetNative() {
-        Some(found): found
-        None: {
-            return .None
-        }
-    }
-    native.GetSurface()
 }
 
 fn effectStrength() u32 {
@@ -178,7 +158,7 @@ fn floorToInt(value f64) i32 {
 // Sets the background effect of the surface of a widget over an area of
 // it, or over the whole surface when the area is empty.
 fn ApplyBackgroundEffect(
-    widget sit.IsWidget,
+    widget sit.Widget,
     mode BackgroundEffectMode,
     x i32,
     y i32,
@@ -186,44 +166,33 @@ fn ApplyBackgroundEffect(
     height i32
 ) void {
     UpdateBackgroundEffectClasses(widget, mode)
-    const target = sit.WidgetFrom(widget.Pointer(), false)
+    const target = widget.AsWidget()
     if !target.GetMapped() return
-    const surface = match effectSurface(target) {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    const offset = match target.GetNative() {
-        Some(native): native.GetSurfaceTransform()
-        None: {
-            return
-        }
-    }
+    const native = target.GetNative() else { return }
+    const offset = native.GetSurfaceTransform()
     const area = if width > 0 && height > 0 {
-        Option<display.Rectangle>.Some(display.Rectangle {
-            X = x + floorToInt(offset.X)
-            Y = y + floorToInt(offset.Y)
+        Option<sit.RectangleInt>.Some(sit.RectangleInt {
+            X = x + floorToInt(offset[0])
+            Y = y + floorToInt(offset[1])
             Width = width
             Height = height
         })
     } else {
-        Option<display.Rectangle>.None
+        Option<sit.RectangleInt>.None
     }
-    discard display.WaylandSurfaceSetBackgroundEffect(
-        surface, nativeEffectOf(mode), area, effectStrength())
+    discard native.SetBackgroundEffect(nativeEffectOf(mode), area, effectStrength())
 }
 
 fn regionKey(
-    region cairo.Region,
+    &region sit.Region,
     mode BackgroundEffectMode,
     strength u32
 ) String {
     var key = BackgroundEffectToken(mode) + ":" + format.U32(strength)
-    const count = cairo.RegionRectangleCount(region)
+    const count = sit.RegionRectangleCount(&region)
     var index = 0
     while index < count {
-        match cairo.RegionRectangle(region, index) {
+        match sit.RegionRectangle(&region, index) {
             Some(area): {
                 const origin = format.I32(area.X) + "," + format.I32(area.Y)
                 const size =
@@ -237,13 +206,13 @@ fn regionKey(
     key
 }
 
-fn unionRegion(into cairo.Region, from cairo.Region) void {
-    const count = cairo.RegionRectangleCount(from)
+fn unionRegion(&into sit.Region, &from sit.Region) void {
+    const count = sit.RegionRectangleCount(&from)
     var index = 0
     while index < count {
-        match cairo.RegionRectangle(from, index) {
+        match sit.RegionRectangle(&from, index) {
             Some(area): {
-                discard cairo.RegionUnionRectangle(into, area)
+                discard sit.RegionUnionRectangle(&into, area)
             }
             None: {}
         }
@@ -252,8 +221,8 @@ fn unionRegion(into cairo.Region, from cairo.Region) void {
 }
 
 fn effectCornerRadius(
-    surface display.Surface,
-    &shapes col.Vec<sit.Widget>
+    native sit.Native,
+    &shapes col.Vec<sit.WidgetRef>
 ) void {
     var radius = 0.0
     var index = 0
@@ -272,35 +241,35 @@ fn effectCornerRadius(
         shapes.Put(index, $shape)
         index += 1
     }
-    discard display.WaylandSurfaceSetBackgroundEffectCornerRadius(
-        surface, RoundToUnsigned(radius))
+    discard native.SetBackgroundEffectCornerRadius(RoundToUnsigned(radius))
 }
 
 // Sets the background effect of a window behind the border boxes of some
 // of its widgets, with their CSS corners. Falls back to the whole surface
 // when the toolkit cannot shape the effect.
 fn ApplyBackgroundShapes(
-    window sit.IsWidget,
-    &shapes col.Vec<sit.Widget>,
+    window sit.Widget,
+    &shapes col.Vec<sit.WidgetRef>,
     mode BackgroundEffectMode
 ) void {
     UpdateBackgroundEffectClasses(window, mode)
-    const target = sit.WidgetFrom(window.Pointer(), false)
+    const target = window.AsWidget()
     if !target.GetMapped() return
     if applyShapedEffect(target, &shapes, mode) return
     ApplyBackgroundEffect(target, mode, 0, 0, 0, 0)
 }
 
-fn shapesRegion(&shapes col.Vec<sit.Widget>) Option<cairo.Region> {
-    const region = cairo.NewRegion()
+fn shapesRegion(&shapes col.Vec<sit.WidgetRef>) Option<own sit.Region> {
+    var region = sit.NewRegion()
     var index = 0
     var complete = true
     while index < shapes.Len() {
         const shape = shapes.Take(index)
         if shape.GetMapped() {
-            match shape.CreateBorderRegion(shape, render.NewTransform()) {
+            match shape.CreateBorderRegion(sit.NewTransform()) {
                 Some(found): {
-                    unionRegion(region, found)
+                    var source = found
+                    unionRegion(&region, &source)
                 }
                 None: {
                     complete = false
@@ -316,149 +285,73 @@ fn shapesRegion(&shapes col.Vec<sit.Widget>) Option<cairo.Region> {
 
 fn applyShapedEffect(
     target sit.Widget,
-    &shapes col.Vec<sit.Widget>,
+    &shapes col.Vec<sit.WidgetRef>,
     mode BackgroundEffectMode
 ) bool {
-    const surface = match effectSurface(target) {
-        Some(found): found
-        None: {
-            return false
-        }
-    }
-    const region = match shapesRegion(&shapes) {
-        Some(found): found
-        None: {
-            return false
-        }
-    }
-    effectCornerRadius(surface, &shapes)
+    const native = target.GetNative() else { return false }
+    var region = shapesRegion(&shapes) else { return false }
+    effectCornerRadius(native, &shapes)
     var strength = effectStrength()
     if strength > 100 {
         strength = 100
     }
-    const key = regionKey(region, mode, strength)
-    const applied = ObjectText(surface.Pointer(), "singularity-card-effect")
+    const key = regionKey(&region, mode, strength)
+    const applied = widgetText(target, "singularity-card-effect")
     if applied == key return true
-    if !display.WaylandSurfaceSetBackgroundEffectRegion(
-        surface, nativeEffectOf(mode), region, strength) {
+    if !native.SetBackgroundEffectRegion(nativeEffectOf(mode), &region, strength) {
         return false
     }
-    SetObjectText(surface.Pointer(), "singularity-card-effect", key)
+    setWidgetText(target, "singularity-card-effect", key)
     true
 }
 
-fn trackedMode(window *void) BackgroundEffectMode {
-    BackgroundEffectModeFromToken(ObjectText(window, "effect-mode"))
+fn trackedMode(widget sit.Widget) BackgroundEffectMode {
+    BackgroundEffectModeFromToken(widgetText(widget, "effect-mode"))
 }
 
-fn refreshTracked(window *void) void {
-    EmitObjectEvent(window, "effect-apply")
-}
-
-// Keeps the background effect of a window behind the widgets shapes
-// returns: on every frame, when it maps, and when the desktop effect
-// setting changes.
+/// Keeps the background effect behind the current border boxes of the supplied widgets.
 fn TrackBackgroundEffect(
-    window sit.IsWidget,
-    $shapes fn() col.Vec<sit.Widget>
+    window sit.Widget,
+    $shapes fn() col.Vec<sit.WidgetRef>
 ) void {
-    const pointer = window.Pointer()
-    const target = sit.WidgetFrom(pointer, false)
+    const target = window.AsWidget()
     const settings = SafeSettings(desktopSchema())
     const mode = ReadBackgroundEffect(settings)
-    SetObjectText(pointer, "effect-mode", BackgroundEffectToken(mode))
+    setWidgetText(target, "effect-mode", BackgroundEffectToken(mode))
     UpdateBackgroundEffectClasses(target, mode)
-    OnObjectEvent(pointer, "effect-apply", fn() void capture(pointer, $shapes) {
+    onWidgetEvent(target, "effect-apply", fn() void capture(target, $shapes) {
         var found = shapes()
-        const widget = sit.WidgetFrom(pointer, false)
-        ApplyBackgroundShapes(widget, &found, trackedMode(pointer))
+        ApplyBackgroundShapes(target, &found, trackedMode(target))
     })
     match settings {
         Some(source): {
             if settingsHas(source, "background-effect") {
-                watchEffectSetting(pointer, source)
+                watchEffectSetting(target, source)
+            } else {
+                source.Close()
             }
         }
         None: {}
     }
-    // FCS4001: the handler lives as long as the window.
-    discard target.ConnectRealize(fn() void capture(pointer) {
-        watchFrameClock(pointer)
+    discard target.OnMap(fn() void capture(target) { emitWidgetEvent(target, "effect-apply") })
+    discard target.OnAfterPaint(fn() void capture(target) { emitWidgetEvent(target, "effect-apply") })
+}
+
+fn watchEffectSetting(target sit.WidgetRef, source gio.Settings) void {
+    discard WatchSetting(source, "background-effect", fn() void capture(target, source) {
+        settingChanged(target, source)
     })
-    if target.GetRealized() {
-        watchFrameClock(pointer)
+    if settingsHas(source, "dink") {
+        discard WatchSetting(source, "dink", fn() void capture(target, source) {
+            settingChanged(target, source)
+        })
     }
-    // FCS4001: the handler lives as long as the window.
-    discard target.ConnectUnrealize(fn() void capture(pointer) {
-        forgetFrameClock(pointer)
-    })
-    // FCS4001: the handler lives as long as the window.
-    discard gobject.ConnectBareAfter(
-        pointer,
-        "map",
-        fn() void capture(pointer) {
-            refreshTracked(pointer)
-        }
-    )
+    discard target.OnDestroy(fn() void capture(source) { source.Close() })
 }
 
-fn watchEffectSetting(pointer *void, source gio.Settings) void {
-    const held = gobject.Ref(source.Pointer())
-    const effect = WatchSetting(
-        source,
-        "background-effect",
-        fn() void capture(pointer, held) {
-            settingChanged(pointer, held)
-        }
-    )
-    const paper = WatchSetting(
-        source,
-        "dink",
-        fn() void capture(pointer, held) {
-            settingChanged(pointer, held)
-        }
-    )
-    // FCS4001: the handler lives as long as the window.
-    discard sit.WidgetFrom(pointer, false).ConnectDestroy(
-        fn() void capture(held, effect, paper) {
-            gobject.Disconnect(held, effect)
-            gobject.Disconnect(held, paper)
-            gobject.Unref(held)
-        }
-    )
-}
-
-fn settingChanged(pointer *void, held *void) void {
-    const current = ReadBackgroundEffect(.Some(gio.SettingsFrom(held, false)))
-    SetObjectText(pointer, "effect-mode", BackgroundEffectToken(current))
-    refreshTracked(pointer)
-}
-
-fn watchFrameClock(pointer *void) void {
-    const clock = sit.FrameClock(pointer)
-    if isNull(clock) return
-    const handler = gobject.ConnectBare(
-        clock,
-        "after-paint",
-        fn() void capture(pointer) {
-            refreshTracked(pointer)
-        }
-    )
-    SetObjectPointer(pointer, "effect-clock", clock)
-    SetObjectText(pointer, "effect-paint", format.U64(handler))
-}
-
-fn forgetFrameClock(pointer *void) void {
-    const clock = ObjectPointer(pointer, "effect-clock")
-    const handler = parse.U64(ObjectText(pointer, "effect-paint")) else {
-        return
-    }
-    if !isNull(clock) && handler != 0 {
-        gobject.Disconnect(clock, handler)
-    }
-    // SAFETY: a null pointer clears the stored clock.
-    unsafe {
-        SetObjectPointer(pointer, "effect-clock", null<*void>())
-    }
-    SetObjectText(pointer, "effect-paint", "")
+fn settingChanged(target sit.WidgetRef, source gio.Settings) void {
+    if !target.IsAlive() return
+    const current = ReadBackgroundEffect(.Some(source))
+    setWidgetText(target, "effect-mode", BackgroundEffectToken(current))
+    emitWidgetEvent(target, "effect-apply")
 }

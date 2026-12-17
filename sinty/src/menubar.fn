@@ -1,47 +1,10 @@
 package sinty
 
-import reals
+import gvariant
+import sinty.collections as col
 import sit
-import sit.gio
-import sit.glib
-import sit.gobject
+import std.format
 import std.text
-import texts
-
-fn groupHasAction(group *void, name String) bool {
-    if isNull(group) return false
-    const named = glib.NewCText(name)
-    // SAFETY: the group is a live GActionGroup and the name outlives the call.
-    unsafe {
-        return hasAction(group, named.Pointer()) != 0
-    }
-}
-
-fn groupActionEnabled(group *void, name String) bool {
-    const named = glib.NewCText(name)
-    // SAFETY: the group is a live GActionGroup and the name outlives the call.
-    unsafe {
-        return actionEnabled(group, named.Pointer()) != 0
-    }
-}
-
-fn groupActionState(group *void, name String) Option<Variant> {
-    const named = glib.NewCText(name)
-    // SAFETY: the group is live; the state comes back with a new reference.
-    unsafe {
-        return VariantFromFull(actionState(group, named.Pointer()))
-    }
-}
-
-fn groupActivate(group *void, name String, target Option<Variant>) void {
-    const named = glib.NewCText(name)
-    const parameter = match target {
-        Some(value): value.Pointer()
-        None: noPointer()
-    }
-    // SAFETY: the group is live; the parameter is borrowed for the call.
-    unsafe { activateAction(group, named.Pointer(), parameter) }
-}
 
 struct actionName {
     prefix String
@@ -64,275 +27,270 @@ fn splitActionName(full String) Option<actionName> {
     .Some(actionName { prefix = prefix name = name })
 }
 
-// Shows the top level entries of a menu model as a row of buttons; each
-// opens its submenu in a popover, and moving the pointer across the row
-// while one is open opens the next. Entries run through action groups
-// registered by prefix.
+struct menuActionGroup implements sit.IsActionGroup {
+    handle sit.WidgetId
+
+    fn GroupHandle(self) sit.WidgetId {
+        self.handle
+    }
+}
+
+struct menuBarState {
+    groups col.Map<menuActionGroup>
+    prefetch col.Map<sit.Subscription>
+}
+
+@threadlocal
+var menuBars col.Map<menuBarState> = col.NewMap<menuBarState>()
+
+fn menuModelKey(model sit.MenuModel) String {
+    const handle = model.MenuModelHandle()
+    format.U64((u64.From(handle.Generation) << 32) | u64.From(handle.Slot))
+}
+
+fn menuModelText(model sit.MenuModel, index i32, attribute String) String {
+    match model.GetItemAttribute(index, attribute) {
+        Some(shown): shown
+        None: ""
+    }
+}
+
+/// Shows a row of top-level menu entries with hover switching between open menus.
 struct GlobalMenuBar {
-    // Holds the row.
     Box sit.Box
 
-    fn owner(self) *void {
-        self.Box.Pointer()
+    fn edit(self, change fn(&menuBarState) void) void {
+        const key = widgetKey(self.Box)
+        menuBars.Edit(fn(&bars col.Map<menuBarState>) void capture(key, change) {
+            discard bars.Edit(key, change)
+        })
     }
 
-    // Registers the action group that runs entries named prefix.action;
-    // none removes it.
-    fn RegisterActionGroup(self, prefix String, group Option<gio.ActionGroup>) void {
-        const key = "menu-group:" + prefix
-        const previous = ObjectPointer(self.owner(), key)
-        if !isNull(previous) { gobject.Unref(previous) }
-        match group {
-            Some(found): SetObjectPointer(self.owner(), key, gobject.Ref(found.Pointer()))
-            None: ForgetObjectData(self.owner(), key)
-        }
+    fn RegisterActionGroup(self, prefix String, group sit.IsActionGroup) void {
+        const handle = group.GroupHandle()
+        self.edit(fn(&state menuBarState) void capture(prefix, handle) {
+            state.groups.Set(prefix, menuActionGroup { handle = handle })
+        })
     }
 
-    fn group(self, prefix String) *void {
-        ObjectPointer(self.owner(), "menu-group:" + prefix)
+    fn RemoveActionGroup(self, prefix String) void {
+        self.edit(fn(&state menuBarState) void capture(prefix) { discard state.groups.Remove(prefix) })
+    }
+
+    fn actionGroup(self, prefix String) Option<menuActionGroup> {
+        var result Option<menuActionGroup> = .None
+        self.edit(fn(&state menuBarState) void capture(prefix, &result) {
+            discard state.groups.Visit(prefix, fn(group menuActionGroup) void capture(&result) {
+                result = .Some(group)
+            })
+        })
+        result
     }
 
     fn openIndex(self) i32 {
-        TruncateToInt(ObjectNumber(self.owner(), "menu-open", -1.0))
+        TruncateToInt(widgetNumber(self.Box, "menu-open", -1.0))
     }
 
     fn setOpenIndex(self, index i32) void {
-        SetObjectNumber(self.owner(), "menu-open", f64.From(index))
+        setWidgetNumber(self.Box, "menu-open", f64.From(index))
     }
 
-    // Rebuilds the row from a menu model; none clears it.
-    fn UpdateModel(self, model Option<gio.MenuModel>) void {
-        self.setOpenIndex(-1)
-        menuWatchClear(self.owner(), "menu-prefetch")
+    /// Rebuilds the row from a menu model.
+    fn UpdateModel(self, model Option<sit.MenuModel>) void {
+        self.closeActive()
+        var removed = col.NewMap<sit.Subscription>()
+        self.edit(fn(&state menuBarState) void capture(&removed) {
+            removed = replace state.prefetch with col.NewMap<sit.Subscription>()
+        })
+        cancelMenuPrefetch(removed)
         ClearBox(self.Box)
-        match model {
-            Some(shown): {
-                self.prefetchModel(shown, 0)
-                const count = MenuCount(shown)
-                var index = 0
-                while index < count {
-                    var submenu = MenuLink(shown, index, "submenu")
-                    if !isPresent(submenu) { submenu = MenuLink(shown, index, "section") }
-                    const label = MenuString(shown, index, "label")
-                    self.Box.Append(self.topButton(label, submenu, index))
-                    index += 1
-                }
-            }
-            None: {}
-        }
-    }
-
-    fn prefetchModel(self, model gio.MenuModel, depth i32) void {
-        if depth > 3 return
-        const owner = self.owner()
-        if pointerListHas(owner, "menu-prefetch", model.Pointer()) return
-        menuWatchAdd(owner, "menu-prefetch", model, fn(changed gio.MenuModel) void
-            capture(owner, depth) {
-                const bar = GlobalMenuBar { Box = sit.BoxFrom(owner, false) }
-                const count = MenuCount(changed)
-                var index = 0
-                while index < count {
-                    bar.prefetchLinks(changed, index, depth)
-                    index += 1
-                }
-            })
-        const count = MenuCount(model)
+        const shown = model else { return }
+        self.prefetchModel(shown, 0)
+        const count = shown.GetNItems()
         var index = 0
         while index < count {
-            self.prefetchLinks(model, index, depth)
+            var submenu = shown.GetItemLink(index, "submenu")
+            if !isPresent(submenu) { submenu = shown.GetItemLink(index, "section") }
+            self.Box.Append(self.topButton(menuModelText(shown, index, "label"), submenu, index))
             index += 1
         }
     }
 
-    fn prefetchLinks(self, model gio.MenuModel, index i32, depth i32) void {
-        match MenuLink(model, index, "section") {
-            Some(section): self.prefetchModel(section, depth + 1)
-            None: {}
-        }
-        match MenuLink(model, index, "submenu") {
-            Some(submenu): self.prefetchModel(submenu, depth + 1)
-            None: {}
+    fn prefetchModel(self, model sit.MenuModel, depth i32) void {
+        if depth > 3 return
+        const key = menuModelKey(model)
+        var watched = false
+        self.edit(fn(&state menuBarState) void capture(key, &watched) { watched = state.prefetch.Has(key) })
+        if watched return
+        const subscription = model.OnItemsChanged(fn(position i32, removed i32, added i32) void capture(self, model, depth) {
+            discard position
+            discard removed
+            discard added
+            self.prefetchLinks(model, depth)
+        })
+        self.edit(fn(&state menuBarState) void capture(key, subscription) { state.prefetch.Set(key, subscription) })
+        self.prefetchLinks(model, depth)
+    }
+
+    fn prefetchLinks(self, model sit.MenuModel, depth i32) void {
+        const count = model.GetNItems()
+        var index = 0
+        while index < count {
+            match model.GetItemLink(index, "section") {
+                Some(section): self.prefetchModel(section, depth + 1)
+                None: {}
+            }
+            match model.GetItemLink(index, "submenu") {
+                Some(submenu): self.prefetchModel(submenu, depth + 1)
+                None: {}
+            }
+            index += 1
         }
     }
 
-    fn topButton(self, label String, submenu Option<gio.MenuModel>, index i32) sit.Button {
-        const owner = self.owner()
+    fn topButton(self, label String, submenu Option<sit.MenuModel>, index i32) sit.Button {
         const button = sit.NewButtonWithLabel(label)
         button.AddCssClass("global-menu-item")
         button.SetHasFrame(false)
-        const buttonPointer = button.Pointer()
-        const model = match submenu {
-            Some(found): gobject.Ref(found.Pointer())
-            None: noPointer()
-        }
-        discard button.ConnectClicked(fn() void capture(owner, buttonPointer, model, index) {
-            const bar = GlobalMenuBar { Box = sit.BoxFrom(owner, false) }
-            if bar.openIndex() == index {
-                bar.closeActive()
+        discard button.OnClicked(fn() void capture(self, button, submenu, index) {
+            if self.openIndex() == index {
+                self.closeActive()
                 return
             }
-            bar.openItem(buttonPointer, model, index)
+            self.openItem(button, submenu, index)
         })
         const motion = sit.NewEventControllerMotion()
-        discard motion.ConnectEnter(fn(x f64, y f64) void capture(owner, buttonPointer, model,
-                index) {
-                discard x
-                discard y
-                const bar = GlobalMenuBar { Box = sit.BoxFrom(owner, false) }
-                const open = bar.openIndex()
-                if open >= 0 && open != index { bar.openItem(buttonPointer, model, index) }
-            })
+        discard motion.OnEnter(fn(x f64, y f64) void capture(self, button, submenu, index) {
+            discard x
+            discard y
+            const open = self.openIndex()
+            if open >= 0 && open != index { self.openItem(button, submenu, index) }
+        })
         button.AddController(motion)
         button
     }
 
-    fn openItem(self, buttonPointer *void, model *void, index i32) void {
+    fn openItem(self, button sit.Button, model Option<sit.MenuModel>, index i32) void {
         self.closeActive()
-        if isNull(model) return
-        const owner = self.owner()
+        const shown = model else { return }
         self.setOpenIndex(index)
-        const button = sit.WidgetFrom(buttonPointer, false)
         button.AddCssClass("active")
-        const popover = self.menuPopover(gio.MenuModelFrom(model, false))
+        const popover = self.menuPopover(shown)
+        setWidgetReference(self.Box, "menu-active", popover)
         popover.SetParent(button)
-        const popoverPointer = popover.Pointer()
-        discard popover.ConnectClosed(fn() void capture(owner, buttonPointer, popoverPointer,
-                index) {
-                sit.WidgetFrom(buttonPointer, false).RemoveCssClass("active")
-                const bar = GlobalMenuBar { Box = sit.BoxFrom(owner, false) }
-                if bar.openIndex() == index { bar.setOpenIndex(-1) }
-                discard glib.IdleAddFull(200, fn() bool capture(popoverPointer) {
-                        sit.WidgetFrom(popoverPointer, false).Unparent()
-                        false
-                    })
-            })
+        discard popover.OnClosed(fn() void capture(self, button, popover, index) {
+            button.RemoveCssClass("active")
+            match widgetReference(self.Box, "menu-active") {
+                Some(active): {
+                    if sameWidget(active, popover) && self.openIndex() == index {
+                        self.setOpenIndex(-1)
+                        forgetWidgetValue(self.Box, "menu-active")
+                    }
+                }
+                None: {}
+            }
+            unparentMenuLater(popover)
+        })
         popover.Popup()
     }
 
     fn closeActive(self) void {
-        const open = self.openIndex()
-        if open < 0 return
-        var index = 0
-        var child = self.Box.GetFirstChild()
-        while true {
-            const current = match child {
-                Some(present): present
-                None: { break }
-            }
-            if index == open {
-                match current.GetLastChild() {
-                    Some(last): {
-                        if gobject.InstanceIsA(last.Pointer(), sit.PopoverType()) {
-                            if last.GetVisible() {
-                                sit.PopoverFrom(last.Pointer(), false).Popdown()
-                            } else {
-                                last.Unparent()
-                            }
-                        }
-                    }
-                    None: {}
-                }
-                current.RemoveCssClass("active")
-                break
-            }
-            child = current.GetNextSibling()
-            index += 1
-        }
         self.setOpenIndex(-1)
+        const active = widgetReference(self.Box, "menu-active") else { return }
+        forgetWidgetValue(self.Box, "menu-active")
+        const popover = sit.PopoverOf(active) else { return }
+        if popover.GetVisible() {
+            popover.Popdown()
+            return
+        }
+        popover.Unparent()
     }
 
-    fn menuPopover(self, model gio.MenuModel) sit.Popover {
+    fn menuPopover(self, model sit.MenuModel) sit.Popover {
         const popover = sit.NewPopover()
         popover.SetHasArrow(false)
         popover.AddCssClass("global-menu-popover")
         const box = sit.NewBox(.Vertical, 0)
         popover.SetChild(box)
-        const popoverPointer = popover.Pointer()
-        self.fillPopover(popoverPointer, box.Pointer(), gobject.Ref(model.Pointer()))
-        discard popover.ConnectClosed(fn() void capture(popoverPointer) {
-            menuWatchClear(popoverPointer, "menu-watch")
+        self.fillPopover(popover, box, model)
+        discard popover.OnClosed(fn() void capture(popover) {
+            clearWidgetSubscriptions(popover)
         })
         popover
     }
 
-    fn fillPopover(self, popoverPointer *void, boxPointer *void, model *void) void {
-        menuWatchClear(popoverPointer, "menu-watch")
-        const box = sit.BoxFrom(boxPointer, false)
+    fn fillPopover(self, popover sit.Popover, box sit.Box, model sit.MenuModel) void {
+        clearWidgetSubscriptions(popover)
         ClearBox(box)
-        self.appendItems(box, gio.MenuModelFrom(model, false), popoverPointer, popoverPointer,
-            boxPointer, model)
+        self.appendItems(box, model, popover, model)
     }
 
-    fn appendItems(
-        self,
-        box sit.Box,
-        model gio.MenuModel,
-        rootPopover *void,
-        watchOwner *void,
-        rootBox *void,
-        rootModel *void
-    ) void {
-        const owner = self.owner()
-        menuWatchAdd(watchOwner, "menu-watch", model, fn(changed gio.MenuModel) void
-            capture(owner, rootPopover, rootBox, rootModel) {
-                discard changed
-                discard glib.IdleAddFull(200, fn() bool capture(owner, rootPopover, rootBox,
-                        rootModel) {
-                        GlobalMenuBar { Box = sit.BoxFrom(owner, false) }.fillPopover(
-                            rootPopover, rootBox, rootModel)
-                        false
-                    })
-            })
-        const count = MenuCount(model)
+    fn appendItems(self, box sit.Box, model sit.MenuModel, root sit.Popover, rootModel sit.MenuModel) void {
+        trackWidgetSubscription(root, model.OnItemsChanged(fn(position i32, removed i32, added i32) void
+            capture(self, root, box, rootModel) {
+                discard position
+                discard removed
+                discard added
+                if widgetNumber(root, "menu-refresh", 0.0) > 0.0 return
+                setWidgetNumber(root, "menu-refresh", 1.0)
+                discard sit.AddIdle(200, fn() bool capture(self, root, box, rootModel) {
+                    if !root.IsAlive() return false
+                    setWidgetNumber(root, "menu-refresh", 0.0)
+                    if root.GetVisible() { self.fillPopover(root, box, rootModel) }
+                    false
+                })
+            }))
+        const count = model.GetNItems()
         var index = 0
         while index < count {
             const at = index
             index += 1
-            match MenuLink(model, at, "section") {
+            match model.GetItemLink(at, "section") {
                 Some(section): {
-                    var separator = noPointer()
+                    var separator Option<sit.WidgetRef> = .None
                     if isPresent(box.GetLastChild()) {
                         const line = sit.NewSeparator(.Horizontal)
                         box.Append(line)
-                        separator = line.Pointer()
+                        separator = .Some(line.AsWidget())
                     }
-                    self.appendItems(box, section, rootPopover, watchOwner, rootBox, rootModel)
-                    if !isNull(separator) {
-                        match box.GetLastChild() {
-                            Some(last): {
-                                if last.Pointer() == separator {
-                                    box.Remove(sit.WidgetFrom(separator, false))
+                    self.appendItems(box, section, root, rootModel)
+                    match separator {
+                        Some(line): {
+                            match box.GetLastChild() {
+                                Some(last): {
+                                    if sameWidget(last, line) { box.Remove(line) }
                                 }
+                                None: {}
                             }
-                            None: {}
                         }
+                        None: {}
                     }
                     continue
                 }
                 None: {}
             }
-            const label = MenuString(model, at, "label")
-            const icon = MenuString(model, at, "icon")
-            const command = MenuString(model, at, "action")
-            match MenuLink(model, at, "submenu") {
+            const label = menuModelText(model, at, "label")
+            const icon = menuModelText(model, at, "icon")
+            match model.GetItemLink(at, "submenu") {
                 Some(submenu): {
                     box.Append(self.submenuRow(label, icon, submenu))
                     continue
                 }
                 None: {}
             }
+            const command = menuModelText(model, at, "action")
             if command == "" continue
-            const target = VariantFromFull(menuValue(model.Pointer(), at, "target"))
-            const accel = MenuString(model, at, "accel")
+            const target = model.GetItemAttributeValue(at, "target", .None)
+            const accel = menuModelText(model, at, "accel")
             var stateful = false
             var checked = false
             match self.actionState(command) {
                 Some(state): {
                     match target {
                         Some(value): {
-                            if state.TypeString() == value.TypeString() {
+                            if value.Type() == state.Type() {
                                 stateful = true
-                                checked = state.Equal(value)
+                                checked = gvariant.Print(state, true) == gvariant.Print(value, true)
                             }
                         }
                         None: {
@@ -345,138 +303,99 @@ struct GlobalMenuBar {
                 }
                 None: {}
             }
-            const row = menuItemRow(label, icon, accel, stateful, checked)
+            const row = menuItemRow(label, icon, accel, stateful, checked).button
             row.SetSensitive(self.actionEnabled(command))
-            const targetText = match VariantFromFull(menuValue(model.Pointer(), at, "target")) {
-                Some(value): value.Print()
-                None: ""
-            }
-            const targetType = match VariantFromFull(menuValue(model.Pointer(), at, "target")) {
-                Some(value): value.TypeString()
-                None: ""
-            }
-            discard row.ConnectClicked(fn() void capture(owner, rootPopover, command, targetText,
-                    targetType) {
-                    sit.PopoverFrom(rootPopover, false).Popdown()
-                    const parameter = if targetType == "" { Option<Variant>.None } else {
-                        ParseVariant(targetType, targetText) }
-                    GlobalMenuBar { Box = sit.BoxFrom(owner, false) }.activate(command, parameter)
-                })
+            discard row.OnClicked(fn() void capture(self, root, command, target) {
+                root.Popdown()
+                self.activate(command, target)
+            })
             box.Append(row)
         }
     }
 
-    fn submenuRow(self, label String, icon String, submenu gio.MenuModel) sit.Button {
-        const owner = self.owner()
-        const button = menuItemRow(label, icon, "", false, false)
+    fn submenuRow(self, label String, icon String, model sit.MenuModel) sit.Button {
+        const row = menuItemRow(label, icon, "", false, false)
+        const button = row.button
         button.AddCssClass("has-submenu")
-        match button.GetChild() {
-            Some(inner): {
-                if inner.GetCssName() == "box" {
-                    const line = sit.BoxFrom(inner.Pointer(), false)
-                    line.SetHalign(.Fill)
-                    const spacer = sit.NewBox(.Horizontal, 0)
-                    spacer.SetHexpand(true)
-                    line.Append(spacer)
-                    const arrow = sit.NewImageFromIconName("pan-end-symbolic")
-                    arrow.SetPixelSize(12)
-                    arrow.SetValign(.Center)
-                    line.Append(arrow)
-                }
-            }
-            None: {}
-        }
-        const buttonPointer = button.Pointer()
-        const model = gobject.Ref(submenu.Pointer())
+        row.line.SetHalign(.Fill)
+        const spacer = sit.NewBox(.Horizontal, 0)
+        spacer.SetHexpand(true)
+        row.line.Append(spacer)
+        const arrow = sit.NewImageFromIconName("pan-end-symbolic")
+        arrow.SetPixelSize(12)
+        arrow.SetValign(.Center)
+        row.line.Append(arrow)
         const motion = sit.NewEventControllerMotion()
-        discard motion.ConnectEnter(fn(x f64, y f64) void capture(owner, buttonPointer, model) {
+        discard motion.OnEnter(fn(x f64, y f64) void capture(self, button, model) {
             discard x
             discard y
-            if !isNull(ObjectPointer(buttonPointer, "menu-sub")) return
-            dropSource(buttonPointer, "menu-sub-enter")
-            storeSource(buttonPointer, "menu-sub-enter", glib.TimeoutAddFull(200, 100,
-                    fn() bool capture(owner, buttonPointer, model) {
-                    SetObjectNumber(buttonPointer, "menu-sub-enter", 0.0)
-                    if !isNull(ObjectPointer(buttonPointer, "menu-sub")) return false
-                    const bar = GlobalMenuBar { Box = sit.BoxFrom(owner, false) }
-                    const sub = bar.menuPopover(gio.MenuModelFrom(model, false))
-                    sub.SetParent(sit.WidgetFrom(buttonPointer, false))
-                    sub.SetPosition(.Right)
-                    const subPointer = sub.Pointer()
-                    SetObjectPointer(buttonPointer, "menu-sub", subPointer)
-                    discard sub.ConnectClosed(fn() void capture(buttonPointer, subPointer) {
-                            ForgetObjectData(buttonPointer, "menu-sub")
-                            discard glib.IdleAddFull(200, fn() bool capture(subPointer) {
-                                    sit.WidgetFrom(subPointer, false).Unparent()
-                                    false
-                                })
-                        })
-                    sub.Popup()
-                    false
-                }))
+            if isPresent(widgetReference(button, "menu-sub")) return
+            cancelSubmenuTimer(button)
+            const timer = sit.AddTimeout(200, 100, fn() bool capture(self, button, model) {
+                if !button.IsAlive() return false
+                forgetWidgetValue(button, "menu-sub-enter")
+                if isPresent(widgetReference(button, "menu-sub")) return false
+                const sub = self.menuPopover(model)
+                sub.SetParent(button)
+                sub.SetPosition(.Right)
+                setWidgetReference(button, "menu-sub", sub)
+                discard sub.OnClosed(fn() void capture(button, sub) {
+                    forgetWidgetValue(button, "menu-sub")
+                    unparentMenuLater(sub)
+                })
+                sub.Popup()
+                false
+            })
+            setWidgetNumber(button, "menu-sub-enter", f64.From(timer))
         })
-        discard motion.ConnectLeave(fn() void capture(buttonPointer) {
-            dropSource(buttonPointer, "menu-sub-enter")
-        })
+        discard motion.OnLeave(fn() void capture(button) { cancelSubmenuTimer(button) })
         button.AddController(motion)
         button
     }
 
-    fn activate(self, full String, target Option<Variant>) void {
-        const parts = match splitActionName(full) {
-            Some(present): present
-            None: { return }
-        }
-        const group = self.group(parts.prefix)
-        if !groupHasAction(group, parts.name) return
-        groupActivate(group, parts.name, target)
+    fn activate(self, full String, target Option<gvariant.Variant>) void {
+        const parts = splitActionName(full) else { return }
+        const group = self.actionGroup(parts.prefix) else { return }
+        if group.HasAction(parts.name) { group.ActivateAction(parts.name, target) }
     }
 
-    fn actionState(self, full String) Option<Variant> {
-        const parts = match splitActionName(full) {
-            Some(present): present
-            None: { return .None }
-        }
-        const group = self.group(parts.prefix)
-        if !groupHasAction(group, parts.name) return .None
-        groupActionState(group, parts.name)
+    fn actionState(self, full String) Option<gvariant.Variant> {
+        const parts = splitActionName(full) else { return .None }
+        const group = self.actionGroup(parts.prefix) else { return .None }
+        group.GetActionState(parts.name)
     }
 
     fn actionEnabled(self, full String) bool {
-        const parts = match splitActionName(full) {
-            Some(present): present
-            None: { return true }
-        }
-        const group = self.group(parts.prefix)
-        if !groupHasAction(group, parts.name) return true
-        groupActionEnabled(group, parts.name)
+        const parts = splitActionName(full) else { return true }
+        const group = self.actionGroup(parts.prefix) else { return true }
+        if !group.HasAction(parts.name) return true
+        group.GetActionEnabled(parts.name)
     }
 }
 
-fn menuWatchAdd(
-    owner *void,
-    prefix String,
-    model gio.MenuModel,
-    $changed fn(gio.MenuModel) void
-) void {
-    const pointer = gobject.Ref(model.Pointer())
-    const id = ConnectMenuChanged(model, $changed)
-    const count = pointerListLen(owner, prefix)
-    SetObjectNumber(owner, prefix + "-id:" + indexText(count), reals.OfUnsigned(id))
-    pointerListAdd(owner, prefix, pointer)
+fn cancelSubmenuTimer(button sit.Button) void {
+    const timer = u32.From(widgetNumber(button, "menu-sub-enter", 0.0)) else { return }
+    forgetWidgetValue(button, "menu-sub-enter")
+    if timer != 0 { discard sit.RemoveSource(timer) }
 }
 
-fn menuWatchClear(owner *void, prefix String) void {
-    const count = pointerListLen(owner, prefix)
-    var index = 0
-    while index < count {
-        const model = pointerListAt(owner, prefix, index)
-        const id = takeSignal(owner, prefix + "-id:" + indexText(index))
-        if id != 0 { gobject.Disconnect(model, id) }
-        gobject.Unref(model)
-        index += 1
-    }
-    pointerListClear(owner, prefix)
+fn unparentMenuLater(popover sit.Popover) void {
+    discard sit.AddIdle(200, fn() bool capture(popover) {
+        if popover.IsAlive() && isPresent(popover.GetParent()) { popover.Unparent() }
+        false
+    })
+}
+
+fn cancelMenuPrefetch(watchers col.Map<sit.Subscription>) void {
+    watchers.Each(fn(key String, subscription sit.Subscription) void {
+        discard key
+        subscription.Cancel()
+    })
+}
+
+struct menuRow {
+    button sit.Button
+    line sit.Box
 }
 
 fn menuItemRow(
@@ -485,7 +404,7 @@ fn menuItemRow(
     accel String,
     stateful bool,
     checked bool
-) sit.Button {
+) menuRow {
     const button = sit.NewButton()
     button.AddCssClass("flat")
     button.AddCssClass("menu-row")
@@ -524,13 +443,23 @@ fn menuItemRow(
         line.Append(shown)
     }
     button.SetChild(line)
-    button
+    menuRow { button = button line = line }
 }
 
-// Creates an empty menu bar.
+/// Creates an empty menu bar.
 fn NewGlobalMenuBar() GlobalMenuBar {
     const box = sit.NewBox(.Horizontal, 0)
     box.AddCssClass("global-menu-bar")
-    SetObjectNumber(box.Pointer(), "menu-open", -1.0)
+    const key = widgetKey(box)
+    menuBars.Edit(fn(&bars col.Map<menuBarState>) void capture(key) {
+        bars.Set(key, menuBarState { groups = col.NewMap<menuActionGroup>() prefetch = col.NewMap<sit.Subscription>() })
+    })
+    discard box.OnDestroy(fn() void capture(key) {
+        const removed = menuBars.Edit(fn(&bars col.Map<menuBarState>) Option<menuBarState> capture(key) {
+            bars.Remove(key)
+        })
+        const state = removed else { return }
+        cancelMenuPrefetch(state.prefetch)
+    })
     GlobalMenuBar { Box = box }
 }

@@ -1,8 +1,7 @@
 package sinty
 
+import sinty.collections as col
 import sit
-import sit.glib as glib
-import sit.gobject as gobject
 import texts
 
 extern c fn backgroundNew(id i32, thread i32) *void as sinty_background_new
@@ -51,8 +50,8 @@ struct BackgroundWork {
 
     // Raises the priority while a progress bar is mapped in the active
     // window. Call on the main thread.
-    fn Follow(self, bar sit.IsWidget) void {
-        backgroundFollow(self.native, bar.Pointer())
+    fn Follow(self, bar sit.Widget) void {
+        backgroundFollow(self.native, bar.AsWidget())
     }
 
     // Stops following the bar and goes back to idle priority.
@@ -72,7 +71,7 @@ struct BackgroundWork {
             }
             discard backgroundRef(native)
         }
-        discard glib.IdleAddFull(
+        discard sit.AddIdle(
             0,
             fn() bool capture(native) {
                 backgroundDropBar(native)
@@ -104,7 +103,7 @@ fn EnterBackgroundWork() BackgroundWork {
 
 // Makes work on the main thread that follows a progress bar; a worker
 // thread joins it with Share and Enter.
-fn NewBackgroundWork(bar sit.IsWidget) BackgroundWork {
+fn NewBackgroundWork(bar sit.Widget) BackgroundWork {
     const work = backgroundHandle(0, 1)
     work.Follow(bar)
     work
@@ -145,170 +144,119 @@ fn backgroundKey(native *void) String {
     "background-work:" + texts.FormatUnsigned(u64.From(pointerAddress(native)), 16)
 }
 
-fn backgroundState(native *void) *void {
-    ObjectPointer(MainState(), backgroundKey(native))
+struct backgroundFollowState {
+    work BackgroundWork
+    bar sit.WidgetRef
+    window Option<sit.Window>
+    barWatch col.Vec<sit.Subscription>
+    windowWatch col.Vec<sit.Subscription>
 }
 
-fn backgroundAddHandler(state *void, key String, id u64) void {
-    const listed = ObjectText(state, key)
-    const entry = texts.FormatUnsigned(id, 10)
-    if listed == "" {
-        SetObjectText(state, key, entry)
-        return
-    }
-    SetObjectText(state, key, listed + "," + entry)
-}
+@threadlocal
+var followedWork col.Map<backgroundFollowState> = col.NewMap<backgroundFollowState>()
 
-fn backgroundDropHandlers(state *void, key String, instance *void) void {
-    const listed = ObjectText(state, key)
-    SetObjectText(state, key, "")
-    if listed == "" || isNull(instance) return
-    const entries = texts.Split(listed, 44)
-    var index = 0
-    while index < entries.Len() {
-        const entry = entries.At(index)
-        index = index + 1
-        const id = texts.ParseUnsigned(entry, 10, 64) else {
-            continue
-        }
-        gobject.Disconnect(instance, id)
-    }
-}
-
-fn backgroundFollow(native *void, bar *void) void {
+fn backgroundFollow(native *void, bar sit.WidgetRef) void {
     backgroundUnfollow(native)
-    // SAFETY: the handle is alive while the caller holds it.
+    var work BackgroundWork
     unsafe {
         if backgroundFinished(native) != 0 return
+        work = BackgroundWork { native = backgroundRef(native) }
     }
-    const holder = NewStateObject()
-    const state = holder.Pointer()
-    // SAFETY: the state keeps its own reference until the bar is dropped.
-    unsafe {
-        SetObjectPointer(state, "native", backgroundRef(native))
-    }
-    SetObjectReference(state, "bar", bar)
-    SetObjectReference(MainState(), backgroundKey(native), state)
-    backgroundAddHandler(
-        state,
-        "bar-handlers",
-        connectEvent(
-            bar,
-            "map",
-            fn() void capture(native) {
-            backgroundUpdate(native)
-        }
-        )
-    )
-    backgroundAddHandler(
-        state,
-        "bar-handlers",
-        connectEvent(
-            bar,
-            "unmap",
-            fn() void capture(native) {
-            backgroundUpdate(native)
-        }
-        )
-    )
-    backgroundAddHandler(
-        state,
-        "bar-handlers",
-        gobject.ConnectNotice(
-            bar,
-            "notify::root",
-            fn() void capture(native) {
-            backgroundWatchWindow(native)
-            backgroundUpdate(native)
-        }
-        )
-    )
+    const key = backgroundKey(native)
+    var watch = col.NewVec<sit.Subscription>()
+    watch.Push(bar.OnMap(fn() void capture(native) { backgroundWatchWindow(native) }))
+    watch.Push(bar.OnUnmap(fn() void capture(native) { backgroundUpdate(native) }))
+    watch.Push(bar.OnNotify("root", fn() void capture(native) { backgroundWatchWindow(native) }))
+    watch.Push(bar.OnDestroy(fn() void capture(native) { backgroundDropBar(native) }))
+    var pending Option<backgroundFollowState> = .Some(backgroundFollowState {
+        work = work bar = bar window = .None barWatch = watch windowWatch = col.NewVec<sit.Subscription>()
+    })
+    followedWork.Edit(fn(&jobs col.Map<backgroundFollowState>) void capture(key, &pending) {
+        const moved = replace pending with .None
+        const state = moved else { return }
+        jobs.Set(key, $state)
+    })
     backgroundWatchWindow(native)
-    backgroundUpdate(native)
 }
 
 fn backgroundUnfollow(native *void) void {
     backgroundDropBar(native)
-    // SAFETY: the handle is alive while the caller holds it.
-    unsafe {
-        backgroundSetForeground(native, 0)
-    }
+    unsafe { backgroundSetForeground(native, 0) }
 }
 
 fn backgroundDropBar(native *void) void {
-    const state = backgroundState(native)
-    if isNull(state) return
-    backgroundUnwatchWindow(state)
-    backgroundDropHandlers(state, "bar-handlers", ObjectPointer(state, "bar"))
-    const kept = ObjectPointer(state, "native")
-    SetObjectPointer(state, "native", nullPointer())
-    ForgetObjectData(MainState(), backgroundKey(native))
-    if isNull(kept) return
-    // SAFETY: releases the reference the state took in backgroundFollow.
-    unsafe {
-        backgroundUnref(kept)
-    }
+    const key = backgroundKey(native)
+    const removed = followedWork.Edit(fn(&jobs col.Map<backgroundFollowState>) Option<backgroundFollowState> capture(key) {
+        jobs.Remove(key)
+    })
+    const state = removed else { return }
+    cancelWidgetSubscriptions(state.barWatch)
+    cancelWidgetSubscriptions(state.windowWatch)
+    unsafe { backgroundSetForeground(state.work.native, 0) }
 }
 
 fn backgroundWatchWindow(native *void) void {
-    const state = backgroundState(native)
-    if isNull(state) return
-    backgroundUnwatchWindow(state)
-    const bar = ObjectPointer(state, "bar")
-    if isNull(bar) return
-    var window = nullPointer()
-    match sit.WidgetFrom(bar, false).GetRoot() {
+    const key = backgroundKey(native)
+    var widget Option<sit.WidgetRef> = .None
+    var old = col.NewVec<sit.Subscription>()
+    followedWork.Edit(fn(&jobs col.Map<backgroundFollowState>) void capture(key, &widget, &old) {
+        discard jobs.Edit(key, fn(&state backgroundFollowState) void capture(&widget, &old) {
+            widget = .Some(state.bar)
+            old = replace state.windowWatch with col.NewVec<sit.Subscription>()
+            state.window = .None
+        })
+    })
+    cancelWidgetSubscriptions(old)
+    const bar = widget else { return }
+    match bar.GetRoot() {
         Some(root): {
-            window = root.Pointer()
-        }
-        None: {
-            return
-        }
-    }
-    if !gobject.InstanceIsA(window, sit.WindowType()) return
-    SetObjectReference(state, "window", window)
-    const watched = texts.Split("is-active,suspended,visible", 44)
-    var index = 0
-    while index < watched.Len() {
-        backgroundAddHandler(
-            state,
-            "window-handlers",
-            gobject.ConnectNotice(
-                window,
-                "notify::" + watched.At(index),
-                fn() void capture(native) {
-                backgroundUpdate(native)
+            match root.AsWindow() {
+                Some(window): backgroundWatchRoot(native, key, window)
+                None: {}
             }
-            )
-        )
-        index = index + 1
+        }
+        None: {}
     }
+    backgroundUpdate(native)
 }
 
-fn backgroundUnwatchWindow(state *void) void {
-    const window = ObjectPointer(state, "window")
-    backgroundDropHandlers(state, "window-handlers", window)
-    if isNull(window) return
-    ForgetObjectData(state, "window")
+fn backgroundWatchRoot(native *void, key String, window sit.Window) void {
+    var watch = col.NewVec<sit.Subscription>()
+    watch.Push(window.OnNotify("is-active", fn() void capture(native) { backgroundUpdate(native) }))
+    watch.Push(window.OnNotify("suspended", fn() void capture(native) { backgroundUpdate(native) }))
+    watch.Push(window.OnNotify("visible", fn() void capture(native) { backgroundUpdate(native) }))
+    var pending Option<col.Vec<sit.Subscription>> = .Some(watch)
+    followedWork.Edit(fn(&jobs col.Map<backgroundFollowState>) void capture(key, window, &pending) {
+        discard jobs.Edit(key, fn(&state backgroundFollowState) void capture(window, &pending) {
+            const moved = replace pending with .None
+            const subscriptions = moved else { return }
+            state.window = .Some(window)
+            state.windowWatch = subscriptions
+        })
+    })
+    const removed = replace pending with .None
+    match removed {
+        Some(found): cancelWidgetSubscriptions(found)
+        None: {}
+    }
 }
 
 fn backgroundUpdate(native *void) void {
-    const state = backgroundState(native)
+    const key = backgroundKey(native)
+    var widget Option<sit.WidgetRef> = .None
+    var window Option<sit.Window> = .None
+    followedWork.Edit(fn(&jobs col.Map<backgroundFollowState>) void capture(key, &widget, &window) {
+        discard jobs.Visit(key, fn(state backgroundFollowState) void capture(&widget, &window) {
+            widget = .Some(state.bar)
+            window = state.window
+        })
+    })
+    const bar = widget else { return }
     var value = false
-    if !isNull(state) {
-        const bar = ObjectPointer(state, "bar")
-        const window = ObjectPointer(state, "window")
-        if !isNull(bar) && !isNull(window) {
-            const shown = sit.WindowFrom(window, false)
-            value = sit.WidgetFrom(bar, false).GetMapped() &&
-                shown.GetVisible() &&
-                shown.IsActive() &&
-                !shown.IsSuspended()
-        }
+    match window {
+        Some(shown): value = bar.GetMapped() && shown.GetVisible() && shown.IsActive() && !shown.IsSuspended()
+        None: {}
     }
     const flag = if value { 1 } else { 0 }
-    // SAFETY: the handle is alive while a follow state or caller holds it.
-    unsafe {
-        backgroundSetForeground(native, flag)
-    }
+    unsafe { backgroundSetForeground(native, flag) }
 }

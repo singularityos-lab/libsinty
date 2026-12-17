@@ -1,98 +1,153 @@
 package sinty
 
+import sinty.collections as col
 import sit
-import sit.glib
-import sit.gobject
+import std.collections
+import std.format
+import texts
 
-// Carries one application message and an optional instance with it.
+enum EventItem {
+    Text(String)
+    Widget(widgetItem)
+    File(String)
+    CommandLine(commandLineItem)
+    Request(Call)
+    Texture(sit.Texture)
+}
+
+struct widgetItem {
+    widget sit.WidgetRef
+    name String
+}
+
+struct commandLineItem {
+    arguments texts.List
+    directory String
+}
+
+/// Carries an application message and its optional payload.
 struct Event {
-    // Identifies the message.
     Code u64
-    // Holds an instance that came with the message, such as a chosen file.
-    Item Option<gobject.Object>
-    handle *void
+    Item Option<EventItem>
 
-    // Returns the native instance that came with the message, or null.
-    //
-    // SAFETY: the pointer is valid while the event is alive.
-    fn ItemPointer(self) *void {
-        self.handle
-    }
-
-    // Reports whether an instance came with the message.
     fn HasItem(self) bool {
-        !isNull(self.handle)
+        isPresent(self.Item)
+    }
+
+    fn FilePath(self) Option<String> {
+        const item = self.Item else { return .None }
+        match item {
+            File(path): .Some(path + "")
+            _: .None
+        }
+    }
+
+    fn Widget(self) Option<sit.WidgetRef> {
+        const item = self.Item else { return .None }
+        match item {
+            Widget(found): .Some(found.widget)
+            _: .None
+        }
+    }
+
+    fn Texture(self) Option<sit.Texture> {
+        const item = self.Item else { return .None }
+        match item {
+            Texture(texture): .Some(texture)
+            _: .None
+        }
     }
 }
 
-// Posts application messages from widget callbacks.
-//
-// An Emitter is a plain value: callbacks capture it and post a numeric
-// message, and the application loop handles the message with its state.
+struct eventQueueState {
+    events own collections.Queue<Event>
+    stopped bool
+    hosted bool
+    serveStatus Option<i32>
+}
+
+@threadlocal
+var eventQueues col.Map<eventQueueState> = col.NewMap<eventQueueState>()
+
+@threadlocal
+var nextEventQueue u64 = 0
+
+fn editEventQueue(id u64, change fn(&eventQueueState) void) bool {
+    const key = format.U64(id)
+    eventQueues.Edit(fn(&queues col.Map<eventQueueState>) bool capture(key, change) {
+        queues.Edit(key, change)
+    })
+}
+
+fn enqueueEvent(id u64, code u64, $item Option<EventItem>) void {
+    var pending = item
+    var hosted = false
+    discard editEventQueue(id, fn(&state eventQueueState) void capture(code, &pending, &hosted) {
+        state.events.Enqueue(Event { Code = code Item = replace pending with .None })
+        hosted = state.hosted
+    })
+    if hosted { wakeHostedEmitter() }
+}
+
+/// Posts application messages from widget callbacks.
 struct Emitter {
-    queue glib.QueueRef
+    queue u64
 
-    // Posts a message.
     fn Emit(self, code u64) void {
-        // SAFETY: a null item carries no instance.
-        unsafe {
-            self.queue.Push(code, null<*void>())
-        }
+        enqueueEvent(self.queue, code, .None)
     }
 
-    // Posts a message together with an instance the receiver gets.
-    fn EmitWith(self, code u64, item gobject.IsObject) void {
-        const reference = gobject.Own(item.Pointer(), false)
-        // SAFETY: the extra reference is adopted when the event is taken.
-        unsafe {
-            self.queue.Push(code, reference)
-        }
+    fn EmitWith(self, code u64, $item EventItem) void {
+        enqueueEvent(self.queue, code, .Some(item))
     }
 
-    // Returns a callback that posts a message.
+    fn EmitWidget(self, code u64, widget sit.Widget) void {
+        self.EmitWith(code, .Widget(widgetItem { widget = widget.AsWidget() name = widget.GetName() }))
+    }
+
     fn Handler(self, code u64) fn() void {
-        const queue = self.queue
-        fn() void capture(queue, code) {
-            // SAFETY: a null item carries no instance.
-            unsafe {
-                queue.Push(code, null<*void>())
-            }
-        }
+        fn() void capture(self, code) { self.Emit(code) }
     }
 }
 
-// Owns the toolkit loop and the message queue of an application.
+struct queuePost {
+    queue u64
+    dispatcher sit.UiDispatcher
+
+    fn Push(self, code u64) void {
+        const queue = self.queue
+        self.dispatcher.Post(fn() void capture(queue, code) {
+            enqueueEvent(queue, code, .None)
+        })
+    }
+}
+
+/// Owns the toolkit loop and the message queue of an application.
 struct Runtime {
-    queue glib.Queue
-    stopped glib.Cell
+    queue EventQueue
     theme ThemeWatch
 
-    // Returns the emitter widgets use to post messages.
     fn Emitter(self) Emitter {
-        Emitter { queue = self.queue.Ref() }
+        self.queue.Emitter()
     }
 
-    // Waits for the next message, running the toolkit meanwhile.
-    //
-    // Returns nothing once Quit was called and no message is waiting.
+    /// Waits for the next message and runs toolkit events while the queue is empty.
     fn Next(self) Option<Event> {
         while true {
-            const waiting = self.queue.Pop()
-            match waiting {
-                Some(message): {
-                    return .Some(eventOf(message))
-                }
-                None: {}
+            const waiting = self.queue.Next() else {
+                if self.queue.Stopped() return .None
+                discard sit.Iterate(true)
+                continue
             }
-            if self.stopped.Get() != 0 return .None
-            discard glib.Iterate(true)
+            return .Some(waiting)
         }
         .None
     }
 
-    // Ends the loop after the waiting messages.
     fn Quit(self) void {
-        self.stopped.Ref().Set(1)
+        discard editEventQueue(self.queue.id, fn(&state eventQueueState) void {
+            state.stopped = true
+        })
     }
 
     // Tells whether the application shows its dark look.
@@ -134,7 +189,7 @@ struct Runtime {
     // Posts a message after a delay in milliseconds.
     fn After(self, milliseconds u32, code u64) u32 {
         const emitter = self.Emitter()
-        glib.TimeoutAddFull(
+        sit.AddTimeout(
             0,
             milliseconds,
             fn() bool capture(emitter, code) {
@@ -145,21 +200,13 @@ struct Runtime {
     }
 }
 
-fn eventOf(message glib.Message) Event {
-    Event {
-        Code = message.Code
-        Item = gobject.ObjectFromOptional(message.Item, true)
-        handle = message.Item
-    }
-}
-
-// Starts the toolkit for an application and loads the Singularity theme.
+/// Starts the toolkit for an application and loads the Singularity theme.
 fn Start(identifier String, name String) Runtime {
-    glib.SetPrgname(identifier)
-    glib.SetApplicationName(name)
+    sit.SetProgramName(identifier)
+    sit.SetApplicationName(name)
     sit.Init()
     sit.WindowSetDefaultIconName(identifier)
-    const queue = glib.NewQueue()
-    const theme = loadTheme(.Some(queue.Ref()))
-    Runtime { queue = $queue stopped = glib.NewCell() theme = $theme }
+    const queue = NewEventQueue()
+    const theme = loadTheme(.Some(queue.Emitter()))
+    Runtime { queue = $queue theme = $theme }
 }

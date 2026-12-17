@@ -1,43 +1,11 @@
 package sinty
 
 import linux
-import sit.glib
 import std.env
+import std.fs
+import std.path
 import std.text
 import texts
-
-extern c fn fileContents(
-    path *const u8,
-    contents **u8,
-    length *usize,
-    error *void
-) i32 as g_file_get_contents
-
-extern c fn setFileContents(
-    path *const u8,
-    contents *const u8,
-    length isize,
-    error *void
-) i32 as g_file_set_contents
-
-extern c fn makeDirectories(
-    path *const u8,
-    mode i32
-) i32 as g_mkdir_with_parents
-
-extern c fn changeMode(path *const u8, mode i32) i32 as g_chmod
-
-extern c fn renameFile(from *const u8, to *const u8) i32 as g_rename
-
-extern c fn openDirectory(
-    path *const u8,
-    flags u32,
-    error *void
-) *void as g_dir_open
-
-extern c fn readDirectory(directory *void) *const u8 as g_dir_read_name
-
-extern c fn closeDirectory(directory *void) void as g_dir_close
 
 extern c fn userId() u32 as getuid
 
@@ -62,11 +30,6 @@ extern c fn shellParse(
     error *void
 ) i32 as g_shell_parse_argv
 
-extern c fn patternMatch(
-    pattern *const u8,
-    value *const u8
-) i32 as g_pattern_match_simple
-
 // Tells whether a path exists.
 fn FileExists(path String) bool {
     const status = linux.Status(path) else { return false }
@@ -80,90 +43,73 @@ fn IsFolder(path String) bool {
     status.IsDirectory()
 }
 
-// Tells whether a path is a program that can run.
+/// Tells whether a path can be executed.
 fn IsExecutable(path String) bool {
-    glib.FileTest(path, glib.FileTestIsExecutable())
+    const available = fs.IsExecutable(path) else { return false }
+    available
 }
 
-// Reads a whole text file; nothing when it cannot be read.
+/// Reads a whole text file.
 fn ReadTextFile(path String) String {
-    const named = glib.NewCText(path)
-    var length usize = 0
-    // SAFETY: GLib allocates the contents, copied and freed here.
-    unsafe {
-        var contents = pointerCast<*u8>(nullPointer())
-        const read = fileContents(
-            named.Pointer(),
-            addressOf(contents),
-            addressOf(length),
-            nullPointer()
-        )
-        if read == 0 return ""
-        return glib.TextFromFull(contents)
-    }
+    const read = TryReadTextFile(path) else { return "" }
+    read
 }
 
-// Reads a whole text file, telling an empty file from one that cannot be
-// read.
+/// Reads a text file and distinguishes an empty file from a read failure.
 fn TryReadTextFile(path String) Option<String> {
-    const named = glib.NewCText(path)
-    var length usize = 0
-    // SAFETY: GLib allocates the contents, copied and freed here.
-    unsafe {
-        var contents = pointerCast<*u8>(nullPointer())
-        const read = fileContents(
-            named.Pointer(),
-            addressOf(contents),
-            addressOf(length),
-            nullPointer()
-        )
-        if read == 0 return .None
-        return .Some(glib.TextFromFull(contents))
+    const limit u64 = 18446744073709551615
+    const read = fs.ReadTextSync(path, limit) else { return .None }
+    match text.Find(read, "\0") {
+        Some(end): {
+            const prefix = text.Slice(read, 0, end) else { return .None }
+            .Some(prefix)
+        }
+        None: .Some(read)
     }
 }
 
-// Writes a file only its owner can read, replacing it in one step.
-fn WritePrivateFile(path String, contents String) bool {
-    const temporary = path + ".tmp"
-    const named = glib.NewCText(temporary)
-    const target = glib.NewCText(path)
-    const body = glib.NewCText(contents)
-    // SAFETY: every text outlives the calls that read it.
-    unsafe {
-        const written = setFileContents(
-            named.Pointer(),
-            body.Pointer(),
-            -1,
-            nullPointer()
-        )
-        if written == 0 return false
-        discard changeMode(named.Pointer(), 384)
-        return renameFile(named.Pointer(), target.Pointer()) == 0
+/// Writes a private file and replaces the destination atomically.
+fn WritePrivateFile(pathName String, contents String) bool {
+    const parent = path.Parent(pathName)
+    const directory = if parent == "" { "." } else { parent }
+    const temporary = fs.CreateTempFile(directory, ".sinty-") else { return false }
+    if WriteTextFile(temporary, contents) {
+        match linux.Rename(temporary, pathName) {
+            Ok: { return true }
+            Err(_): {}
+        }
     }
+    discard linux.RemovePath(temporary)
+    false
 }
 
-// Writes a file readable by everyone, replacing its contents.
+/// Replaces the contents of a text file atomically.
 fn WriteTextFile(path String, contents String) bool {
-    const named = glib.NewCText(path)
-    const body = glib.NewCText(contents)
-    // SAFETY: both texts outlive the call.
-    unsafe {
-        return setFileContents(
-            named.Pointer(),
-            body.Pointer(),
-            -1,
-            nullPointer()
-        ) != 0
+    const length = text.ByteLen(contents)
+    match fs.WriteTextAtomic(path, contents, length) {
+        Ok: true
+        Err(_): false
     }
 }
 
-// Makes a folder and its parents, readable by everyone.
-fn MakeFolder(path String) bool {
-    const named = glib.NewCText(path)
-    // SAFETY: the path is a valid C string for the call.
-    unsafe {
-        return makeDirectories(named.Pointer(), 493) == 0
+fn makeStorageDirectory(pathName String, mode u32) bool {
+    if pathName == "" return false
+    match linux.MakeDirectory(pathName, mode) {
+        Ok: { return true }
+        Err(_): {}
     }
+    if IsFolder(pathName) return true
+    const parent = path.Parent(pathName)
+    if parent == "" || parent == pathName || !makeStorageDirectory(parent, mode) return false
+    match linux.MakeDirectory(pathName, mode) {
+        Ok: true
+        Err(_): IsFolder(pathName)
+    }
+}
+
+/// Makes a directory and its parents.
+fn MakeFolder(path String) bool {
+    makeStorageDirectory(path, 493)
 }
 
 // Removes a file; tells whether it went away.
@@ -174,31 +120,28 @@ fn RemoveFile(path String) bool {
     }
 }
 
-// Makes a folder and its parents, readable only by its owner.
+/// Makes a directory and its parents with private permissions.
 fn MakePrivateFolder(path String) bool {
-    const named = glib.NewCText(path)
-    // SAFETY: the path is a valid C string for the calls.
-    unsafe {
-        const made = makeDirectories(named.Pointer(), 448)
-        discard changeMode(named.Pointer(), 448)
-        return made == 0
+    if !makeStorageDirectory(path, 448) return false
+    match linux.ChangeMode(path, 448) {
+        Ok: true
+        Err(_): false
     }
 }
 
-// Lists the names in a folder, in no particular order.
+/// Lists the names in a directory.
 fn FolderNames(path String) texts.List {
     var found = texts.NewList()
-    const named = glib.NewCText(path)
-    // SAFETY: the folder handle is closed once; names are copied.
-    unsafe {
-        const folder = openDirectory(named.Pointer(), 0, nullPointer())
-        if isNull(folder) return found
-        while true {
-            const name = readDirectory(folder)
-            if isNull(pointerCast<*void>(name)) break
-            found.Append(glib.TextFromPointer(name))
+    var directory = fs.OpenDir(path) else { return found }
+    while true {
+        match directory.Next() {
+            Ok(next): {
+                const name = next else { break }
+                if name != "." && name != ".." { found.Append(name) }
+            }
+            Err(.InvalidUtf8): {}
+            Err(_): { break }
         }
-        closeDirectory(folder)
     }
     found
 }
@@ -213,7 +156,7 @@ fn UserShell() String {
         if !isNull(entry) {
             const slot = pointerFromAddress<**u8>(pointerAddress(entry) + 40)
             if !isNull(pointerCast<*void>(*slot)) {
-                shell = glib.TextFromPointer(*slot)
+                shell = textFromNative(*slot)
             }
         }
     }
@@ -238,7 +181,7 @@ fn takeVector(vector **u8) texts.List {
         if isNull(pointerCast<*void>(vector)) return found
         var index usize = 0
         while !isNull(pointerCast<*void>(*(vector + index))) {
-            found.Append(glib.TextFromPointer(*(vector + index)))
+            found.Append(textFromNative(*(vector + index)))
             index += 1
         }
         releaseVector(vector)
@@ -276,7 +219,7 @@ fn NulSeparated(entries texts.List) String {
 
 // Converts a file URI to a local path; nothing when it is not one.
 fn PathFromUri(uri String) String {
-    const named = glib.NewCText(uri)
+    const named = newNativeText(uri)
     // SAFETY: GLib returns a new string or null; it is copied and freed.
     unsafe {
         const path = filenameFromUri(
@@ -285,7 +228,9 @@ fn PathFromUri(uri String) String {
             nullPointer()
         )
         if isNull(pointerCast<*void>(path)) return ""
-        return glib.TextFromFull(path)
+        const value = textFromNative(path)
+        releaseMemory(pointerCast<*void>(path))
+        return value
     }
 }
 
@@ -314,19 +259,68 @@ fn SystemDataDirs() texts.List {
     found
 }
 
-// Tells whether a name matches a shell pattern with * and ?.
-fn GlobMatch(pattern String, name String) bool {
-    const shape = glib.NewCText(pattern)
-    const named = glib.NewCText(name)
-    // SAFETY: both texts outlive the call.
-    unsafe {
-        return patternMatch(shape.Pointer(), named.Pointer()) != 0
+fn storageStringLength(value String) u64 {
+    match text.Find(value, "\0") {
+        Some(end): end
+        None: text.ByteLen(value)
     }
+}
+
+fn nextGlobCharacter(value String, offset u64, limit u64) u64 {
+    var position = offset + 1
+    while position < limit {
+        const byte = text.ByteAt(value, position) else { break }
+        if (byte & 192) != 128 break
+        position += 1
+    }
+    position
+}
+
+/// Matches a name against a glob with * and ?.
+fn GlobMatch(pattern String, name String) bool {
+    const end = storageStringLength(name)
+    const patternEnd = storageStringLength(pattern)
+    var index u64 = 0
+    var token u64 = 0
+    var star u64 = 0
+    var retry u64 = 0
+    while index < end {
+        if token < patternEnd {
+            const mark = text.ByteAt(pattern, token) else { return false }
+            if mark == 42 {
+                token += 1
+                star = token
+                retry = index
+                continue
+            }
+            if mark == 63 {
+                token += 1
+                index = nextGlobCharacter(name, index, end)
+                continue
+            }
+            const byte = text.ByteAt(name, index) else { return false }
+            if mark == byte {
+                token += 1
+                index += 1
+                continue
+            }
+        }
+        if star == 0 || retry >= end return false
+        retry = nextGlobCharacter(name, retry, end)
+        token = star
+        index = retry
+    }
+    while token < patternEnd {
+        const mark = text.ByteAt(pattern, token) else { return false }
+        if mark != 42 return false
+        token += 1
+    }
+    true
 }
 
 // Splits a command line the way a shell would; empty when it cannot.
 fn ShellSplit(command String) texts.List {
-    const named = glib.NewCText(command)
+    const named = newNativeText(command)
     var count i32 = 0
     // SAFETY: GLib fills a new vector that takeVector frees.
     unsafe {
@@ -346,7 +340,7 @@ extern c fn storageFileLock(fd i32, operation i32) i32 as flock
 
 // Serializes edits to a file shared by multiple applications.
 fn WithFileLock(path String, work fn() bool) bool {
-    const name = glib.NewCText(path)
+    const name = newNativeText(path)
     // SAFETY: the descriptor stays local and is closed on every return.
     unsafe {
         const fd = outputOpen(name.Pointer(), 655426, 384)

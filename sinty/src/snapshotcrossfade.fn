@@ -1,233 +1,151 @@
 package sinty
 
-import reals
+import sinty.collections as col
 import sit
-import sit.display as display
-import sit.gobject as gobject
-import sit.render as render
-import std.text
-import texts
+import std.format
 
-// Creates a widget that paints a texture at its own size, takes no room
-// in layout and lets every event through.
-fn NewSnapshotCover(texture display.Texture) CustomWidget {
-    const widget = NewCustomWidget("snapshotcover")
-    const pointer = widget.Widget.Pointer()
-    SetObjectReference(pointer, "snapshot-cover-texture", texture.Pointer())
-    widget.Widget.SetCanTarget(false)
-    widget.Widget.SetCanFocus(false)
-    widget.OnMeasure(fn(orientation i32, forSize i32) Measure {
+/// Paints a texture at its own size and lets events through.
+fn NewSnapshotCover(texture sit.Texture) CustomWidget {
+    const cover = NewCustomWidget("snapshotcover")
+    cover.Widget.SetCanTarget(false)
+    cover.Widget.SetCanFocus(false)
+    cover.OnMeasure(fn(orientation i32, forSize i32) Measure {
         discard orientation
         discard forSize
         Measure { Minimum = 0 Natural = 0 }
     })
-    widget.OnDraw(fn(snapshot Snapshot, width i32, height i32) void capture(pointer) {
+    cover.OnDraw(fn(snapshot Snapshot, width i32, height i32) void capture(texture) {
         discard width
         discard height
-        const kept = ObjectPointer(pointer, "snapshot-cover-texture")
-        if kept == nullPointer() return
-        const texture = display.TextureFrom(kept, false)
-        sit.SnapshotAppendScaledTexture(snapshot.Pointer(), texture, .Linear, [0.0, 0.0,
-                narrowFloat(FloatOfInt(texture.GetWidth())),
-                narrowFloat(FloatOfInt(texture.GetHeight()))])
+        snapshot.Native.AppendPaintable(texture, f64.From(texture.GetWidth()), f64.From(texture.GetHeight()))
     })
-    widget
+    cover
 }
 
-// Renders a mapped window into a texture, or none when it cannot draw.
-fn RenderWindow(window sit.Window) Option<display.Texture> {
-    const width = window.GetWidth()
-    const height = window.GetHeight()
-    if width <= 0 || height <= 0 || !window.GetMapped() return .None
-    const renderer = match window.GetRenderer() {
-        Some(found): found
-        None: {
-            return .None
-        }
-    }
-    const paintable = sit.NewWidgetPaintable(window)
-    const snapshot = render.NewSnapshot()
-    const wide = FloatOfInt(width)
-    const tall = FloatOfInt(height)
-    paintable.Snapshot(snapshot, wide, tall)
-    const node = match snapshot.ToNode() {
-        Some(found): found
-        None: {
-            return .None
-        }
-    }
-    .Some(render.RendererRenderTexture(renderer, node, render.Viewport {
-        X = 0.0
-        Y = 0.0
-        Width = narrowFloat(wide)
-        Height = narrowFloat(tall)
-    }))
+/// Renders a mapped window into a texture.
+fn RenderWindow(window sit.Window) Option<sit.Texture> {
+    if window.GetWidth() <= 0 || window.GetHeight() <= 0 || !window.GetMapped() return .None
+    window.SnapshotTexture()
 }
 
-fn crossfadeKeys() texts.List {
-    const listed = ObjectText(MainState(), "crossfade-running")
-    if listed == "" return texts.NewList()
-    texts.Split(listed, 44)
+struct snapshotCrossfade {
+    window sit.Window
+    cover sit.CustomWidget
+    width i32
+    height i32
+    layout Option<sit.Subscription>
+    destroyed Option<sit.Subscription>
+    animation Option<Animation>
 }
 
-fn crossfadeSetKeys(keys texts.List) void {
-    SetObjectText(MainState(), "crossfade-running", texts.Join(keys, ","))
-}
+@threadlocal
+var snapshotCrossfades col.Map<snapshotCrossfade> = col.NewMap<snapshotCrossfade>()
 
-// Returns how many crossfades are fading now.
+@threadlocal
+var snapshotCrossfadeId u64 = 0
+
+/// Returns how many snapshot crossfades are running.
 fn SnapshotCrossfadeActiveCount() u32 {
-    const count = u32.From(crossfadeKeys().Len()) else {
-        return 0
-    }
-    count
+    const count = snapshotCrossfades.Edit(fn(&fades col.Map<snapshotCrossfade>) i32 { fades.Len() })
+    u32.From(count) else { 0 }
 }
 
-// Pictures every visible window, runs a change at once, then fades the
-// pictures out over the new state. With reduced motion, or without a
-// display, the change just runs.
+/// Captures visible windows, runs a change and crossfades into the new state.
 fn RunSnapshotCrossfade($change fn() void, milliseconds u32) void {
-    if MotionReduced() || !isPresent(display.DisplayGetDefault()) {
+    if MotionReduced() || !isPresent(sit.DisplayGetDefault()) {
         change()
         return
     }
     FinishSnapshotCrossfades()
-    var fades = texts.NewList()
-    const toplevels = sit.WindowGetToplevels()
-    var index u32 = 0
-    while index < toplevels.GetNItems() {
-        const item = toplevels.GetObject(index)
-        index += 1
-        const object = match item {
-            Some(found): found
-            None: {
-                continue
-            }
-        }
-        const window = sit.WindowFrom(object.Pointer(), false)
-        if !window.GetMapped() || !window.GetVisible() {
-            continue
-        }
-        const texture = match RenderWindow(window) {
-            Some(found): found
-            None: {
-                continue
-            }
-        }
-        const counter = ObjectNumber(MainState(), "crossfade-counter", 0.0) + 1.0
-        SetObjectNumber(MainState(), "crossfade-counter", counter)
-        const key = "crossfade-" + texts.FormatUnsigned(u64.From(RoundToUnsigned(counter)), 10)
-        const state = NewStateObject()
+    var fades = col.NewVec<snapshotCrossfade>()
+    var toplevels = sit.WindowGetToplevels()
+    while true {
+        const window = toplevels.PopFront() else { break }
+        if !window.GetVisible() continue
+        const texture = RenderWindow(window) else { continue }
         const cover = NewSnapshotCover(texture)
-        SetObjectReference(state.Pointer(), "window", window.Pointer())
-        SetObjectReference(state.Pointer(), "cover", cover.Widget.Pointer())
-        SetObjectReference(MainState(), key, state.Pointer())
-        fades.Append($key)
+        fades.Push(snapshotCrossfade {
+            window = window cover = cover.Widget width = texture.GetWidth() height = texture.GetHeight()
+            layout = .None destroyed = .None animation = .None
+        })
     }
     change()
-    var keys = crossfadeKeys()
-    var position = 0
-    while position < fades.Len() {
-        const key = fades.At(position)
-        keys.Append($key)
-        position = position + 1
-    }
-    crossfadeSetKeys(keys)
-    position = 0
-    while position < fades.Len() {
-        crossfadeStart(fades.At(position), milliseconds)
-        position = position + 1
+    var index = 0
+    while index < fades.Len() {
+        const fade = fades.Take(index)
+        index += 1
+        if fade.window.IsAlive() && fade.window.GetMapped() { crossfadeStart(fade, milliseconds) }
     }
 }
 
-// Ends every running crossfade at once.
+/// Ends all running crossfades.
 fn FinishSnapshotCrossfades() void {
-    const keys = crossfadeKeys()
+    var keys = col.NewVec<String>()
+    snapshotCrossfades.Edit(fn(&fades col.Map<snapshotCrossfade>) void capture(&keys) {
+        fades.Each(fn(key String, state snapshotCrossfade) void capture(&keys) {
+            discard state
+            keys.Push(key + "")
+        })
+    })
     var index = 0
     while index < keys.Len() {
-        crossfadeFinish(keys.At(index))
-        index = index + 1
+        const key = keys.Take(index)
+        index += 1
+        crossfadeFinish(key)
     }
 }
 
-fn crossfadeStart(key String, milliseconds u32) void {
-    const state = ObjectPointer(MainState(), key)
-    if state == nullPointer() return
-    const window = sit.WidgetFrom(ObjectPointer(state, "window"), false)
-    const coverPointer = ObjectPointer(state, "cover")
-    sit.InsertBefore(coverPointer, window.Pointer(), nullPointer())
-    const clock = sit.FrameClock(window.Pointer())
-    if clock != nullPointer() {
-        SetObjectReference(state, "clock", clock)
-        const handler = connectEventAfter(clock, "layout", fn() void capture(state) {
-            crossfadePlace(state)
-        })
-        SetObjectNumber(state, "handler", reals.OfUnsigned(handler))
-    }
-    sit.QueueAllocate(window.Pointer())
-    const fade = NewTimedAnimation(1.0, 0.0, milliseconds, .Linear)
-    fade.Drive(window)
-    fade.SetReducedMode(.Jump)
-    fade.OnValue(fn(value f64) void capture(coverPointer) {
-        sit.WidgetFrom(coverPointer, false).SetOpacity(value)
+fn crossfadeStart($entry snapshotCrossfade, milliseconds u32) void {
+    const id = snapshotCrossfadeId.Edit(fn(&value u64) u64 {
+        value += 1
+        value
     })
-    const name = text.Copy(key)
-    fade.OnDone(fn() void capture(name) {
-        crossfadeFinish(name)
-    })
-    fade.Play()
-    KeepAnimation(state, "fade", fade)
-}
-
-fn crossfadePlace(state *void) void {
-    const window = ObjectPointer(state, "window")
-    const coverPointer = ObjectPointer(state, "cover")
-    const cover = sit.WidgetFrom(coverPointer, false)
-    match cover.GetParent() {
-        Some(parent): {
-            if parent.Pointer() != window return
-        }
-        None: {
-            return
-        }
-    }
-    discard MeasureChild(cover, 0, -1)
-    discard MeasureChild(cover, 1, -1)
-    const texture = display.TextureFrom(ObjectPointer(coverPointer, "snapshot-cover-texture"),
-        false)
-    AllocateChild(cover, 0, 0, texture.GetWidth(), texture.GetHeight())
-}
-
-fn crossfadeFinish(key String) void {
-    const state = ObjectPointer(MainState(), key)
-    if state == nullPointer() || ObjectText(state, "finished") == "1" return
-    SetObjectText(state, "finished", "1")
-    const handler = storedHandler(state, "handler")
-    const clock = ObjectPointer(state, "clock")
-    if handler != 0 && clock != nullPointer() {
-        gobject.Disconnect(clock, handler)
-    }
-    SetObjectNumber(state, "handler", 0.0)
-    match KeptAnimation(state, "fade") {
-        Some(fade): {
-            if fade.IsPlaying() {
-                fade.Skip()
-            }
+    const key = format.U64(id)
+    var state = entry
+    const window = state.window
+    const cover = state.cover
+    cover.SetParent(window)
+    const width = state.width
+    const height = state.height
+    match window.GetFrameClock() {
+        Some(clock): {
+            state.layout = .Some(clock.OnLayout(fn() void capture(window, cover, width, height) {
+                const parent = cover.GetParent() else { return }
+                if !sameWidget(parent, window) return
+                cover.Allocate(width, height, -1, sit.NewTransform())
+            }))
         }
         None: {}
     }
-    const cover = sit.WidgetFrom(ObjectPointer(state, "cover"), false)
-    if isPresent(cover.GetParent()) {
-        cover.Unparent()
-    }
-    ForgetObjectData(MainState(), key)
-    const keys = crossfadeKeys()
-    var kept = texts.NewList()
-    var index = 0
-    while index < keys.Len() {
-        if keys.At(index) != key {
-            kept.Append(keys.At(index))
+    state.destroyed = .Some(window.OnDestroy(fn() void capture(key) { crossfadeFinish(key) }))
+    const fade = NewTimedAnimation(1.0, 0.0, milliseconds, .Linear)
+    fade.Drive(window)
+    fade.SetReducedMode(.Jump)
+    fade.OnValue(fn(value f64) void capture(cover) { cover.SetOpacity(value) })
+    fade.OnDone(fn() void capture(key) { crossfadeFinish(key) })
+    state.animation = .Some(fade.Share())
+    var pending Option<snapshotCrossfade> = .Some(state)
+    snapshotCrossfades.Edit(fn(&fades col.Map<snapshotCrossfade>) void capture(key, &pending) {
+        const moved = replace pending with .None
+        const found = moved else { return }
+        fades.Set(key, $found)
+    })
+    window.QueueAllocate()
+    fade.Play()
+}
+
+fn crossfadeFinish(key String) void {
+    const removed = snapshotCrossfades.Edit(fn(&fades col.Map<snapshotCrossfade>) Option<snapshotCrossfade> capture(key) {
+        fades.Remove(key)
+    })
+    const state = removed else { return }
+    ctCancel(state.layout)
+    ctCancel(state.destroyed)
+    match state.animation {
+        Some(fade): {
+            if fade.IsPlaying() { fade.Skip() }
         }
-        index = index + 1
+        None: {}
     }
-    crossfadeSetKeys(kept)
+    if isPresent(state.cover.GetParent()) { state.cover.Unparent() }
 }

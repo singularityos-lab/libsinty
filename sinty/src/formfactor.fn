@@ -1,11 +1,10 @@
 package sinty
 
+import gvariant
 import reals
+import sinty.collections as col
 import sit
-import sit.display
 import sit.gio
-import sit.glib
-import sit.gobject
 import std.env
 import std.text
 import texts
@@ -218,23 +217,6 @@ fn FormFactorIsProjection(description String) bool {
     text.StartsWith(description, FormFactorProjectionPrefix())
 }
 
-export c var formFactorEmitter usize as sinty_form_factor_emitter = 0
-
-export c var formFactorSettingsAddress usize as sinty_form_factor_settings = 0
-
-export c var formFactorCoreBus usize as sinty_form_factor_core_bus = 0
-
-extern c fn formSettingsGetValue(
-    settings *void,
-    key *const u8
-) *void as g_settings_get_value
-
-extern c fn formSettingsSetValue(
-    settings *void,
-    key *const u8,
-    value *void
-) i32 as g_settings_set_value
-
 fn formCoreName() String {
     "dev.sinty.Core1"
 }
@@ -243,339 +225,311 @@ fn formCorePath() String {
     "/dev/sinty/Core1"
 }
 
-fn formKeyKind() String {
-    "form-kind"
+struct formListener {
+    active bool
+    callback Option<fn(FormFactorKind) void>
 }
 
-fn formKeyChanged() String {
-    "form-changed"
+struct formState {
+    initialized bool
+    forced bool
+    outputsForced bool
+    kind FormFactorKind
+    preference String
+    core String
+    configured Option<gio.Settings>
+    names texts.List
+    outputs col.Map<String>
+    changed col.Vec<formListener>
+    outputChanged col.Vec<formListener>
+    listeners i32
+    monitorWatch Option<sit.Subscription>
+    connectors col.Vec<sit.Subscription>
+    postureWatch i32
 }
 
-fn formKeyOutputsChanged() String {
-    "form-outputs-changed"
+@threadlocal
+var formStateValue formState = formState {
+    initialized = false
+    forced = false
+    outputsForced = false
+    kind = .Desktop
+    preference = "auto"
+    core = ""
+    configured = .None
+    names = texts.NewList()
+    outputs = col.NewMap<String>()
+    changed = col.NewVec<formListener>()
+    outputChanged = col.NewVec<formListener>()
+    listeners = 0
+    monitorWatch = .None
+    connectors = col.NewVec<sit.Subscription>()
+    postureWatch = -1
 }
 
-// Tracks the form factor of the device and of each output, from the
-// environment, the desktop settings, the hardware and dev.sinty.Core1.
+fn formSettings() Option<gio.Settings> {
+    formStateValue.Edit(fn(&state formState) Option<gio.Settings> { state.configured })
+}
+
+fn formListeners(&state formState, outputs bool, edit fn(&col.Vec<formListener>) void) void {
+    if outputs {
+        edit(&state.outputChanged)
+    } else {
+        edit(&state.changed)
+    }
+}
+
+/// Tracks device and output form factors.
 struct FormFactor {
-    pointer *void
-
-    // Returns the form factor of the device.
     fn Kind(self) FormFactorKind {
-        if !storedFlag(self.pointer, "form-watching") &&
-            formFactorSettingsPointer() != noPointer() &&
-            self.Preference() == FormFactorAuto() && !self.Forced() {
-            return self.autoKind()
-        }
+        const detect = formStateValue.Edit(fn(&state formState) bool {
+            !isPresent(state.monitorWatch) && isPresent(state.configured) &&
+                state.preference == FormFactorAuto() && !state.forced
+        })
+        if detect return self.autoKind()
         self.cachedKind()
     }
 
     fn cachedKind(self) FormFactorKind {
-        formFactorOf(RoundToInt(ObjectNumber(self.pointer, formKeyKind(), 0.0)))
+        formStateValue.Edit(fn(&state formState) FormFactorKind { state.kind })
     }
 
-    // Returns the chosen preference: a form factor id or auto.
     fn Preference(self) String {
-        if !ObjectHas(self.pointer, "form-preference") return FormFactorAuto()
-        ObjectText(self.pointer, "form-preference")
+        formStateValue.Edit(fn(&state formState) String { text.Copy(state.preference) })
     }
 
-    // Tells whether the environment forces the form factor.
     fn Forced(self) bool {
-        storedFlag(self.pointer, "form-forced")
+        formStateValue.Edit(fn(&state formState) bool { state.forced })
     }
 
-    // Tells whether the form factor can be chosen in the settings.
     fn Configurable(self) bool {
-        formFactorSettingsPointer() != noPointer() && !self.Forced()
+        isPresent(formSettings()) && !self.Forced()
     }
 
-    // Tells whether per-output form factors can be chosen in the settings.
     fn OutputsConfigurable(self) bool {
-        if storedFlag(self.pointer, "form-outputs-forced") return false
-        match formFactorSettings() {
-            Some(settings): settingsHas(settings, FormFactorOutputsKey())
-            None: false
-        }
+        const forced = formStateValue.Edit(fn(&state formState) bool { state.outputsForced })
+        if forced return false
+        const settings = formSettings() else { return false }
+        settingsHas(settings, FormFactorOutputsKey())
     }
 
-    // Calls a handler with the previous form factor whenever it changes;
-    // returns the id to pass to DisconnectChanged.
     fn OnChanged(self, $handler fn(FormFactorKind) void) i32 {
-        self.retainMonitors()
-        const index = ObjectHandlerCount(self.pointer, formKeyChanged())
-        OnObjectNumber(
-            self.pointer,
-            formKeyChanged(),
-            fn(previous f64) void capture($handler) {
-                handler(formFactorOf(RoundToInt(previous)))
-            }
-        )
-        index
+        self.addListener(false, $handler)
     }
 
-    // Removes a handler added with OnChanged.
     fn DisconnectChanged(self, id i32) void {
-        self.removeListener(formKeyChanged(), id)
+        self.removeListener(false, id)
     }
 
-    // Calls a handler whenever outputs or their form factors change;
-    // returns the id to pass to DisconnectOutputsChanged.
     fn OnOutputsChanged(self, $handler fn() void) i32 {
-        self.retainMonitors()
-        const index = ObjectHandlerCount(self.pointer, formKeyOutputsChanged())
-        OnObjectEvent(self.pointer, formKeyOutputsChanged(), $handler)
-        index
+        self.addListener(true, fn(previous FormFactorKind) void capture($handler) {
+            discard previous
+            handler()
+        })
     }
 
-    // Removes a handler added with OnOutputsChanged.
     fn DisconnectOutputsChanged(self, id i32) void {
-        self.removeListener(formKeyOutputsChanged(), id)
+        self.removeListener(true, id)
     }
 
-    // Returns the form factor chosen for an output, or auto.
+    fn addListener(self, outputs bool, $handler fn(FormFactorKind) void) i32 {
+        var pending Option<fn(FormFactorKind) void> = .Some(handler)
+        var id = -1
+        formStateValue.Edit(fn(&state formState) void capture(outputs, &pending, &id) {
+            formListeners(&state, outputs, fn(&listeners col.Vec<formListener>) void capture(&pending, &id) {
+                id = listeners.Len()
+                listeners.Push(formListener { active = true callback = replace pending with .None })
+            })
+            state.listeners += 1
+        })
+        self.watchMonitors()
+        id
+    }
+
+    fn removeListener(self, outputs bool, id i32) void {
+        if id < 0 return
+        const empty = formStateValue.Edit(fn(&state formState) bool capture(outputs, id) {
+            var removed = false
+            formListeners(&state, outputs, fn(&listeners col.Vec<formListener>) void capture(id, &removed) {
+                if id >= listeners.Len() return
+                listeners.Edit(id, fn(&listener formListener) void capture(&removed) {
+                    if !listener.active return
+                    removed = true
+                    listener.active = false
+                    listener.callback = .None
+                })
+            })
+            if removed { state.listeners -= 1 }
+            state.listeners == 0
+        })
+        if empty { stopFormMonitors() }
+    }
+
+    fn emit(self, outputs bool, previous FormFactorKind) void {
+        const count = formStateValue.Edit(fn(&state formState) i32 capture(outputs) {
+            if outputs return state.outputChanged.Len()
+            state.changed.Len()
+        })
+        var index = 0
+        while index < count {
+            const id = index
+            index += 1
+            var moved Option<fn(FormFactorKind) void> = .None
+            formStateValue.Edit(fn(&state formState) void capture(outputs, id, &moved) {
+                formListeners(&state, outputs, fn(&listeners col.Vec<formListener>) void capture(id, &moved) {
+                    listeners.Edit(id, fn(&listener formListener) void capture(&moved) {
+                        moved = replace listener.callback with .None
+                    })
+                })
+            })
+            const call = moved else { continue }
+            call(previous)
+            moved = .Some(call)
+            formStateValue.Edit(fn(&state formState) void capture(outputs, id, &moved) {
+                formListeners(&state, outputs, fn(&listeners col.Vec<formListener>) void capture(id, &moved) {
+                    listeners.Edit(id, fn(&listener formListener) void capture(&moved) {
+                        if listener.active { listener.callback = replace moved with .None }
+                    })
+                })
+            })
+        }
+    }
+
+    fn emitOutputsChanged(self) void {
+        self.emit(true, .Desktop)
+    }
+
     fn OutputPreference(self, connector String) String {
-        const key = "form-output:" + connector
-        if !ObjectHas(self.pointer, key) return FormFactorAuto()
-        ObjectText(self.pointer, key)
+        formStateValue.Edit(fn(&state formState) String capture(connector) {
+            var found = FormFactorAuto()
+            discard state.outputs.Visit(connector, fn(value String) void capture(&found) {
+                found = text.Copy(value)
+            })
+            found
+        })
     }
 
-    // Returns the form factor of a monitor: projections and per-output
-    // choices first, the device form factor on the main monitor, then
-    // the fold state and the screen size.
-    fn ForMonitor(self, monitor Option<display.Monitor>) FormFactorKind {
-        if ObjectNumber(self.pointer, "form-listeners", 0.0) > 0.0 {
-            self.watchMonitors()
-        }
-        const shown = match monitor {
-            Some(found): monitorRef(found)
-            None: {
-                return self.Kind()
-            }
-        }
+    fn ForMonitor(self, monitor Option<sit.Monitor>) FormFactorKind {
+        const watched = formStateValue.Edit(fn(&state formState) bool { state.listeners > 0 })
+        if watched { self.watchMonitors() }
+        const shown = monitor else { return self.Kind() }
         match FormFactorProjectedKind(shown.GetDescription()) {
-            Some(projected): {
-                return projected
-            }
+            Some(projected): { return projected }
             None: {}
         }
         if FormFactorIsMain(shown) return self.Kind()
         const preference = self.OutputPreference(shown.GetConnector())
         match FormFactorKindParse(preference) {
-            Some(chosen): {
-                return chosen
-            }
+            Some(chosen): { return chosen }
             None: {}
         }
         const fold = FoldDefault()
-        if fold.WantsGlance(.Some(monitorRef(shown))) return .Watch
-        if fold.WantsTablet(.Some(monitorRef(shown))) return .Tablet
+        if fold.WantsGlance(.Some(shown)) return .Watch
+        if fold.WantsTablet(.Some(shown)) return .Tablet
         FormFactorDetect(shown)
     }
 
-    // Stores a form factor id, or auto, for an output; tells whether the
-    // settings took it.
     fn ChooseForOutput(self, connector String, id String) bool {
         if !self.OutputsConfigurable() || connector == "" return false
-        if id != FormFactorAuto() && formFactorIdInvalid(id) return false
-        const settings = match formFactorSettings() {
-            Some(found): found
-            None: {
-                return false
+        if id != FormFactorAuto() && !isPresent(FormFactorKindParse(id)) return false
+        const settings = formSettings() else { return false }
+        const value = formStateValue.Edit(fn(&state formState) gvariant.Variant capture(connector, id) {
+            var builder = gvariant.NewArray()
+            var index = 0
+            while index < state.names.Len() {
+                const name = state.names.At(index)
+                index += 1
+                if name == connector continue
+                discard state.outputs.Visit(name, fn(preference String) void capture(&builder, name) {
+                    builder.Add(gvariant.Entry(gvariant.String(name), gvariant.String(preference)))
+                })
             }
-        }
-        var builder = NewVariantBuilder("a{ss}")
-        const pairs = formOutputPairs(self.pointer)
-        var index = 0
-        while index < pairs.Len() {
-            const name = pairs.At(index)
-            if name != connector {
-                builder.Add(
-                    VariantTuple2(
-                        VariantText(name),
-                        VariantText(self.OutputPreference(name))
-                    )
-                )
+            if id != FormFactorAuto() {
+                builder.Add(gvariant.Entry(gvariant.String(connector), gvariant.String(id)))
             }
-            index += 1
-        }
-        if id != FormFactorAuto() {
-            builder.Add(VariantTuple2(VariantText(connector), VariantText(id)))
-        }
-        const value = builder.End()
-        const named = glib.NewCText(FormFactorOutputsKey())
-        // SAFETY: settings and key outlive the call, which sinks the value.
-        unsafe {
-            return formSettingsSetValue(
-                settings.Pointer(),
-                named.Pointer(),
-                value.Pointer()
-            ) != 0
-        }
+            builder.Array("{ss}")
+        })
+        settings.SetValue(FormFactorOutputsKey(), value)
     }
 
-    // Stores a form factor id, or auto, for the device; tells whether the
-    // settings took it.
     fn Choose(self, id String) bool {
         if !self.Configurable() return false
-        if id != FormFactorAuto() && formFactorIdInvalid(id) return false
-        match formFactorSettings() {
-            Some(settings): settings.SetString(FormFactorKey(), id)
-            None: false
-        }
-    }
-
-    fn setKind(self, kind FormFactorKind) void {
-        SetObjectNumber(
-            self.pointer,
-            formKeyKind(),
-            FloatOfInt(formFactorCode(kind))
-        )
-    }
-
-    fn emitChanged(self, previous FormFactorKind) void {
-        EmitObjectNumber(
-            self.pointer,
-            formKeyChanged(),
-            FloatOfInt(formFactorCode(previous))
-        )
-    }
-
-    fn emitOutputsChanged(self) void {
-        EmitObjectEvent(self.pointer, formKeyOutputsChanged())
+        if id != FormFactorAuto() && !isPresent(FormFactorKindParse(id)) return false
+        const settings = formSettings() else { return false }
+        settings.SetString(FormFactorKey(), id)
     }
 
     fn reloadOutputs(self) void {
-        const settings = match formFactorSettings() {
-            Some(found): found
-            None: {
-                return
+        const settings = formSettings() else { return }
+        const value = settings.GetValue(FormFactorOutputsKey())
+        formStateValue.Edit(fn(&state formState) void capture(value) {
+            state.names = texts.NewList()
+            state.outputs.Clear()
+            var index u64 = 0
+            while index < value.Len() {
+                const entry = value.Child(index)
+                storeFormOutput(&state, entry.Child(0).Text(), entry.Child(1).Text())
+                index += 1
             }
-        }
-        clearOutputs(self.pointer)
-        const named = glib.NewCText(FormFactorOutputsKey())
-        var raw = noPointer()
-        // SAFETY: settings and key outlive the call; the value is owned.
-        unsafe {
-            raw = formSettingsGetValue(settings.Pointer(), named.Pointer())
-        }
-        const value = match VariantFromFull(raw) {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        var index = 0
-        while index < value.Len() {
-            const entry = value.At(index)
-            storeOutput(self.pointer, entry.At(0).Text(), entry.At(1).Text())
-            index += 1
-        }
-    }
-
-    fn removeListener(self, key String, id i32) void {
-        if id < 0 || !ObjectHas(self.pointer, key + "#" + indexText(id)) return
-        RemoveObjectHandler(self.pointer, key, id)
-        const count = ObjectNumber(self.pointer, "form-listeners", 0.0) - 1.0
-        SetObjectNumber(self.pointer, "form-listeners", count)
-        if count == 0.0 { stopFormMonitors() }
-    }
-
-    fn retainMonitors(self) void {
-        const count = ObjectNumber(self.pointer, "form-listeners", 0.0)
-        SetObjectNumber(self.pointer, "form-listeners", count + 1.0)
-        self.watchMonitors()
+        })
     }
 
     fn watchMonitors(self) void {
-        if storedFlag(self.pointer, "form-watching") return
-        const shown = match display.DisplayGetDefault() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        storeFlag(self.pointer, "form-watching", true)
-        const form = FormFactor { pointer = self.pointer }
-        const observer = gio.NewCancellable()
-        SetObjectReference(self.pointer, "form-display", observer.Pointer())
-        const id = display.ConnectMonitorsChanged(
-            shown,
-            fn(position u32, removed u32, added u32) void capture(form) {
-                discard position
-                discard removed
-                discard added
-                const source = match display.DisplayGetDefault() {
-                    Some(found): found
-                    None: { return }
-                }
-                form.trackOutputs(source)
-                form.monitorsMoved()
-            }
-        )
-        self.trackOutputs(shown)
-        const posture = FoldDefault().OnChanged(
-            fn(previous FoldPosture) void capture(form) {
-                discard previous
-                form.monitorsMoved()
-            }
-        )
-        OnObjectEvent(observer.Pointer(), "stop",
-            fn() void capture($shown, id, posture) {
-                display.DisconnectMonitorsChanged(shown, id)
-                FoldDefault().DisconnectChanged(posture)
-            })
-        if formFactorSettingsPointer() != noPointer() && !self.Forced() {
-            self.reload()
-        }
+        const watching = formStateValue.Edit(fn(&state formState) bool { isPresent(state.monitorWatch) })
+        if watching return
+        const display = sit.DisplayGetDefault() else { return }
+        const watch = display.OnMonitorsChanged(fn(position u32, removed u32, added u32) void capture(self, display) {
+            discard position
+            discard removed
+            discard added
+            self.trackOutputs(display)
+            self.monitorsMoved()
+        })
+        const posture = FoldDefault().OnChanged(fn(previous FoldPosture) void capture(self) {
+            discard previous
+            self.monitorsMoved()
+        })
+        formStateValue.Edit(fn(&state formState) void capture(watch, posture) {
+            state.monitorWatch = .Some(watch)
+            state.postureWatch = posture
+        })
+        self.trackOutputs(display)
+        if self.Configurable() { self.reload() }
     }
 
-    fn trackOutputs(self, shown display.Display) void {
-        stopFormObserver(self.pointer, "form-connectors")
-        const watch = gio.NewCancellable()
-        SetObjectReference(self.pointer, "form-connectors", watch.Pointer())
+    fn trackOutputs(self, display sit.Display) void {
+        const prior = formStateValue.Edit(fn(&state formState) col.Vec<sit.Subscription> {
+            replace state.connectors with col.NewVec<sit.Subscription>()
+        })
+        cancelWidgetSubscriptions($prior)
+        var watches = col.NewVec<sit.Subscription>()
+        const count = display.GetMonitorCount()
         var index u32 = 0
-        while index < display.DisplayMonitorCount(shown) {
-            match display.DisplayMonitorAt(shown, index) {
-                Some(monitor): self.trackMonitor(watch.Pointer(), monitor)
+        while index < count {
+            match display.GetMonitor(index) {
+                Some(monitor): watches.Push(monitor.OnNotify("connector", fn() void capture(self) {
+                    self.monitorsMoved()
+                }))
                 None: {}
             }
             index += 1
         }
-    }
-
-    fn trackMonitor(self, watch *void, monitor display.Monitor) void {
-        const form = FormFactor { pointer = self.pointer }
-        const id = display.ConnectMonitorConnector(
-            monitor,
-            fn() void capture(form) {
-                form.monitorsMoved()
-            }
-        )
-        const kept = monitorRef(monitor)
-        OnObjectEvent(watch, "stop", fn() void capture($kept, id) {
-            gobject.Disconnect(kept.Pointer(), id)
+        formStateValue.Edit(fn(&state formState) void capture(&watches) {
+            state.connectors = replace watches with col.NewVec<sit.Subscription>()
         })
     }
 
     fn monitorsMoved(self) void {
-        if formFactorSettingsPointer() != noPointer() && !self.Forced() {
-            self.reload()
-        }
+        if self.Configurable() { self.reload() }
         self.emitOutputsChanged()
     }
 
-    fn pickMainMonitor(self) Option<display.Monitor> {
-        const shown = match display.DisplayGetDefault() {
-            Some(found): found
-            None: {
-                return .None
-            }
-        }
-        const count = display.DisplayMonitorCount(shown)
+    fn pickMainMonitor(self) Option<sit.Monitor> {
+        const display = sit.DisplayGetDefault() else { return .None }
+        const count = display.GetMonitorCount()
         if count == 0 return .None
         var wanted = ""
-        match formFactorSettings() {
+        match formSettings() {
             Some(settings): {
                 if settingsHas(settings, FormFactorShellMonitorKey()) {
                     wanted = settings.GetString(FormFactorShellMonitorKey())
@@ -583,481 +537,232 @@ struct FormFactor {
             }
             None: {}
         }
-        var first Option<display.Monitor> = .None
+        var first Option<sit.Monitor> = .None
         var index u32 = 0
         while index < count {
-            const candidate = match display.DisplayMonitorAt(shown, index) {
-                Some(found): found
-                None: {
-                    index += 1
-                    continue
-                }
-            }
+            const slot = index
             index += 1
+            const candidate = display.GetMonitor(slot) else { continue }
             if FormFactorIsProjectionMonitor(candidate) continue
-            if wanted != "" && candidate.GetConnector() == wanted {
-                return .Some(candidate)
-            }
-            if optionEmpty(first) {
-                first = .Some(candidate)
-            }
+            if wanted != "" && candidate.GetConnector() == wanted { return .Some(candidate) }
+            if !isPresent(first) { first = .Some(candidate) }
         }
-        if !optionEmpty(first) return first
-        display.DisplayMonitorAt(shown, 0)
+        if isPresent(first) return first
+        display.GetMonitor(0)
     }
 
     fn reload(self) void {
-        const settings = match formFactorSettings() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
+        const settings = formSettings() else { return }
         const value = settings.GetString(FormFactorKey())
-        SetObjectText(self.pointer, "form-preference", value)
         const next = match FormFactorKindParse(value) {
             Some(parsed): parsed
             None: self.autoKind()
         }
-        const previous = self.cachedKind()
-        if formFactorCode(next) == formFactorCode(previous) return
-        self.setKind(next)
-        self.emitChanged(previous)
+        const previous = formStateValue.Edit(fn(&state formState) FormFactorKind capture(value, next) {
+            state.preference = text.Copy(value)
+            replace state.kind with next
+        })
+        if !FormFactorKindEquals(next, previous) { self.emit(false, previous) }
     }
 
     fn autoKind(self) FormFactorKind {
-        if ObjectText(self.pointer, "form-core") == "tv" return .Tv
-        const main = match self.pickMainMonitor() {
-            Some(found): found
-            None: {
-                return .Desktop
-            }
-        }
+        const tv = formStateValue.Edit(fn(&state formState) bool { state.core == "tv" })
+        if tv return .Tv
+        const main = self.pickMainMonitor() else { return .Desktop }
         const fold = FoldDefault()
-        if fold.WantsGlance(.Some(monitorRef(main))) return .Watch
-        if fold.WantsTablet(.Some(monitorRef(main))) return .Tablet
-        FormFactorClassifyMain(
-            main.GetConnector(),
-            main.GetWidthMm(),
-            main.GetHeightMm()
-        )
+        if fold.WantsGlance(.Some(main)) return .Watch
+        if fold.WantsTablet(.Some(main)) return .Tablet
+        FormFactorClassifyMain(main.GetConnector(), main.GetWidthMm(), main.GetHeightMm())
     }
-}
-
-fn stopFormObserver(instance *void, name String) void {
-    const observer = ObjectPointer(instance, name)
-    if isNull(observer) return
-    EmitObjectEvent(observer, "stop")
-    ForgetObjectData(instance, name)
 }
 
 fn stopFormMonitors() void {
-    const instance = formFactorEmitterPointer()
-    if isNull(instance) return
-    stopFormObserver(instance, "form-display")
-    stopFormObserver(instance, "form-connectors")
-    storeFlag(instance, "form-watching", false)
-}
-
-fn monitorRef(monitor display.Monitor) display.Monitor {
-    display.MonitorFrom(monitor.Pointer(), false)
-}
-
-fn optionEmpty(value Option<display.Monitor>) bool {
-    match value {
-        Some(_): false
-        None: true
+    var monitor Option<sit.Subscription> = .None
+    var connectors = col.NewVec<sit.Subscription>()
+    var posture = -1
+    formStateValue.Edit(fn(&state formState) void capture(&monitor, &connectors, &posture) {
+        monitor = replace state.monitorWatch with .None
+        connectors = replace state.connectors with col.NewVec<sit.Subscription>()
+        posture = replace state.postureWatch with -1
+    })
+    match monitor {
+        Some(found): found.Cancel()
+        None: {}
     }
+    cancelWidgetSubscriptions($connectors)
+    if posture >= 0 { FoldDefault().DisconnectChanged(posture) }
 }
 
-fn formFactorIdInvalid(id String) bool {
-    match FormFactorKindParse(id) {
-        Some(_): false
-        None: true
-    }
+fn storeFormOutput(&state formState, connector String, id String) void {
+    if !state.outputs.Has(connector) { state.names.Append(text.Copy(connector)) }
+    state.outputs.Set(connector, text.Copy(id))
 }
 
-fn formOutputPairs(instance *void) texts.List {
-    const joined = ObjectText(instance, "form-outputs")
-    if joined == "" return texts.NewList()
-    texts.Split(joined, 10)
-}
-
-fn clearOutputs(instance *void) void {
-    const names = formOutputPairs(instance)
-    var index = 0
-    while index < names.Len() {
-        ForgetObjectData(instance, "form-output:" + names.At(index))
-        index += 1
-    }
-    SetObjectText(instance, "form-outputs", "")
-}
-
-fn storeOutput(instance *void, connector String, id String) void {
-    const key = "form-output:" + connector
-    if !ObjectHas(instance, key) {
-        const joined = ObjectText(instance, "form-outputs")
-        if joined == "" {
-            SetObjectText(instance, "form-outputs", connector)
-        }
-        if joined != "" {
-            SetObjectText(instance, "form-outputs", joined + "\n" + connector)
-        }
-    }
-    SetObjectText(instance, key, id)
-}
-
-fn formFactorSettingsPointer() *void {
-    // SAFETY: main thread only; the settings live for the process.
-    unsafe {
-        if formFactorSettingsAddress == 0 return noPointer()
-        return pointerFromAddress<*void>(formFactorSettingsAddress)
-    }
-}
-
-fn formFactorSettings() Option<gio.Settings> {
-    const pointer = formFactorSettingsPointer()
-    if isNull(pointer) return .None
-    .Some(gio.SettingsFrom(pointer, false))
-}
-
-fn formFactorEmitterPointer() *void {
-    // SAFETY: main thread only; the tracker lives for good.
-    unsafe {
-        if formFactorEmitter == 0 return noPointer()
-        return pointerFromAddress<*void>(formFactorEmitter)
-    }
-}
-
-// Returns the shared form factor tracker, reading the environment and
-// the settings on first use.
+/// Returns the shared tracker, reading environment and settings on first use.
 fn FormFactorDefault() FormFactor {
-    const existing = formFactorEmitterPointer()
-    if !isNull(existing) return FormFactor { pointer = existing }
-    // SAFETY: main thread only; the tracker lives for good.
-    unsafe {
-        const emitter = newObject(
-            typeFromName(cString("GObject")),
-            nullPointer()
-        )
-        formFactorEmitter = pointerAddress(emitter)
-    }
-    const form = FormFactor { pointer = formFactorEmitterPointer() }
-    setupFormFactor(form)
+    const form = FormFactor {}
+    const initialized = formStateValue.Edit(fn(&state formState) bool {
+        replace state.initialized with true
+    })
+    if !initialized { setupFormFactor(form) }
     form
 }
 
-fn parseForcedOutputs(form FormFactor, value String) void {
-    storeFlag(form.pointer, "form-outputs-forced", true)
-    const pairs = texts.Split(value, 44)
-    var index = 0
-    while index < pairs.Len() {
-        const halves = texts.Cut(pairs.At(index), "=")
-        index += 1
-        if !halves.Found continue
-        storeOutput(
-            form.pointer,
-            texts.Trim(halves.Before),
-            texts.Trim(halves.After)
-        )
-    }
-}
-
-fn formEnv(name String) Option<String> {
-    const found = env.Get(name) else {
-        return .None
-    }
-    found
-}
-
 fn setupFormFactor(form FormFactor) void {
-    match formEnv(FormFactorOutputsEnv()) {
-        Some(value): parseForcedOutputs(form, value)
-        None: {}
-    }
-    var envForced = false
-    const forcedId = match formEnv(FormFactorEnv()) {
-        Some(value): value
-        None: ""
-    }
-    match FormFactorKindParse(forcedId) {
-        Some(kind): {
-            envForced = true
-            storeFlag(form.pointer, "form-forced", true)
-            SetObjectText(
-                form.pointer,
-                "form-preference",
-                FormFactorKindId(kind)
-            )
-            form.setKind(kind)
-        }
-        None: {}
-    }
-    if !desktopHas(FormFactorKey()) return
-    const created = gio.NewSettings(desktopSchema())
-    // SAFETY: main thread only; the settings live for the process.
-    unsafe {
-        const kept = gobject.Ref(created.Pointer())
-        formFactorSettingsAddress = pointerAddress(kept)
-    }
-    const settings = gio.SettingsFrom(formFactorSettingsPointer(), false)
-    if !envForced {
-        discard WatchSetting(
-            settings,
-            FormFactorKey(),
-            fn() void capture(form) {
-                form.reload()
+    const forced = FormFactorKindParse(environmentText(FormFactorEnv()))
+    const settings = if desktopHas(FormFactorKey()) { SafeSettings(desktopSchema()) } else { .None }
+    const forcedOutputs = env.Get(FormFactorOutputsEnv()) else { Option<String>.None }
+    formStateValue.Edit(fn(&state formState) void capture(forced, forcedOutputs, settings) {
+        state.configured = settings
+        match forced {
+            Some(kind): {
+                state.forced = true
+                state.preference = FormFactorKindId(kind)
+                state.kind = kind
             }
-        )
+            None: {}
+        }
+        match forcedOutputs {
+            Some(value): {
+                state.outputsForced = true
+                const pairs = texts.Split(value, 44)
+                var index = 0
+                while index < pairs.Len() {
+                    const halves = texts.Cut(pairs.At(index), "=")
+                    index += 1
+                    if halves.Found {
+                        storeFormOutput(&state, texts.Trim(halves.Before), texts.Trim(halves.After))
+                    }
+                }
+            }
+            None: {}
+        }
+    })
+    const found = settings else { return }
+    if !isPresent(forced) {
+        discard WatchSetting(found, FormFactorKey(), fn() void capture(form) { form.reload() })
         form.reload()
         watchCore(form)
     }
-    const outputsForced = storedFlag(form.pointer, "form-outputs-forced")
-    if !outputsForced && settingsHas(settings, FormFactorOutputsKey()) {
-        discard WatchSetting(
-            settings,
-            FormFactorOutputsKey(),
-            fn() void capture(form) {
-                form.reloadOutputs()
-                form.emitOutputsChanged()
-            }
-        )
+    if !isPresent(forcedOutputs) && settingsHas(found, FormFactorOutputsKey()) {
+        discard WatchSetting(found, FormFactorOutputsKey(), fn() void capture(form) {
+            form.reloadOutputs()
+            form.emitOutputsChanged()
+        })
         form.reloadOutputs()
     }
-    if settingsHas(settings, FormFactorShellMonitorKey()) {
-        discard WatchSetting(
-            settings,
-            FormFactorShellMonitorKey(),
-            fn() void capture(form) {
-                form.emitOutputsChanged()
-            }
-        )
+    if settingsHas(found, FormFactorShellMonitorKey()) {
+        discard WatchSetting(found, FormFactorShellMonitorKey(), fn() void capture(form) {
+            form.emitOutputsChanged()
+        })
     }
 }
 
 fn watchCore(form FormFactor) void {
-    const bus = match SystemBus() {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    // SAFETY: main thread only; the connection lives for good.
-    unsafe {
-        formFactorCoreBus = pointerAddress(bus.Pointer())
-    }
-    discard bus.Subscribe(
-        formCoreName(),
-        "org.freedesktop.DBus.Properties",
-        "PropertiesChanged",
-        formCorePath(),
-        "",
-        fn(sender String, parameters Variant) void capture(form) {
+    const bus = SystemBus() else { return }
+    discard bus.Subscribe(formCoreName(), "org.freedesktop.DBus.Properties",
+        "PropertiesChanged", formCorePath(), "",
+        fn(sender String, parameters Variant) void capture(form, bus) {
             discard sender
             discard parameters
-            readCoreForm(form)
-        }
-    )
-    readCoreForm(form)
+            readCoreForm(form, bus)
+        })
+    readCoreForm(form, bus)
 }
 
-fn readCoreForm(form FormFactor) void {
-    const connection = coreBusPointer()
-    if isNull(connection) return
-    const bus = Bus { pointer = connection }
-    bus.Call(
-        formCoreName(),
-        formCorePath(),
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        VariantTuple2(VariantText(formCoreName()), VariantText("Form")),
-        0 - 1,
+fn readCoreForm(form FormFactor, bus Bus) void {
+    bus.Call(formCoreName(), formCorePath(), "org.freedesktop.DBus.Properties", "Get",
+        VariantTuple2(VariantText(formCoreName()), VariantText("Form")), -1,
         fn(reply Option<Variant>, message String) void capture(form) {
             discard message
-            const value = match reply {
-                Some(found): found.At(0).Unboxed()
-                None: {
-                    return
-                }
-            }
+            const response = reply else { return }
+            const value = response.At(0).Unboxed()
             if !value.Is("s") return
             const next = value.Text()
-            if next == ObjectText(form.pointer, "form-core") return
-            SetObjectText(form.pointer, "form-core", next)
-            if formFactorSettingsPointer() != noPointer() {
-                form.reload()
-            }
-        }
-    )
+            const changed = formStateValue.Edit(fn(&state formState) bool capture(next) {
+                if next == state.core return false
+                state.core = text.Copy(next)
+                true
+            })
+            if changed && isPresent(formSettings()) { form.reload() }
+        })
 }
 
-fn coreBusPointer() *void {
-    // SAFETY: main thread only; the connection was kept by watchCore.
-    unsafe {
-        if formFactorCoreBus == 0 return noPointer()
-        return pointerFromAddress<*void>(formFactorCoreBus)
-    }
+/// Reports whether this is the output hosting the shell.
+fn FormFactorIsMain(monitor sit.Monitor) bool {
+    const main = FormFactorMainMonitor() else { return true }
+    sameFormMonitor(main, monitor)
 }
 
-// Tells whether a monitor is the one holding the shell, or whether no
-// monitor is known.
-fn FormFactorIsMain(monitor display.Monitor) bool {
-    match FormFactorMainMonitor() {
-        Some(main): main.Pointer() == monitor.Pointer()
-        None: true
-    }
-}
-
-// Returns the monitor holding the shell: the one named in the settings,
-// else the first that is not a projection.
-fn FormFactorMainMonitor() Option<display.Monitor> {
+fn FormFactorMainMonitor() Option<sit.Monitor> {
     FormFactorDefault().pickMainMonitor()
 }
 
-// Tells whether a monitor is a projection.
-fn FormFactorIsProjectionMonitor(monitor display.Monitor) bool {
+fn FormFactorIsProjectionMonitor(monitor sit.Monitor) bool {
     FormFactorIsProjection(monitor.GetDescription())
 }
 
-// Reads the kind a projected monitor asks for.
-fn FormFactorProjectedMonitorKind(
-    monitor display.Monitor
-) Option<FormFactorKind> {
+fn FormFactorProjectedMonitorKind(monitor sit.Monitor) Option<FormFactorKind> {
     FormFactorProjectedKind(monitor.GetDescription())
 }
 
-// Guesses the kind of a monitor from its connector and size.
-fn FormFactorDetect(monitor display.Monitor) FormFactorKind {
-    FormFactorClassify(
-        monitor.GetConnector(),
-        monitor.GetWidthMm(),
-        monitor.GetHeightMm()
-    )
+fn FormFactorDetect(monitor sit.Monitor) FormFactorKind {
+    FormFactorClassify(monitor.GetConnector(), monitor.GetWidthMm(), monitor.GetHeightMm())
 }
 
-// Returns the form factor of a monitor, or of the device when none.
-fn FormFactorAt(monitor Option<display.Monitor>) FormFactorKind {
+fn FormFactorAt(monitor Option<sit.Monitor>) FormFactorKind {
     FormFactorDefault().ForMonitor(monitor)
 }
 
-// Returns the monitor a widget's window is on.
-fn FormFactorMonitorOf(widget sit.IsWidget) Option<display.Monitor> {
-    const target = sit.WidgetFrom(widget.Pointer(), false)
-    const native = match target.GetNative() {
-        Some(found): found
-        None: {
-            return .None
-        }
-    }
-    const surface = match native.GetSurface() {
-        Some(found): found
-        None: {
-            return .None
-        }
-    }
-    surface.GetDisplay().GetMonitorAtSurface(surface)
+fn FormFactorMonitorOf(widget sit.Widget) Option<sit.Monitor> {
+    const native = widget.GetNative() else { return .None }
+    native.GetMonitor()
 }
 
-// Returns the form factor of the monitor a widget is on.
-fn FormFactorOfWidget(widget sit.IsWidget) FormFactorKind {
+fn FormFactorOfWidget(widget sit.Widget) FormFactorKind {
     FormFactorAt(FormFactorMonitorOf(widget))
 }
 
-// Returns the form factor of the device.
 fn FormFactorCurrent() FormFactorKind {
     FormFactorDefault().Kind()
 }
 
-// Keeps a form-<id> class on a widget for the form factor of its
-// monitor, or of a fixed monitor, until the widget is destroyed.
-fn FormFactorApplyCssClass(
-    widget sit.IsWidget,
-    monitor Option<display.Monitor>
-) void {
+fn formClassKind(form FormFactor, widget sit.Widget, fixed Option<sit.Monitor>) FormFactorKind {
+    match fixed {
+        Some(monitor): form.ForMonitor(.Some(monitor))
+        None: form.ForMonitor(FormFactorMonitorOf(widget))
+    }
+}
+
+/// Keeps the form factor CSS class in sync with the current output.
+fn FormFactorApplyCssClass(widget sit.Widget, monitor Option<sit.Monitor>) void {
     const form = FormFactorDefault()
-    const pointer = widget.Pointer()
-    const fixed = match monitor {
-        Some(shown): shown.Pointer()
-        None: noPointer()
-    }
-    SetObjectPointer(pointer, "form-fixed-monitor", fixed)
-    syncFormClass(pointer, form.ForMonitor(formClassMonitor(pointer)))
-    const changed = form.OnChanged(
-        fn(previous FormFactorKind) void capture(pointer, form) {
-            discard previous
-            syncFormClass(pointer, form.ForMonitor(formClassMonitor(pointer)))
-        }
-    )
-    const outputs = form.OnOutputsChanged(fn() void capture(pointer, form) {
-        syncFormClass(pointer, form.ForMonitor(formClassMonitor(pointer)))
+    const shown = widget.AsWidget()
+    syncFormClass(shown, formClassKind(form, shown, monitor))
+    const changed = form.OnChanged(fn(previous FormFactorKind) void capture(shown, form, monitor) {
+        discard previous
+        syncFormClass(shown, formClassKind(form, shown, monitor))
     })
-    if isNull(fixed) {
-        discard gobject.ConnectBareAfter(
-            pointer,
-            "realize",
-            fn() void capture(pointer, form) {
-                watchFormSurface(pointer, form)
-            }
-        )
+    const outputs = form.OnOutputsChanged(fn() void capture(shown, form, monitor) {
+        syncFormClass(shown, formClassKind(form, shown, monitor))
+    })
+    if !isPresent(monitor) {
+        discard shown.OnMonitorChanged(fn(entered sit.Monitor) void capture(shown, form) {
+            syncFormClass(shown, form.ForMonitor(.Some(entered)))
+        })
     }
-    discard connectEvent(
-        pointer,
-        "destroy",
-        fn() void capture(pointer, form, changed, outputs) {
-            form.DisconnectChanged(changed)
-            form.DisconnectOutputsChanged(outputs)
-            const watched = ObjectPointer(pointer, "form-watched-surface")
-            const enter = handlerOf(pointer, "form-enter-handler")
-            if !isNull(watched) && enter != 0 {
-                gobject.Disconnect(watched, enter)
-            }
-        }
-    )
+    discard shown.OnDestroy(fn() void capture(form, changed, outputs) {
+        form.DisconnectChanged(changed)
+        form.DisconnectOutputsChanged(outputs)
+    })
 }
 
-fn formClassMonitor(pointer *void) Option<display.Monitor> {
-    const fixed = ObjectPointer(pointer, "form-fixed-monitor")
-    if !isNull(fixed) return .Some(display.MonitorFrom(fixed, false))
-    FormFactorMonitorOf(sit.WidgetFrom(pointer, false))
-}
-
-fn watchFormSurface(pointer *void, form FormFactor) void {
-    const target = sit.WidgetFrom(pointer, false)
-    const native = match target.GetNative() {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    const surface = match native.GetSurface() {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    const watched = ObjectPointer(pointer, "form-watched-surface")
-    if surface.Pointer() == watched return
-    const previous = handlerOf(pointer, "form-enter-handler")
-    if !isNull(watched) && previous != 0 {
-        gobject.Disconnect(watched, previous)
-    }
-    SetObjectPointer(pointer, "form-watched-surface", surface.Pointer())
-    const enter = surface.ConnectEnterMonitor(
-        fn(entered display.Monitor) void capture(pointer, form) {
-            syncFormClass(pointer, form.ForMonitor(.Some(monitorRef(entered))))
-        }
-    )
-    setHandlerOf(pointer, "form-enter-handler", enter)
-    syncFormClass(pointer, form.ForMonitor(FormFactorMonitorOf(target)))
-}
-
-fn syncFormClass(pointer *void, kind FormFactorKind) void {
-    const target = sit.WidgetFrom(pointer, false)
+fn syncFormClass(widget sit.Widget, kind FormFactorKind) void {
     var index = 0
     while index < FormFactorKindCount() {
-        const kind = FormFactorKindAt(index)
-        target.RemoveCssClass("form-" + FormFactorKindId(kind))
+        const old = FormFactorKindAt(index)
+        widget.RemoveCssClass("form-" + FormFactorKindId(old))
         index += 1
     }
-    target.AddCssClass("form-" + FormFactorKindId(kind))
+    widget.AddCssClass("form-" + FormFactorKindId(kind))
 }
