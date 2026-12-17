@@ -2,19 +2,10 @@ package sinty
 
 import sinty.collections as vectors
 import sit
-import sit.gobject
 import texts
 
 fn migrationLiveKey() String {
     "migration-live"
-}
-
-fn migrationSaveKey() String {
-    "migration-save"
-}
-
-fn migrationRestoreKey() String {
-    "migration-restore"
 }
 
 // Returns the type of the saved widgets of a window.
@@ -25,11 +16,11 @@ fn MigrationWidgetsType() String {
 // Marks a widget whose pixels change on their own, such as a clock or a
 // graph: a move does not compare what it and its children show.
 fn MarkMigrationLive(widget sit.Widget) void {
-    SetObjectNumber(widget.Pointer(), migrationLiveKey(), 1.0)
+    setWidgetNumber(widget, migrationLiveKey(), 1.0)
 }
 
 fn markedLive(widget sit.Widget) bool {
-    ObjectHas(widget.Pointer(), migrationLiveKey())
+    widgetNumber(widget, migrationLiveKey(), 0.0) != 0.0
 }
 
 fn insideLive(widget sit.Widget) bool {
@@ -45,96 +36,70 @@ fn insideLive(widget sit.Widget) bool {
     }
 }
 
-// Lets a widget move with a state of its own: save returns it, or
-// nothing when there is nothing to keep, and restore puts it back.
+struct migrationCallbacks {
+    save fn() Option<Variant>
+    restore fn(Variant) void
+}
+
+@threadlocal
+var migrationStates vectors.Map<migrationCallbacks> = vectors.NewMap<migrationCallbacks>()
+
+/// Saves and restores a widget's own state when it moves between windows.
 fn SetMigrationStateful(
     widget sit.Widget,
     $save fn() Option<Variant>,
     $restore fn(Variant) void
 ) void {
-    const pointer = widget.Pointer()
-    const saver = cCallback<
-    extern c fn(*void) *void
-    >(fn() *void capture($save) {
-        const saved = save()
-        match saved {
-            Some(value): {
-                // SAFETY: the caller adopts the reference taken here.
-                unsafe {
-                    return variantRef(value.Pointer())
-                }
-            }
-            None: {
-                return nullPointer()
-            }
-        }
+    const key = widgetKey(widget)
+    var pending Option<migrationCallbacks> = .Some(migrationCallbacks { save = $save restore = $restore })
+    const tracked = migrationStates.Edit(fn(&states vectors.Map<migrationCallbacks>) bool capture(key, &pending) {
+        const callbacks = replace pending with .None else { return false }
+        const existed = states.Has(key)
+        states.Set(key, $callbacks)
+        existed
     })
-    const saving = $saver.IntoNative()
-    storeHandler(
-        pointer,
-        migrationSaveKey(),
-        pointerAddress(saving.Function),
-        saving.Data,
-        pointerAddress(saving.Destroy)
-    )
-    const restorer = cCallback<
-    extern c fn(*void, *void) void
-    >(
-        fn(value *void) void capture($restore) {
-            restore(VariantBorrowed(value))
-        },
-        userData = 2
-    )
-    const restoring = $restorer.IntoNative()
-    storeHandler(
-        pointer,
-        migrationRestoreKey(),
-        pointerAddress(restoring.Function),
-        restoring.Data,
-        pointerAddress(restoring.Destroy)
-    )
+    if tracked return
+    discard widget.OnDestroy(fn() void capture(key) {
+        discard takeMigrationCallbacks(key)
+    })
+}
+
+fn takeMigrationCallbacks(key String) Option<migrationCallbacks> {
+    migrationStates.Edit(fn(&states vectors.Map<migrationCallbacks>) Option<migrationCallbacks> capture(key) {
+        states.Remove(key)
+    })
+}
+
+fn restoreMigrationCallbacks(widget sit.Widget, key String, $callbacks migrationCallbacks) void {
+    if !widget.IsAlive() return
+    var pending Option<migrationCallbacks> = .Some($callbacks)
+    migrationStates.Edit(fn(&states vectors.Map<migrationCallbacks>) void capture(key, &pending) {
+        if states.Has(key) return
+        const restored = replace pending with .None else { return }
+        states.Set(key, $restored)
+    })
 }
 
 fn stateful(widget sit.Widget) bool {
-    handlerCount(widget.Pointer(), migrationSaveKey()) > 0
+    const key = widgetKey(widget)
+    migrationStates.Edit(fn(&states vectors.Map<migrationCallbacks>) bool capture(key) {
+        states.Has(key)
+    })
 }
 
 fn statefulSave(widget sit.Widget) Option<Variant> {
-    const count = handlerCount(widget.Pointer(), migrationSaveKey())
-    if count == 0 return .None
-    const block = handlerBlock(
-        widget.Pointer(),
-        migrationSaveKey(),
-        count - 1
-    )
-    if isNull(block) return .None
-    // SAFETY: the block holds a callback stored by SetMigrationStateful.
-    unsafe {
-        const handler = pointerFromAddress<extern c fn(*void) *void>(*block)
-        return VariantFromFull(handler(pointerFromAddress<*void>(*(block + 1))))
-    }
+    const key = widgetKey(widget)
+    const callbacks = takeMigrationCallbacks(key) else { return .None }
+    const value = callbacks.save()
+    restoreMigrationCallbacks(widget, key, $callbacks)
+    $value
 }
 
 fn statefulRestore(widget sit.Widget, state Variant) void {
-    const count = handlerCount(widget.Pointer(), migrationRestoreKey())
-    if count == 0 return
-    const block = handlerBlock(
-        widget.Pointer(),
-        migrationRestoreKey(),
-        count - 1
-    )
-    if isNull(block) return
-    // SAFETY: the block holds a callback stored by SetMigrationStateful.
-    unsafe {
-        const handler = pointerFromAddress<
-        extern c fn(*void, *void) void
-        >(*block)
-        handler(state.Pointer(), pointerFromAddress<*void>(*(block + 1)))
-    }
-}
-
-fn isKind(widget sit.Widget, kind usize) bool {
-    gobject.IsA(widget, kind)
+    const key = widgetKey(widget)
+    const callbacks = takeMigrationCallbacks(key) else { return }
+    callbacks.restore(state)
+    restoreMigrationCallbacks(widget, key, $callbacks)
 }
 
 fn countText(value u64) String {
@@ -148,7 +113,7 @@ fn siblingMatches(
     kind String
 ) bool {
     if named return sibling.GetName() == name
-    const other = gobject.TypeName(sibling)
+    const other = sibling.GetTypeName()
     if other != kind return false
     const given = sibling.GetName()
     given == "" || given == other
@@ -158,7 +123,7 @@ fn siblingMatches(
 // the siblings that share it, or its type and its place among the
 // siblings of that type that have no name of their own.
 fn MigrationSegment(widget sit.Widget) String {
-    const kind = gobject.TypeName(widget)
+    const kind = widget.GetTypeName()
     const name = widget.GetName()
     const named = name != "" && name != kind
     var index u64 = 0
@@ -189,7 +154,7 @@ fn MigrationPathOf(root sit.Widget, widget sit.Widget) String {
     while true {
         match current {
             Some(found): {
-                if found.Pointer() == root.Pointer() break
+                if sameWidget(found, root) break
                 steps.Append(MigrationSegment(found))
                 current = found.GetParent()
             }
@@ -209,9 +174,8 @@ fn MigrationPathOf(root sit.Widget, widget sit.Widget) String {
 }
 
 fn virtualRows(widget sit.Widget) bool {
-    isKind(widget, sit.ListViewType()) ||
-        isKind(widget, sit.GridViewType()) ||
-        isKind(widget, sit.ColumnViewType())
+    const kind = widget.GetTypeName()
+    kind == "SitListView" || kind == "SitGridView" || kind == "SitColumnView"
 }
 
 struct widgetAt implements vectors.Cloner<widgetAt> {

@@ -1,179 +1,246 @@
 package sinty
 
-import sit.glib as glib
-import sit.gobject as gobject
+import linux
+import sinty.collections as col
+import sit
+import std.bytes
 import std.collections
+import std.concurrent
+import std.format
 
-extern c fn commandReader(output *void) *void as g_data_input_stream_new
-extern c fn commandNextLine(
-    stream *void,
-    priority i32,
-    cancel *void,
-    callback extern c fn(*void, *void, *void) void,
-    data *void
-) void as g_data_input_stream_read_line_async
-extern c fn commandLineFinish(
-    stream *void,
-    reply *void,
-    size *usize,
-    problem **void
-) *u8 as g_data_input_stream_read_line_finish_utf8
-extern c fn commandCommunicate(
-    process *void,
-    input *void,
-    cancel *void,
-    callback extern c fn(*void, *void, *void) void,
-    data *void
-) void as g_subprocess_communicate_async
-extern c fn commandCommunicateFinish(
-    process *void,
-    reply *void,
-    output **void,
-    diagnostic **void,
-    problem **void
-) i32 as g_subprocess_communicate_finish
+@concurrent.Transferable()
+struct commandDescriptor {
+    fd i32
 
-// A child with a stdout pipe and optional stdin pipe.
+    fn drop(&self) void {
+        if self.fd >= 0 { linux.CloseDescriptor(self.fd) }
+    }
+}
+
+struct commandChild {
+    pid i32
+    readers u32
+    status Option<commandExit>
+    input commandDescriptor
+    output commandDescriptor
+    waiters col.Vec<fn(i32, String) void>
+}
+
+struct commandExit {
+    code i32
+    reason String
+}
+
+@threadlocal
+var commandChildren col.Map<commandChild> = col.NewMap<commandChild>()
+
+@threadlocal
+var nextCommandChild u64 = 0
+
+fn editCommandChild(id u64, change fn(&commandChild) void) void {
+    const key = format.U64(id)
+    commandChildren.Edit(fn(&children col.Map<commandChild>) void capture(key, change) {
+        discard children.Edit(key, change)
+    })
+}
+
+fn discardCommandChild(id u64) void {
+    const key = format.U64(id)
+    commandChildren.Edit(fn(&children col.Map<commandChild>) void capture(key) {
+        discard children.Remove(key)
+    })
+}
+
+fn commandExited(id u64, status commandExit) void {
+    var waiters = col.NewVec<fn(i32, String) void>()
+    var released = false
+    editCommandChild(id, fn(&child commandChild) void capture(status, &waiters, &released) {
+        child.pid = 0
+        child.status = .Some(commandExit { code = status.code reason = status.reason + "" })
+        waiters = replace child.waiters with col.NewVec<fn(i32, String) void>()
+        released = child.readers == 0
+    })
+    if released { discardCommandChild(id) }
+    while waiters.Len() > 0 {
+        const done = waiters.RemoveAt(0)
+        done(status.code, status.reason)
+    }
+}
+
+fn checkCommandChild(id u64, pid i32) bool {
+    const ended = linux.Collect(pid) else problem {
+        commandExited(id, commandExit { code = -1 reason = linux.Describe(problem) })
+        return false
+    }
+    if !ended.Any() return true
+    const code = if ended.Signaled() { -1 } else { ended.Code }
+    commandExited(id, commandExit { code = code reason = "" })
+    false
+}
+
+fn keepCommandProcess(pid i32, reader i32, writer i32) CommandProcess {
+    const id = nextCommandChild.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const key = format.U64(id)
+    commandChildren.Edit(fn(&children col.Map<commandChild>) void capture(key, pid, reader, writer) {
+        children.Set(key, commandChild {
+            pid = pid readers = 1 status = .None
+            input = commandDescriptor { fd = writer }
+            output = commandDescriptor { fd = reader }
+            waiters = col.NewVec<fn(i32, String) void>()
+        })
+    })
+    discard sit.AddTimeout(0, 20, fn() bool capture(id, pid) { checkCommandChild(id, pid) })
+    CommandProcess { id = id }
+}
+
+/// A child process with optional standard input and output pipes.
 struct CommandProcess {
-    child gobject.Object
+    id u64
 
-    // Returns a borrowed reference for object storage.
-    //
-    // SAFETY: the child remains borrowed until this process is dropped.
-    fn Pointer(self) *void { self.child.Pointer() }
-
-    // Requests an orderly shutdown.
-    fn Terminate(self) void {
-        // SAFETY: this wrapper owns the subprocess through the signal.
-        unsafe { subprocessSendSignal(self.Pointer(), 15) }
+    fn Clone(self) CommandProcess {
+        editCommandChild(self.id, fn(&child commandChild) void { child.readers += 1 })
+        CommandProcess { id = self.id }
     }
 
-    // Terminates the child immediately.
-    fn ForceExit(self) void {
-        // SAFETY: this wrapper owns the subprocess through the call.
-        unsafe { subprocessForceExit(self.Pointer()) }
+    fn drop(&self) void {
+        var complete = false
+        editCommandChild(self.id, fn(&child commandChild) void capture(&complete) {
+            child.readers -= 1
+            if child.readers != 0 return
+            child.input = commandDescriptor { fd = -1 }
+            child.output = commandDescriptor { fd = -1 }
+            complete = child.pid == 0
+        })
+        if complete { discardCommandChild(self.id) }
     }
 
-    // Waits asynchronously for the process to exit with status zero.
-    fn Wait(self, $done fn(bool) void) void {
-        const callback = cCallback<extern c fn(*void, *void, *void) void>(
-            fn(process *void, reply *void) void capture($done) {
-                // SAFETY: GIO retains the process through the callback.
-                unsafe {
-                    done(subprocessWaitFinish(process, reply,
-                        null<**void>()) != 0 &&
-                        subprocessGetIfExited(process) != 0 &&
-                        subprocessGetSuccessful(process) != 0)
-                }
-            }, userData = 3)
-        const native = $callback.IntoNativeOnce()
-        // SAFETY: GIO takes the one-shot callback and refs the process.
-        unsafe {
-            subprocessWaitAsync(self.Pointer(), null<*void>(),
-                native.Function, native.Data)
-        }
+    fn Identifier(self) String {
+        var pid = 0
+        editCommandChild(self.id, fn(&child commandChild) void capture(&pid) { pid = child.pid })
+        if pid == 0 return ""
+        format.I32(pid)
     }
 
-    // Reads a UTF-8 line or returns None at the end of the stream.
-    fn ReadLine(self, $done fn(Option<String>) void) void {
-        const callback = cCallback<extern c fn(*void, *void, *void) void>(
-            fn(stream *void, reply *void) void capture($done) {
-                // SAFETY: GIO transfers ownership of the line to this callback.
-                unsafe {
-                    const line = commandLineFinish(stream, reply,
-                        null<*usize>(), null<**void>())
-                    if isNull(line) { done(.None) return }
-                    done(.Some(glib.TextFromFull(line)))
-                }
-            }, userData = 3)
-        const native = $callback.IntoNativeOnce()
-        const key = "command-stdout-reader"
-        var reader = ObjectPointer(self.Pointer(), key)
-        // SAFETY: the subprocess holds one reader for its stdout pipe.
-        unsafe {
-            if isNull(reader) {
-                reader = commandReader(subprocessStdout(self.Pointer()))
-                SetObjectReference(self.Pointer(), key, reader)
-                gobject.Unref(reader)
-            }
-            commandNextLine(reader, 0, null<*void>(), native.Function,
-                native.Data)
-        }
+    fn signal(self, signalNumber i32) void {
+        editCommandChild(self.id, fn(&child commandChild) void capture(signalNumber) {
+            if child.pid > 0 { discard linux.Signal(child.pid, signalNumber) }
+        })
     }
 
-    // Sends optional binary input and returns the child's text output.
-    fn Collect(
-        self,
-        input Option<glib.NativeBytes>,
-        limit u64,
-        $done fn(bool, String) void
-    ) void {
-        const callback = cCallback<extern c fn(*void, *void, *void) void>(
-            fn(process *void, reply *void) void capture(limit, $done) {
-                commandCollected(process, reply, limit, done)
-            }, userData = 3)
-        const native = $callback.IntoNativeOnce()
-        // SAFETY: GIO refs the input and process for the asynchronous call.
-        unsafe {
-            match input {
-                Some(data): {
-                    commandCommunicate(self.Pointer(), data.Pointer(),
-                        null<*void>(), native.Function, native.Data)
+    fn Terminate(self) void { self.signal(15) }
+
+    fn ForceExit(self) void { self.signal(9) }
+
+    fn Reload(self) void { self.signal(1) }
+
+    fn WaitStatus(self, $done fn(i32, String) void) void {
+        var pending Option<fn(i32, String) void> = .Some($done)
+        var finished Option<commandExit> = .None
+        editCommandChild(self.id, fn(&child commandChild) void capture(&pending, &finished) {
+            match child.status {
+                Some(status): {
+                    finished = .Some(commandExit { code = status.code reason = status.reason + "" })
                 }
                 None: {
-                    commandCommunicate(self.Pointer(), null<*void>(),
-                        null<*void>(), native.Function, native.Data)
+                    const handler = replace pending with .None else { return }
+                    child.waiters.Push($handler)
                 }
             }
+        })
+        const callback = replace pending with .None else { return }
+        const status = finished else {
+            callback(-1, "The process was released")
+            return
         }
+        discard sit.AddIdle(0, fn() bool capture($callback, $status) {
+            callback(status.code, status.reason)
+            false
+        })
+    }
+
+    fn Wait(self, $done fn(bool) void) void {
+        self.WaitStatus(fn(code i32, reason String) void capture($done) {
+            done(code == 0 && reason == "")
+        })
+    }
+
+    fn duplicatePipe(self, output bool) Option<commandDescriptor> {
+        var descriptor = -1
+        editCommandChild(self.id, fn(&child commandChild) void capture(output, &descriptor) {
+            const fd = if output { child.output.fd } else { child.input.fd }
+            if fd < 0 return
+            const copy = linux.Duplicate(fd) else { return }
+            descriptor = copy
+        })
+        if descriptor < 0 return .None
+        .Some(commandDescriptor { fd = descriptor })
+    }
+
+    fn ReadLine(self, $done fn(Option<String>) void) void {
+        const output = self.duplicatePipe(true) else {
+            done(.None)
+            return
+        }
+        var pending Option<fn(Option<String>) void> = .Some($done)
+        const callback = replace pending with .None else { return }
+        discard RunWithResult<Option<String>>(
+            fn() Option<String> capture($output) { readCommandLine(output.fd) },
+            $callback
+        )
+    }
+
+    fn collectOutput(self, $input Option<own bytes.Bytes>, limit u64, $done fn(bool, bool, String) void) void {
+        match input {
+            Some(data): {
+                const writer = self.duplicatePipe(false) else {
+                    done(false, false, "")
+                    return
+                }
+                discard RunWithResult<bool>(
+                    fn() bool capture($writer, $data) { writeCommandBytes(writer.fd, data) },
+                    fn(ok bool) void { discard ok }
+                )
+            }
+            None: {}
+        }
+        CloseCommandInput(self)
+        const output = self.duplicatePipe(true) else {
+            done(false, false, "")
+            return
+        }
+        const child = self.Clone()
+        discard RunWithResult<Option<String>>(
+            fn() Option<String> capture($output, limit) { readCommandTranscript(output.fd, limit) },
+            fn(value Option<String>) void capture($child, $done) {
+                const transcript = value else {
+                    done(false, false, "")
+                    return
+                }
+                child.WaitStatus(fn(code i32, reason String) void capture($transcript, $done) {
+                    done(reason == "", code == 0 && reason == "", transcript)
+                })
+            }
+        )
+    }
+
+    fn Collect(self, $input Option<own bytes.Bytes>, limit u64, $done fn(bool, String) void) void {
+        self.collectOutput($input, limit, fn(ok bool, success bool, value String) void capture($done) {
+            done(ok && success, value)
+        })
+    }
+
+    fn ReadOutput(self, $done fn(bool, bool, String) void) void {
+        self.collectOutput(.None, 18446744073709551615, $done)
     }
 }
 
-fn commandCollected(
-    process *void,
-    reply *void,
-    limit u64,
-    done fn(bool, String) void
-) void {
-    var output = nullPointer()
-    var ok = false
-    // SAFETY: finish consumes the result and transfers a GBytes reference.
-    unsafe {
-        ok = commandCommunicateFinish(process, reply, addressOf(output),
-            null<**void>(), null<**void>()) != 0 &&
-            subprocessGetIfExited(process) != 0 &&
-            subprocessGetSuccessful(process) != 0
-    }
-    var transcript = ""
-    if !isNull(output) {
-        const native = glib.NativeBytesFromFull(output)
-        if ok {
-            match CopyNativeBytes(native, limit) {
-                Some(data): {
-                    match data.Text() {
-                        Ok(value): { transcript = value }
-                        Err(problem): { discard problem ok = false }
-                    }
-                }
-                None: { ok = false }
-            }
-        }
-    }
-    done(ok, transcript)
-}
-
-// Starts a child with stderr silenced. Supply input when the caller will write
-// to the process or send a block with Collect.
 fn StartPipeCommand(
     $args own collections.List<String>,
     input bool
 ) Result<CommandProcess, String> {
-    if input { return LaunchCommand($args, .Pipe) }
-    LaunchCommand($args, .Capture)
-}
-
-// Holds an extra reference to an existing pipe command.
-// SAFETY: pointer must be a live process returned by StartPipeCommand.
-fn CommandProcessFrom(pointer *void) CommandProcess {
-    CommandProcess { child = gobject.ObjectFrom(pointer, false) }
+    const streams = if input { CommandStreams.Pipe } else { CommandStreams.Capture }
+    LaunchCommand($args, streams)
 }

@@ -1,134 +1,156 @@
 package sinty
 
 import reals
+import sinty.collections as col
+import std.format
 import sit
-import sit.display as display
-import sit.glib as glib
-import sit.gobject as gobject
 
 // Returns how long the pointer rests on an icon before it moves.
 fn IconHoverDwellMs() u32 {
     80
 }
 
-// Plays the motion of an icon when the pointer rests on it, once per
-// visit.
+struct iconHoverState {
+    owners u32
+    limit u32
+    pending u32
+    hovered bool
+    played bool
+    detail f64
+    image Option<sit.Image>
+}
+
+@threadlocal
+var hoverStates col.Map<iconHoverState> = col.NewMap<iconHoverState>()
+
+@threadlocal
+var nextHover u64 = 0
+
+fn editIconHover(key String, change fn(&iconHoverState) void) void {
+    hoverStates.Edit(fn(&states col.Map<iconHoverState>) void capture(key, change) {
+        discard states.Edit(key, change)
+    })
+}
+
+/// Plays icon motion once per hover.
 struct IconHover {
-    // Holds the object the hover state lives on.
-    State gobject.Object
+    key String
 
-    fn pointer(self) *void {
-        self.State.Pointer()
+    fn clone(self) IconHover {
+        const key = self.key + ""
+        editIconHover(key, fn(&state iconHoverState) void { state.owners += 1 })
+        IconHover { key = key }
     }
 
-    fn flag(self, name String) bool {
-        ObjectText(self.pointer(), "icon-hover-" + name) == "1"
+    fn drop(&self) void {
+        const key = self.key + ""
+        var timer u32 = 0
+        hoverStates.Edit(fn(&states col.Map<iconHoverState>) void capture(key, &timer) {
+            var expired = false
+            discard states.Edit(key, fn(&state iconHoverState) void capture(&expired, &timer) {
+                state.owners -= 1
+                expired = state.owners == 0
+                if expired { timer = state.pending }
+            })
+            if expired { discard states.Remove(key) }
+        })
+        if timer != 0 { discard sit.RemoveSource(timer) }
     }
 
-    fn setFlag(self, name String, value bool) void {
-        var text = "0"
-        if value {
-            text = "1"
-        }
-        SetObjectText(self.pointer(), "icon-hover-" + name, text)
-    }
-
-    fn cancel(self) void {
-        const pending = storedHandler(self.pointer(), "icon-hover-pending")
-        if pending == 0 return
-        const id = u32.From(pending) else {
-            return
-        }
-        discard sit.RemoveSource(id)
-        SetObjectNumber(self.pointer(), "icon-hover-pending", 0.0)
-    }
-
-    // Starts the wait for a pointer that entered over an image; detail
-    // scales how much of the motion plays.
     fn Entered(self, image Option<sit.Image>, detail f64) void {
-        if self.flag("hovered") return
-        self.setFlag("hovered", true)
-        SetObjectNumber(self.pointer(), "icon-hover-detail", detail)
-        const state = self.pointer()
-        var icon = nullPointer()
-        match image {
-            Some(found): {
-                icon = found.Pointer()
-                SetObjectReference(state, "icon-hover-image", icon)
-            }
-            None: {
-                ForgetObjectData(state, "icon-hover-image")
-            }
-        }
-        const id = sit.AddTimeout(0, IconHoverDwellMs(), fn() bool capture(state) {
-            SetObjectNumber(state, "icon-hover-pending", 0.0)
-            const hover = IconHover { State = gobject.ObjectFrom(state, false) }
-            hover.setFlag("played", hover.animate(hover.image()))
+        const key = self.key + ""
+        var entered = false
+        editIconHover(key, fn(&state iconHoverState) void capture(image, detail, &entered) {
+            if state.hovered return
+            state.hovered = true
+            state.image = image
+            state.detail = detail
+            entered = true
+        })
+        if !entered return
+        const timer = sit.AddTimeout(0, IconHoverDwellMs(), fn() bool capture(key) {
+            var image Option<sit.Image> = .None
+            editIconHover(key, fn(&state iconHoverState) void capture(&image) {
+                state.pending = 0
+                image = state.image
+            })
+            playIconHover(key, image)
             false
         })
-        SetObjectNumber(state, "icon-hover-pending", FloatOfUnsigned(id))
+        editIconHover(key, fn(&state iconHoverState) void capture(timer) { state.pending = timer })
     }
 
-    // Stops the wait as the pointer leaves.
     fn Left(self) void {
-        self.cancel()
-        self.setFlag("hovered", false)
-        self.setFlag("played", false)
-        SetObjectNumber(self.pointer(), "icon-hover-detail", 1.0)
-        ForgetObjectData(self.pointer(), "icon-hover-image")
+        var timer u32 = 0
+        editIconHover(self.key, fn(&state iconHoverState) void capture(&timer) {
+            timer = state.pending
+            state.pending = 0
+            state.hovered = false
+            state.played = false
+            state.detail = 1.0
+            state.image = .None
+        })
+        if timer != 0 { discard sit.RemoveSource(timer) }
     }
 
-    // Plays the motion for a click unless the hover already played it.
     fn Activated(self, image Option<sit.Image>) void {
-        if self.flag("played") return
-        self.cancel()
-        const running = self.animate(image)
-        if self.flag("hovered") {
-            self.setFlag("played", running)
-        }
-    }
-
-    fn image(self) Option<sit.Image> {
-        const kept = ObjectPointer(self.pointer(), "icon-hover-image")
-        if kept == nullPointer() return .None
-        .Some(sit.ImageFrom(kept, false))
-    }
-
-    fn animate(self, image Option<sit.Image>) bool {
-        match image {
-            Some(found): IconMotionPlay(found,
-                RoundToUnsigned(ObjectNumber(self.pointer(), "icon-hover-limit",
-                        FloatOfUnsigned(IconMotionDockLimit()))),
-                ObjectNumber(self.pointer(), "icon-hover-detail", 1.0), 0)
-            None: false
-        }
+        var blocked = false
+        var timer u32 = 0
+        editIconHover(self.key, fn(&state iconHoverState) void capture(&blocked, &timer) {
+            blocked = state.played
+            if blocked return
+            timer = state.pending
+            state.pending = 0
+        })
+        if blocked return
+        if timer != 0 { discard sit.RemoveSource(timer) }
+        playIconHover(self.key, image)
     }
 }
 
-// Creates a hover that plays at most limitMs of motion.
+fn playIconHover(key String, image Option<sit.Image>) void {
+    const found = image else { return }
+    if !found.IsAlive() return
+    var limit = IconMotionDockLimit()
+    var detail = 1.0
+    editIconHover(key, fn(&state iconHoverState) void capture(&limit, &detail) {
+        limit = state.limit
+        detail = state.detail
+    })
+    const running = IconMotionPlay(found, limit, detail, 0)
+    editIconHover(key, fn(&state iconHoverState) void capture(running) {
+        if state.hovered { state.played = running }
+    })
+}
+
+/// Creates a hover that plays at most limitMs of motion.
 fn NewIconHover(limitMs u32) IconHover {
-    const state = NewStateObject()
-    SetObjectNumber(state.Pointer(), "icon-hover-limit", FloatOfUnsigned(limitMs))
-    SetObjectNumber(state.Pointer(), "icon-hover-detail", 1.0)
-    IconHover { State = state }
+    const id = nextHover.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const key = format.U64(id)
+    hoverStates.Edit(fn(&states col.Map<iconHoverState>) void capture(key, limitMs) {
+        states.Set(key, iconHoverState {
+            owners = 1 limit = limitMs pending = 0 hovered = false played = false
+            detail = 1.0 image = .None
+        })
+    })
+    IconHover { key = key }
 }
 
-// Plays the motion of an image when the pointer rests on a widget.
+/// Plays the motion of an image when the pointer rests on a widget.
 fn AttachIconHover(target sit.Widget, image sit.Image) void {
     const hover = NewIconHover(IconMotionDockLimit())
-    const state = hover.State.Pointer()
-    const icon = image.Pointer()
+    const onEnter = hover.clone()
     const motion = sit.NewEventControllerMotion()
-    discard motion.OnEnter(fn(x f64, y f64) void capture(state, icon) {
+    discard motion.OnEnter(fn(x f64, y f64) void capture($onEnter, image) {
         discard x
         discard y
-        IconHover { State = gobject.ObjectFrom(state, false) }.Entered(.Some(sit.ImageFrom(icon, false)), 1.0)
+        onEnter.Entered(.Some(image), 1.0)
     })
-    discard motion.OnLeave(fn() void capture(state) {
-        IconHover { State = gobject.ObjectFrom(state, false) }.Left()
-    })
+    discard motion.OnLeave(fn() void capture($hover) { hover.Left() })
     target.AsWidget().AddController(motion)
-    SetObjectReference(target.Pointer(), "singularity-icon-hover", state)
 }
 
 // Returns how much an icon squashes while pressed.
@@ -144,63 +166,55 @@ fn AttachIconPress(
     $bin fn() Option<MotionBin>,
     $icon fn() Option<sit.Image>
 ) void {
-    const pointer = target.Pointer()
+    const owner = target.AsWidget()
     const events = sit.NewEventControllerLegacy()
     events.SetPropagationPhase(.Capture)
-    discard events.ConnectEvent(fn(event display.Event) bool capture(pointer, $bin, $icon) {
+    discard events.OnEvent(fn(event sit.InputEvent) bool capture(owner, $bin, $icon) {
         match event.GetEventType() {
             ButtonPress: {
-                iconPressDown(pointer, bin(), icon())
+                iconPressDown(owner, bin(), icon())
             }
             TouchBegin: {
-                iconPressDown(pointer, bin(), icon())
+                iconPressDown(owner, bin(), icon())
             }
             ButtonRelease: {
-                iconPressUp(pointer)
+                iconPressUp(owner)
             }
             TouchEnd: {
-                iconPressUp(pointer)
+                iconPressUp(owner)
             }
             TouchCancel: {
-                iconPressUp(pointer)
+                iconPressUp(owner)
             }
             GrabBroken: {
-                iconPressUp(pointer)
+                iconPressUp(owner)
             }
             _: {}
         }
         false
     })
-    sit.WidgetFrom(pointer, false).AddController(events)
+    owner.AddController(events)
 }
 
-fn iconPressDown(owner *void, bin Option<MotionBin>, icon Option<sit.Image>) void {
-    if ObjectPointer(owner, "icon-press-held") != nullPointer() || MotionReduced() {
-        return
-    }
+fn iconPressDown(owner sit.WidgetRef, bin Option<MotionBin>, icon Option<sit.Image>) void {
+    if widgetHas(owner, "icon-press-held") || MotionReduced() return
     match icon {
         Some(image): {
             if IconMotionAnimated(image) return
         }
         None: {}
     }
-    const heldPointer = match bin {
-        Some(found): found.Widget.Pointer()
-        None: {
-            return
-        }
-    }
-    SetObjectReference(owner, "icon-press-held", heldPointer)
-    discard SpringTo(MotionBin { Widget = sit.WidgetFrom(heldPointer, false) }, "squash",
-        IconPressSquash(), .Snappy, .None)
+    const held = bin else { return }
+    setWidgetReference(owner, "icon-press-held", held.Widget)
+    discard SpringTo(binAt(held), "squash", IconPressSquash(), .Snappy, .None)
 }
 
-fn iconPressUp(owner *void) void {
-    const held = ObjectPointer(owner, "icon-press-held")
-    if held == nullPointer() return
-    const bin = MotionBin { Widget = sit.WidgetFrom(held, false) }
+fn iconPressUp(owner sit.WidgetRef) void {
+    const held = widgetReference(owner, "icon-press-held")
+    forgetWidgetValue(owner, "icon-press-held")
+    const widget = held else { return }
+    const bin = motionBinOf(widget) else { return }
     discard SpringTo(binAt(bin), "squash", 0.0, .Bouncy, .None)
-    ForgetObjectData(owner, "icon-press-held")
 }
 
 // Returns how much a dragged item grows as it lifts.
@@ -218,40 +232,71 @@ fn DragLiftShadowRoom() i32 {
     24
 }
 
-// Holds the lift of a drag source: the item dims in place and a card of
-// it lifts under the pointer, then the item springs back when dropped.
+struct dragLiftState {
+    item Option<sit.WidgetRef>
+    useIcon bool
+    press [2]f64
+    callbacks col.Vec<Option<fn(MotionBin) void>>
+}
+
+@threadlocal
+var dragLifts col.Map<dragLiftState> = col.NewMap<dragLiftState>()
+
+fn editDragLift(key String, change fn(&dragLiftState) void) void {
+    dragLifts.Edit(fn(&states col.Map<dragLiftState>) void capture(key, change) {
+        discard states.Edit(key, change)
+    })
+}
+
+/// Dims the source item and animates its drag card.
 struct DragLift {
-    // Holds the drag source.
     Source sit.DragSource
+    key String
 
-    fn pointer(self) *void {
-        self.Source.Pointer()
+    fn item(self) Option<sit.WidgetRef> {
+        var item Option<sit.WidgetRef> = .None
+        editDragLift(self.key, fn(&state dragLiftState) void capture(&item) { item = state.item })
+        const found = item else { return .None }
+        if !found.IsAlive() return .None
+        .Some(found)
     }
 
-    fn item(self) sit.Widget {
-        sit.WidgetFrom(ObjectPointer(self.pointer(), "drag-lift-item"), false)
-    }
-
-    // Tells whether the drag shows a card of the item.
     fn UseIcon(self) bool {
-        ObjectText(self.pointer(), "drag-lift-no-icon") != "1"
+        var enabled = true
+        editDragLift(self.key, fn(&state dragLiftState) void capture(&enabled) { enabled = state.useIcon })
+        enabled
     }
 
-    // Shows or hides the card of the item under the pointer.
     fn SetUseIcon(self, enabled bool) void {
-        var value = "1"
-        if enabled {
-            value = "0"
-        }
-        SetObjectText(self.pointer(), "drag-lift-no-icon", value)
+        editDragLift(self.key, fn(&state dragLiftState) void capture(enabled) { state.useIcon = enabled })
     }
 
-    // Calls a handler with the card each time it lifts.
     fn OnLifted(self, $handler fn(MotionBin) void) void {
-        OnObjectPointer(self.pointer(), "drag-lift-lifted",
-            fn(bin *void) void capture($handler) {
-                handler(MotionBin { Widget = sit.WidgetFrom(bin, false) })
+        var pending Option<fn(MotionBin) void> = .Some($handler)
+        editDragLift(self.key, fn(&state dragLiftState) void capture(&pending) {
+            state.callbacks.Push(replace pending with .None)
+        })
+    }
+
+    fn emitLifted(self, bin MotionBin) void {
+        var count = 0
+        editDragLift(self.key, fn(&state dragLiftState) void capture(&count) { count = state.callbacks.Len() })
+        var index = 0
+        while index < count {
+            const slot = index
+            index += 1
+            var pending Option<fn(MotionBin) void> = .None
+            editDragLift(self.key, fn(&state dragLiftState) void capture(slot, &pending) {
+                pending = state.callbacks.Take(slot)
+                state.callbacks.Put(slot, .None)
             })
+            const handler = replace pending with .None else { continue }
+            handler(bin)
+            pending = .Some($handler)
+            editDragLift(self.key, fn(&state dragLiftState) void capture(slot, &pending) {
+                state.callbacks.Put(slot, replace pending with .None)
+            })
+        }
     }
 }
 
@@ -289,76 +334,77 @@ fn LiftDragIcon(bin MotionBin) void {
 // Returns the lift of a drag source, attaching it on first use; item is
 // the widget that dims, the source widget when none.
 fn AttachDragLift(source sit.DragSource, item Option<sit.WidgetRef>) DragLift {
-    const pointer = source.Pointer()
-    const lift = DragLift { Source = sit.DragSourceFrom(pointer, false) }
-    if ObjectText(pointer, "drag-lift") == "1" return lift
-    SetObjectText(pointer, "drag-lift", "1")
-    var target = nullPointer()
-    match item {
-        Some(found): {
-            target = found.Pointer()
-        }
-        None: {
-            match source.GetWidget() {
-                Some(found): {
-                    target = found.Pointer()
-                }
-                None: {}
-            }
-        }
+    const id = source.ControllerId()
+    const key = format.U64(u64.From(id.Slot)) + ":" + format.U64(u64.From(id.Generation))
+    const lift = DragLift { Source = source key = key + "" }
+    const anchor = source.GetWidget()
+    const target = match item {
+        Some(found): .Some(found)
+        None: anchor
     }
-    SetObjectPointer(pointer, "drag-lift-item", target)
-    SetObjectNumber(pointer, "drag-lift-press-x", -1.0)
-    SetObjectNumber(pointer, "drag-lift-press-y", -1.0)
+    const attached = dragLifts.Edit(fn(&states col.Map<dragLiftState>) bool capture(key, target) {
+        if states.Has(key) return false
+        states.Set(key, dragLiftState {
+            item = target useIcon = true press = [-1.0, -1.0]
+            callbacks = col.NewVec<Option<fn(MotionBin) void>>()
+        })
+        true
+    })
+    if !attached return lift
     const press = sit.NewGestureClick()
     press.SetPropagationPhase(.Capture)
     press.SetButton(0)
-    discard press.OnPressed(fn(count i32, x f64, y f64) void capture(pointer) {
+    discard press.OnPressed(fn(count i32, x f64, y f64) void capture(key) {
         discard count
-        SetObjectNumber(pointer, "drag-lift-press-x", x)
-        SetObjectNumber(pointer, "drag-lift-press-y", y)
+        editDragLift(key, fn(&state dragLiftState) void capture(x, y) { state.press = [x, y] })
     })
-    match source.GetWidget() {
-        Some(anchor): anchor.AddController(press)
+    match anchor {
+        Some(found): {
+            found.AddController(press)
+            discard found.OnDestroy(fn() void capture(key) {
+                dragLifts.Edit(fn(&states col.Map<dragLiftState>) void capture(key) {
+                    discard states.Remove(key)
+                })
+            })
+        }
         None: {}
     }
-    discard source.OnDragBegin(fn(drag display.DragOperation) void capture(pointer) {
-        dragLiftBegin(pointer, drag)
+    discard source.OnDragBegin(fn(drag sit.Drag) void capture(source, key) {
+        dragLiftBegin(DragLift { Source = source key = key + "" }, drag)
     })
-    discard source.OnDragEnd(fn(drag display.DragOperation, deleted bool) void
-        capture(pointer) {
-            discard drag
-            discard deleted
-            dragLiftSettle(pointer)
-        })
-    discard source.ConnectDragCancel(fn(drag display.DragOperation,
-            reason display.DragCancelReason) bool capture(pointer) {
-            discard drag
-            discard reason
-            dragLiftSettle(pointer)
-            false
-        })
+    discard source.OnDragEnd(fn(drag sit.Drag, deleted bool) void capture(source, key) {
+        discard drag
+        discard deleted
+        dragLiftSettle(DragLift { Source = source key = key + "" })
+    })
+    discard source.OnDragCancel(fn(drag sit.Drag, reason u32) bool capture(source, key) {
+        discard drag
+        discard reason
+        dragLiftSettle(DragLift { Source = source key = key + "" })
+        false
+    })
     lift
 }
 
-fn dragLiftBegin(pointer *void, drag display.DragOperation) void {
-    const lift = DragLift { Source = sit.DragSourceFrom(pointer, false) }
-    const item = lift.item()
+fn dragLiftBegin(lift DragLift, drag sit.Drag) void {
+    const item = lift.item() else { return }
     discard Tween(WidgetProperties(item), "opacity", DragLiftDimOpacity(),
         DurationMs(.Small), .Standard)
     if !lift.UseIcon() || item.GetWidth() <= 0 return
     const bin = BuildDragLiftIcon(item)
-    const icon = sit.NewDragIconGetForDrag(drag)
+    const icon = sit.DragIconForDrag(drag)
     icon.SetChild(bin.Widget)
-    var x = ObjectNumber(pointer, "drag-lift-press-x", -1.0)
-    var y = ObjectNumber(pointer, "drag-lift-press-y", -1.0)
+    var point = [-1.0, -1.0]
+    editDragLift(lift.key, fn(&state dragLiftState) void capture(&point) { point = state.press })
+    var x = point[0]
+    var y = point[1]
     if x < 0.0 || y < 0.0 {
         x = FloatOfInt(item.GetWidth()) / 2.0
         y = FloatOfInt(item.GetHeight()) / 2.0
     }
     match lift.Source.GetWidget() {
         Some(anchor): {
-            if anchor.Pointer() != item.Pointer() {
+            if !sameWidget(anchor, item) {
                 match TranslatePoint(anchor, item, x, y) {
                     Some(point): {
                         x = point[0]
@@ -373,11 +419,11 @@ fn dragLiftBegin(pointer *void, drag display.DragOperation) void {
     drag.SetHotspot(RoundToInt(reals.Floor(x)) + DragLiftShadowRoom(),
         RoundToInt(reals.Floor(y)) + DragLiftShadowRoom())
     LiftDragIcon(bin)
-    EmitObjectPointer(pointer, "drag-lift-lifted", bin.Widget.Pointer())
+    lift.emitLifted(bin)
 }
 
-fn dragLiftSettle(pointer *void) void {
-    const item = DragLift { Source = sit.DragSourceFrom(pointer, false) }.item()
+fn dragLiftSettle(lift DragLift) void {
+    const item = lift.item() else { return }
     discard Tween(WidgetProperties(item), "opacity", 1.0, DurationMs(.Small),
         .Standard)
     if MotionReduced() || !item.GetMapped() return
@@ -401,7 +447,6 @@ fn dragLiftSettle(pointer *void) void {
 // included, as measured now.
 fn PlaceInParent(transform ChildTransform) void {
     const child = transform.Child.AsWidget()
-    const childPointer = child.Pointer()
     var known = false
     var bounds = Bounds { X = 0.0 Y = 0.0 Width = 0.0 Height = 0.0 }
     match child.GetParent() {
@@ -422,12 +467,12 @@ fn PlaceInParent(transform ChildTransform) void {
         child.GetMarginEnd()
     const height = RoundToInt(bounds.Height) + child.GetMarginTop() +
         child.GetMarginBottom()
-    transform.SetPlacement(fn() ChildPlacement capture(known, childPointer, left,
+    transform.SetPlacement(fn() ChildPlacement capture(known, child, left,
             top, width, height) {
             if known {
                 return ChildPlacement { Width = width Height = height X = left Y = top }
             }
-            const widget = sit.WidgetFrom(childPointer, false)
+            const widget = child
             ChildPlacement {
                 Width = widget.GetWidth()
                 Height = widget.GetHeight()
@@ -445,20 +490,20 @@ struct ListAnimator {
 
     // Returns how many new rows a rebuild animates in; more appear at once.
     fn MaxNewRows(self) u32 {
-        RoundToUnsigned(ObjectNumber(self.Container.Pointer(),
+        RoundToUnsigned(widgetNumber(self.Container,
                 "list-animator-max-new", 3.0))
     }
 
     // Changes how many new rows a rebuild animates in.
     fn SetMaxNewRows(self, count u32) void {
-        SetObjectNumber(self.Container.Pointer(), "list-animator-max-new",
+        setWidgetNumber(self.Container, "list-animator-max-new",
             FloatOfUnsigned(count))
     }
 
     // Runs a change that adds a row, then grows the row in and slides the
     // rows it pushed.
     fn Insert(self, row sit.Widget, $change fn() void) void {
-        const container = self.Container.Pointer()
+        const container = self.Container
         listRecord(container, "list-before")
         change()
         const widget = row.AsWidget()
@@ -473,10 +518,9 @@ struct ListAnimator {
             }
             None: {}
         }
-        const rowPointer = widget.Pointer()
-        listAfterLayout(container, fn() void capture(container, rowPointer) {
-            listSettle(container, "list-before", rowPointer)
-            const shown = sit.WidgetFrom(rowPointer, false)
+        listAfterLayout(container, fn() void capture(container, widget) {
+            listSettle(container, "list-before", .Some(widget))
+            const shown = widget
             discard Tween(WidgetProperties(shown), "opacity", 1.0,
                 DurationMs(.Medium), .Enter)
             match listBinOf(shown) {
@@ -492,37 +536,37 @@ struct ListAnimator {
     // Fades a row out, then runs the change that removes it and slides
     // the rows that close the gap.
     fn Remove(self, row sit.Widget, $change fn() void) void {
-        const container = self.Container.Pointer()
+        const container = self.Container
         const fade = Tween(WidgetProperties(row), "opacity", 0.0,
             DurationMs(.Small), .Exit)
         fade.OnDone(fn() void capture(container, $change) {
             listRecord(container, "list-before")
             change()
             listAfterLayout(container, fn() void capture(container) {
-                    listSettle(container, "list-before", nullPointer())
+                    listSettle(container, "list-before", .None)
                 })
         })
     }
 
     // Runs a change that reorders rows, then slides each to its place.
     fn Move(self, $change fn() void) void {
-        const container = self.Container.Pointer()
+        const container = self.Container
         listRecord(container, "list-before")
         change()
         listAfterLayout(container, fn() void capture(container) {
-            listSettle(container, "list-before", nullPointer())
+            listSettle(container, "list-before", .None)
         })
     }
 
     // Runs a change that rebuilds rows tagged with SetListKey, then slides
     // kept rows from where they were and grows a few new ones in.
     fn Rebuild(self, $change fn() void) void {
-        const container = self.Container.Pointer()
+        const container = self.Container
         const recorded = listRecordKeyed(container)
         change()
-        if recorded == 0 return
-        listAfterLayout(container, fn() void capture(container) {
-            listSettleKeyed(container)
+        if recorded.Len() == 0 return
+        listAfterLayout(container, fn() void capture(container, $recorded) {
+            listSettleKeyed(container, recorded)
         })
     }
 }
@@ -539,27 +583,21 @@ fn WrapListRow(content sit.Widget) MotionBin {
 
 // Tags a row so a rebuild recognizes it across new widgets.
 fn SetListKey(row sit.Widget, key String) void {
-    SetObjectText(row.Pointer(), "singularity-list-key", key)
+    setWidgetText(row, "singularity-list-key", key)
 }
 
 // Returns the tag of a row, empty when untagged.
 fn ListKeyOf(row sit.Widget) String {
-    ObjectText(row.Pointer(), "singularity-list-key")
+    widgetText(row, "singularity-list-key")
 }
 
 fn listBinOf(row sit.Widget) Option<MotionBin> {
-    if isInstanceOf(row.Pointer(), motionBinKind()) {
-        return .Some(MotionBin { Widget = row.AsWidget() })
-    }
-    match row.GetFirstChild() {
-        Some(child): {
-            if isInstanceOf(child.Pointer(), motionBinKind()) {
-                return .Some(MotionBin { Widget = child.AsWidget() })
-            }
-        }
+    match motionBinOf(row) {
+        Some(bin): { return .Some(bin) }
         None: {}
     }
-    .None
+    const child = row.GetFirstChild() else { return .None }
+    motionBinOf(child)
 }
 
 fn listPoint(child sit.Widget, container sit.Widget) Option< [2]f64> {
@@ -574,26 +612,14 @@ fn TranslatePoint(
     x f64,
     y f64
 ) Option< [2]f64> {
-    const storage = glib.ZeroedMemory(16)
-    // SAFETY: the storage holds four floats and is released once.
-    unsafe {
-        const values = pointerCast<*f32>(storage)
-        *values = narrowFloat(x)
-        *(values + 1) = narrowFloat(y)
-        const done = sit.WidgetComputePoint(widget, target,
-            pointerCast<*const f32>(values), values + 2)
-        const point [2]f64 = [f64.From(*(values + 2)), f64.From(*(values + 3))]
-        glib.FreeMemory(pointerCast<*void>(storage))
-        if !done return .None
-        return .Some(point)
-    }
+    widget.ComputePoint(target, x, y)
 }
 
-fn listRecord(container *void, key String) void {
-    const owner = sit.WidgetFrom(container, false)
+fn listRecord(container sit.WidgetRef, key String) void {
+    const owner = container
     var child = owner.GetFirstChild()
-    var round = ObjectNumber(container, "list-round", 0.0) + 1.0
-    SetObjectNumber(container, "list-round", round)
+    var round = widgetNumber(container, "list-round", 0.0) + 1.0
+    setWidgetNumber(container, "list-round", round)
     while true {
         const current = match child {
             Some(found): found
@@ -604,19 +630,19 @@ fn listRecord(container *void, key String) void {
         child = current.GetNextSibling()
         match listPoint(current, owner) {
             Some(point): {
-                SetObjectNumber(current.Pointer(), key + "-round", round)
-                SetObjectNumber(current.Pointer(), key + "-x", point[0])
-                SetObjectNumber(current.Pointer(), key + "-y", point[1])
+                setWidgetNumber(current, key + "-round", round)
+                setWidgetNumber(current, key + "-x", point[0])
+                setWidgetNumber(current, key + "-y", point[1])
             }
             None: {}
         }
     }
 }
 
-fn listSettle(container *void, key String, skip *void) void {
+fn listSettle(container sit.WidgetRef, key String, skip Option<sit.WidgetRef>) void {
     if MotionReduced() return
-    const owner = sit.WidgetFrom(container, false)
-    const round = ObjectNumber(container, "list-round", 0.0)
+    const owner = container
+    const round = widgetNumber(container, "list-round", 0.0)
     var child = owner.GetFirstChild()
     while true {
         const current = match child {
@@ -626,11 +652,11 @@ fn listSettle(container *void, key String, skip *void) void {
             }
         }
         child = current.GetNextSibling()
-        const pointer = current.Pointer()
-        if pointer == skip {
-            continue
+        match skip {
+            Some(widget): { if sameWidget(widget, current) continue }
+            None: {}
         }
-        if ObjectNumber(pointer, key + "-round", -1.0) != round {
+        if widgetNumber(current, key + "-round", -1.0) != round {
             continue
         }
         const bin = match listBinOf(current) {
@@ -645,8 +671,8 @@ fn listSettle(container *void, key String, skip *void) void {
                 continue
             }
         }
-        const dx = ObjectNumber(pointer, key + "-x", 0.0) - now[0]
-        const dy = ObjectNumber(pointer, key + "-y", 0.0) - now[1]
+        const dx = widgetNumber(current, key + "-x", 0.0) - now[0]
+        const dy = widgetNumber(current, key + "-y", 0.0) - now[1]
         if dx != 0.0 {
             bin.SetTranslateX(bin.TranslateX() + dx)
             discard SpringTo(binAt(bin), "translate-x", 0.0, .Snappy, .None)
@@ -658,43 +684,21 @@ fn listSettle(container *void, key String, skip *void) void {
     }
 }
 
-fn listRecordKeyed(container *void) i32 {
-    const owner = sit.WidgetFrom(container, false)
-    const round = ObjectNumber(container, "list-keyed-round", 0.0) + 1.0
-    SetObjectNumber(container, "list-keyed-round", round)
-    const table = NewStateObject()
-    SetObjectReference(container, "list-keyed", table.Pointer())
-    var count = 0
-    var child = owner.GetFirstChild()
+fn listRecordKeyed(container sit.WidgetRef) col.Map<[2]f64> {
+    var previous = col.NewMap<[2]f64>()
+    var child = container.GetFirstChild()
     while true {
-        const current = match child {
-            Some(found): found
-            None: {
-                break
-            }
-        }
+        const current = child else { break }
         child = current.GetNextSibling()
         const key = ListKeyOf(current)
-        if key == "" || current.GetOpacity() == 0.0 || !current.GetMapped() {
-            continue
-        }
-        match listPoint(current, owner) {
-            Some(point): {
-                SetObjectText(table.Pointer(), "has:" + key, "1")
-                SetObjectNumber(table.Pointer(), "x:" + key, point[0])
-                SetObjectNumber(table.Pointer(), "y:" + key, point[1])
-                count = count + 1
-            }
-            None: {}
-        }
+        if key == "" || current.GetOpacity() == 0.0 || !current.GetMapped() continue
+        const point = listPoint(current, container) else { continue }
+        previous.Set(key, point)
     }
-    count
+    previous
 }
 
-fn listSettleKeyed(container *void) void {
-    const owner = sit.WidgetFrom(container, false)
-    const table = ObjectPointer(container, "list-keyed")
-    if table == nullPointer() return
+fn listSettleKeyed(owner sit.WidgetRef, previous col.Map<[2]f64>) void {
     const reduced = MotionReduced()
     var fresh u32 = 0
     var child = owner.GetFirstChild()
@@ -707,12 +711,12 @@ fn listSettleKeyed(container *void) void {
         }
         child = current.GetNextSibling()
         const key = ListKeyOf(current)
-        if key != "" && ObjectText(table, "has:" + key) != "1" &&
+        if key != "" && !previous.Has(key) &&
             current.GetMapped() {
             fresh = fresh + 1
         }
     }
-    const animator = ListAnimator { Container = sit.WidgetFrom(container, false) }
+    const animator = ListAnimator { Container = owner }
     if fresh <= animator.MaxNewRows() {
         child = owner.GetFirstChild()
         while true {
@@ -724,7 +728,7 @@ fn listSettleKeyed(container *void) void {
             }
             child = current.GetNextSibling()
             const key = ListKeyOf(current)
-            if key == "" || ObjectText(table, "has:" + key) == "1" ||
+            if key == "" || previous.Has(key) ||
                 !current.GetMapped() {
                 continue
             }
@@ -755,7 +759,7 @@ fn listSettleKeyed(container *void) void {
         }
         child = current.GetNextSibling()
         const key = ListKeyOf(current)
-        if key == "" || ObjectText(table, "has:" + key) != "1" ||
+        if key == "" || !previous.Has(key) ||
             !current.GetMapped() {
             continue
         }
@@ -771,8 +775,10 @@ fn listSettleKeyed(container *void) void {
                 continue
             }
         }
-        const dx = ObjectNumber(table, "x:" + key, 0.0) - now[0]
-        const dy = ObjectNumber(table, "y:" + key, 0.0) - now[1]
+        var position [2]f64 = [0.0, 0.0]
+        discard previous.Visit(key, fn(point [2]f64) void capture(&position) { position = point })
+        const dx = position[0] - now[0]
+        const dy = position[1] - now[1]
         if dx != 0.0 {
             bin.SetTranslateX(dx)
             discard SpringTo(binAt(bin), "translate-x", 0.0, .Snappy, .None)
@@ -784,28 +790,50 @@ fn listSettleKeyed(container *void) void {
     }
 }
 
-fn listAfterLayout(container *void, $callback fn() void) void {
-    const clock = sit.FrameClock(container)
-    if clock == nullPointer() {
+struct listLayoutRequest {
+    onLayout sit.Subscription
+    onDestroy sit.Subscription
+    callback fn() void
+}
+
+@threadlocal
+var pendingListLayouts col.Map<listLayoutRequest> = col.NewMap<listLayoutRequest>()
+
+@threadlocal
+var nextListLayout u64 = 0
+
+fn takeListLayout(key String) Option<listLayoutRequest> {
+    const found = pendingListLayouts.Edit(fn(&requests col.Map<listLayoutRequest>) Option<listLayoutRequest> capture(key) {
+        requests.Remove(key)
+    }) else { return .None }
+    found.onLayout.Cancel()
+    found.onDestroy.Cancel()
+    .Some($found)
+}
+
+fn listAfterLayout(container sit.WidgetRef, $callback fn() void) void {
+    const clock = container.GetFrameClock() else {
         callback()
         return
     }
-    const state = NewStateObject()
-    const holder = state.Pointer()
-    OnObjectEvent(holder, "run", $callback)
-    SetObjectReference(container, "list-after-layout", holder)
-    SetObjectReference(holder, "clock", clock)
-    const id = connectEventAfter(clock, "layout", fn() void capture(holder) {
-        const handler = storedHandler(holder, "handler")
-        const source = ObjectPointer(holder, "clock")
-        if handler != 0 && source != nullPointer() {
-            gobject.Disconnect(source, handler)
-        }
-        SetObjectNumber(holder, "handler", 0.0)
-        EmitObjectEvent(holder, "run")
+    const id = nextListLayout.Edit(fn(&next u64) u64 {
+        next += 1
+        next
     })
-    SetObjectNumber(holder, "handler", reals.OfUnsigned(id))
-    sit.QueueAllocate(container)
+    const key = format.U64(id)
+    const layout = clock.OnLayout(fn() void capture(key) {
+        const request = takeListLayout(key) else { return }
+        request.callback()
+    })
+    const destroyed = container.OnDestroy(fn() void capture(key) {
+        discard takeListLayout(key)
+    })
+    var pending Option<fn() void> = .Some($callback)
+    pendingListLayouts.Edit(fn(&requests col.Map<listLayoutRequest>) void capture(key, layout, destroyed, &pending) {
+        const kept = replace pending with .None else { return }
+        requests.Set(key, listLayoutRequest { onLayout = layout onDestroy = destroyed callback = $kept })
+    })
+    container.QueueAllocate()
 }
 
 // Returns the largest rectangle of a content aspect that fits a size,
@@ -956,11 +984,10 @@ fn MorphShrink(
             .Standard))
     group.Add(Tween(WidgetProperties(shown), "opacity", 0.0, DurationMs(.Large),
             .Exit))
-    const pointer = shown.Pointer()
-    group.OnDone(fn() void capture(pointer) {
-        const restored = sit.WidgetFrom(pointer, false)
-        ChildTransformOf(restored).ResetTransform()
-        restored.SetOpacity(1.0)
+    group.OnDone(fn() void capture(shown) {
+        if !shown.IsAlive() return
+        ChildTransformOf(shown).ResetTransform()
+        shown.SetOpacity(1.0)
     })
     group.Play()
     group

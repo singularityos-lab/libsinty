@@ -1,114 +1,125 @@
 package sinty
 
+import sinty.collections as col
 import sit
-import sit.glib
-import sit.gobject
-import sit.pango
+import sit.gio
 import std.format
 import texts
 
-extern c fn parseHubMarkup(
-    markup *const u8,
-    length i32,
-    accelerator u32,
-    attributes **void,
-    plain **u8,
-    key *u32,
-    error **void
-) i32 as pango_parse_markup
+@threadlocal
+var hubCallbacks col.Map<Option<fn(String) void>> = col.NewMap<Option<fn(String) void>>()
 
-// Routes card actions back to the item provider.
+@threadlocal
+var nextHubCard u64 = 0
+
+/// Routes card actions to their item provider.
 struct HubCardActions {
-    state gobject.Object
+    key String
 
-    // Invokes an action by name, including attachment indices.
     fn Invoke(self, id String) void {
-        EmitObjectText(self.state.Pointer(), "activate", id)
+        const key = self.key + ""
+        var pending Option<fn(String) void> = .None
+        hubCallbacks.Edit(fn(&callbacks col.Map<Option<fn(String) void>>) void capture(key, &pending) {
+            discard callbacks.Edit(key, fn(&handler Option<fn(String) void>) void capture(&pending) {
+                pending = replace handler with .None
+            })
+        })
+        const callback = replace pending with .None else { return }
+        callback(id)
+        pending = .Some($callback)
+        hubCallbacks.Edit(fn(&callbacks col.Map<Option<fn(String) void>>) void capture(key, &pending) {
+            discard callbacks.Edit(key, fn(&handler Option<fn(String) void>) void capture(&pending) {
+                handler = replace pending with .None
+            })
+        })
     }
 }
 
-// Registers a renderer for Hub items in the current application.
-// The most recently registered matching provider builds the card.
+struct hubProvider {
+    handles fn(Variant) bool
+    build fn(Variant, HubCardActions) sit.Widget
+}
+
+@threadlocal
+var hubProviders col.Map<col.Vec<Option<hubProvider>>> = col.NewMap<col.Vec<Option<hubProvider>>>()
+
+/// Registers a renderer for Hub items in the current application.
 fn RegisterHubCardProvider(
     $handles fn(Variant) bool,
     $build fn(Variant, HubCardActions) sit.Widget
 ) void {
-    const app = match DefaultApplication() {
-        Some(found): found
-        None: { return }
-    }
-    const owner = app.Pointer()
-    const previous = ObjectPointer(owner, "hub-card-provider")
-    const provider = NewStateObject()
-    if !isNull(previous) {
-        SetObjectReference(provider.Pointer(), "previous", previous)
-    }
-    OnObjectPointer(provider.Pointer(), "build",
-        fn(request *void) void capture($handles, $build) {
-            const item = match ObjectVariant(request, "item") {
-                Some(found): found
-                None: { return }
-            }
-            if !handles(item) return
-            const pointer = ObjectPointer(request, "actions")
-            const actions = HubCardActions {
-                state = gobject.ObjectFrom(pointer, false)
-            }
-            const widget = build(item, actions)
-            SetObjectReference(request, "widget", widget.Pointer())
+    const app = DefaultApplication() else { return }
+    const key = app.GetApplicationId()
+    var pending Option<hubProvider> = .Some(hubProvider { handles = $handles build = $build })
+    hubProviders.Edit(fn(&apps col.Map<col.Vec<Option<hubProvider>>>) void capture(key, &pending) {
+        if !apps.Has(key) { apps.Set(key, col.NewVec<Option<hubProvider>>()) }
+        discard apps.Edit(key, fn(&providers col.Vec<Option<hubProvider>>) void capture(&pending) {
+            providers.Push(replace pending with .None)
         })
-    SetObjectReference(owner, "hub-card-provider", provider.Pointer())
+    })
 }
 
-fn hubProviderCard(
-    item Variant,
-    actions HubCardActions
-) Option<sit.WidgetRef> {
-    const app = match DefaultApplication() {
-        Some(found): found
-        None: { return .None }
-    }
-    var provider = ObjectPointer(app.Pointer(), "hub-card-provider")
-    if isNull(provider) return .None
-    const request = NewStateObject()
-    const pointer = request.Pointer()
-    SetObjectVariant(pointer, "item", item)
-    SetObjectReference(pointer, "actions", actions.state.Pointer())
-    while !isNull(provider) {
-        EmitObjectPointer(provider, "build", pointer)
-        const widget = ObjectPointer(pointer, "widget")
-        if !isNull(widget) return .Some(sit.WidgetFrom(widget, false))
-        provider = ObjectPointer(provider, "previous")
+fn editHubProviders(key String, change fn(&col.Vec<Option<hubProvider>>) void) void {
+    hubProviders.Edit(fn(&apps col.Map<col.Vec<Option<hubProvider>>>) void capture(key, change) {
+        discard apps.Edit(key, change)
+    })
+}
+
+fn hubProviderCard(item Variant, actions HubCardActions) Option<sit.WidgetRef> {
+    const app = DefaultApplication() else { return .None }
+    const key = app.GetApplicationId()
+    var index = 0
+    editHubProviders(key, fn(&providers col.Vec<Option<hubProvider>>) void capture(&index) {
+        index = providers.Len()
+    })
+    while index > 0 {
+        index -= 1
+        const slot = index
+        var pending Option<hubProvider> = .None
+        editHubProviders(key, fn(&providers col.Vec<Option<hubProvider>>) void capture(slot, &pending) {
+            pending = providers.Take(slot)
+            providers.Put(slot, .None)
+        })
+        const provider = replace pending with .None else { continue }
+        var card Option<sit.WidgetRef> = .None
+        if provider.handles(item) {
+            card = .Some(provider.build(item, HubCardActions { key = actions.key + "" }).AsWidget())
+        }
+        pending = .Some($provider)
+        editHubProviders(key, fn(&providers col.Vec<Option<hubProvider>>) void capture(slot, &pending) {
+            providers.Put(slot, replace pending with .None)
+        })
+        match card {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
     }
     .None
 }
 
-// Returns the text of valid Pango markup without formatting.
+/// Returns the text of valid Pango markup without formatting.
 fn PlainMarkupText(markup String) Option<String> {
-    const source = newNativeText(markup)
-    // SAFETY: Pango borrows source and fills an owned text slot.
-    unsafe {
-        var plain = null<*u8>()
-        const ok = parseHubMarkup(
-            source.Pointer(), -1, 0, null<**void>(), addressOf(plain),
-            null<*u32>(), null<**void>()
-        )
-        if ok == 0 || isNull(plain) return .None
-        return .Some(glib.TextFromFull(plain))
-    }
+    const parsed = sit.ParseMarkup(markup, false)
+    if parsed.Error != 0 return .None
+    .Some(parsed.Text + "")
 }
 
 fn validHubMarkup(markup String) bool {
     if markup == "" return false
     const pattern = "<a\\s+href=\"[^\"]*\"\\s*>"
-    const links = glib.RegexNew(pattern, 0, 0) else { return false }
-    const spans = links.Replace(markup, "<span>", 0) else { return false }
-    const plain = newNativeText(texts.Replace(spans, "</a>", "</span>"))
-    // SAFETY: plain outlives the call and all output slots are optional.
-    unsafe {
-        return parseHubMarkup(plain.Pointer(), -1, 0, null<**void>(),
-            null<**u8>(), null<*u32>(), null<**void>()) != 0
-    }
+    const spans = gio.RegexReplace(pattern, markup, "<span>") else { return false }
+    const parsed = sit.ParseMarkup(texts.Replace(spans, "</a>", "</span>"), false)
+    parsed.Error == 0
+}
+
+fn forgetHubCallback(key String) void {
+    hubCallbacks.Edit(fn(&callbacks col.Map<Option<fn(String) void>>) void capture(key) {
+        discard callbacks.Remove(key)
+    })
+}
+
+fn trackHubCallback(widget sit.Widget, key String) void {
+    discard widget.OnDestroy(fn() void capture(key) { forgetHubCallback(key) })
 }
 
 fn hubCardFiles(files texts.List, actions HubCardActions) sit.FlowBox {
@@ -124,18 +135,16 @@ fn hubCardFiles(files texts.List, actions HubCardActions) sit.FlowBox {
         const content = sit.NewBox(.Horizontal, 6)
         content.Append(sit.NewImageFromIconName("mail-attachment-symbolic"))
         const name = sit.NewLabel(files.At(index))
-        name.SetEllipsize(pango.EllipsizeMode.Middle)
+        name.SetEllipsize(.Middle)
         name.SetMaxWidthChars(28)
         content.Append(name)
         const chip = sit.NewButton()
         chip.AddCssClass("pill")
         chip.SetChild(content)
         chip.SetTooltipText(files.At(index))
-        const held = gobject.ObjectFrom(actions.state.Pointer(), false)
+        const held = HubCardActions { key = actions.key + "" }
         const key = "attachment:" + format.I32(index)
-        discard chip.OnClicked(fn() void capture($held, $key) {
-            EmitObjectText(held.Pointer(), "activate", key)
-        })
+        discard chip.OnClicked(fn() void capture($held, $key) { held.Invoke(key) })
         grid.Append(chip)
         index += 1
     }
@@ -146,17 +155,28 @@ fn hubBodyLabel(value String) sit.Label {
     const label = sit.NewLabel(value)
     label.SetXalign(0.0)
     label.SetWrap(true)
-    label.SetWrapMode(pango.WrapMode.WordChar)
+    label.SetWrapMode(.WordChar)
     label.SetSelectable(false)
     label
 }
 
 // Builds a card for the Hub item dictionary or falls back to a text card.
 fn BuildHubCard(item Variant, $activate fn(String) void) sit.Widget {
-    const actions = HubCardActions { state = NewStateObject() }
-    OnObjectText(actions.state.Pointer(), "activate", $activate)
+    const id = nextHubCard.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const key = format.U64(id)
+    var pending Option<fn(String) void> = .Some($activate)
+    hubCallbacks.Edit(fn(&callbacks col.Map<Option<fn(String) void>>) void capture(key, &pending) {
+        callbacks.Set(key, replace pending with .None)
+    })
+    const actions = HubCardActions { key = key + "" }
     match hubProviderCard(item, actions) {
-        Some(widget): { return widget }
+        Some(widget): {
+            trackHubCallback(widget, key)
+            return widget
+        }
         None: {}
     }
     const box = sit.NewBox(.Vertical, 12)
@@ -190,5 +210,6 @@ fn BuildHubCard(item Variant, $activate fn(String) void) sit.Widget {
         label.SetVexpand(true)
         box.Append(label)
     }
+    trackHubCallback(box, key)
     box.AsWidget()
 }

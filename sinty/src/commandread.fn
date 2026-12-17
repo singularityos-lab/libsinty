@@ -1,66 +1,89 @@
 package sinty
 
-import sit.gio as gio
-import sit.glib as glib
+import linux
 import std.bytes
+import std.concurrent
 
-extern c fn subprocessStdout(
-    process *void
-) *void as g_subprocess_get_stdout_pipe
-extern c fn readPipeBlock(
-    stream *void,
-    block *u8,
-    size usize,
-    priority i32,
-    cancel *void,
-    callback extern c fn(*void, *void, *void) void,
-    data *void
-) void as g_input_stream_read_all_async
-extern c fn finishPipeBlock(
-    stream *void,
-    reply *void,
-    count *usize,
-    error **void
-) i32 as g_input_stream_read_all_finish
+fn readCommandLine(fd i32) Option<String> {
+    const limit u64 = 18446744073709551615
+    const opened = bytes.NewBuilder(limit) else { return .None }
+    var result = opened
+    var any = false
+    while true {
+        const data = linux.ReadSome(fd, 1) else { return .None }
+        const count = data.Len() else { return .None }
+        if count == 0 && !any return .None
+        if count == 0 break
+        const byte = data.At(0) else { return .None }
+        if byte == 10 break
+        any = true
+        result.WriteByte(byte) else { return .None }
+    }
+    const value = result.Finish() else { return .None }
+    const line = value.Text() else { return .None }
+    .Some(line)
+}
 
-// Reads one complete record from a child process. End of stream, cancellation
-// and short reads yield None.
+fn readCommandTranscript(fd i32, limit u64) Option<String> {
+    const opened = bytes.NewBuilder(limit) else { return .None }
+    var result = opened
+    var valid = true
+    while true {
+        const data = linux.ReadSome(fd, 65536) else { return .None }
+        const count = data.Len() else { return .None }
+        if count == 0 break
+        if !valid continue
+        match result.Write(data) {
+            Ok: {}
+            Err(_): { valid = false }
+        }
+    }
+    if !valid return .None
+    const value = result.Finish() else { return .None }
+    const transcript = value.Text() else { return .None }
+    .Some(transcript)
+}
+
+fn readExactCommandBlock(fd i32, length u64, stop concurrent.Cancellation) Option<own bytes.Bytes> {
+    const watch = linux.NewPoller() else { return .None }
+    watch.Watch(fd, 1) else { return .None }
+    const opened = bytes.NewBuilder(length) else { return .None }
+    var builder = opened
+    var left = length
+    while left > 0 {
+        if stop.IsRequested() return .None
+        const event = watch.Wait(20) else { return .None }
+        if event.Token != 1 continue
+        const limit = if left < 65536 { left } else { 65536 }
+        const part = linux.ReadSome(fd, limit) else { return .None }
+        const count = part.Len() else { return .None }
+        if count == 0 return .None
+        builder.Write(part) else { return .None }
+        left -= count
+    }
+    const value = builder.Finish() else { return .None }
+    .Some($value)
+}
+
 fn ReadCommandBlock(
     process CommandProcess,
     length u64,
-    stop gio.Cancellable,
+    stop concurrent.Cancellation,
     $done fn(Option<own bytes.Bytes>) void
 ) void {
-    if length == 0 || stop.IsCancelled() {
+    if length == 0 || stop.IsRequested() {
         done(.None)
         return
     }
-    const size = usize.From(length)
-    const block = glib.ZeroedMemory(size)
-    const callback = cCallback<extern c fn(*void, *void, *void) void>(
-        fn(stream *void, reply *void) void capture(block, size, $done) {
-            var count usize = 0
-            // SAFETY: only this completion owns the pending read buffer.
-            unsafe {
-                const ok = finishPipeBlock(stream, reply, addressOf(count),
-                    null<**void>()) != 0
-                if ok && count == size {
-                    const value = bytes.CopyFromRaw(block, u64.From(count))
-                    freeMemory(pointerCast<*void>(block))
-                    match value {
-                        Ok(data): { done(.Some($data)) }
-                        Err(problem): { discard problem done(.None) }
-                    }
-                    return
-                }
-                freeMemory(pointerCast<*void>(block))
-            }
-            done(.None)
-        }, userData = 3)
-    const native = $callback.IntoNativeOnce()
-    // SAFETY: GIO holds the stream and cancellable until completion.
-    unsafe {
-        readPipeBlock(subprocessStdout(process.Pointer()), block, size, 0,
-            stop.Pointer(), native.Function, native.Data)
+    const descriptor = process.duplicatePipe(true) else {
+        done(.None)
+        return
     }
+    const cancel = stop.Clone()
+    discard RunWithResult<Option<own bytes.Bytes>>(
+        fn() Option<own bytes.Bytes> capture($descriptor, length, $cancel) {
+            readExactCommandBlock(descriptor.fd, length, cancel)
+        },
+        $done
+    )
 }

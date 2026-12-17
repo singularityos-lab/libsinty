@@ -1,8 +1,7 @@
 package sinty
 
+import sinty.collections as col
 import sit
-import sit.glib
-import sit.gobject
 import std.bytes
 import std.fs
 import std.json
@@ -70,15 +69,6 @@ fn foldPostureCode(posture FoldPosture) i32 {
         Tent: 4
         FoldedBack: 5
     }
-}
-
-fn foldPostureOf(code i32) FoldPosture {
-    if code == 1 return .Closed
-    if code == 2 return .HalfOpen
-    if code == 3 return .Flat
-    if code == 4 return .Tent
-    if code == 5 return .FoldedBack
-    .Unfoldable
 }
 
 // Returns the connector name that stands for any built-in panel.
@@ -640,18 +630,6 @@ fn FoldLoadDescription() Option<FoldDescription> {
     .None
 }
 
-export c var foldEmitter usize as sinty_fold_emitter = 0
-
-export c var foldSystemBus usize as sinty_fold_system_bus = 0
-
-fn foldKeyPosture() String {
-    "fold-posture"
-}
-
-fn foldKeyChanged() String {
-    "fold-changed"
-}
-
 fn foldUpowerName() String {
     "org.freedesktop.UPower"
 }
@@ -668,106 +646,104 @@ fn foldPowerPath() String {
     "/dev/sinty/Power1"
 }
 
-fn storeFoldScreen(instance *void, prefix String, screen FoldScreen) void {
-    SetObjectText(instance, prefix + "-connector", screen.Connector)
-    SetObjectNumber(instance, prefix + "-long", f64.From(screen.LongSide))
-    SetObjectNumber(instance, prefix + "-short", f64.From(screen.ShortSide))
+struct foldHandler {
+    running bool
+    callback Option<fn(FoldPosture) void>
 }
 
-fn storedFoldScreen(instance *void, prefix String) FoldScreen {
-    const longSide = ObjectNumber(instance, prefix + "-long", 0.0)
-    const shortSide = ObjectNumber(instance, prefix + "-short", 0.0)
-    FoldScreen {
-        Connector = ObjectText(instance, prefix + "-connector")
-        LongSide = RoundToInt(longSide)
-        ShortSide = RoundToInt(shortSide)
+struct foldState {
+    generation u64
+    initialized bool
+    description Option<FoldDescription>
+    posture FoldPosture
+    angle f64
+    bus Option<Bus>
+    subscriptions [2]u32
+    handlers col.Vec<foldHandler>
+}
+
+fn newFoldState(generation u64) foldState {
+    foldState {
+        generation = generation initialized = false description = .None posture = .Unfoldable
+        angle = -1.0 bus = .None subscriptions = [0, 0] handlers = col.NewVec<foldHandler>()
     }
 }
 
-fn storeFlag(instance *void, key String, value bool) void {
-    SetObjectNumber(instance, key, boolNumber(value))
+@threadlocal
+var foldTracker foldState = newFoldState(0)
+
+fn copyFoldScreen(screen FoldScreen) FoldScreen {
+    FoldScreen { Connector = text.Copy(screen.Connector) LongSide = screen.LongSide ShortSide = screen.ShortSide }
 }
 
-fn storeFoldDescription(instance *void, description FoldDescription) void {
-    storeFlag(instance, "fold-present", true)
-    SetObjectText(instance, "fold-id", description.Id)
-    storeFoldScreen(instance, "fold-inner", description.Inner)
-    storeFlag(instance, "fold-has-cover", description.HasCover)
-    storeFoldScreen(instance, "fold-cover", description.Cover)
-    storeFlag(instance, "fold-splits-long", description.HingeSplitsLongSide)
-    storeFlag(instance, "fold-convertible", description.Convertible)
-    storeFlag(instance, "fold-clamshell", description.Clamshell)
+fn copyFoldDescription(description FoldDescription) FoldDescription {
+    FoldDescription {
+        Id = text.Copy(description.Id)
+        Inner = copyFoldScreen(description.Inner)
+        HasCover = description.HasCover
+        Cover = copyFoldScreen(description.Cover)
+        HingeSplitsLongSide = description.HingeSplitsLongSide
+        Convertible = description.Convertible
+        Clamshell = description.Clamshell
+    }
 }
 
-fn storedFlag(instance *void, key String) bool {
-    ObjectNumber(instance, key, 0.0) != 0.0
-}
-
-// Follows the hinge, lid and tablet switch of a foldable or convertible
-// device; one instance is shared by the whole process.
+/// Tracks the hinge, lid and tablet switch of the current device.
 struct Fold {
-    pointer *void
+    generation u64
 
-    // Returns the description of the device, if it folds.
     fn Description(self) Option<FoldDescription> {
-        const instance = self.pointer
-        if !storedFlag(instance, "fold-present") return .None
-        .Some(
-            FoldDescription {
-            Id = ObjectText(instance, "fold-id")
-            Inner = storedFoldScreen(instance, "fold-inner")
-            HasCover = storedFlag(instance, "fold-has-cover")
-            Cover = storedFoldScreen(instance, "fold-cover")
-            HingeSplitsLongSide = storedFlag(instance, "fold-splits-long")
-            Convertible = storedFlag(instance, "fold-convertible")
-            Clamshell = storedFlag(instance, "fold-clamshell")
-        }
-        )
+        foldTracker.Edit(fn(&state foldState) Option<FoldDescription> capture(self) {
+            if state.generation != self.generation return .None
+            const description = state.description else { return .None }
+            .Some(copyFoldDescription(description))
+        })
     }
 
-    // Returns the current posture.
     fn Posture(self) FoldPosture {
-        const code = ObjectNumber(self.pointer, foldKeyPosture(), 0.0)
-        foldPostureOf(RoundToInt(code))
+        foldTracker.Edit(fn(&state foldState) FoldPosture capture(self) {
+            if state.generation != self.generation return .Unfoldable
+            state.posture
+        })
     }
 
-    // Tells whether the device folds or converts.
     fn Foldable(self) bool {
-        storedFlag(self.pointer, "fold-present")
+        foldTracker.Edit(fn(&state foldState) bool capture(self) {
+            state.generation == self.generation && isPresent(state.description)
+        })
     }
 
-    // Returns the hinge angle in degrees, negative when unknown.
     fn HingeAngle(self) f64 {
-        ObjectNumber(self.pointer, "fold-angle", -1.0)
+        foldTracker.Edit(fn(&state foldState) f64 capture(self) {
+            if state.generation != self.generation return -1.0
+            state.angle
+        })
     }
 
-    // Tells whether the device is a convertible laptop.
     fn Convertible(self) bool {
-        self.Foldable() && storedFlag(self.pointer, "fold-convertible")
+        const description = self.Description() else { return false }
+        description.Convertible
     }
 
-    // Tells whether the device is a flip phone.
     fn Clamshell(self) bool {
-        self.Foldable() && storedFlag(self.pointer, "fold-clamshell")
+        const description = self.Description() else { return false }
+        description.Clamshell
     }
 
-    // Calls a handler with the previous posture whenever it changes and
-    // returns an id for DisconnectChanged.
     fn OnChanged(self, $handler fn(FoldPosture) void) i32 {
-        const index = ObjectHandlerCount(self.pointer, foldKeyChanged())
-        OnObjectNumber(
-            self.pointer,
-            foldKeyChanged(),
-            fn(previous f64) void capture($handler) {
-                handler(foldPostureOf(RoundToInt(previous)))
-            }
-        )
-        index
+        var pending Option<fn(FoldPosture) void> = .Some($handler)
+        foldTracker.Edit(fn(&state foldState) i32 capture(self, &pending) {
+            if state.generation != self.generation return 0
+            state.handlers.Push(foldHandler { running = true callback = replace pending with .None })
+            state.handlers.Len()
+        })
     }
 
-    // Removes a handler added with OnChanged.
     fn DisconnectChanged(self, id i32) void {
-        RemoveObjectHandler(self.pointer, foldKeyChanged(), id)
+        foldTracker.Edit(fn(&state foldState) void capture(self, id) {
+            if state.generation != self.generation || id <= 0 || id > state.handlers.Len() return
+            state.handlers.Put(id - 1, foldHandler { running = false callback = .None })
+        })
     }
 
     // Tells whether an output is the inner screen.
@@ -929,61 +905,67 @@ struct Fold {
         true
     }
 
-    // Applies a new lid state, hinge angle and tablet switch.
+    /// Updates the device posture and emits its previous value when it changes.
     fn Update(self, lidClosed bool, hingeAngle f64, tabletMode bool) void {
-        if !self.Foldable() return
-        SetObjectNumber(self.pointer, "fold-angle", hingeAngle)
         const next = FoldPostureFor(lidClosed, hingeAngle, tabletMode)
-        const previous = self.Posture()
-        if foldPostureCode(next) == foldPostureCode(previous) return
-        const nextCode = f64.From(foldPostureCode(next))
-        SetObjectNumber(self.pointer, foldKeyPosture(), nextCode)
-        const previousCode = f64.From(foldPostureCode(previous))
-        EmitObjectNumber(self.pointer, foldKeyChanged(), previousCode)
+        const previous = foldTracker.Edit(fn(&state foldState) Option<FoldPosture> capture(self, next, hingeAngle) {
+            if state.generation != self.generation || !isPresent(state.description) return .None
+            state.angle = hingeAngle
+            const value = state.posture
+            if foldPostureCode(next) == foldPostureCode(value) return .None
+            state.posture = next
+            .Some(value)
+        }) else { return }
+        notifyFold(self, previous)
     }
 }
 
-fn foldEmitterPointer() *void {
-    // SAFETY: main thread only; the tracker lives for good.
-    unsafe {
-        if foldEmitter == 0 return noPointer()
-        return pointerFromAddress<*void>(foldEmitter)
+fn notifyFold(fold Fold, previous FoldPosture) void {
+    const count = foldTracker.Edit(fn(&state foldState) i32 { state.handlers.Len() })
+    var index = 0
+    while index < count {
+        const slot = index
+        index += 1
+        const callback = foldTracker.Edit(fn(&state foldState) Option<fn(FoldPosture) void> capture(fold, slot) {
+            if state.generation != fold.generation return .None
+            var entry = state.handlers.Take(slot)
+            const taken = replace entry.callback with .None
+            state.handlers.Put(slot, $entry)
+            $taken
+        }) else { continue }
+        callback(previous)
+        var pending Option<fn(FoldPosture) void> = .Some($callback)
+        foldTracker.Edit(fn(&state foldState) void capture(fold, slot, &pending) {
+            if state.generation != fold.generation return
+            var entry = state.handlers.Take(slot)
+            if entry.running { entry.callback = replace pending with .None }
+            state.handlers.Put(slot, $entry)
+        })
     }
 }
 
-// Returns the shared fold tracker, loading the description on first use.
+/// Returns the shared fold tracker, loading its device description on first use.
 fn FoldDefault() Fold {
-    const existing = foldEmitterPointer()
-    if !isNull(existing) return Fold { pointer = existing }
-    // SAFETY: main thread only; the tracker lives for good.
-    unsafe {
-        const emitter = newObject(
-            typeFromName(cString("GObject")),
-            nullPointer()
-        )
-        foldEmitter = pointerAddress(emitter)
-    }
-    const fold = Fold { pointer = foldEmitterPointer() }
-    match FoldLoadDescription() {
-        Some(description): {
-            storeFoldDescription(fold.pointer, description)
-            const start = FoldPostureFor(false, -1.0, false)
-            const code = f64.From(foldPostureCode(start))
-            SetObjectNumber(fold.pointer, foldKeyPosture(), code)
-            watchFold(fold)
-        }
-        None: {}
-    }
+    var initialized = false
+    const generation = foldTracker.Edit(fn(&state foldState) u64 capture(&initialized) {
+        initialized = replace state.initialized with true
+        state.generation
+    })
+    const fold = Fold { generation = generation }
+    if initialized return fold
+    const description = FoldLoadDescription() else { return fold }
+    var pending Option<FoldDescription> = .Some($description)
+    foldTracker.Edit(fn(&state foldState) void capture(&pending) {
+        state.description = replace pending with .None
+        state.posture = FoldPostureFor(false, -1.0, false)
+    })
+    watchFold(fold)
     fold
 }
 
-fn refreshOnSignal(bus Bus, name String, path String, fold Fold) void {
-    discard bus.Subscribe(
-        name,
-        "org.freedesktop.DBus.Properties",
-        "PropertiesChanged",
-        path,
-        "",
+fn refreshOnSignal(bus Bus, name String, path String, fold Fold) u32 {
+    bus.Subscribe(
+        name, "org.freedesktop.DBus.Properties", "PropertiesChanged", path, "",
         fn(sender String, parameters Variant) void capture(fold) {
             discard sender
             discard parameters
@@ -993,48 +975,34 @@ fn refreshOnSignal(bus Bus, name String, path String, fold Fold) void {
 }
 
 fn watchFold(fold Fold) void {
-    const bus = match SystemBus() {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    refreshOnSignal(bus, foldUpowerName(), foldUpowerPath(), fold)
-    refreshOnSignal(bus, foldPowerName(), foldPowerPath(), fold)
-    // SAFETY: main thread only; the connection lives for good.
-    unsafe {
-        foldSystemBus = pointerAddress(bus.Pointer())
-    }
+    const bus = SystemBus() else { return }
+    const lid = refreshOnSignal(bus, foldUpowerName(), foldUpowerPath(), fold)
+    const hinge = refreshOnSignal(bus, foldPowerName(), foldPowerPath(), fold)
+    foldTracker.Edit(fn(&state foldState) void capture(bus, lid, hinge) {
+        state.bus = .Some(bus)
+        state.subscriptions = [lid, hinge]
+    })
     refreshFold(fold)
 }
 
-fn foldBusPointer() *void {
-    // SAFETY: main thread only; the connection was kept by watchFold.
-    unsafe {
-        if foldSystemBus == 0 return noPointer()
-        return pointerFromAddress<*void>(foldSystemBus)
-    }
-}
-
 fn foldProperty(
+    fold Fold,
     name String,
     path String,
     key String,
     $done fn(Option<Variant>) void
 ) void {
-    const connection = foldBusPointer()
-    if isNull(connection) {
+    const connection = foldTracker.Edit(fn(&state foldState) Option<Bus> capture(fold) {
+        if state.generation != fold.generation return .None
+        state.bus
+    })
+    const bus = connection else {
         done(.None)
         return
     }
-    const bus = Bus { pointer = connection }
     bus.Call(
-        name,
-        path,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        VariantTuple2(VariantText(name), VariantText(key)),
-        5000,
+        name, path, "org.freedesktop.DBus.Properties", "Get",
+        VariantTuple2(VariantText(name), VariantText(key)), 5000,
         fn(reply Option<Variant>, message String) void capture($done) {
             discard message
             match reply {
@@ -1064,18 +1032,21 @@ fn variantAngle(value Option<Variant>) f64 {
 
 fn refreshFold(fold Fold) void {
     foldProperty(
+        fold,
         foldUpowerName(),
         foldUpowerPath(),
         "LidIsClosed",
         fn(lid Option<Variant>) void capture(fold) {
             const closed = variantFlag(lid)
             foldProperty(
+                fold,
                 foldPowerName(),
                 foldPowerPath(),
                 FoldAngleProperty(),
                 fn(hinge Option<Variant>) void capture(fold, closed) {
                     const angle = variantAngle(hinge)
                     foldProperty(
+                        fold,
                         foldPowerName(),
                         foldPowerPath(),
                         FoldTabletProperty(),
@@ -1094,18 +1065,13 @@ fn refreshFold(fold Fold) void {
 }
 
 fn resetFold() void {
-    const emitter = foldEmitterPointer()
-    const connection = foldBusPointer()
-    // SAFETY: main thread only; both were created by FoldDefault.
-    unsafe {
-        foldEmitter = 0
-        foldSystemBus = 0
-    }
-    if !isNull(emitter) {
-        gobject.Unref(emitter)
-    }
-    if !isNull(connection) {
-        gobject.Unref(connection)
+    const previous = foldTracker.Edit(fn(&state foldState) foldState {
+        const next = state.generation + 1
+        replace state with newFoldState(next)
+    })
+    const bus = previous.bus else { return }
+    for subscription in previous.subscriptions {
+        if subscription != 0 { bus.Unsubscribe(subscription) }
     }
 }
 

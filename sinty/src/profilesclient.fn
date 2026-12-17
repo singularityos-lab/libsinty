@@ -1,10 +1,67 @@
 package sinty
 
 import sinty.collections as col
-import sit.glib
+import sit
 import std.text
 
-export c var profilesClientState usize as sinty_profiles_client = 0
+struct profilesState {
+    started bool
+    connecting bool
+    available bool
+    subscribed bool
+    active String
+    reason String
+    detail String
+    statusChanged uiEvent
+    profilesChanged uiEvent
+}
+
+@threadlocal
+var profilesClientState profilesState = profilesState {
+    started = false connecting = false available = false subscribed = false
+    active = "" reason = "" detail = "" statusChanged = newUiEvent() profilesChanged = newUiEvent()
+}
+
+fn profilesEditEvent(status bool, change fn(&uiEvent) void) void {
+    profilesClientState.Edit(fn(&state profilesState) void capture(status, change) {
+        if status {
+            change(&state.statusChanged)
+            return
+        }
+        change(&state.profilesChanged)
+    })
+}
+
+fn notifyProfiles(status bool) void {
+    var count = 0
+    profilesEditEvent(status, fn(&event uiEvent) void capture(&count) { count = event.handlers.Len() })
+    var index = 0
+    while index < count {
+        const slot = index
+        index += 1
+        var pending Option<fn() void> = .None
+        profilesEditEvent(status, fn(&event uiEvent) void capture(slot, &pending) {
+            pending = event.TakeHandler(slot)
+        })
+        const callback = replace pending with .None else { continue }
+        callback()
+        pending = .Some($callback)
+        profilesEditEvent(status, fn(&event uiEvent) void capture(slot, &pending) {
+            const handler = replace pending with .None else { return }
+            event.RestoreHandler(slot, $handler)
+        })
+    }
+}
+
+fn connectProfiles(status bool, $callback fn() void) i32 {
+    var pending Option<fn() void> = .Some($callback)
+    var id = -1
+    profilesEditEvent(status, fn(&event uiEvent) void capture(&pending, &id) {
+        const handler = replace pending with .None else { return }
+        id = event.Connect($handler)
+    })
+    id
+}
 
 // Returns the bus name of the profiles service.
 fn ProfilesServiceName() String {
@@ -29,156 +86,36 @@ fn profilesNotRunning() String {
 // profile is active and why, and asks the service to load, save and
 // switch profiles.
 struct ProfilesClient {
-    pointer *void
-
-    // Returns the instance used to connect and disconnect profile changes.
-    // SAFETY: the pointer is borrowed for the lifetime of the client.
-    fn Pointer(self) *void { self.pointer }
-
-    // Tells whether the service answers.
     fn Available(self) bool {
-        ObjectNumber(self.pointer, "available", 0.0) != 0.0
+        profilesClientState.Edit(fn(&state profilesState) bool { state.available })
     }
 
-    // Returns the id of the active profile, or empty.
     fn ActiveProfile(self) String {
-        ObjectText(self.pointer, "active")
+        profilesClientState.Edit(fn(&state profilesState) String { text.Copy(state.active) })
     }
 
-    // Returns why the active profile is active: manual, rule or empty.
     fn Reason(self) String {
-        ObjectText(self.pointer, "reason")
+        profilesClientState.Edit(fn(&state profilesState) String { text.Copy(state.reason) })
     }
 
-    // Returns the detail of the reason, such as the rule that matched.
     fn Detail(self) String {
-        ObjectText(self.pointer, "detail")
+        profilesClientState.Edit(fn(&state profilesState) String { text.Copy(state.detail) })
     }
 
-    // Calls a handler whenever the active profile or its reason changes.
-    fn OnStatusChanged(self, $handler fn() void) void {
-        OnObjectEvent(self.pointer, "status-changed", $handler)
+    fn OnStatusChanged(self, $handler fn() void) i32 {
+        connectProfiles(true, $handler)
     }
 
-    // Calls a handler whenever the saved profiles change.
-    fn OnProfilesChanged(self, $handler fn() void) void {
-        OnObjectEvent(self.pointer, "profiles-changed", $handler)
+    fn DisconnectStatusChanged(self, id i32) void {
+        profilesEditEvent(true, fn(&event uiEvent) void capture(id) { event.Disconnect(id) })
     }
 
-    fn takeStatus(self, status Variant) void {
-        SetObjectText(self.pointer, "active", status.LookupText("active", ""))
-        SetObjectText(self.pointer, "reason", status.LookupText("reason", ""))
-        SetObjectText(self.pointer, "detail", status.LookupText("detail", ""))
-        EmitObjectEvent(self.pointer, "status-changed")
+    fn OnProfilesChanged(self, $handler fn() void) i32 {
+        connectProfiles(false, $handler)
     }
 
-    fn clear(self) void {
-        SetObjectNumber(self.pointer, "available", 0.0)
-        SetObjectText(self.pointer, "active", "")
-        SetObjectText(self.pointer, "reason", "")
-        SetObjectText(self.pointer, "detail", "")
-        EmitObjectEvent(self.pointer, "status-changed")
-    }
-
-    fn subscribe(self, bus Bus) void {
-        if ObjectHas(self.pointer, "subscribed") return
-        SetObjectText(self.pointer, "subscribed", "1")
-        const pointer = self.pointer
-        // FCS4001: the subscription lives as long as the process.
-        discard bus.Subscribe(
-            ProfilesServiceName(),
-            ProfilesServiceInterface(),
-            "StatusChanged",
-            ProfilesServicePath(),
-            "",
-            fn(sender String, parameters Variant) void capture(pointer) {
-                discard sender
-                if parameters.Len() > 0 {
-                    ProfilesClient { pointer = pointer }.takeStatus(
-                        parameters.At(0)
-                    )
-                }
-            }
-        )
-        // FCS4001: the subscription lives as long as the process.
-        discard bus.Subscribe(
-            ProfilesServiceName(),
-            ProfilesServiceInterface(),
-            "ProfilesChanged",
-            ProfilesServicePath(),
-            "",
-            fn(sender String, parameters Variant) void capture(pointer) {
-                discard sender
-                discard parameters
-                EmitObjectEvent(pointer, "profiles-changed")
-            }
-        )
-    }
-
-    fn connect(self) void {
-        if ObjectNumber(self.pointer, "connecting", 0.0) != 0.0 return
-        if self.Available() return
-        const bus = match SessionBus() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        SetObjectNumber(self.pointer, "connecting", 1.0)
-        const pointer = self.pointer
-        bus.CallWith(
-            ProfilesServiceName(),
-            ProfilesServicePath(),
-            ProfilesServiceInterface(),
-            "Status",
-            VariantTuple0(),
-            0,
-            -1,
-            fn(reply Option<Variant>, problem String) void capture(
-                pointer,
-                bus
-            ) {
-                const client = ProfilesClient { pointer = pointer }
-                SetObjectNumber(client.pointer, "connecting", 0.0)
-                match reply {
-                    Some(found): {
-                        SetObjectNumber(client.pointer, "available", 1.0)
-                        client.subscribe(bus)
-                        client.takeStatus(found.At(0))
-                        EmitObjectEvent(client.pointer, "profiles-changed")
-                    }
-                    None: {
-                        glib.Debug(
-                            "",
-                            "profiles: service not reachable: " + problem
-                        )
-                    }
-                }
-            }
-        )
-    }
-
-    fn start(self) void {
-        const bus = match SessionBus() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        const pointer = self.pointer
-        // FCS4001: the watch lives as long as the process.
-        discard bus.WatchName(
-            ProfilesServiceName(),
-            fn(present bool) void capture(pointer) {
-                const client = ProfilesClient { pointer = pointer }
-                if present {
-                    client.connect()
-                    return
-                }
-                client.clear()
-            }
-        )
-        self.connect()
+    fn DisconnectProfilesChanged(self, id i32) void {
+        profilesEditEvent(false, fn(&event uiEvent) void capture(id) { event.Disconnect(id) })
     }
 
     fn invoke(
@@ -340,21 +277,99 @@ struct ProfilesClient {
     }
 }
 
-fn profilesClientObject() *void {
-    // SAFETY: a process-wide variable on the main thread.
-    unsafe {
-        return SharedStateObject(addressOf(profilesClientState))
-    }
+fn takeProfileStatus(status Variant) void {
+    const active = status.LookupText("active", "")
+    const reason = status.LookupText("reason", "")
+    const detail = status.LookupText("detail", "")
+    profilesClientState.Edit(fn(&state profilesState) void capture(active, reason, detail) {
+        state.active = text.Copy(active)
+        state.reason = text.Copy(reason)
+        state.detail = text.Copy(detail)
+    })
+    notifyProfiles(true)
 }
 
-// Returns the profiles client of the process, connected on first use.
+fn subscribeProfiles(bus Bus) void {
+    const subscribed = profilesClientState.Edit(fn(&state profilesState) bool {
+        const existed = state.subscribed
+        state.subscribed = true
+        existed
+    })
+    if subscribed return
+    discard bus.Subscribe(
+        ProfilesServiceName(), ProfilesServiceInterface(), "StatusChanged",
+        ProfilesServicePath(), "",
+        fn(sender String, parameters Variant) void {
+            discard sender
+            if parameters.Len() > 0 { takeProfileStatus(parameters.At(0)) }
+        }
+    )
+    discard bus.Subscribe(
+        ProfilesServiceName(), ProfilesServiceInterface(), "ProfilesChanged",
+        ProfilesServicePath(), "",
+        fn(sender String, parameters Variant) void {
+            discard sender
+            discard parameters
+            notifyProfiles(false)
+        }
+    )
+}
+
+fn connectProfileService(bus Bus) void {
+    const started = profilesClientState.Edit(fn(&state profilesState) bool {
+        if state.connecting || state.available return false
+        state.connecting = true
+        true
+    })
+    if !started return
+    bus.CallWith(
+        ProfilesServiceName(), ProfilesServicePath(), ProfilesServiceInterface(),
+        "Status", VariantTuple0(), 0, -1,
+        fn(reply Option<Variant>, problem String) void capture(bus) {
+            const received = isPresent(reply)
+            profilesClientState.Edit(fn(&state profilesState) void capture(received) {
+                state.connecting = false
+                state.available = received
+            })
+            match reply {
+                Some(found): {
+                    subscribeProfiles(bus)
+                    takeProfileStatus(found.At(0))
+                    notifyProfiles(false)
+                }
+                None: sit.Debug("", "profiles: service not reachable: " + problem)
+            }
+        }
+    )
+}
+
+fn startProfileClient() void {
+    const bus = SessionBus() else { return }
+    discard bus.WatchName(ProfilesServiceName(), fn(present bool) void capture(bus) {
+        if present {
+            connectProfileService(bus)
+            return
+        }
+        profilesClientState.Edit(fn(&state profilesState) void {
+            state.available = false
+            state.active = ""
+            state.reason = ""
+            state.detail = ""
+        })
+        notifyProfiles(true)
+    })
+    connectProfileService(bus)
+}
+
+/// Returns the process-wide profiles client, connected on first use.
 fn ProfilesClientDefault() ProfilesClient {
-    const pointer = profilesClientObject()
-    const client = ProfilesClient { pointer = pointer }
-    if ObjectHas(pointer, "started") return client
-    SetObjectText(pointer, "started", "1")
-    client.start()
-    client
+    const started = profilesClientState.Edit(fn(&state profilesState) bool {
+        const existed = state.started
+        state.started = true
+        existed
+    })
+    if !started { startProfileClient() }
+    ProfilesClient {}
 }
 
 // Exports an app's settings area and registers it with the profiles
@@ -394,7 +409,7 @@ fn RegisterProfileArea(
             match reply {
                 Some(_): done(true)
                 None: {
-                    glib.Debug(
+                    sit.Debug(
                         "",
                         "profiles: " + id + " not registered: " + problem
                     )

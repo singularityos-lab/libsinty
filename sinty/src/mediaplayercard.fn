@@ -6,8 +6,7 @@ import sinty.collections as col
 import sinty.i18n
 import sit
 import sit.gio as gio
-import sit.glib as glib
-import sit.gobject as gobject
+import std.bytes
 import std.text
 import texts
 
@@ -19,31 +18,48 @@ struct MediaStreams {
     Muted bool
 }
 
-// Lets media player cards find and mute the audio streams of a player,
-// matched by process id or by name hints. The control calls
-// MediaStreamsChanged when its streams change.
-fn SetMediaStreamControl(
-    $find fn(i32, texts.List) MediaStreams,
-    $mute fn(i32, texts.List, bool) void
-) void {
-    const control = NewStateObject()
-    OnObjectPointer(control.Pointer(), "find", fn(request *void) void capture($find) {
-        const pid = RoundToInt(ObjectNumber(request, "pid", 0.0))
-        const found = find(pid, mediaHintList(ObjectText(request, "hints")))
-        SetObjectText(request, "found", flagText(found.Found))
-        SetObjectText(request, "muted", flagText(found.Muted))
+struct mediaStreamControl {
+    find Option<fn(i32, texts.List) MediaStreams>
+    mute Option<fn(i32, texts.List, bool) void>
+}
+
+@threadlocal
+var mediaControl mediaStreamControl = mediaStreamControl { find = .None mute = .None }
+
+@threadlocal
+var mediaCards col.Map<sit.WidgetRef> = col.NewMap<sit.WidgetRef>()
+
+@threadlocal
+var mediaParts col.Map<mediaCardParts> = col.NewMap<mediaCardParts>()
+
+struct mediaCardParts {
+    progress sit.Scale
+    picture sit.Picture
+    icons col.Map<gio.Icon>
+}
+
+fn SetMediaStreamControl($find fn(i32, texts.List) MediaStreams, $mute fn(i32, texts.List, bool) void) void {
+    var pending Option<mediaStreamControl> = .Some(mediaStreamControl { find = .Some($find) mute = .Some($mute) })
+    mediaControl.Edit(fn(&control mediaStreamControl) void capture(&pending) {
+        const replacement = replace pending with .None else { return }
+        control = $replacement
     })
-    OnObjectPointer(control.Pointer(), "mute", fn(request *void) void capture($mute) {
-        const pid = RoundToInt(ObjectNumber(request, "pid", 0.0))
-        mute(pid, mediaHintList(ObjectText(request, "hints")), ObjectText(request, "muted") == "1")
-    })
-    SetObjectReference(MainState(), "media-stream-control", control.Pointer())
     MediaStreamsChanged()
 }
 
-// Tells every media player card that the audio streams changed.
 fn MediaStreamsChanged() void {
-    EmitObjectEvent(MainState(), "media-streams-changed")
+    const cards = mediaCards.Edit(fn(&registered col.Map<sit.WidgetRef>) col.Vec<sit.WidgetRef> {
+        var found = col.NewVec<sit.WidgetRef>()
+        registered.Each(fn(key String, card sit.WidgetRef) void capture(&found) {
+            discard key
+            found.Push(card)
+        })
+        found
+    })
+    cards.Each(fn(index i32, card sit.WidgetRef) void {
+        discard index
+        if mediaAlive(card) { mediaUpdateMute(card) }
+    })
 }
 
 fn mediaHintList(joined String) texts.List {
@@ -51,30 +67,27 @@ fn mediaHintList(joined String) texts.List {
     texts.Split(joined, 10)
 }
 
-fn mediaStreamRequest(pid i32, hints texts.List) gobject.Object {
-    const request = NewStateObject()
-    SetObjectNumber(request.Pointer(), "pid", FloatOfInt(pid))
-    SetObjectText(request.Pointer(), "hints", texts.Join(hints, "\n"))
-    request
-}
-
 fn mediaStreamsFind(pid i32, hints texts.List) Option<MediaStreams> {
-    const control = ObjectPointer(MainState(), "media-stream-control")
-    if control == nullPointer() return .None
-    const request = mediaStreamRequest(pid, hints)
-    EmitObjectPointer(control, "find", request.Pointer())
-    .Some(MediaStreams {
-        Found = ObjectText(request.Pointer(), "found") == "1"
-        Muted = ObjectText(request.Pointer(), "muted") == "1"
+    const find = mediaControl.Edit(fn(&control mediaStreamControl) Option<fn(i32, texts.List) MediaStreams> {
+        replace control.find with .None
+    }) else { return .None }
+    const result = find(pid, hints)
+    var pending Option<fn(i32, texts.List) MediaStreams> = .Some($find)
+    mediaControl.Edit(fn(&control mediaStreamControl) void capture(&pending) {
+        if !isPresent(control.find) { control.find = replace pending with .None }
     })
+    .Some(result)
 }
 
 fn mediaStreamsMute(pid i32, hints texts.List, muted bool) void {
-    const control = ObjectPointer(MainState(), "media-stream-control")
-    if control == nullPointer() return
-    const request = mediaStreamRequest(pid, hints)
-    SetObjectText(request.Pointer(), "muted", flagText(muted))
-    EmitObjectPointer(control, "mute", request.Pointer())
+    const mute = mediaControl.Edit(fn(&control mediaStreamControl) Option<fn(i32, texts.List, bool) void> {
+        replace control.mute with .None
+    }) else { return }
+    mute(pid, hints, muted)
+    var pending Option<fn(i32, texts.List, bool) void> = .Some($mute)
+    mediaControl.Edit(fn(&control mediaStreamControl) void capture(&pending) {
+        if !isPresent(control.mute) { control.mute = replace pending with .None }
+    })
 }
 
 fn mediaPrefix() String {
@@ -93,47 +106,56 @@ fn mediaPropertiesIface() String {
     "org.freedesktop.DBus.Properties"
 }
 
-fn mediaWidget(state *void, key String) sit.Widget {
-    sit.WidgetFrom(ObjectPointer(state, key), false)
+fn mediaWidget(state sit.WidgetRef, key String) sit.WidgetRef {
+    const widget = widgetReference(state, key) else { panic("media card child missing") }
+    widget
 }
 
-fn mediaLabel(state *void, key String) sit.Label {
-    sit.LabelFrom(ObjectPointer(state, key), false)
+fn mediaLabel(state sit.WidgetRef, key String) sit.Label {
+    const label = mediaWidget(state, key).AsLabel() else { panic("media card label missing") }
+    label
 }
 
-fn mediaButton(state *void, key String) sit.Button {
-    sit.ButtonFrom(ObjectPointer(state, key), false)
+fn mediaButton(state sit.WidgetRef, key String) sit.Button {
+    const button = mediaWidget(state, key).AsButton() else { panic("media card button missing") }
+    button
 }
 
-fn mediaImage(state *void, key String) sit.Image {
-    sit.ImageFrom(ObjectPointer(state, key), false)
+fn mediaImage(state sit.WidgetRef, key String) sit.Image {
+    const image = mediaWidget(state, key).AsImage() else { panic("media card image missing") }
+    image
 }
 
-fn mediaStack(state *void) sit.Stack {
-    sit.StackFrom(ObjectPointer(state, "cover-stack"), false)
+fn mediaStack(state sit.WidgetRef) sit.Stack {
+    const stack = sit.StackOf(mediaWidget(state, "cover-stack")) else { panic("media card stack missing") }
+    stack
 }
 
-fn mediaScale(state *void) sit.Scale {
-    sit.ScaleFrom(ObjectPointer(state, "progress"), false)
+fn mediaScale(state sit.WidgetRef) sit.Scale {
+    const key = widgetKey(state)
+    mediaParts.Edit(fn(&parts col.Map<mediaCardParts>) sit.Scale capture(key) {
+        var scale Option<sit.Scale> = .None
+        discard parts.Visit(key, fn(found mediaCardParts) void capture(&scale) { scale = .Some(found.progress) })
+        const found = scale else { panic("media scale missing") }
+        found
+    })
 }
 
-fn mediaCard(state *void) sit.Widget {
-    sit.WidgetFrom(ObjectPointer(state, "card"), false)
+fn mediaCard(state sit.WidgetRef) sit.WidgetRef { state }
+
+fn mediaAlive(state sit.WidgetRef) bool {
+    state.IsAlive() && widgetText(state, "destroyed") != "1"
 }
 
-fn mediaAlive(state *void) bool {
-    ObjectText(state, "destroyed") != "1"
+fn mediaCurrent(state sit.WidgetRef) String {
+    widgetText(state, "current")
 }
 
-fn mediaCurrent(state *void) String {
-    ObjectText(state, "current")
+fn mediaPlayers(state sit.WidgetRef) texts.List {
+    mediaHintList(widgetText(state, "players"))
 }
 
-fn mediaPlayers(state *void) texts.List {
-    mediaHintList(ObjectText(state, "players"))
-}
-
-fn mediaHasPlayer(state *void, name String) bool {
+fn mediaHasPlayer(state sit.WidgetRef, name String) bool {
     mediaPlayers(state).Find(name) >= 0
 }
 
@@ -143,13 +165,16 @@ fn mediaHasPlayer(state *void, name String) bool {
 // It hides itself while nothing plays.
 fn NewMediaPlayerCard() sit.Widget {
     const card = NewCustomWidget("media-player-card")
-    const pointer = card.Widget.Pointer()
-    const holder = NewStateObject()
-    const state = holder.Pointer()
-    SetObjectReference(pointer, "media-player-card-state", state)
-    SetObjectPointer(state, "card", pointer)
-    SetObjectNumber(state, "volume", -1.0)
-    SetObjectNumber(state, "restore-volume", 1.0)
+    const state = card.Widget.AsWidget()
+    const key = widgetKey(state)
+    discard state.OnDestroy(fn() void capture(state, key) {
+        mediaDispose(state)
+        mediaCards.Edit(fn(&registered col.Map<sit.WidgetRef>) void capture(key) { discard registered.Remove(key) })
+        mediaParts.Edit(fn(&parts col.Map<mediaCardParts>) void capture(key) { discard parts.Remove(key) })
+    })
+    setWidgetNumber(state, "media-player-card-state", 1.0)
+    setWidgetNumber(state, "volume", -1.0)
+    setWidgetNumber(state, "restore-volume", 1.0)
     mediaUpdateAccent(state)
     card.Widget.SetOverflow(.Hidden)
     card.Widget.SetVisible(false)
@@ -176,8 +201,7 @@ fn NewMediaPlayerCard() sit.Widget {
     coverPicture.SetCanShrink(true)
     discard coverStack.AddNamed(coverPicture, "art")
     coverStack.SetVisibleChildName("icon")
-    SetObjectReference(state, "cover-stack", coverStack.Pointer())
-    SetObjectReference(state, "cover-picture", coverPicture.Pointer())
+    setWidgetReference(state, "cover-stack", coverStack)
     const infoBox = sit.NewBox(.Vertical, 2)
     infoBox.SetValign(.Center)
     infoBox.SetHexpand(true)
@@ -196,8 +220,8 @@ fn NewMediaPlayerCard() sit.Widget {
     artist.SetEllipsize(.End)
     infoBox.Append(title)
     infoBox.Append(artist)
-    SetObjectReference(state, "title", title.Pointer())
-    SetObjectReference(state, "artist", artist.Pointer())
+    setWidgetReference(state, "title", title)
+    setWidgetReference(state, "artist", artist)
     const controls = sit.NewBox(.Horizontal, 4)
     controls.SetValign(.Center)
     const previous = mediaTransportButton(state, "media-skip-backward-symbolic", 14, "Previous")
@@ -212,9 +236,9 @@ fn NewMediaPlayerCard() sit.Widget {
     controls.Append(previous)
     controls.Append(play)
     controls.Append(next)
-    SetObjectReference(state, "previous", previous.Pointer())
-    SetObjectReference(state, "play", play.Pointer())
-    SetObjectReference(state, "next", next.Pointer())
+    setWidgetReference(state, "previous", previous)
+    setWidgetReference(state, "play", play)
+    setWidgetReference(state, "next", next)
     const infoRow = sit.NewBox(.Horizontal, 8)
     infoRow.Append(infoBox)
     infoRow.Append(controls)
@@ -233,7 +257,7 @@ fn NewMediaPlayerCard() sit.Widget {
     progress.SetHexpand(true)
     progress.SetValign(.Center)
     progress.SetSensitive(false)
-    discard progress.ConnectValueChanged(fn() void capture(state) {
+    discard progress.OnValueChanged(fn() void capture(state) {
         mediaSeekChanged(state)
     })
     const total = sit.NewLabel("0:00")
@@ -245,9 +269,8 @@ fn NewMediaPlayerCard() sit.Widget {
     progressBox.Append(progress)
     progressBox.Append(total)
     right.Append(progressBox)
-    SetObjectReference(state, "elapsed", elapsed.Pointer())
-    SetObjectReference(state, "progress", progress.Pointer())
-    SetObjectReference(state, "total", total.Pointer())
+    setWidgetReference(state, "elapsed", elapsed)
+    setWidgetReference(state, "total", total)
     const header = sit.NewBox(.Horizontal, 6)
     header.AddCssClass("media-player-header")
     header.SetMarginTop(10)
@@ -278,11 +301,11 @@ fn NewMediaPlayerCard() sit.Widget {
     header.Append(dots)
     header.Append(mute)
     content.Append(header)
-    SetObjectReference(state, "header", header.Pointer())
-    SetObjectReference(state, "app-icon", appIcon.Pointer())
-    SetObjectReference(state, "app-label", appLabel.Pointer())
-    SetObjectReference(state, "dots", dots.Pointer())
-    SetObjectReference(state, "mute", mute.Pointer())
+    setWidgetReference(state, "header", header)
+    setWidgetReference(state, "app-icon", appIcon)
+    setWidgetReference(state, "app-label", appLabel)
+    setWidgetReference(state, "dots", dots)
+    setWidgetReference(state, "mute", mute)
     const mainRow = sit.NewBox(.Horizontal, 12)
     mainRow.SetHexpand(true)
     mainRow.SetVexpand(true)
@@ -298,42 +321,29 @@ fn NewMediaPlayerCard() sit.Widget {
         mediaDrawBackground(state, snapshot, width, height)
         snapshot.Children()
     })
-    match sit.SettingsGetDefault() {
-        Some(settings): {
-            const settingsPointer = settings.Pointer()
-            const recolor = ConnectObjectEvent(settingsPointer, "sinty-recolored",
-                fn() void capture(state) {
-                    if !mediaAlive(state) return
-                    mediaUpdateAccent(state)
-                    mediaCard(state).QueueDraw()
-                })
-            SetObjectReference(state, "recolor-source", settingsPointer)
-            SetObjectNumber(state, "recolor", FloatOfInt(recolor))
-        }
-        None: {}
-    }
-    const mixer = ConnectObjectEvent(MainState(), "media-streams-changed", fn() void capture(state) {
-        if !mediaAlive(state) return
-        mediaUpdateMute(state)
+    mediaParts.Edit(fn(&parts col.Map<mediaCardParts>) void capture(key, progress, coverPicture) {
+        parts.Set(key, mediaCardParts { progress = progress picture = coverPicture icons = col.NewMap<gio.Icon>() })
     })
-    SetObjectNumber(state, "mixer", FloatOfInt(mixer))
+    mediaCards.Edit(fn(&registered col.Map<sit.WidgetRef>) void capture(key, state) { registered.Set(key, state) })
+    OnAccentChanged(state, fn() void capture(state) {
+        if !mediaAlive(state) return
+        mediaUpdateAccent(state)
+        state.QueueDraw()
+    })
     const setup = sit.AddIdle(200, fn() bool capture(state) {
-        SetObjectNumber(state, "setup", 0.0)
+        setWidgetNumber(state, "setup", 0.0)
         mediaSetupBus(state)
         false
     })
-    SetObjectNumber(state, "setup", reals.OfUnsigned(u64.From(setup)))
-    discard connectEvent(pointer, "destroy", fn() void capture(state) {
-        mediaDispose(state)
-    })
-    sit.WidgetFrom(pointer, false)
+    setWidgetNumber(state, "setup", reals.OfUnsigned(u64.From(setup)))
+    state
 }
 
 // Keeps a media player card shown while nothing plays, or lets it hide.
 fn SetMediaPlayerCardAlwaysVisible(card sit.Widget, always bool) void {
-    const state = ObjectPointer(card.Pointer(), "media-player-card-state")
-    if state == nullPointer() return
-    SetObjectText(state, "always", flagText(always))
+    const state = card.AsWidget()
+    if !widgetHas(state, "media-player-card-state") return
+    setWidgetText(state, "always", flagText(always))
     if always {
         mediaCard(state).SetVisible(true)
         return
@@ -347,16 +357,16 @@ fn SetMediaPlayerCardAlwaysVisible(card sit.Widget, always bool) void {
 
 // Tells whether a media player card stays shown while nothing plays.
 fn MediaPlayerCardAlwaysVisible(card sit.Widget) bool {
-    const state = ObjectPointer(card.Pointer(), "media-player-card-state")
-    if state == nullPointer() return false
-    ObjectText(state, "always") == "1"
+    const state = card.AsWidget()
+    if !widgetHas(state, "media-player-card-state") return false
+    widgetText(state, "always") == "1"
 }
 
-fn mediaAlways(state *void) bool {
-    ObjectText(state, "always") == "1"
+fn mediaAlways(state sit.WidgetRef) bool {
+    widgetText(state, "always") == "1"
 }
 
-fn mediaTransportButton(state *void, icon String, size i32, method String) sit.Button {
+fn mediaTransportButton(state sit.WidgetRef, icon String, size i32, method String) sit.Button {
     const button = sit.NewButton()
     const image = sit.NewImageFromIconName(icon)
     image.SetPixelSize(size)
@@ -368,13 +378,13 @@ fn mediaTransportButton(state *void, icon String, size i32, method String) sit.B
     button
 }
 
-fn mediaUpdateAccent(state *void) void {
+fn mediaUpdateAccent(state sit.WidgetRef) void {
     const resolved = CurrentAccentHex()
     if resolved == "" {
-        SetObjectText(state, "accent", "#3584e4")
+        setWidgetText(state, "accent", "#3584e4")
         return
     }
-    SetObjectText(state, "accent", resolved)
+    setWidgetText(state, "accent", resolved)
 }
 
 @threadlocal
@@ -409,7 +419,7 @@ fn setMediaCover(widget sit.Widget, texture sit.Texture) void {
     }
 }
 
-fn mediaDrawBackground(state *void, snapshot Snapshot, width i32, height i32) void {
+fn mediaDrawBackground(state sit.WidgetRef, snapshot Snapshot, width i32, height i32) void {
     const texture = mediaCoverTexture(mediaCard(state)) else { return }
     const wide = FloatOfInt(width)
     const tall = FloatOfInt(height)
@@ -427,7 +437,7 @@ fn mediaDrawBackground(state *void, snapshot Snapshot, width i32, height i32) vo
         snapshot.Restore()
         snapshot.Pop()
     }
-    match ParseColor(ObjectText(state, "accent")) {
+    match ParseColor(widgetText(state, "accent")) {
         Some(tint): snapshot.Fill(Rgba(tint.Red, tint.Green, tint.Blue, 0.22), 0.0, 0.0, wide, tall)
         None: {}
     }
@@ -436,7 +446,7 @@ fn mediaDrawBackground(state *void, snapshot Snapshot, width i32, height i32) vo
 }
 
 fn mediaCall(
-    state *void,
+    state sit.WidgetRef,
     name String,
     path String,
     iface String,
@@ -445,33 +455,31 @@ fn mediaCall(
     limit i32,
     $done fn(Option<Variant>) void
 ) void {
-    const pointer = ObjectPointer(state, "bus")
-    if pointer == nullPointer() return
-    const held = gobject.Ref(state)
-    BorrowBus(pointer).Call(name, path, iface, method, parameters, limit,
-        fn(reply Option<Variant>, problem String) void capture(held, $done) {
+    if !widgetHas(state, "bus") return
+    const bus = SessionBus() else { return }
+    bus.Call(name, path, iface, method, parameters, limit,
+        fn(reply Option<Variant>, problem String) void capture(state, $done) {
             discard problem
-            if mediaAlive(held) {
+            if mediaAlive(state) {
                 done(reply)
             }
-            gobject.Unref(held)
         })
 }
 
-fn mediaBusCall(state *void, method String, parameters Variant, limit i32,
+fn mediaBusCall(state sit.WidgetRef, method String, parameters Variant, limit i32,
     $done fn(Option<Variant>) void) void {
     mediaCall(state, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
         method, parameters, limit, $done)
 }
 
-fn mediaSetupBus(state *void) void {
+fn mediaSetupBus(state sit.WidgetRef) void {
     const bus = match SessionBus() {
         Some(found): found
         None: {
             return
         }
     }
-    SetObjectReference(state, "bus", bus.Pointer())
+    setWidgetText(state, "bus", "1")
     const names = bus.SubscribeWith("org.freedesktop.DBus", "org.freedesktop.DBus",
         "NameOwnerChanged", "/org/freedesktop/DBus", "org.mpris.MediaPlayer2",
         BusMatchArgumentNamespace(), fn(sender String, parameters Variant) void capture(state) {
@@ -479,7 +487,7 @@ fn mediaSetupBus(state *void) void {
             if !mediaAlive(state) return
             mediaNameOwnerChanged(state, parameters)
         })
-    SetObjectNumber(state, "sub-names", reals.OfUnsigned(u64.From(names)))
+    setWidgetNumber(state, "sub-names", reals.OfUnsigned(u64.From(names)))
     const properties = bus.Subscribe("", mediaPropertiesIface(), "PropertiesChanged",
         mediaObjectPath(), mediaPlayerIface(), fn(sender String, parameters Variant) void capture(
             state
@@ -487,12 +495,12 @@ fn mediaSetupBus(state *void) void {
             if !mediaAlive(state) return
             mediaPlayerProperties(state, sender, parameters)
         })
-    SetObjectNumber(state, "sub-props", reals.OfUnsigned(u64.From(properties)))
+    setWidgetNumber(state, "sub-props", reals.OfUnsigned(u64.From(properties)))
     mediaFindPlayer(state)
     mediaSchedulePoll(state, 5)
 }
 
-fn mediaNameOwnerChanged(state *void, parameters Variant) void {
+fn mediaNameOwnerChanged(state sit.WidgetRef, parameters Variant) void {
     const name = parameters.At(0).Text()
     const owner = parameters.At(2).Text()
     if !text.StartsWith(name, mediaPrefix()) return
@@ -506,19 +514,19 @@ fn mediaNameOwnerChanged(state *void, parameters Variant) void {
     mediaRemovePlayer(state, name)
     if name == mediaCurrent(state) {
         mediaDisconnectPlayer(state)
-        SetObjectText(state, "current", "")
+        setWidgetText(state, "current", "")
         mediaShowIdle(state)
         mediaFindPlayer(state)
     }
 }
 
-fn mediaSchedulePoll(state *void, seconds u32) void {
+fn mediaSchedulePoll(state sit.WidgetRef, seconds u32) void {
     const running = mediaSource(state, "poll")
     if running != 0 {
         discard sit.RemoveSource(running)
     }
     const source = sit.AddTimeoutSeconds(0, seconds, fn() bool capture(state) {
-        SetObjectNumber(state, "poll", 0.0)
+        setWidgetNumber(state, "poll", 0.0)
         if mediaCurrent(state) != "" {
             mediaRequestUpdate(state)
         } else {
@@ -531,16 +539,16 @@ fn mediaSchedulePoll(state *void, seconds u32) void {
         }
         false
     })
-    SetObjectNumber(state, "poll", reals.OfUnsigned(u64.From(source)))
+    setWidgetNumber(state, "poll", reals.OfUnsigned(u64.From(source)))
 }
 
-fn mediaSource(state *void, key String) u32 {
-    const value = ObjectNumber(state, key, 0.0)
+fn mediaSource(state sit.WidgetRef, key String) u32 {
+    const value = widgetNumber(state, key, 0.0)
     if value <= 0.0 return 0
     RoundToUnsigned(value)
 }
 
-fn mediaFindPlayer(state *void) void {
+fn mediaFindPlayer(state sit.WidgetRef) void {
     mediaBusCall(state, "ListNames", VariantTuple0(), 1000, fn(reply Option<Variant>) void capture(
             state
         ) {
@@ -559,15 +567,15 @@ fn mediaFindPlayer(state *void) void {
                     found.Append($name)
                 }
             }
-            SetObjectText(state, "scan-found", texts.Join(found, "\n"))
-            SetObjectText(state, "scan-best", "")
-            SetObjectText(state, "scan-playing", "")
+            setWidgetText(state, "scan-found", texts.Join(found, "\n"))
+            setWidgetText(state, "scan-best", "")
+            setWidgetText(state, "scan-playing", "")
             mediaScanNext(state, 0)
         })
 }
 
-fn mediaScanNext(state *void, index i32) void {
-    const found = mediaHintList(ObjectText(state, "scan-found"))
+fn mediaScanNext(state sit.WidgetRef, index i32) void {
+    const found = mediaHintList(widgetText(state, "scan-found"))
     if index >= found.Len() {
         mediaScanDone(state, found)
         return
@@ -579,10 +587,10 @@ fn mediaScanNext(state *void, index i32) void {
             match reply {
                 Some(result): {
                     mediaAddPlayer(state, target, result.At(0).Text())
-                    if ObjectText(state, "scan-best") == "" {
-                        SetObjectText(state, "scan-best", target)
+                    if widgetText(state, "scan-best") == "" {
+                        setWidgetText(state, "scan-best", target)
                     }
-                    if ObjectText(state, "scan-playing") != "" {
+                    if widgetText(state, "scan-playing") != "" {
                         mediaScanNext(state, index + 1)
                         return
                     }
@@ -593,7 +601,7 @@ fn mediaScanNext(state *void, index i32) void {
                             index
                         ) {
                             if playing {
-                                SetObjectText(state, "scan-playing", asked)
+                                setWidgetText(state, "scan-playing", asked)
                             }
                             mediaScanNext(state, index + 1)
                         })
@@ -605,7 +613,7 @@ fn mediaScanNext(state *void, index i32) void {
         })
 }
 
-fn mediaScanDone(state *void, found texts.List) void {
+fn mediaScanDone(state sit.WidgetRef, found texts.List) void {
     const players = mediaPlayers(state)
     var index = 0
     while index < players.Len() {
@@ -615,19 +623,19 @@ fn mediaScanDone(state *void, found texts.List) void {
         }
         index = index + 1
     }
-    const playing = ObjectText(state, "scan-playing")
+    const playing = widgetText(state, "scan-playing")
     const current = mediaCurrent(state)
     if current != "" && mediaHasPlayer(state, current) && playing == "" return
     var target = text.Copy(playing)
     if target == "" {
-        target = ObjectText(state, "scan-best")
+        target = widgetText(state, "scan-best")
     }
     if target != "" {
         mediaConnectPlayer(state, target)
     }
 }
 
-fn mediaPlayerIsPlaying(state *void, name String, $done fn(bool) void) void {
+fn mediaPlayerIsPlaying(state sit.WidgetRef, name String, $done fn(bool) void) void {
     mediaCall(state, name, mediaObjectPath(), mediaPropertiesIface(), "Get",
         VariantTuple2(VariantText(mediaPlayerIface()), VariantText("PlaybackStatus")), 500,
         fn(reply Option<Variant>) void capture($done) {
@@ -638,18 +646,18 @@ fn mediaPlayerIsPlaying(state *void, name String, $done fn(bool) void) void {
         })
 }
 
-fn mediaAddPlayer(state *void, name String, owner String) void {
-    SetObjectText(state, "owner:" + name, owner)
+fn mediaAddPlayer(state sit.WidgetRef, name String, owner String) void {
+    setWidgetText(state, "owner:" + name, owner)
     if !mediaHasPlayer(state, name) {
         var players = mediaPlayers(state)
         players.Append(text.Copy(name))
-        SetObjectText(state, "players", texts.Join(players, "\n"))
+        setWidgetText(state, "players", texts.Join(players, "\n"))
         mediaLoadIdentity(state, name)
     }
     mediaRebuildDots(state)
 }
 
-fn mediaRemovePlayer(state *void, name String) void {
+fn mediaRemovePlayer(state sit.WidgetRef, name String) void {
     const players = mediaPlayers(state)
     var kept = texts.NewList()
     var index = 0
@@ -659,27 +667,27 @@ fn mediaRemovePlayer(state *void, name String) void {
         }
         index = index + 1
     }
-    SetObjectText(state, "players", texts.Join(kept, "\n"))
-    ForgetObjectData(state, "owner:" + name)
-    ForgetObjectData(state, "identity:" + name)
-    ForgetObjectData(state, "entry:" + name)
-    ForgetObjectData(state, "app-name:" + name)
-    ForgetObjectData(state, "app-icon:" + name)
+    setWidgetText(state, "players", texts.Join(kept, "\n"))
+    forgetWidgetValue(state, "owner:" + name)
+    forgetWidgetValue(state, "identity:" + name)
+    forgetWidgetValue(state, "entry:" + name)
+    forgetWidgetValue(state, "app-name:" + name)
+    forgetWidgetValue(state, "app-icon:" + name)
     mediaRebuildDots(state)
 }
 
-fn mediaPlayerForSender(state *void, sender String) String {
+fn mediaPlayerForSender(state sit.WidgetRef, sender String) String {
     const players = mediaPlayers(state)
     var index = 0
     while index < players.Len() {
         const name = players.At(index)
-        if ObjectText(state, "owner:" + name) == sender return name
+        if widgetText(state, "owner:" + name) == sender return name
         index = index + 1
     }
     ""
 }
 
-fn mediaPlayerProperties(state *void, sender String, parameters Variant) void {
+fn mediaPlayerProperties(state sit.WidgetRef, sender String, parameters Variant) void {
     const name = mediaPlayerForSender(state, sender)
     if name == "" return
     const changed = parameters.At(1)
@@ -696,7 +704,7 @@ fn mediaPlayerProperties(state *void, sender String, parameters Variant) void {
     }
 }
 
-fn mediaLoadIdentity(state *void, name String) void {
+fn mediaLoadIdentity(state sit.WidgetRef, name String) void {
     const target = text.Copy(name)
     mediaCall(state, name, mediaObjectPath(), mediaPropertiesIface(), "GetAll",
         VariantTuple1(VariantText("org.mpris.MediaPlayer2")), 1000,
@@ -708,7 +716,7 @@ fn mediaLoadIdentity(state *void, name String) void {
                     match properties.Lookup("Identity") {
                         Some(identity): {
                             if identity.Is("s") {
-                                SetObjectText(state, "identity:" + target, identity.Text())
+                                setWidgetText(state, "identity:" + target, identity.Text())
                             }
                         }
                         None: {}
@@ -716,7 +724,7 @@ fn mediaLoadIdentity(state *void, name String) void {
                     match properties.Lookup("DesktopEntry") {
                         Some(entry): {
                             if entry.Is("s") {
-                                SetObjectText(state, "entry:" + target, entry.Text())
+                                setWidgetText(state, "entry:" + target, entry.Text())
                             }
                         }
                         None: {}
@@ -732,9 +740,9 @@ fn mediaLoadIdentity(state *void, name String) void {
         })
 }
 
-fn mediaResolveApp(state *void, name String) void {
-    const entry = ObjectText(state, "entry:" + name)
-    const identity = ObjectText(state, "identity:" + name)
+fn mediaResolveApp(state sit.WidgetRef, name String) void {
+    const entry = widgetText(state, "entry:" + name)
+    const identity = widgetText(state, "identity:" + name)
     var wanted = ""
     if entry != "" {
         if text.EndsWith(entry, ".desktop") {
@@ -743,16 +751,11 @@ fn mediaResolveApp(state *void, name String) void {
             wanted = texts.Lower(entry + ".desktop")
         }
     }
-    var installed = gio.InstalledApps()
+    var installed = gio.AppInfoGetAll()
     var chosen = Option<gio.AppInfo>.None
     var exact = false
-    while !exact {
-        const info = match installed.Dequeue() {
-            Some(found): found
-            None: {
-                break
-            }
-        }
+    while !exact && installed.Len() > 0 {
+        const info = installed.RemoveAt(0)
         const id = texts.Lower(info.GetId())
         if wanted != "" && id == wanted {
             chosen = .Some($info)
@@ -772,11 +775,18 @@ fn mediaResolveApp(state *void, name String) void {
     }
     match chosen {
         Some(app): {
-            SetObjectText(state, "app-name:" + name, app.GetDisplayName())
-            match app.GetIcon() {
-                Some(icon): SetObjectReference(state, "app-icon:" + name, icon.Pointer())
-                None: {}
-            }
+            setWidgetText(state, "app-name:" + name, app.GetDisplayName())
+            const key = widgetKey(state)
+            var pending = app.GetIcon()
+            mediaParts.Edit(fn(&parts col.Map<mediaCardParts>) void capture(key, name, &pending) {
+                discard parts.Edit(key, fn(&found mediaCardParts) void capture(name, &pending) {
+                    const icon = replace pending with .None else {
+                        discard found.icons.Remove(name)
+                        return
+                    }
+                    found.icons.Set(name, $icon)
+                })
+            })
         }
         None: {}
     }
@@ -793,18 +803,18 @@ fn mediaFallbackName(name String) String {
         None: {}
     }
     if suffix == "" return text.Copy(name)
-    glib.Utf8Strup(texts.Slice(suffix, 0, 1), -1) + texts.Slice(suffix, 1, text.ByteLen(suffix))
+    gio.Utf8Strup(texts.Slice(suffix, 0, 1)) + texts.Slice(suffix, 1, text.ByteLen(suffix))
 }
 
-fn mediaDisplayName(state *void, name String) String {
-    const app = ObjectText(state, "app-name:" + name)
+fn mediaDisplayName(state sit.WidgetRef, name String) String {
+    const app = widgetText(state, "app-name:" + name)
     if app != "" return app
-    const identity = ObjectText(state, "identity:" + name)
+    const identity = widgetText(state, "identity:" + name)
     if identity != "" return identity
     mediaFallbackName(name)
 }
 
-fn mediaUpdateIdentity(state *void) void {
+fn mediaUpdateIdentity(state sit.WidgetRef) void {
     const name = mediaCurrent(state)
     mediaWidget(state, "header").SetVisible(name != "")
     const icon = mediaImage(state, "app-icon")
@@ -814,16 +824,55 @@ fn mediaUpdateIdentity(state *void) void {
         return
     }
     mediaLabel(state, "app-label").SetLabel(mediaDisplayName(state, name))
-    const gicon = ObjectPointer(state, "app-icon:" + name)
-    if gicon != nullPointer() {
-        icon.SetFromGicon(gio.IconFrom(gicon, false))
-        return
+    const found = mediaAppIcon(state, name)
+    match found {
+        Some(gicon): {
+            icon.SetFromGicon($gicon)
+            return
+        }
+        None: {}
     }
     icon.SetFromIconName("audio-x-generic-symbolic")
 }
 
-fn mediaRebuildDots(state *void) void {
-    const dots = sit.BoxFrom(ObjectPointer(state, "dots"), false)
+fn mediaAppIcon(state sit.WidgetRef, name String) Option<gio.Icon> {
+    const key = widgetKey(state)
+    mediaParts.Edit(fn(&parts col.Map<mediaCardParts>) Option<gio.Icon> capture(key, name) {
+        var result Option<gio.Icon> = .None
+        discard parts.Visit(key, fn(found mediaCardParts) void capture(name, &result) {
+            discard found.icons.Visit(name, fn(icon gio.Icon) void capture(&result) {
+                result = copyMediaIcon(icon)
+            })
+        })
+        result
+    })
+}
+
+fn copyMediaIcon(icon gio.Icon) Option<gio.Icon> {
+    match icon {
+        Themed(value): {
+            var names = col.NewVec<String>()
+            var index = 0
+            while index < value.RequestedCount() {
+                names.Push(value.RequestedAt(index))
+                index += 1
+            }
+            if value.DefaultFallbacks() && names.Len() == 1 {
+                const name = names.RemoveAt(0)
+                return .Some(.Themed(gio.NewThemedIconWithDefaultFallbacks(name)))
+            }
+            .Some(.Themed(gio.NewThemedIconFromNames(names)))
+        }
+        File(value): .Some(.File(text.Copy(value)))
+        Bytes(value): {
+            const data = value.Copy() else { return .None }
+            .Some(.Bytes($data))
+        }
+    }
+}
+
+fn mediaRebuildDots(state sit.WidgetRef) void {
+    const dots = mediaWidget(state, "dots").AsBox() else { return }
     while true {
         const child = match dots.GetFirstChild() {
             Some(found): found
@@ -855,17 +904,17 @@ fn mediaRebuildDots(state *void) void {
     }
 }
 
-fn mediaResolveOwnerPid(state *void) void {
-    SetObjectNumber(state, "pid", 0.0)
+fn mediaResolveOwnerPid(state sit.WidgetRef) void {
+    setWidgetNumber(state, "pid", 0.0)
     const name = mediaCurrent(state)
-    if name == "" || ObjectPointer(state, "bus") == nullPointer() return
+    if name == "" || !widgetHas(state, "bus") return
     const asked = text.Copy(name)
     mediaBusCall(state, "GetConnectionUnixProcessID", VariantTuple1(VariantText(name)), 500,
         fn(reply Option<Variant>) void capture(state, $asked) {
             match reply {
                 Some(result): {
                     if asked == mediaCurrent(state) {
-                        SetObjectNumber(state, "pid", FloatOfUnsigned(result.At(0).Uint32()))
+                        setWidgetNumber(state, "pid", FloatOfUnsigned(result.At(0).Uint32()))
                     }
                 }
                 None: {}
@@ -874,15 +923,15 @@ fn mediaResolveOwnerPid(state *void) void {
         })
 }
 
-fn mediaStreamHints(state *void) texts.List {
+fn mediaStreamHints(state sit.WidgetRef) texts.List {
     var hints = texts.NewList()
     const name = mediaCurrent(state)
     if name == "" return hints
-    const entry = ObjectText(state, "entry:" + name)
+    const entry = widgetText(state, "entry:" + name)
     if entry != "" {
         hints.Append($entry)
     }
-    const identity = ObjectText(state, "identity:" + name)
+    const identity = widgetText(state, "identity:" + name)
     if identity != "" {
         hints.Append($identity)
     }
@@ -890,11 +939,11 @@ fn mediaStreamHints(state *void) texts.List {
     hints
 }
 
-fn mediaPid(state *void) i32 {
-    RoundToInt(ObjectNumber(state, "pid", 0.0))
+fn mediaPid(state sit.WidgetRef) i32 {
+    RoundToInt(widgetNumber(state, "pid", 0.0))
 }
 
-fn mediaPlayerStreams(state *void) MediaStreams {
+fn mediaPlayerStreams(state sit.WidgetRef) MediaStreams {
     if mediaCurrent(state) == "" return MediaStreams { Found = false Muted = false }
     match mediaStreamsFind(mediaPid(state), mediaStreamHints(state)) {
         Some(found): found
@@ -902,13 +951,13 @@ fn mediaPlayerStreams(state *void) MediaStreams {
     }
 }
 
-fn mediaUpdateMute(state *void) void {
+fn mediaUpdateMute(state sit.WidgetRef) void {
     const streams = mediaPlayerStreams(state)
-    const volume = ObjectNumber(state, "volume", -1.0)
+    const volume = widgetNumber(state, "volume", -1.0)
     const available = streams.Found || volume >= 0.0
     var muted = streams.Muted
     if !streams.Found {
-        muted = ObjectText(state, "mpris-muted") == "1" || volume == 0.0
+        muted = widgetText(state, "mpris-muted") == "1" || volume == 0.0
     }
     const button = mediaButton(state, "mute")
     button.SetVisible(available && mediaCurrent(state) != "")
@@ -921,7 +970,7 @@ fn mediaUpdateMute(state *void) void {
     button.SetTooltipText(i18n.Tr("Mute"))
 }
 
-fn mediaMuteClicked(state *void) void {
+fn mediaMuteClicked(state sit.WidgetRef) void {
     const streams = mediaPlayerStreams(state)
     if streams.Found {
         mediaStreamsMute(mediaPid(state), mediaStreamHints(state), !streams.Muted)
@@ -932,23 +981,23 @@ fn mediaMuteClicked(state *void) void {
         }
         return
     }
-    const volume = ObjectNumber(state, "volume", -1.0)
+    const volume = widgetNumber(state, "volume", -1.0)
     if volume < 0.0 return
     if volume > 0.0 {
-        SetObjectNumber(state, "restore-volume", volume)
-        SetObjectText(state, "mpris-muted", "1")
+        setWidgetNumber(state, "restore-volume", volume)
+        setWidgetText(state, "mpris-muted", "1")
         mediaSetPlayerVolume(state, 0.0)
         return
     }
-    var target = ObjectNumber(state, "restore-volume", 1.0)
+    var target = widgetNumber(state, "restore-volume", 1.0)
     if target <= 0.0 {
         target = 1.0
     }
-    SetObjectText(state, "mpris-muted", "")
+    setWidgetText(state, "mpris-muted", "")
     mediaSetPlayerVolume(state, target)
 }
 
-fn mediaSetPlayerVolume(state *void, value f64) void {
+fn mediaSetPlayerVolume(state sit.WidgetRef, value f64) void {
     const name = mediaCurrent(state)
     if name == "" return
     mediaCall(state, name, mediaObjectPath(), mediaPropertiesIface(), "Set",
@@ -956,19 +1005,19 @@ fn mediaSetPlayerVolume(state *void, value f64) void {
             VariantBoxed(VariantDouble(value))), 1000,
         fn(reply Option<Variant>) void capture(state, value) {
             if isPresent(reply) {
-                SetObjectNumber(state, "volume", value)
+                setWidgetNumber(state, "volume", value)
             }
             mediaUpdateMute(state)
         })
 }
 
-fn mediaConnectPlayer(state *void, name String) void {
-    if ObjectPointer(state, "bus") == nullPointer() || name == mediaCurrent(state) return
+fn mediaConnectPlayer(state sit.WidgetRef, name String) void {
+    if !widgetHas(state, "bus") || name == mediaCurrent(state) return
     mediaDisconnectPlayer(state)
-    SetObjectText(state, "current", name)
-    SetObjectNumber(state, "volume", -1.0)
-    SetObjectText(state, "mpris-muted", "")
-    SetObjectText(state, "art-url", "")
+    setWidgetText(state, "current", name)
+    setWidgetNumber(state, "volume", -1.0)
+    setWidgetText(state, "mpris-muted", "")
+    setWidgetText(state, "art-url", "")
     if !mediaHasPlayer(state, name) {
         const target = text.Copy(name)
         mediaBusCall(state, "GetNameOwner", VariantTuple1(VariantText(name)), 500,
@@ -985,30 +1034,30 @@ fn mediaConnectPlayer(state *void, name String) void {
     mediaRequestUpdate(state)
 }
 
-fn mediaDisconnectPlayer(state *void) void {
-    SetObjectNumber(state, "pid", 0.0)
+fn mediaDisconnectPlayer(state sit.WidgetRef) void {
+    setWidgetNumber(state, "pid", 0.0)
 }
 
-fn mediaRequestUpdate(state *void) void {
-    if ObjectText(state, "updating") == "1" {
-        SetObjectText(state, "update-again", "1")
+fn mediaRequestUpdate(state sit.WidgetRef) void {
+    if widgetText(state, "updating") == "1" {
+        setWidgetText(state, "update-again", "1")
         return
     }
     mediaUpdateState(state)
 }
 
-fn mediaUpdateFinished(state *void) void {
-    SetObjectText(state, "updating", "")
-    if ObjectText(state, "update-again") == "1" {
-        SetObjectText(state, "update-again", "")
+fn mediaUpdateFinished(state sit.WidgetRef) void {
+    setWidgetText(state, "updating", "")
+    if widgetText(state, "update-again") == "1" {
+        setWidgetText(state, "update-again", "")
         mediaRequestUpdate(state)
     }
 }
 
-fn mediaUpdateState(state *void) void {
+fn mediaUpdateState(state sit.WidgetRef) void {
     const name = mediaCurrent(state)
-    if name == "" || ObjectPointer(state, "bus") == nullPointer() return
-    SetObjectText(state, "updating", "1")
+    if name == "" || !widgetHas(state, "bus") return
+    setWidgetText(state, "updating", "1")
     const asked = text.Copy(name)
     mediaCall(state, name, mediaObjectPath(), mediaPropertiesIface(), "GetAll",
         VariantTuple1(VariantText(mediaPlayerIface())), 1000,
@@ -1055,14 +1104,14 @@ fn mediaMicros(value Variant) f64 {
     0.0
 }
 
-fn mediaApplyState(state *void, properties Variant, position f64) void {
+fn mediaApplyState(state sit.WidgetRef, properties Variant, position f64) void {
     match properties.Lookup("Volume") {
         Some(volume): {
             if volume.Is("d") {
                 const level = volume.Double()
-                SetObjectNumber(state, "volume", level)
+                setWidgetNumber(state, "volume", level)
                 if level > 0.0 {
-                    SetObjectText(state, "mpris-muted", "")
+                    setWidgetText(state, "mpris-muted", "")
                 }
             }
         }
@@ -1108,12 +1157,12 @@ fn mediaApplyState(state *void, properties Variant, position f64) void {
                 None: {}
             }
             match metadata.Lookup("mpris:trackid") {
-                Some(value): SetObjectText(state, "track-id", value.Text())
-                None: SetObjectText(state, "track-id", "")
+                Some(value): setWidgetText(state, "track-id", value.Text())
+                None: setWidgetText(state, "track-id", "")
             }
             match metadata.Lookup("mpris:length") {
-                Some(value): SetObjectNumber(state, "length", mediaMicros(value))
-                None: SetObjectNumber(state, "length", 0.0)
+                Some(value): setWidgetNumber(state, "length", mediaMicros(value))
+                None: setWidgetNumber(state, "length", 0.0)
             }
         }
         None: {}
@@ -1131,9 +1180,9 @@ fn mediaApplyState(state *void, properties Variant, position f64) void {
     if artUrl != "" {
         mediaLoadCover(state, artUrl)
     }
-    const length = ObjectNumber(state, "length", 0.0)
+    const length = widgetNumber(state, "length", 0.0)
     if length > 0.0 {
-        const sinceSeek = mediaNow() - ObjectNumber(state, "last-seek", 0.0)
+        const sinceSeek = mediaNow() - widgetNumber(state, "last-seek", 0.0)
         if sinceSeek > 1500000.0 {
             mediaSetProgress(state, reals.Clamped(position / length, 0.0, 1.0))
             mediaLabel(state, "elapsed").SetLabel(mediaFormatTime(position))
@@ -1152,44 +1201,44 @@ fn mediaNow() f64 {
     reals.Of(monotonicMicros())
 }
 
-fn mediaSetProgress(state *void, value f64) void {
-    SetObjectText(state, "programmatic", "1")
+fn mediaSetProgress(state sit.WidgetRef, value f64) void {
+    setWidgetText(state, "programmatic", "1")
     mediaScale(state).SetValue(value)
-    SetObjectText(state, "programmatic", "")
+    setWidgetText(state, "programmatic", "")
 }
 
-fn mediaSeekChanged(state *void) void {
-    if ObjectText(state, "programmatic") == "1" return
-    const length = ObjectNumber(state, "length", 0.0)
+fn mediaSeekChanged(state sit.WidgetRef) void {
+    if widgetText(state, "programmatic") == "1" return
+    const length = widgetNumber(state, "length", 0.0)
     if mediaCurrent(state) == "" || length <= 0.0 return
-    SetObjectNumber(state, "last-seek", mediaNow())
+    setWidgetNumber(state, "last-seek", mediaNow())
     const value = reals.Clamped(mediaScale(state).GetValue(), 0.0, 1.0)
     mediaSeekTo(state, value * length)
 }
 
-fn mediaShowIdle(state *void) void {
+fn mediaShowIdle(state sit.WidgetRef) void {
     mediaLabel(state, "title").SetLabel(i18n.Tr("No Media"))
     mediaLabel(state, "artist").SetLabel("")
-    SetObjectText(state, "art-url", "")
+    setWidgetText(state, "art-url", "")
     mediaStack(state).SetVisibleChildName("icon")
     mediaButton(state, "play").SetIconName("media-playback-start-symbolic")
     mediaSetProgress(state, 0.0)
     mediaWidget(state, "progress").SetSensitive(false)
     mediaLabel(state, "elapsed").SetLabel("0:00")
     mediaLabel(state, "total").SetLabel("0:00")
-    SetObjectNumber(state, "length", 0.0)
+    setWidgetNumber(state, "length", 0.0)
     mediaWidget(state, "mute").SetVisible(false)
     mediaUpdateIdentity(state)
     mediaCard(state).SetVisible(mediaAlways(state))
 }
 
-fn mediaClearCover(state *void) void {
+fn mediaClearCover(state sit.WidgetRef) void {
     mediaStack(state).SetVisibleChildName("icon")
     forgetMediaCover(widgetKey(mediaCard(state)))
     mediaCard(state).QueueDraw()
 }
 
-fn mediaShowCover(state *void, path String) void {
+fn mediaShowCover(state sit.WidgetRef, path String) void {
     const cover = match LoadScaledTexture(path, 64, 64, true) {
         Ok(found): found
         Err(problem): {
@@ -1198,7 +1247,13 @@ fn mediaShowCover(state *void, path String) void {
             return
         }
     }
-    sit.PictureFrom(ObjectPointer(state, "cover-picture"), false).SetPaintable(cover)
+    const key = widgetKey(state)
+    var target Option<sit.Picture> = .None
+    mediaParts.Edit(fn(&parts col.Map<mediaCardParts>) void capture(key, &target) {
+        discard parts.Visit(key, fn(found mediaCardParts) void capture(&target) { target = .Some(found.picture) })
+    })
+    const picture = target else { return }
+    picture.SetPaintable(cover)
     mediaStack(state).SetVisibleChildName("art")
     match LoadScaledTexture(path, 384, 384, true) {
         Ok(full): setMediaCover(mediaCard(state), full)
@@ -1210,9 +1265,9 @@ fn mediaShowCover(state *void, path String) void {
     mediaCard(state).QueueDraw()
 }
 
-fn mediaLoadCover(state *void, url String) void {
-    if url == ObjectText(state, "art-url") return
-    SetObjectText(state, "art-url", url)
+fn mediaLoadCover(state sit.WidgetRef, url String) void {
+    if url == widgetText(state, "art-url") return
+    setWidgetText(state, "art-url", url)
     if text.StartsWith(url, "file://") {
         const escaped = texts.Slice(url, 7, text.ByteLen(url))
         const path = texts.UnescapeURLPath(escaped) else {
@@ -1229,18 +1284,18 @@ fn mediaLoadCover(state *void, url String) void {
     mediaClearCover(state)
 }
 
-fn mediaFetchCover(state *void, url String) void {
+fn mediaFetchCover(state sit.WidgetRef, url String) void {
     const directory = userCacheDir() + "/singularity/media-covers"
-    if glib.MkdirWithParents(directory, 448) != 0 {
+    if !MakePrivateFolder(directory) {
         mediaClearCover(state)
         return
     }
-    const path = directory + "/" + glib.ComputeChecksumForString(.Sha256, url)
+    const key = sha256Hex(bytes.FromText(url)) else { return }
+    const path = directory + "/" + key
     const source = text.Copy(url)
     const target = text.Copy(path)
     const shown = text.Copy(path)
     const wanted = text.Copy(url)
-    const held = gobject.Ref(state)
     const started = RunWithResult<bool>(fn() bool capture($source, $target) {
         const address = text.Copy(source)
         const into = text.Copy(target)
@@ -1253,26 +1308,24 @@ fn mediaFetchCover(state *void, url String) void {
                 false
             }
         }
-    }, fn(fetched bool) void capture(held, $shown, $wanted) {
-            if mediaAlive(held) && ObjectText(held, "art-url") == wanted {
+    }, fn(fetched bool) void capture(state, $shown, $wanted) {
+            if mediaAlive(state) && widgetText(state, "art-url") == wanted {
                 if fetched {
-                    mediaShowCover(held, shown)
+                    mediaShowCover(state, shown)
                 } else {
-                    mediaClearCover(held)
+                    mediaClearCover(state)
                 }
             }
-            gobject.Unref(held)
         })
     if !started {
-        gobject.Unref(held)
         mediaClearCover(state)
     }
 }
 
-fn mediaSeekTo(state *void, position f64) void {
+fn mediaSeekTo(state sit.WidgetRef, position f64) void {
     const name = mediaCurrent(state)
     if name == "" return
-    const track = ObjectText(state, "track-id")
+    const track = widgetText(state, "track-id")
     const micros = reals.Whole(position)
     if track != "" && track != "/org/mpris/MediaPlayer2/TrackList/NoTrack" {
         const player = text.Copy(name)
@@ -1287,8 +1340,8 @@ fn mediaSeekTo(state *void, position f64) void {
     mediaSeekRelative(state, name, position)
 }
 
-fn mediaSeekRelative(state *void, name String, position f64) void {
-    const length = ObjectNumber(state, "length", 0.0)
+fn mediaSeekRelative(state sit.WidgetRef, name String, position f64) void {
+    const length = widgetNumber(state, "length", 0.0)
     const offset = reals.Whole(position - mediaScale(state).GetValue() * length)
     mediaCall(state, name, mediaObjectPath(), mediaPlayerIface(), "Seek",
         VariantTuple1(VariantInt64(offset)), 1000, fn(reply Option<Variant>) void {
@@ -1316,7 +1369,7 @@ fn mediaFormatTime(micros f64) String {
     minutesText + ":" + restText
 }
 
-fn mediaPlayerAction(state *void, method String) void {
+fn mediaPlayerAction(state sit.WidgetRef, method String) void {
     const name = mediaCurrent(state)
     if name == "" return
     mediaCall(state, name, mediaObjectPath(), mediaPlayerIface(), method, VariantTuple0(), 1000,
@@ -1327,38 +1380,29 @@ fn mediaPlayerAction(state *void, method String) void {
         })
 }
 
-fn mediaDispose(state *void) void {
-    SetObjectText(state, "destroyed", "1")
+fn mediaDispose(state sit.WidgetRef) void {
+    setWidgetText(state, "destroyed", "1")
     const setup = mediaSource(state, "setup")
     if setup != 0 {
         discard sit.RemoveSource(setup)
-        SetObjectNumber(state, "setup", 0.0)
+        setWidgetNumber(state, "setup", 0.0)
     }
     const poll = mediaSource(state, "poll")
     if poll != 0 {
         discard sit.RemoveSource(poll)
-        SetObjectNumber(state, "poll", 0.0)
+        setWidgetNumber(state, "poll", 0.0)
     }
-    const pointer = ObjectPointer(state, "bus")
-    if pointer != nullPointer() {
-        const bus = BorrowBus(pointer)
-        const names = mediaSource(state, "sub-names")
-        if names != 0 {
-            bus.Unsubscribe(names)
+    if widgetHas(state, "bus") {
+        match SessionBus() {
+            Some(bus): {
+                bus.Unsubscribe(mediaSource(state, "sub-names"))
+                bus.Unsubscribe(mediaSource(state, "sub-props"))
+            }
+            None: {}
         }
-        const properties = mediaSource(state, "sub-props")
-        if properties != 0 {
-            bus.Unsubscribe(properties)
-        }
-        SetObjectNumber(state, "sub-names", 0.0)
-        SetObjectNumber(state, "sub-props", 0.0)
-    }
-    DisconnectObjectEvent(MainState(), "media-streams-changed",
-        RoundToInt(ObjectNumber(state, "mixer", 0.0)))
-    const recolorSource = ObjectPointer(state, "recolor-source")
-    if recolorSource != nullPointer() {
-        DisconnectObjectEvent(recolorSource, "sinty-recolored",
-            RoundToInt(ObjectNumber(state, "recolor", 0.0)))
+        forgetWidgetValue(state, "bus")
+        setWidgetNumber(state, "sub-names", 0.0)
+        setWidgetNumber(state, "sub-props", 0.0)
     }
     mediaDisconnectPlayer(state)
 }

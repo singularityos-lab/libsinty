@@ -2,59 +2,10 @@ package sinty
 
 import sinty.collections as col
 import sit
-import sit.gio
-import sit.glib
-import sit.gobject
+import gvariant
 import std.json
 import std.text
 import texts
-
-extern c fn listActions(group *void) **u8 as g_action_group_list_actions
-
-extern c fn hasAction(
-    group *void,
-    name *const u8
-) i32 as g_action_group_has_action
-
-extern c fn actionEnabled(
-    group *void,
-    name *const u8
-) i32 as g_action_group_get_action_enabled
-
-extern c fn actionParameterType(
-    group *void,
-    name *const u8
-) *void as g_action_group_get_action_parameter_type
-
-extern c fn actionState(
-    group *void,
-    name *const u8
-) *void as g_action_group_get_action_state
-
-extern c fn activateAction(
-    group *void,
-    name *const u8,
-    parameter *void
-) void as g_action_group_activate_action
-
-extern c fn accelsForAction(
-    application *void,
-    detailed *const u8
-) **u8 as sit_application_get_accels_for_action
-
-extern c fn activeWindow(
-    application *void
-) *void as sit_application_get_active_window
-
-extern c fn applicationWindows(
-    application *void
-) *void as sit_application_get_windows
-
-extern c fn listLength(list *void) u32 as g_list_length
-
-extern c fn listFirst(list *void, index u32) *void as g_list_nth_data
-
-extern c fn windowTitle(window *void) *const u8 as sit_window_get_title
 
 fn agentXml() String {
     "<node><interface name='dev.sinty.AppAgent1'>" +
@@ -149,7 +100,8 @@ struct AgentCall {
 
 // Describes what an application lets the system agent do in it.
 struct AppAgent {
-    native *void
+    native sit.Application
+    emitter Emitter
     entries texts.List
 
     // Adds an intent. The schema is a JSON schema of its arguments.
@@ -173,12 +125,11 @@ struct AppAgent {
     // Tells whether a call comes from the system agent; when it does
     // not, it is refused here and false comes back.
     fn Admit(self, call AgentCall) bool {
-        const bus = gio.ApplicationFrom(self.native, false).GetDbusConnection()
-        match bus {
-            Some(found): {
-                const connection = Bus { pointer = found.Pointer() }
+        const app = Application { Native = self.native emitter = self.emitter }
+        match app.Bus() {
+            Some(connection): {
                 const owner = connection.NameOwner(agentName())
-                if owner == call.Call.Invocation.Sender {
+                if owner != "" && owner == call.Call.Invocation.Sender {
                     return true
                 }
             }
@@ -198,18 +149,8 @@ struct AppAgent {
 
     // Answers Context; extra is a JSON value about the app, or empty.
     fn ReplyContext(self, call AgentCall, extra String) void {
-        const native = self.native
-        var title = ""
-        var count u32 = 0
-        // SAFETY: the application is alive; the window list is borrowed.
-        unsafe {
-            const window = activeWindow(native)
-            if !isNull(window) {
-                title = optionalText(windowTitle(window))
-            }
-            count = listLength(applicationWindows(native))
-        }
-        var result = "{\"window\":" + texts.JSONText(title) +
+        const count = self.native.GetWindows().Len()
+        var result = "{\"window\":" + self.windowTitle() +
             ",\"windows\":" + texts.FormatUnsigned(u64.From(count), 10)
         if extra != "" {
             result = result + ",\"app\":" + extra
@@ -235,68 +176,48 @@ struct AppAgent {
         false
     }
 
-    fn group(self, prefix String) *void {
-        const native = self.native
-        if prefix == "app" return native
-        if prefix != "win" return nullPointer()
-        // SAFETY: the application is alive; the windows are borrowed.
-        unsafe {
-            const window = activeWindow(native)
-            if !isNull(window) return window
-            const windows = applicationWindows(native)
-            if isNull(windows) return nullPointer()
-            return listFirst(windows, 0)
+    fn windowGroup(self) Option<sit.ApplicationWindow> {
+        match self.native.GetActiveWindow() {
+            Some(window): { return window.AsApplicationWindow() }
+            None: {}
         }
+        var windows = self.native.GetWindows()
+        const first = windows.At(0, fn(window sit.Window) sit.Window { window }) else { return .None }
+        first.AsApplicationWindow()
     }
 
     fn describeActions(self) String {
         var found = texts.NewList()
-        self.describeGroup("app", &found)
-        self.describeGroup("win", &found)
+        self.describeGroup(self.native, "app", &found)
+        match self.windowGroup() {
+            Some(window): self.describeGroup(window, "win", &found)
+            None: {}
+        }
         "[" + texts.Join(found, ",") + "]"
     }
 
-    fn describeGroup(self, prefix String, &found texts.List) void {
-        const group = self.group(prefix)
-        if isNull(group) return
-        var names = texts.NewList()
-        // SAFETY: the group is alive; the vector is copied and freed.
-        unsafe {
-            names = takeVector(listActions(group))
-        }
-        var index = 0
-        while index < names.Len() {
-            const name = names.At(index)
-            index += 1
+    fn describeGroup(self, group sit.IsActionGroup, prefix String, &found texts.List) void {
+        var names = group.ListActions()
+        var index u64 = 0
+        while index < names.len() {
+            const name = visitArena<String, String>(&names, index, fn(value String) String { text.Copy(value) })
             found.Append(self.describeAction(group, prefix, name))
+            index += 1
         }
     }
 
-    fn describeAction(self, group *void, prefix String, name String) String {
+    fn describeAction(self, group sit.IsActionGroup, prefix String, name String) String {
         const full = prefix + "." + name
-        const named = newNativeText(name)
-        const detailed = newNativeText(full)
-        var enabled = false
-        var parameter = ""
-        var state = ""
+        const enabled = group.GetActionEnabled(name)
+        const parameter = agentParameterType(group, name)
+        const state = agentActionState(group, name)
+        var shortcuts = self.native.GetAccelsForAction(full)
         var keys = texts.NewList()
-        // SAFETY: the group and the application are alive for the calls.
-        unsafe {
-            enabled = actionEnabled(group, named.Pointer()) != 0
-            const kind = actionParameterType(group, named.Pointer())
-            if !isNull(kind) {
-                parameter = glib.VariantTypeText(pointerCast<*const void>(kind))
-            }
-            const current = actionState(group, named.Pointer())
-            if !isNull(current) {
-                state = VariantFrom(current).PrintPlain()
-            }
-            keys = takeVector(
-                accelsForAction(
-                    self.native,
-                    detailed.Pointer()
-                )
-            )
+        var index = 0
+        while index < shortcuts.Len() {
+            const shortcut = shortcuts.At(index, fn(value String) String { text.Copy(value) }) else { break }
+            keys.Append(shortcut)
+            index += 1
         }
         var entry = "{\"name\":" + texts.JSONText(full) + ",\"enabled\":" +
             boolJson(enabled) + ",\"parameter\":" + texts.JSONText(parameter)
@@ -330,19 +251,33 @@ struct AppAgent {
         }
         const prefix = texts.Slice(full, 0, at)
         const name = texts.Slice(full, at + 1, text.ByteLen(full))
-        const group = self.group(prefix)
-        const named = newNativeText(name)
-        var present = false
-        // SAFETY: the group is alive when it is not null.
-        unsafe {
-            present = !isNull(group) && hasAction(group, named.Pointer()) != 0
+        if prefix == "app" {
+            self.activate(call, &arguments, self.native, full, name, confirmed)
+            return
         }
-        if !present {
-            FailIntent(
-                call,
-                .NotFound,
-                "no action " + full + "; list them with app_actions"
-            )
+        if prefix == "win" {
+            match self.windowGroup() {
+                Some(window): {
+                    self.activate(call, &arguments, window, full, name, confirmed)
+                    return
+                }
+                None: {}
+            }
+        }
+        failUnknownAction(call, full)
+    }
+
+    fn activate(
+        self,
+        call AgentCall,
+        &arguments json.Object,
+        group sit.IsActionGroup,
+        full String,
+        name String,
+        confirmed bool
+    ) void {
+        if !group.HasAction(name) {
+            failUnknownAction(call, full)
             return
         }
         if !confirmed && riskyAction(name) {
@@ -354,39 +289,13 @@ struct AppAgent {
             )
             return
         }
-        self.activate(call, &arguments, group, full, name)
-    }
-
-    fn activate(
-        self,
-        call AgentCall,
-        &arguments json.Object,
-        group *void,
-        full String,
-        name String
-    ) void {
-        const named = newNativeText(name)
-        var enabled = false
-        var kind = ""
-        var before = ""
-        // SAFETY: the group is alive for the calls.
-        unsafe {
-            enabled = actionEnabled(group, named.Pointer()) != 0
-            const typed = actionParameterType(group, named.Pointer())
-            if !isNull(typed) {
-                kind = glib.VariantTypeText(pointerCast<*const void>(typed))
-            }
-            const current = actionState(group, named.Pointer())
-            if !isNull(current) {
-                before = VariantFrom(current).PrintPlain()
-            }
-        }
-        if !enabled {
+        if !group.GetActionEnabled(name) {
             FailIntent(call, .Failed, full + " is disabled right now")
             return
         }
-        var parameter = nullPointer()
-        var held = VariantTuple0()
+        const kind = agentParameterType(group, name)
+        const before = agentActionState(group, name)
+        var parameter Option<gvariant.Variant> = .None
         if kind != "" {
             const raw = AgentRaw(&arguments, "value")
             if raw == "" {
@@ -397,31 +306,21 @@ struct AppAgent {
                 )
                 return
             }
-            const parsed = ParseVariant(kind, raw)
-            match parsed {
-                Some(value): {
-                    held = value
-                    parameter = held.Pointer()
-                }
+            const value = ParseVariant(kind, raw) else {
+                FailIntent(call, .InvalidArgument, "value does not fit type " + kind)
+                return
+            }
+            parameter = foundationVariant(value)
+            match parameter {
+                Some(_): {}
                 None: {
-                    FailIntent(
-                        call,
-                        .InvalidArgument,
-                        "value does not fit type " + kind
-                    )
+                    FailIntent(call, .InvalidArgument, "value does not fit type " + kind)
                     return
                 }
             }
         }
-        var after = ""
-        // SAFETY: the group is alive; the parameter is kept by held.
-        unsafe {
-            activateAction(group, named.Pointer(), parameter)
-            const current = actionState(group, named.Pointer())
-            if !isNull(current) {
-                after = VariantFrom(current).PrintPlain()
-            }
-        }
+        group.ActivateAction(name, parameter)
+        const after = agentActionState(group, name)
         var result = "{\"action\":" + texts.JSONText(full) +
             ",\"activated\":true"
         if after != "" {
@@ -432,24 +331,24 @@ struct AppAgent {
     }
 
     fn windowTitle(self) String {
-        var title = ""
-        // SAFETY: the application is alive; the window is borrowed.
-        unsafe {
-            const window = activeWindow(self.native)
-            if !isNull(window) {
-                title = optionalText(windowTitle(window))
-            }
-        }
-        texts.JSONText(title)
+        const window = self.native.GetActiveWindow() else { return texts.JSONText("") }
+        texts.JSONText(window.GetTitle())
     }
 }
 
-fn optionalText(pointer *const u8) String {
-    // SAFETY: the text is only compared with null before being copied.
-    unsafe {
-        if isNull(pointerCast<*void>(pointer)) return ""
-    }
-    textFromNative(pointer)
+fn failUnknownAction(call AgentCall, full String) void {
+    FailIntent(call, .NotFound, "no action " + full + "; list them with app_actions")
+}
+
+fn agentParameterType(group sit.IsActionGroup, name String) String {
+    const found = group.GetActionParameterType(name) else { return "" }
+    found
+}
+
+fn agentActionState(group sit.IsActionGroup, name String) String {
+    const state = group.GetActionState(name) else { return "" }
+    const value = variantFromFoundation(state) else { return "" }
+    value.PrintPlain()
 }
 
 fn intentEntry(
@@ -550,7 +449,8 @@ fn ExportAppAgent(
 // app has.
 fn NewAppAgent(application Application) AppAgent {
     var agent = AppAgent {
-        native = application.Native.Pointer()
+        native = application.Native
+        emitter = application.emitter
         entries = texts.NewList()
     }
     agent.AddIntent(
@@ -745,45 +645,39 @@ fn FailUnknownIntent(call AgentCall) void {
     )
 }
 
-// Keeps a call from the system agent to answer it later; resume it with
-// ResumeAgentCall, exactly once.
-//
-// SAFETY: the pointer holds one reference that ResumeAgentCall takes over;
-// it must be resumed exactly once.
-fn KeepAgentCall(call AgentCall) *void {
-    gobject.Ref(call.Call.Invocation.pointer)
-}
-
-// Takes back a call kept with KeepAgentCall.
-//
-// SAFETY: the pointer must come from KeepAgentCall and not be used again.
-fn ResumeAgentCall(kept *void) AgentCall {
-    agentCallFrom(callFromInvocationObject(gobject.ObjectFrom(kept, true)))
+/// Keeps an agent call to answer asynchronously.
+fn KeepAgentCall(call AgentCall) AgentCall {
+    AgentCall {
+        Call = Call {
+            Invocation = Invocation {
+                native = call.Call.Invocation.native
+                Sender = text.Copy(call.Call.Invocation.Sender)
+                Path = text.Copy(call.Call.Invocation.Path)
+                Interface = text.Copy(call.Call.Invocation.Interface)
+                Method = text.Copy(call.Call.Invocation.Method)
+            }
+            Parameters = call.Call.Parameters.Copy()
+        }
+        Method = text.Copy(call.Method)
+        Intent = text.Copy(call.Intent)
+        Arguments = text.Copy(call.Arguments)
+    }
 }
 
 // Returns the windows of an application, the most recently focused first.
 fn ApplicationWindows(application sit.Application) col.Vec<sit.Window> {
     var found = col.NewVec<sit.Window>()
-    // SAFETY: the application is live; the list and windows are borrowed.
-    unsafe {
-        const list = applicationWindows(application.Pointer())
-        const count = listLength(list)
-        var index u32 = 0
-        while index < count {
-            const window = listFirst(list, index)
-            if !isNull(window) {
-                found.Push(sit.WindowFrom(window, false))
-            }
-            index += 1
-        }
+    var windows = application.GetWindows()
+    var index = 0
+    while index < windows.Len() {
+        const window = windows.At(index, fn(window sit.Window) sit.Window { window }) else { break }
+        found.Push(window)
+        index += 1
     }
     found
 }
 
-// Returns the application of the process, if one is registered.
+/// Returns the registered application of the current process.
 fn DefaultApplication() Option<sit.Application> {
-    match gio.ApplicationGetDefault() {
-        Some(found): .Some(sit.ApplicationFrom(found.Pointer(), false))
-        None: .None
-    }
+    sit.ApplicationGetDefault()
 }

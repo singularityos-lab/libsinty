@@ -3,6 +3,7 @@ package sinty
 import reals
 import sinty.collections as col
 import sinty.i18n
+import std.text as stdText
 import texts
 
 fn speechBusName() String {
@@ -29,47 +30,125 @@ struct SpeechVoiceInfo {
     Engine String
 }
 
-// Talks to the desktop speech service: speaks text, reports each word
-// and sentence as it is spoken, and tells when a job ends.
-struct Speech {
-    owner *void
+struct speechClientState {
+    connected bool
+    numbers col.Map<f64>
+    results col.Map<bool>
+    completions col.Map<fn(bool) void>
+    events col.Map<Option<fn() void>>
+    nextEvent i32
+}
 
+@threadlocal
+var speechClient speechClientState = speechClientState {
+    connected = false
+    numbers = col.NewMap<f64>()
+    results = col.NewMap<bool>()
+    completions = col.NewMap<fn(bool) void>()
+    events = col.NewMap<Option<fn() void>>()
+    nextEvent = 0
+}
+
+fn speechNumber(key String, fallback f64) f64 {
+    speechClient.Edit(fn(&state speechClientState) f64 capture(key, fallback) {
+        var number = fallback
+        discard state.numbers.Visit(key, fn(value f64) void capture(&number) { number = value })
+        number
+    })
+}
+
+fn setSpeechNumber(key String, number f64) void {
+    speechClient.Edit(fn(&state speechClientState) void capture(key, number) {
+        state.numbers.Set(key, number)
+    })
+}
+
+fn onSpeechEvent(event String, $callback fn() void) i32 {
+    var pending Option<fn() void> = .Some($callback)
+    speechClient.Edit(fn(&state speechClientState) i32 capture(event, &pending) {
+        const handler = replace pending with .None
+        const work = handler else { return 0 }
+        state.nextEvent += 1
+        const id = state.nextEvent
+        state.events.Set(event + ":" + texts.PadLeft(indexText(id), 10), .Some($work))
+        id
+    })
+}
+
+fn emitSpeechEvent(event String) void {
+    const prefix = event + ":"
+    var listeners = texts.NewList()
+    speechClient.Edit(fn(&state speechClientState) void capture(prefix, &listeners) {
+        state.events.Each(fn(key String, callback Option<fn() void>) void capture(prefix, &listeners) {
+            discard callback
+            if stdText.StartsWith(key, prefix) { listeners.Append(key + "") }
+        })
+    })
+    var index = 0
+    while index < listeners.Len() {
+        const key = listeners.At(index)
+        index += 1
+        const handler = speechClient.Edit(fn(&state speechClientState) Option<fn() void> capture(key) {
+            var found Option<fn() void> = .None
+            discard state.events.Edit(key, fn(&slot Option<fn() void>) void capture(&found) {
+                found = replace slot with .None
+            })
+            replace found with .None
+        }) else { continue }
+        handler()
+        var pending Option<fn() void> = .Some($handler)
+        speechClient.Edit(fn(&state speechClientState) void capture(key, &pending) {
+            discard state.events.Edit(key, fn(&slot Option<fn() void>) void capture(&pending) {
+                slot = replace pending with .None
+            })
+        })
+    }
+}
+
+/// Talks to the desktop speech service and reports the progress of its jobs.
+struct Speech {
     fn jobKey(self, prefix String, job u32) String {
         prefix + ":" + texts.FormatUnsigned(u64.From(job), 10)
     }
 
     fn mine(self, job u32) bool {
-        ObjectNumber(self.owner, self.jobKey("mine", job), 0.0) > 0.0
+        speechNumber(self.jobKey("mine", job), 0.0) > 0.0
     }
 
     fn setMine(self, job u32, held bool) void {
+        const key = self.jobKey("mine", job)
         if held {
-            SetObjectNumber(self.owner, self.jobKey("mine", job), 1.0)
+            setSpeechNumber(key, 1.0)
             return
         }
-        ForgetObjectData(self.owner, self.jobKey("mine", job))
+        speechClient.Edit(fn(&state speechClientState) void capture(key) {
+            discard state.numbers.Remove(key)
+        })
     }
 
     fn hasResult(self, job u32) bool {
-        ObjectHas(self.owner, self.jobKey("result", job))
+        const key = self.jobKey("result", job)
+        speechClient.Edit(fn(&state speechClientState) bool capture(key) {
+            state.results.Has(key)
+        })
     }
 
     fn setResult(self, job u32, completed bool) void {
-        const count = TruncateToInt(ObjectNumber(self.owner, "result-count", 0.0))
-        SetObjectNumber(self.owner, self.jobKey("result", job), if completed { 1.0 } else { 0.0 })
-        SetObjectNumber(self.owner, "result-count", f64.From(count + 1))
-        SetObjectText(self.owner, "result-jobs", ObjectText(self.owner, "result-jobs") + "," +
-            texts.FormatUnsigned(u64.From(job), 10))
+        const key = self.jobKey("result", job)
+        speechClient.Edit(fn(&state speechClientState) void capture(key, completed) {
+            if state.results.Len() > 64 { state.results = col.NewMap<bool>() }
+            state.results.Set(key, completed)
+        })
     }
 
     // Tells whether the service is speaking.
     fn Speaking(self) bool {
-        ObjectNumber(self.owner, "speaking", 0.0) > 0.0
+        speechNumber("speaking", 0.0) > 0.0
     }
 
     // Tells whether the service holds a paused job.
     fn Paused(self) bool {
-        ObjectNumber(self.owner, "paused", 0.0) > 0.0
+        speechNumber("paused", 0.0) > 0.0
     }
 
     // Tells whether a job of this client already ended.
@@ -78,27 +157,25 @@ struct Speech {
     }
 
     fn lastJob(self) u32 {
-        RoundToUnsigned(ObjectNumber(self.owner, "last-job", 0.0))
+        RoundToUnsigned(speechNumber("last-job", 0.0))
     }
 
     fn lastNumber(self, key String) i32 {
-        TruncateToInt(ObjectNumber(self.owner, key, 0.0))
+        TruncateToInt(speechNumber(key, 0.0))
     }
 
     // Runs a handler when a job of this client starts; returns an id for
     // Disconnect.
     fn OnStarted(self, $handler fn(u32) void) i32 {
-        const owner = self.owner
-        ConnectObjectEvent(owner, "started", fn() void capture(owner, $handler) {
-            handler(Speech { owner = owner }.lastJob())
+        onSpeechEvent("started", fn() void capture($handler) {
+            handler(Speech {}.lastJob())
         })
     }
 
     // Runs a handler with the job, offset and length of each word spoken.
     fn OnWord(self, $handler fn(u32, i32, i32) void) i32 {
-        const owner = self.owner
-        ConnectObjectEvent(owner, "word", fn() void capture(owner, $handler) {
-            const speech = Speech { owner = owner }
+        onSpeechEvent("word", fn() void capture($handler) {
+            const speech = Speech {}
             handler(speech.lastJob(), speech.lastNumber("last-offset"),
                 speech.lastNumber("last-length"))
         })
@@ -106,9 +183,8 @@ struct Speech {
 
     // Runs a handler with the job, offset and length of each sentence.
     fn OnSentence(self, $handler fn(u32, i32, i32) void) i32 {
-        const owner = self.owner
-        ConnectObjectEvent(owner, "sentence", fn() void capture(owner, $handler) {
-            const speech = Speech { owner = owner }
+        onSpeechEvent("sentence", fn() void capture($handler) {
+            const speech = Speech {}
             handler(speech.lastJob(), speech.lastNumber("last-offset"),
                 speech.lastNumber("last-length"))
         })
@@ -117,59 +193,57 @@ struct Speech {
     // Runs a handler when a job of this client ends, telling whether it
     // was spoken to the end.
     fn OnFinished(self, $handler fn(u32, bool) void) i32 {
-        const owner = self.owner
-        ConnectObjectEvent(owner, "finished", fn() void capture(owner, $handler) {
-            const speech = Speech { owner = owner }
-            handler(speech.lastJob(), ObjectNumber(owner, "last-completed", 0.0) > 0.0)
+        onSpeechEvent("finished", fn() void capture($handler) {
+            const speech = Speech {}
+            handler(speech.lastJob(), speechNumber("last-completed", 0.0) > 0.0)
         })
     }
 
     // Removes a handler added by one of the On functions.
     fn Disconnect(self, event String, id i32) void {
-        DisconnectObjectEvent(self.owner, event, id)
+        if id <= 0 return
+        const key = event + ":" + texts.PadLeft(indexText(id), 10)
+        speechClient.Edit(fn(&state speechClientState) void capture(key) {
+            discard state.events.Remove(key)
+        })
     }
 
     fn onStarted(self, parameters Variant) void {
         const job = parameters.At(0).Uint32()
         if !self.mine(job) return
-        SetObjectNumber(self.owner, "last-job", reals.OfUnsigned(u64.From(job)))
-        EmitObjectEvent(self.owner, "started")
+        setSpeechNumber("last-job", reals.OfUnsigned(u64.From(job)))
+        emitSpeechEvent("started")
     }
 
     fn onMark(self, event String, parameters Variant) void {
         const job = parameters.At(0).Uint32()
         if !self.mine(job) return
-        SetObjectNumber(self.owner, "last-job", reals.OfUnsigned(u64.From(job)))
-        SetObjectNumber(self.owner, "last-offset", f64.From(parameters.At(1).Int32()))
-        SetObjectNumber(self.owner, "last-length", f64.From(parameters.At(2).Int32()))
-        EmitObjectEvent(self.owner, event)
+        setSpeechNumber("last-job", reals.OfUnsigned(u64.From(job)))
+        setSpeechNumber("last-offset", f64.From(parameters.At(1).Int32()))
+        setSpeechNumber("last-length", f64.From(parameters.At(2).Int32()))
+        emitSpeechEvent(event)
     }
 
     fn onFinished(self, parameters Variant) void {
         const job = parameters.At(0).Uint32()
         const completed = parameters.At(1).Bool()
-        if ObjectNumber(self.owner, "result-count", 0.0) > 64.0 { self.clearResults() }
         self.setResult(job, completed)
         if self.mine(job) {
             self.setMine(job, false)
-            SetObjectNumber(self.owner, "last-job", reals.OfUnsigned(u64.From(job)))
-            SetObjectNumber(self.owner, "last-completed", if completed { 1.0 } else { 0.0 })
-            EmitObjectEvent(self.owner, "finished")
+            setSpeechNumber("last-job", reals.OfUnsigned(u64.From(job)))
+            setSpeechNumber("last-completed", if completed { 1.0 } else { 0.0 })
+            emitSpeechEvent("finished")
         }
-        EmitObjectText(self.owner, "job-ended", texts.FormatUnsigned(u64.From(job), 10))
-    }
-
-    fn clearResults(self) void {
-        const known = ObjectText(self.owner, "result-jobs")
-        const jobs = texts.Split(known, 44)
-        var index = 0
-        while index < jobs.Len() {
-            const job = jobs.At(index)
-            index += 1
-            if job != "" { ForgetObjectData(self.owner, "result:" + job) }
+        const key = self.jobKey("result", job)
+        const callback = speechClient.Edit(fn(&state speechClientState) Option<fn(bool) void> capture(key) {
+            const found = state.completions.Remove(key) else { return .None }
+            discard state.results.Remove(key)
+            .Some($found)
+        })
+        match callback {
+            Some(done): done(completed)
+            None: {}
         }
-        SetObjectText(self.owner, "result-jobs", "")
-        SetObjectNumber(self.owner, "result-count", 0.0)
     }
 
     fn syncState(self) void {
@@ -177,17 +251,16 @@ struct Speech {
             Some(present): present
             None: { return }
         }
-        const owner = self.owner
         bus.Call(speechBusName(), speechObjectPath(), "org.freedesktop.DBus.Properties",
             "GetAll", VariantTuple1(VariantText(speechInterface())), -1,
-            fn(reply Option<Variant>, error String) void capture(owner) {
+            fn(reply Option<Variant>, error String) void {
                 discard error
                 match reply {
                     Some(values): {
                         const all = values.At(0)
-                        SetObjectNumber(owner, "speaking", if all.LookupBool("Speaking", false) { 1.0 }
+                        setSpeechNumber("speaking", if all.LookupBool("Speaking", false) { 1.0 }
                             else { 0.0 })
-                        SetObjectNumber(owner, "paused", if all.LookupBool("Paused", false) { 1.0 }
+                        setSpeechNumber("paused", if all.LookupBool("Paused", false) { 1.0 }
                             else { 0.0 })
                     }
                     None: {}
@@ -212,7 +285,6 @@ struct Speech {
                 return
             }
         }
-        const owner = self.owner
         var builder = NewVariantBuilder("(ssdd)")
         builder.Add(VariantText(text))
         builder.Add(VariantText(voice))
@@ -220,11 +292,11 @@ struct Speech {
         builder.Add(VariantDouble(pitch))
         bus.Call(speechBusName(), speechObjectPath(), speechInterface(), "Speak",
             builder.End(), -1, fn(reply Option<Variant>, error String) void
-            capture(owner, $done) {
+            capture($done) {
                 match reply {
                     Some(value): {
                         const job = value.At(0).Uint32()
-                        const speech = Speech { owner = owner }
+                        const speech = Speech {}
                         if !speech.hasResult(job) { speech.setMine(job, true) }
                         done(job, "")
                     }
@@ -238,27 +310,30 @@ struct Speech {
     // Speaks text and runs the handler once it ends, telling whether it
     // was spoken to the end.
     fn Say(self, text String, voice String, rate f64, pitch f64, $done fn(bool) void) void {
-        const owner = self.owner
-        self.Speak(text, voice, rate, pitch, fn(job u32, error String) void capture(owner, $done) {
+        self.Speak(text, voice, rate, pitch, fn(job u32, error String) void capture($done) {
+            discard error
             if job == 0 {
-                discard error
                 done(false)
                 return
             }
-            const speech = Speech { owner = owner }
-            if speech.hasResult(job) {
-                done(ObjectNumber(owner, "result:" + texts.FormatUnsigned(u64.From(job), 10), 0.0) > 0.0)
-                ForgetObjectData(owner, "result:" + texts.FormatUnsigned(u64.From(job), 10))
-                return
-            }
-            const wanted = texts.FormatUnsigned(u64.From(job), 10)
-            OnObjectText(owner, "job-ended", fn(ended String) void capture(owner, wanted, $done) {
-                    if ended != wanted return
-                    const key = "result:" + wanted
-                    if !ObjectHas(owner, key) return
-                    done(ObjectNumber(owner, key, 0.0) > 0.0)
-                    ForgetObjectData(owner, key)
-                })
+            const speaker = Speech {}
+            const key = speaker.jobKey("result", job)
+            var pending Option<fn(bool) void> = .Some($done)
+            const result = speechClient.Edit(fn(&state speechClientState) Option<bool> capture(key, &pending) {
+                const complete = state.results.Remove(key)
+                match complete {
+                    Some(value): { return .Some(value) }
+                    None: {}
+                }
+                const callback = replace pending with .None
+                const work = callback else { return .None }
+                state.completions.Set(key, $work)
+                .None
+            })
+            const completed = result else { return }
+            const callback = replace pending with .None
+            const work = callback else { return }
+            work(completed)
         })
     }
 
@@ -267,13 +342,12 @@ struct Speech {
             Some(present): present
             None: { return }
         }
-        const owner = self.owner
         bus.Call(speechBusName(), speechObjectPath(), speechInterface(), method, parameters, -1,
-            fn(reply Option<Variant>, error String) void capture(owner) {
+            fn(reply Option<Variant>, error String) void {
                 discard error
                 match reply {
                     Some(value): {
-                        Speech { owner = owner }.setMine(value.At(0).Uint32(), true)
+                        Speech {}.setMine(value.At(0).Uint32(), true)
                     }
                     None: {}
                 }
@@ -359,49 +433,45 @@ fn i18nUnavailable() String {
     i18n.Tr("The speech service is not available")
 }
 
-export c var speechSlot usize as sinty_speech_slot = 0
-
 // Returns the shared client of the speech service.
 fn SpeechDefault() Speech {
-    var fresh = false
-    var owner = noPointer()
-    // SAFETY: main thread only; the slot keeps the state object alive.
-    unsafe {
-        fresh = speechSlot == 0
-        owner = SharedStateObject(addressOf(speechSlot))
-    }
-    const speech = Speech { owner = owner }
+    const speech = Speech {}
+    const fresh = speechClient.Edit(fn(&state speechClientState) bool {
+        if state.connected return false
+        state.connected = true
+        true
+    })
     if !fresh return speech
     const bus = match SessionBus() {
         Some(present): present
         None: { return speech }
     }
     discard bus.Subscribe(speechBusName(), speechInterface(), "Started", speechObjectPath(), "",
-        fn(sender String, parameters Variant) void capture(owner) {
+        fn(sender String, parameters Variant) void {
             discard sender
-            Speech { owner = owner }.onStarted(parameters)
+            Speech {}.onStarted(parameters)
         })
     discard bus.Subscribe(speechBusName(), speechInterface(), "Word", speechObjectPath(), "",
-        fn(sender String, parameters Variant) void capture(owner) {
+        fn(sender String, parameters Variant) void {
             discard sender
-            Speech { owner = owner }.onMark("word", parameters)
+            Speech {}.onMark("word", parameters)
         })
     discard bus.Subscribe(speechBusName(), speechInterface(), "Sentence", speechObjectPath(), "",
-        fn(sender String, parameters Variant) void capture(owner) {
+        fn(sender String, parameters Variant) void {
             discard sender
-            Speech { owner = owner }.onMark("sentence", parameters)
+            Speech {}.onMark("sentence", parameters)
         })
     discard bus.Subscribe(speechBusName(), speechInterface(), "Finished", speechObjectPath(), "",
-        fn(sender String, parameters Variant) void capture(owner) {
+        fn(sender String, parameters Variant) void {
             discard sender
-            Speech { owner = owner }.onFinished(parameters)
+            Speech {}.onFinished(parameters)
         })
     discard bus.Subscribe(speechBusName(), "org.freedesktop.DBus.Properties",
         "PropertiesChanged", speechObjectPath(), speechInterface(),
-        fn(sender String, parameters Variant) void capture(owner) {
+        fn(sender String, parameters Variant) void {
             discard sender
             discard parameters
-            Speech { owner = owner }.syncState()
+            Speech {}.syncState()
         })
     speech.syncState()
     speech

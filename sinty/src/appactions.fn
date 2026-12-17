@@ -1,10 +1,9 @@
 package sinty
 
+import sinty.collections as col
 import sit
-
-import sit.display
-import sit.gio as gio
-import sit.glib
+import std.format
+import std.io
 import std.text
 import texts
 
@@ -28,130 +27,117 @@ fn appActionErrorName(message String) String {
     text.Copy(texts.Cut(rest, ":").Before)
 }
 
+struct appActionRequest {
+    app String
+    commandName String
+    arguments Variant
+    watch u32
+    timer u32
+}
+
+@threadlocal
+var pendingAppActions col.Map<appActionRequest> = col.NewMap<appActionRequest>()
+
+@threadlocal
+var nextAppAction u64 = 0
+
 fn appActionWarn(message String) void {
-    glib.Warning("Singularity", message)
+    discard io.WriteStderrText("Singularity: " + message + "\n")
 }
 
-fn appActionCall(owner *void, flags u32, $done fn(Option<Variant>, String) void) void {
-    const bus = match SessionBus() {
-        Some(found): found
-        None: {
-            done(.None, "no session bus")
-            return
-        }
-    }
-    const args = match ObjectVariant(owner, "args") {
-        Some(found): found
-        None: {
-            done(.None, "no arguments")
-            return
-        }
-    }
-    bus.CallWith(ObjectText(owner, "app-id"), ObjectText(owner, "path"), "org.freedesktop.Application",
-        "ActivateAction", args, flags, 5000, $done)
+fn appActionCall(
+    bus Bus,
+    app String,
+    arguments Variant,
+    flags u32,
+    $done fn(Option<Variant>, String) void
+) void {
+    bus.CallWith(app, appActionPath(app), "org.freedesktop.Application",
+        "ActivateAction", arguments, flags, 5000, $done)
 }
 
-// Activates an action an application exports through
-// org.freedesktop.Application, launching the application first when it
-// is not running and start is set.
+/// Activates an exported action, launching its application first when requested.
 fn ActivateAppAction(appId String, actionName String, parameter Option<Variant>, start bool) void {
-    const state = NewStateObject()
-    const owner = state.Pointer()
-    SetObjectText(owner, "app-id", appId)
-    SetObjectText(owner, "action", actionName)
-    SetObjectText(owner, "path", appActionPath(appId))
-    SetObjectVariant(owner, "args", appActionArguments(actionName, parameter))
-    const key = "app-action:" + appId + ":" + actionName + ":" + glib.UuidStringRandom()
-    SetObjectText(owner, "key", key)
-    SetObjectReference(MainState(), key, owner)
-    var flags u32 = 0
-    if !start { flags = BusCallNoAutoStart() }
-    appActionCall(owner, flags, fn(reply Option<Variant>, problem String) void capture(owner, start) {
-        match reply {
-            Some(_): {
-                appActionRelease(owner)
+    const bus = SessionBus() else {
+        appActionWarn(appId + "." + actionName + " failed: no session bus")
+        return
+    }
+    const arguments = appActionArguments(actionName, parameter)
+    const app = text.Copy(appId)
+    const commandName = text.Copy(actionName)
+    const flags u32 = if start { 0 } else { BusCallNoAutoStart() }
+    const retryArguments = arguments.Copy()
+    appActionCall(bus, app, arguments, flags,
+        fn(reply Option<Variant>, problem String) void capture(app, commandName, $retryArguments, start) {
+            if isPresent(reply) return
+            const error = appActionErrorName(problem)
+            if error != "org.freedesktop.DBus.Error.ServiceUnknown" &&
+                error != "org.freedesktop.DBus.Error.NameHasNoOwner" {
+                appActionWarn(app + "." + commandName + " failed: " + problem)
                 return
             }
-            None: {}
-        }
-        const error = appActionErrorName(problem)
-        if error != "org.freedesktop.DBus.Error.ServiceUnknown" &&
-            error != "org.freedesktop.DBus.Error.NameHasNoOwner" {
-            appActionWarn(ObjectText(owner, "app-id") + "." + ObjectText(owner, "action") + " failed: " + problem)
-            appActionRelease(owner)
-            return
-        }
-        if !start {
-            appActionRelease(owner)
-            return
-        }
-        launchForAppAction(owner)
-    })
+            if start { launchForAppAction(app, commandName, retryArguments) }
+        })
 }
 
-fn appActionRelease(owner *void) void {
-    ForgetObjectData(MainState(), ObjectText(owner, "key"))
-}
-
-fn launchForAppAction(owner *void) void {
-    const appId = ObjectText(owner, "app-id")
-    const info = match AppLookupFind(appId) {
-        Some(found): found
-        None: {
-            appActionWarn(appId + " is not running and has no desktop entry")
-            appActionRelease(owner)
-            return
-        }
+fn launchForAppAction(app String, commandName String, arguments Variant) void {
+    const info = AppLookupFind(app) else {
+        appActionWarn(app + " is not running and has no desktop entry")
+        return
     }
-    const bus = match SessionBus() {
-        Some(found): found
-        None: {
-            appActionRelease(owner)
-            return
-        }
-    }
-    const watch = bus.WatchName(appId, fn(present bool) void capture(owner) {
-        if !present || ObjectHas(owner, "resumed") return
-        SetObjectText(owner, "resumed", "1")
-        finishAppActionLaunch(owner, true)
+    const bus = SessionBus() else { return }
+    const sequence = nextAppAction.Edit(fn(&next u64) u64 {
+        next += 1
+        next
     })
-    SetObjectNumber(owner, "watch", FloatOfUnsigned(watch))
-    const timeoutId = sit.AddTimeoutSeconds(0, 15, fn() bool capture(owner) {
-        SetObjectNumber(owner, "timeout", 0.0)
-        if !ObjectHas(owner, "resumed") {
-            SetObjectText(owner, "resumed", "1")
-            finishAppActionLaunch(owner, false)
-        }
+    const key = format.U64(sequence)
+    pendingAppActions.Edit(fn(&requests col.Map<appActionRequest>) void capture(key, app, commandName, arguments) {
+        requests.Set(key, appActionRequest {
+            app = text.Copy(app)
+            commandName = text.Copy(commandName)
+            arguments = arguments.Copy()
+            watch = 0
+            timer = 0
+        })
+    })
+    const watch = bus.WatchName(app, fn(present bool) void capture(key) {
+        if present { finishAppActionLaunch(key, true) }
+    })
+    const timer = sit.AddTimeoutSeconds(0, 15, fn() bool capture(key) {
+        finishAppActionLaunch(key, false)
         false
     })
-    SetObjectNumber(owner, "timeout", FloatOfUnsigned(timeoutId))
-    const context = match sit.DisplayGetDefault() {
-        Some(current): gio.AppLaunchContextFrom(current.GetAppLaunchContext().Pointer(), false)
-        None: gio.NewAppLaunchContext()
-    }
-    match gio.AppInfoLaunch(info, context) {
-        Ok(_): {}
-        Err(problem): appActionWarn(appId + "." + ObjectText(owner, "action") + " failed: " + problem.Message)
-    }
+    pendingAppActions.Edit(fn(&requests col.Map<appActionRequest>) void capture(key, watch, timer) {
+        discard requests.Edit(key, fn(&request appActionRequest) void capture(watch, timer) {
+            request.watch = watch
+            request.timer = timer
+        })
+    })
+    const problem = launchAppInfo(info, "")
+    if problem != "" { appActionWarn(app + "." + commandName + " failed: " + problem) }
 }
 
-fn finishAppActionLaunch(owner *void, appeared bool) void {
-    match SessionBus() {
-        Some(bus): bus.Unsubscribe(RoundToUnsigned(ObjectNumber(owner, "watch", 0.0)))
+fn finishAppActionLaunch(key String, appeared bool) void {
+    const request = pendingAppActions.Edit(fn(&requests col.Map<appActionRequest>) Option<appActionRequest> capture(key) {
+        requests.Remove(key)
+    }) else { return }
+    const bus = SessionBus()
+    match bus {
+        Some(found): {
+            if request.watch != 0 { found.Unsubscribe(request.watch) }
+        }
         None: {}
     }
     if !appeared {
-        appActionWarn(ObjectText(owner, "app-id") + " did not start")
-        appActionRelease(owner)
+        appActionWarn(request.app + " did not start")
         return
     }
-    const timeoutId = RoundToUnsigned(ObjectNumber(owner, "timeout", 0.0))
-    if timeoutId != 0 { discard sit.RemoveSource(timeoutId) }
-    appActionCall(owner, 0, fn(reply Option<Variant>, problem String) void capture(owner) {
-        match reply {
-            Some(_): {}
-            None: appActionWarn(ObjectText(owner, "app-id") + "." + ObjectText(owner, "action") + " failed: " + problem)
-        }
-        appActionRelease(owner)
-    })
+    if request.timer != 0 { discard sit.RemoveSource(request.timer) }
+    const target = bus else { return }
+    const app = text.Copy(request.app)
+    const commandName = text.Copy(request.commandName)
+    appActionCall(target, app, request.arguments, 0,
+        fn(reply Option<Variant>, problem String) void capture(app, commandName) {
+            if !isPresent(reply) { appActionWarn(app + "." + commandName + " failed: " + problem) }
+        })
 }

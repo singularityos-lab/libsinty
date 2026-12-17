@@ -1,0 +1,269 @@
+package sinty
+
+import linux
+import std.bytes
+import std.concurrent
+import std.env
+import std.path
+import std.text
+import texts
+
+struct commandCapturePipe {
+    reader i32
+    writer i32
+
+    fn closeWriter(&self) void {
+        const fd = replace self.writer with -1
+        if fd >= 0 { linux.CloseDescriptor(fd) }
+    }
+
+    fn closeReader(&self) void {
+        const fd = replace self.reader with -1
+        if fd >= 0 { linux.CloseDescriptor(fd) }
+    }
+
+    fn drop(&self) void {
+        self.closeReader()
+        self.closeWriter()
+    }
+}
+
+fn commandPipe(needed bool) Result<commandCapturePipe, String> {
+    if !needed return .Ok(commandCapturePipe { reader = -1 writer = -1 })
+    const pipe = linux.Pipe() else error { return .Err(linux.Describe(error)) }
+    .Ok(commandCapturePipe { reader = pipe.Reader writer = pipe.Writer })
+}
+
+fn runExecutable(&program linux.Program) Result<i32, linux.Error> {
+    match linux.Start(program) {
+        Ok(child): .Ok(child)
+        Err(.Other(8)): {
+            const first = text.Find(program.Arguments, "\0") else { return .Err(.Invalid) }
+            const rest = text.Slice(program.Arguments, first + 1, text.ByteLen(program.Arguments)) else {
+                return .Err(.Invalid)
+            }
+            program.Arguments = "/bin/sh\0" + program.Path + "\0" + rest
+            program.Path = "/bin/sh"
+            linux.Start(program)
+        }
+        Err(error): .Err(error)
+    }
+}
+
+fn startNativeCommand(&program linux.Program) Result<i32, String> {
+    const executable = text.Copy(program.Path)
+    if text.Contains(executable, "/") {
+        const child = runExecutable(&program) else error { return .Err(linux.Describe(error)) }
+        return .Ok(child)
+    }
+    const search = match env.Get("PATH") {
+        Ok(Some(pathValue)): pathValue
+        _: "/bin:/usr/bin"
+    }
+    const directories = texts.Split(search, 58)
+    var denied = false
+    var index = 0
+    while index < directories.Len() {
+        const directory = directories.At(index)
+        index += 1
+        program.Path = if directory == "" { executable } else { path.Join(directory, executable) }
+        match runExecutable(&program) {
+            Ok(child): { return .Ok(child) }
+            Err(.NotFound): {}
+            Err(.Permission): { denied = true }
+            Err(.Other(20)): {}
+            Err(error): { return .Err(linux.Describe(error)) }
+        }
+    }
+    if denied return .Err(linux.Describe(.Permission))
+    .Err(linux.Describe(.NotFound))
+}
+
+fn readCapturePipe(&pipe commandCapturePipe, &output bytes.Builder) Result<bool, String> {
+    const data = linux.ReadSome(pipe.reader, 65536) else error {
+        if linux.NothingYet(error) return .Ok(true)
+        return .Err(linux.Describe(error))
+    }
+    const count = data.Len() else { return .Err("Cannot read command output") }
+    if count == 0 return .Ok(false)
+    output.Write(data) else { return .Err("Cannot store command output") }
+    .Ok(true)
+}
+
+fn openCaptureOutput(fd i32, token u64, poller linux.Poller) Result<void, String> {
+    if fd < 0 return .Ok
+    linux.DoNotWait(fd) else error { return .Err(linux.Describe(error)) }
+    poller.Watch(fd, token) else error { return .Err(linux.Describe(error)) }
+    .Ok
+}
+
+fn readCapturedStreams(
+    &output commandCapturePipe,
+    &errors commandCapturePipe,
+    stop Option<concurrent.Cancellation>
+) Result<[2]String, String> {
+    if output.reader < 0 && errors.reader < 0 return .Ok(["", ""])
+    const opened = linux.NewPoller() else error { return .Err(linux.Describe(error)) }
+    const limit u64 = 18446744073709551615
+    const outBuilder = bytes.NewBuilder(limit) else { return .Err("Cannot allocate command output") }
+    const errBuilder = bytes.NewBuilder(limit) else { return .Err("Cannot allocate command diagnostics") }
+    var out = outBuilder
+    var err = errBuilder
+    openCaptureOutput(output.reader, 1, opened) else problem { return .Err(problem) }
+    openCaptureOutput(errors.reader, 2, opened) else problem { return .Err(problem) }
+    const delay i64 = if isPresent(stop) { 20 } else { -1 }
+    while output.reader >= 0 || errors.reader >= 0 {
+        if commandStopped(stop) return .Err("The command was cancelled")
+        const ready = opened.Wait(delay) else error { return .Err(linux.Describe(error)) }
+        if ready.Token == 1 && output.reader >= 0 {
+            const remains = readCapturePipe(&output, &out) else problem { return .Err(problem) }
+            if !remains {
+                discard opened.Forget(output.reader)
+                output.closeReader()
+            }
+        }
+        if ready.Token == 2 && errors.reader >= 0 {
+            const remains = readCapturePipe(&errors, &err) else problem { return .Err(problem) }
+            if !remains {
+                discard opened.Forget(errors.reader)
+                errors.closeReader()
+            }
+        }
+    }
+    const outputBytes = out.Finish() else { return .Err("Cannot store command output") }
+    const errorBytes = err.Finish() else { return .Err("Cannot store command diagnostics") }
+    const stdout = outputBytes.Text() else { return .Err("Command output is not valid UTF-8") }
+    const stderr = errorBytes.Text() else { return .Err("Command diagnostics are not valid UTF-8") }
+    .Ok([stdout, stderr])
+}
+
+fn commandStopped(stop Option<concurrent.Cancellation>) bool {
+    const token = stop else { return false }
+    token.IsRequested()
+}
+
+fn waitCapturedChild(child i32, stop Option<concurrent.Cancellation>) Result<linux.Ended, String> {
+    if !isPresent(stop) {
+        const ended = linux.WaitFor(child) else error { return .Err(linux.Describe(error)) }
+        return .Ok(ended)
+    }
+    const timer = linux.NewPoller() else error { return .Err(linux.Describe(error)) }
+    while !commandStopped(stop) {
+        const ended = linux.Collect(child) else error { return .Err(linux.Describe(error)) }
+        if ended.Any() return .Ok(ended)
+        const ready = timer.Wait(20) else error { return .Err(linux.Describe(error)) }
+        discard ready
+    }
+    .Err("The command was cancelled")
+}
+
+fn runCommandCapture(
+    executable String,
+    arguments String,
+    environment String,
+    flags u32,
+    stop Option<concurrent.Cancellation>
+) Result<CommandResult, String> {
+    collectCommand(executable, arguments, environment, flags, .None, stop)
+}
+
+task feedCapturedCommand($descriptor commandDescriptor, $input String) bool {
+    writeCommandBytes(descriptor.fd, bytes.FromText(input))
+}
+
+fn collectCommand(
+    executable String,
+    arguments String,
+    environment String,
+    flags u32,
+    input Option<String>,
+    stop Option<concurrent.Cancellation>
+) Result<CommandResult, String> {
+    if commandStopped(stop) return .Err("The command was cancelled")
+    const captureOut = (flags & 4) != 0
+    const captureErr = (flags & 16) != 0
+    const quietOut = (flags & 8) != 0
+    const quietErr = (flags & 32) != 0
+    const mergeErr = (flags & 64) != 0
+    if (captureOut && quietOut) || (captureErr && quietErr) || (mergeErr && (captureErr || quietErr)) {
+        return .Err("Conflicting command stream flags")
+    }
+    const first = commandPipe(captureOut) else error { return .Err(error) }
+    var output = first
+    const second = commandPipe(captureErr) else error { return .Err(error) }
+    var errors = second
+    const inputPipe = commandPipe((flags & 1) != 0 || isPresent(input)) else error { return .Err(error) }
+    var stdinPipe = inputPipe
+    var program = linux.NewProgram(executable, arguments)
+    program.Environment = environment
+    program.Input = if stdinPipe.reader >= 0 { stdinPipe.reader } else { if (flags & 2) != 0 { 0 } else { -1 } }
+
+    program.Output = if captureOut { output.writer } else { if quietOut { -1 } else { 1 } }
+    program.Error = if captureErr { errors.writer } else { if quietErr { -1 } else { 2 } }
+    if mergeErr { program.Error = program.Output }
+    const child = startNativeCommand(&program) else error { return .Err(error) }
+    stdinPipe.closeReader()
+    const writer = replace stdinPipe.writer with -1
+    var feeding Option<Task<bool>> = .None
+    match input {
+        Some(value): {
+            const descriptor = commandDescriptor { fd = writer }
+            const writerJob = spawn feedCapturedCommand(descriptor, text.Copy(value))
+            feeding = .Some($writerJob)
+        }
+        None: {
+            if writer >= 0 { linux.CloseDescriptor(writer) }
+        }
+    }
+    output.closeWriter()
+    errors.closeWriter()
+    const streams = readCapturedStreams(&output, &errors, stop) else error {
+        discard linux.End(child)
+        discard linux.WaitFor(child)
+        return .Err(error)
+    }
+    const ended = waitCapturedChild(child, stop) else error {
+        discard linux.End(child)
+        discard linux.WaitFor(child)
+        return .Err(error)
+    }
+    match feeding {
+        Some(job): {
+            const fed = $job.wait()
+            if !fed { return .Err("Cannot write command input") }
+        }
+        None: {}
+    }
+    const code = if ended.Signaled() { -1 } else { ended.Code }
+    .Ok(CommandResult {
+        Succeeded = code == 0 ExitCode = code Output = streams[0] ErrorOutput = streams[1]
+    })
+}
+
+
+extern c fn commandFeedInput(fd i32, data *const u8, size usize) i32 as sinty_write_command_input
+
+fn runCommandInput(argv texts.List, input String, environment texts.List) Result<CommandResult, String> {
+    if argv.Len() == 0 return .Err("The command is empty")
+    const opened = commandPipe(true) else error { return .Err(error) }
+    var pipe = opened
+    var program = linux.NewProgram(argv.At(0), NulSeparated(argv))
+    const variables = if environment.Len() == 0 { CurrentEnvironment() } else { environment }
+    program.Environment = NulSeparated(variables)
+    program.Input = pipe.reader
+    const child = startNativeCommand(&program) else error { return .Err(error) }
+    pipe.closeReader()
+    const size = usize.From(storageStringLength(input))
+    const data = newNativeText(input)
+    var failed = false
+    unsafe { failed = commandFeedInput(pipe.writer, data.Pointer(), size) != 0 }
+    pipe.closeWriter()
+    if failed {
+        discard linux.End(child)
+        discard linux.WaitFor(child)
+        return .Err("Cannot write command input")
+    }
+    const ended = linux.WaitFor(child) else error { return .Err(linux.Describe(error)) }
+    const code = if ended.Signaled() { -1 } else { ended.Code }
+    .Ok(CommandResult { Succeeded = code == 0 ExitCode = code Output = "" ErrorOutput = "" })
+}

@@ -4,15 +4,13 @@ import sit
 
 import sinty.collections as col
 import sit.gio
-import sit.glib
-import sit.gobject
+import linux
+import std.concurrent
 import std.format
 import std.json as tree
 import std.parse
 import std.text
 import texts
-
-extern c fn utf8Collate(left *const u8, right *const u8) i32 as g_utf8_collate
 
 extern c fn utf8GetChar(cursor *const u8) u32 as g_utf8_get_char
 
@@ -21,100 +19,6 @@ extern c fn unicharType(code u32) i32 as g_unichar_type
 extern c fn unicharIsSpace(code u32) i32 as g_unichar_isspace
 
 extern c fn uuidIsValid(value *const u8) i32 as g_uuid_string_is_valid
-
-extern c fn utf8MakeValid(
-    value *const u8,
-    length isize
-) *u8 as g_utf8_make_valid
-
-extern c fn settingsDelay(settings *void) void as g_settings_delay
-
-extern c fn settingsApply(settings *void) void as g_settings_apply
-
-extern c fn fileNewForUri(uri *const u8) *void as g_file_new_for_uri
-
-extern c fn fileGetUri(file *void) *u8 as g_file_get_uri
-
-extern c fn fileGetPath(file *void) *u8 as g_file_get_path
-
-extern c fn subprocessLauncherNew(flags i32) *void as g_subprocess_launcher_new
-
-extern c fn subprocessLauncherSetenv(
-    launcher *void,
-    variable *const u8,
-    value *const u8,
-    overwrite i32
-) void as g_subprocess_launcher_setenv
-
-extern c fn subprocessLauncherSpawnv(
-    launcher *void,
-    argv **u8,
-    error **void
-) *void as g_subprocess_launcher_spawnv
-
-extern c fn subprocessCommunicateUtf8Async(
-    process *void,
-    stdinBuf *const u8,
-    cancellable *void,
-    callback extern c fn(*void, *void, *void) void,
-    userData *void
-) void as g_subprocess_communicate_utf8_async
-
-extern c fn subprocessCommunicateUtf8Finish(
-    process *void,
-    result *void,
-    stdoutBuf **u8,
-    stderrBuf **u8,
-    error **void
-) i32 as g_subprocess_communicate_utf8_finish
-
-extern c fn subprocessWaitAsync(
-    process *void,
-    cancellable *void,
-    callback extern c fn(*void, *void, *void) void,
-    userData *void
-) void as g_subprocess_wait_async
-
-extern c fn subprocessWaitFinish(
-    process *void,
-    result *void,
-    error **void
-) i32 as g_subprocess_wait_finish
-
-extern c fn subprocessGetIfExited(
-    process *void
-) i32 as g_subprocess_get_if_exited
-
-extern c fn subprocessGetSuccessful(
-    process *void
-) i32 as g_subprocess_get_successful
-
-extern c fn subprocessSendSignal(
-    process *void,
-    signalNum i32
-) void as g_subprocess_send_signal
-
-extern c fn subprocessForceExit(
-    process *void
-) void as g_subprocess_force_exit
-
-extern c fn cancellableIsCancelled(
-    cancellable *void
-) i32 as g_cancellable_is_cancelled
-
-extern c fn cancellableConnect(
-    cancellable *void,
-    callback extern c fn(*void, *void) void,
-    data *void,
-    destroy extern c fn(*void) void
-) u64 as g_cancellable_connect
-
-extern c fn cancellableDisconnect(
-    cancellable *void,
-    handlerId u64
-) void as g_cancellable_disconnect
-
-extern c fn errorFree(err *void) void as g_error_free
 
 // Error returned when parsing untrusted wallpaper provider payloads.
 struct WallpaperOcsError {
@@ -537,12 +441,7 @@ fn WallpaperOcsProviderId(id String) bool {
 }
 
 fn collateStrings(left String, right String) i32 {
-    const a = newNativeText(left)
-    const b = newNativeText(right)
-    // SAFETY: both C strings outlive the call.
-    unsafe {
-        return utf8Collate(a.Pointer(), b.Pointer())
-    }
+    gio.Utf8Collate(left, right)
 }
 
 fn compareAscii(left String, right String) i32 {
@@ -1314,954 +1213,456 @@ fn WallpaperOpenverseItems(
     .Ok(result)
 }
 
-fn wpStatePtr() *void {
-    const state = NewStateObject()
-    gobject.Ref(state.Pointer())
+struct wallpaperChoicesPending {
+    provider WallpaperProvider
+    done fn(Result<col.Vec<WallpaperProviderChoice>, String>) void
 }
 
-// Reply handle passed to a WallpaperProvider choices implementation.
+@threadlocal
+var wallpaperChoices col.Map<wallpaperChoicesPending> = col.NewMap<wallpaperChoicesPending>()
+
+@threadlocal
+var wallpaperBrowses col.Map<fn(Result<WallpaperProviderResult, String>) void> = col.NewMap<fn(Result<WallpaperProviderResult, String>) void>()
+
+@threadlocal
+var wallpaperImports col.Map<fn(Result<String, String>) void> = col.NewMap<fn(Result<String, String>) void>()
+
+@threadlocal
+var wallpaperSequence u64 = 0
+
+fn wallpaperKey() String {
+    const id = wallpaperSequence.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    format.U64(id)
+}
+
 struct WallpaperChoicesReply {
-    token *void
+    token String
 
-    // Updates the provider name before delivering the choices.
     fn SetDisplayName(self, name String) void {
-        const owner = ObjectPointer(self.token, "wp-owner")
-        if !isNull(owner) { SetObjectText(owner, "wp-display-name", name) }
+        const token = text.Copy(self.token)
+        var provider Option<WallpaperProvider> = .None
+        wallpaperChoices.Edit(fn(&requests col.Map<wallpaperChoicesPending>) void capture(token, &provider) {
+            discard requests.Visit(token, fn(request wallpaperChoicesPending) void capture(&provider) {
+                provider = .Some(request.provider.Clone())
+            })
+        })
+        const found = provider else { return }
+        editWallpaperProvider(found.key, fn(&state wallpaperProviderState) void capture(name) {
+            state.name = text.Copy(name)
+        })
     }
 
-    // Completes the choices request with a list of choices.
-    fn Resolve(self, $choices col.Vec<WallpaperProviderChoice>) void {
-        if isNull(self.token) return
-        setPendingChoices(self.token, .Ok($choices))
-        EmitObjectEvent(self.token, "done")
-        gobject.Unref(self.token)
+    fn finish(self, $result Result<col.Vec<WallpaperProviderChoice>, String>) void {
+        const token = text.Copy(self.token)
+        const request = wallpaperChoices.Edit(fn(&requests col.Map<wallpaperChoicesPending>) Option<wallpaperChoicesPending> capture(token) {
+            requests.Remove(token)
+        }) else { return }
+        request.done($result)
     }
 
-    // Fails the choices request with an error message.
-    fn Reject(self, message String) void {
-        if isNull(self.token) return
-        setPendingChoices(self.token, .Err(text.Copy(message)))
-        EmitObjectEvent(self.token, "done")
-        gobject.Unref(self.token)
-    }
+    fn Resolve(self, $choices col.Vec<WallpaperProviderChoice>) void { self.finish(.Ok($choices)) }
+    fn Reject(self, message String) void { self.finish(.Err(text.Copy(message))) }
 }
 
-// Reply handle passed to a WallpaperProvider browse implementation.
 struct WallpaperBrowseReply {
-    token *void
+    token String
 
-    // Completes the browse request with a result page.
-    fn Resolve(self, $result WallpaperProviderResult) void {
-        if isNull(self.token) return
-        setPendingBrowse(self.token, .Ok($result))
-        EmitObjectEvent(self.token, "done")
-        gobject.Unref(self.token)
+    fn finish(self, $result Result<WallpaperProviderResult, String>) void {
+        const token = text.Copy(self.token)
+        const done = wallpaperBrowses.Edit(fn(&requests col.Map<fn(Result<WallpaperProviderResult, String>) void>) Option<fn(Result<WallpaperProviderResult, String>) void> capture(token) {
+            requests.Remove(token)
+        }) else { return }
+        done($result)
     }
 
-    // Fails the browse request with an error message.
-    fn Reject(self, message String) void {
-        if isNull(self.token) return
-        setPendingBrowse(self.token, .Err(text.Copy(message)))
-        EmitObjectEvent(self.token, "done")
-        gobject.Unref(self.token)
-    }
+    fn Resolve(self, $result WallpaperProviderResult) void { self.finish(.Ok($result)) }
+    fn Reject(self, message String) void { self.finish(.Err(text.Copy(message))) }
 }
 
-// Reply handle passed to a WallpaperProvider import_item implementation.
 struct WallpaperImportReply {
-    token *void
+    token String
 
-    // Completes the import request with the installed wallpaper path or id.
-    fn Resolve(self, imported String) void {
-        if isNull(self.token) return
-        SetObjectText(self.token, "ok", "1")
-        SetObjectText(self.token, "value", imported)
-        EmitObjectEvent(self.token, "done")
-        gobject.Unref(self.token)
+    fn finish(self, $result Result<String, String>) void {
+        const token = text.Copy(self.token)
+        const done = wallpaperImports.Edit(fn(&requests col.Map<fn(Result<String, String>) void>) Option<fn(Result<String, String>) void> capture(token) {
+            requests.Remove(token)
+        }) else { return }
+        done($result)
     }
 
-    // Fails the import request with an error message.
-    fn Reject(self, message String) void {
-        if isNull(self.token) return
-        SetObjectText(self.token, "ok", "")
-        SetObjectText(self.token, "value", message)
-        EmitObjectEvent(self.token, "done")
-        gobject.Unref(self.token)
-    }
+    fn Resolve(self, imported String) void { self.finish(.Ok(text.Copy(imported))) }
+    fn Reject(self, message String) void { self.finish(.Err(text.Copy(message))) }
 }
 
-fn serializeItem(holder *void, item WallpaperItem) void {
-    SetObjectText(holder, "it-owner", item.OwnerId)
-    SetObjectText(holder, "it-provider", item.ProviderId)
-    SetObjectText(holder, "it-id", item.Id)
-    SetObjectText(holder, "it-name", item.Name)
-    SetObjectText(holder, "it-author", item.Author)
-    SetObjectText(holder, "it-license", item.License)
-    SetObjectText(holder, "it-preview", item.Preview)
-    SetObjectText(holder, "it-full", item.FullResUrl)
-    SetObjectText(holder, "it-attr", item.Attribution)
-    SetObjectText(holder, "it-page", item.PageUrl)
-    SetObjectText(holder, "it-creator", item.CreatorUrl)
-    SetObjectText(holder, "it-licurl", item.LicenseUrl)
-    SetObjectNumber(holder, "it-w", f64.From(item.Width))
-    SetObjectNumber(holder, "it-h", f64.From(item.Height))
-    SetObjectText(holder, "it-tags", texts.Join(item.Tags, "\n"))
-    SetObjectText(holder, "it-thumb", item.ThumbnailPath)
-    SetObjectText(holder, "it-local", item.LocalPath)
-    SetObjectText(holder, "it-pinned", if item.Pinned { "1" } else { "" })
-    SetObjectText(holder, "it-market", item.Market)
-    SetObjectText(holder, "it-date", item.ArchiveDate)
-    SetObjectText(holder, "it-bing", item.BingImageId)
+struct wallpaperProviderState {
+    owners u32
+    id String
+    name String
+    credentials bool
+    search bool
+    choices Option<fn(String, Option<concurrent.Cancellation>, WallpaperChoicesReply) void>
+    browse Option<fn(String, String, i32, bool, Option<concurrent.Cancellation>, WallpaperBrowseReply) void>
+    install Option<fn(WallpaperItem, Option<concurrent.Cancellation>, WallpaperImportReply) void>
 }
 
-fn deserializeItem(holder *void) WallpaperItem {
-    var item = NewWallpaperItem()
-    item.OwnerId = ObjectText(holder, "it-owner")
-    item.ProviderId = ObjectText(holder, "it-provider")
-    item.Id = ObjectText(holder, "it-id")
-    item.Name = ObjectText(holder, "it-name")
-    item.Author = ObjectText(holder, "it-author")
-    item.License = ObjectText(holder, "it-license")
-    item.Preview = ObjectText(holder, "it-preview")
-    item.FullResUrl = ObjectText(holder, "it-full")
-    item.Attribution = ObjectText(holder, "it-attr")
-    item.PageUrl = ObjectText(holder, "it-page")
-    item.CreatorUrl = ObjectText(holder, "it-creator")
-    item.LicenseUrl = ObjectText(holder, "it-licurl")
-    item.Width = match i32.From(ObjectNumber(holder, "it-w", 0.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
-    }
-    item.Height = match i32.From(ObjectNumber(holder, "it-h", 0.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
-    }
-    const rawTags = ObjectText(holder, "it-tags")
-    if rawTags != "" {
-        item.Tags = texts.Split(rawTags, 10)
-    }
-    item.ThumbnailPath = ObjectText(holder, "it-thumb")
-    item.LocalPath = ObjectText(holder, "it-local")
-    item.Pinned = ObjectText(holder, "it-pinned") == "1"
-    item.Market = ObjectText(holder, "it-market")
-    item.ArchiveDate = ObjectText(holder, "it-date")
-    item.BingImageId = ObjectText(holder, "it-bing")
-    item
+@threadlocal
+var wallpaperProviders col.Map<wallpaperProviderState> = col.NewMap<wallpaperProviderState>()
+
+fn editWallpaperProvider(key String, change fn(&wallpaperProviderState) void) void {
+    wallpaperProviders.Edit(fn(&providers col.Map<wallpaperProviderState>) void capture(key, change) {
+        discard providers.Edit(key, change)
+    })
 }
 
-fn setPendingChoices(
-    token *void,
-    outcome Result<col.Vec<WallpaperProviderChoice>, String>
-) void {
-    match outcome {
-        Ok(choices): {
-            SetObjectText(token, "ok", "1")
-            SetObjectNumber(token, "count", f64.From(choices.Len()))
-            var i = 0
-            while i < choices.Len() {
-                const c = col.At(choices, i)
-                const prefix = "c-" + format.I64(i64.From(i))
-                SetObjectText(token, prefix + "-id", c.Id)
-                SetObjectText(token, prefix + "-name", c.Name)
-                i += 1
-            }
-        }
-        Err(msg): {
-            SetObjectText(token, "ok", "")
-            SetObjectText(token, "err", msg)
-        }
-    }
-}
-
-fn takePendingChoices(
-    token *void
-) Result<col.Vec<WallpaperProviderChoice>, String> {
-    if ObjectText(token, "ok") != "1" {
-        return .Err(ObjectText(token, "err"))
-    }
-    const count = match i32.From(ObjectNumber(token, "count", 0.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
-    }
-    var out = col.NewVec<WallpaperProviderChoice>()
-    var i = 0
-    while i < count {
-        const prefix = "c-" + format.I64(i64.From(i))
-        var choice = NewWallpaperProviderChoice(
-            ObjectText(token, prefix + "-id"),
-            ObjectText(token, prefix + "-name")
-        )
-        out.Push($choice)
-        i += 1
-    }
-    .Ok(out)
-}
-
-fn setPendingBrowse(
-    token *void,
-    outcome Result<WallpaperProviderResult, String>
-) void {
-    match outcome {
-        Ok(res): {
-            SetObjectText(token, "ok", "1")
-            SetObjectNumber(token, "pages", f64.From(res.PageCount))
-            SetObjectText(token, "stale", if res.Stale { "1" } else { "" })
-            SetObjectText(token, "warn", res.Warning)
-            SetObjectNumber(token, "count", f64.From(res.Items.Len()))
-            var i = 0
-            while i < res.Items.Len() {
-                const holder = wpStatePtr()
-                serializeItem(holder, col.At(res.Items, i))
-                const key = "i-" + format.I64(i64.From(i))
-                SetObjectPointer(token, key, holder)
-                i += 1
-            }
-        }
-        Err(msg): {
-            SetObjectText(token, "ok", "")
-            SetObjectText(token, "err", msg)
-        }
-    }
-}
-
-fn takePendingBrowse(token *void) Result<WallpaperProviderResult, String> {
-    if ObjectText(token, "ok") != "1" {
-        return .Err(ObjectText(token, "err"))
-    }
-    var res = NewWallpaperProviderResult()
-    res.PageCount = match i32.From(ObjectNumber(token, "pages", 1.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            1
-        }
-    }
-    res.Stale = ObjectText(token, "stale") == "1"
-    res.Warning = ObjectText(token, "warn")
-    const count = match i32.From(ObjectNumber(token, "count", 0.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
-    }
-    var i = 0
-    while i < count {
-        const key = "i-" + format.I64(i64.From(i))
-        const holder = ObjectPointer(token, key)
-        if !isNull(holder) {
-            var item = deserializeItem(holder)
-            res.Items.Push($item)
-            gobject.Unref(holder)
-        }
-        i += 1
-    }
-    .Ok(res)
-}
-
-fn cancellableFromPointer(ptr *void) Option<gio.Cancellable> {
-    if isNull(ptr) return .None
-    .Some(gio.CancellableFrom(ptr, false))
-}
-
-// Contract for a wallpaper source shown in the wallpaper browser.
 struct WallpaperProvider implements col.Cloner<WallpaperProvider> {
-    handle *void
+    key String
 
-    // Stable provider identifier.
     fn Id(self) String {
-        ObjectText(self.handle, "wp-id")
+        var id = ""
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&id) { id = text.Copy(state.id) })
+        id
     }
 
-    // Human-readable display name.
     fn DisplayName(self) String {
-        ObjectText(self.handle, "wp-display-name")
+        var name = ""
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&name) { name = text.Copy(state.name) })
+        name
     }
 
-    // Whether the provider requires user credentials.
     fn RequiresCredentials(self) bool {
-        ObjectText(self.handle, "wp-creds") == "1"
+        var required = false
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&required) { required = state.credentials })
+        required
     }
 
-    // Whether the provider supports free-text search queries.
     fn SupportsSearch(self) bool {
-        ObjectText(self.handle, "wp-search") == "1"
+        var allowed = false
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&allowed) { allowed = state.search })
+        allowed
     }
 
-    // Reports whether two handles reference the same provider instance.
-    fn SameAs(self, other WallpaperProvider) bool {
-        self.handle == other.handle
-    }
+    fn SameAs(self, other WallpaperProvider) bool { self.key == other.key }
 
-    // Lists browsable categories, markets, or collections asynchronously.
-    fn Choices(
-        self,
-        categoryIndex String,
-        cancel Option<gio.Cancellable>,
-        $done fn(Result<col.Vec<WallpaperProviderChoice>, String>) void
-    ) void {
-        const token = wpStatePtr()
-        SetObjectReference(token, "wp-owner", self.handle)
-        OnObjectEvent(token, "done", fn() void capture(token, $done) {
-            done(takePendingChoices(token))
-        })
-        SetObjectText(self.handle, "req-cat", categoryIndex)
-        const cancelPtr = match cancel {
-            Some(c): c.Pointer()
-            None: nullPointer()
-        }
-        SetObjectPointer(self.handle, "req-cancel", cancelPtr)
-        SetObjectPointer(self.handle, "req-token", token)
-        EmitObjectEvent(self.handle, "wp-choices")
-    }
-
-    // Browses wallpapers for a choice, query, and page asynchronously.
-    fn Browse(
-        self,
-        choiceId String,
-        query String,
-        page i32,
-        forceRefresh bool,
-        cancel Option<gio.Cancellable>,
-        $done fn(Result<WallpaperProviderResult, String>) void
-    ) void {
-        const token = wpStatePtr()
-        SetObjectReference(token, "wp-owner", self.handle)
-        OnObjectEvent(token, "done", fn() void capture(token, $done) {
-            done(takePendingBrowse(token))
-        })
-        SetObjectText(self.handle, "req-choice", choiceId)
-        SetObjectText(self.handle, "req-query", query)
-        SetObjectNumber(self.handle, "req-page", f64.From(page))
-        SetObjectText(
-            self.handle,
-            "req-refresh",
-            if forceRefresh { "1" } else { "" }
-        )
-        const cancelPtr = match cancel {
-            Some(c): c.Pointer()
-            None: nullPointer()
-        }
-        SetObjectPointer(self.handle, "req-cancel", cancelPtr)
-        SetObjectPointer(self.handle, "req-token", token)
-        EmitObjectEvent(self.handle, "wp-browse")
-    }
-
-    // Imports a selected wallpaper item asynchronously.
-    fn ImportItem(
-        self,
-        item WallpaperItem,
-        cancel Option<gio.Cancellable>,
-        $done fn(Result<String, String>) void
-    ) void {
-        const token = wpStatePtr()
-        SetObjectReference(token, "wp-owner", self.handle)
-        OnObjectEvent(token, "done", fn() void capture(token, $done) {
-            if ObjectText(token, "ok") == "1" {
-                done(.Ok(ObjectText(token, "value")))
-            } else {
-                done(.Err(ObjectText(token, "value")))
-            }
-        })
-        serializeItem(self.handle, item)
-        const cancelPtr = match cancel {
-            Some(c): c.Pointer()
-            None: nullPointer()
-        }
-        SetObjectPointer(self.handle, "req-cancel", cancelPtr)
-        SetObjectPointer(self.handle, "req-token", token)
-        EmitObjectEvent(self.handle, "wp-import")
-    }
-
-    // Returns another handle to the same provider.
     fn Clone(self) WallpaperProvider {
-        WallpaperProvider { handle = gobject.Ref(self.handle) }
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void { state.owners += 1 })
+        WallpaperProvider { key = text.Copy(self.key) }
     }
 
     fn drop(&self) void {
-        if !isNull(self.handle) {
-            gobject.Unref(self.handle)
-        }
+        const key = text.Copy(self.key)
+        wallpaperProviders.Edit(fn(&providers col.Map<wallpaperProviderState>) void capture(key) {
+            var gone = false
+            discard providers.Edit(key, fn(&state wallpaperProviderState) void capture(&gone) {
+                state.owners -= 1
+                gone = state.owners == 0
+            })
+            if gone { discard providers.Remove(key) }
+        })
     }
-}
 
-// Constructs a WallpaperProvider backed by async handler callbacks.
-fn NewWallpaperProvider(
-    id String,
-    displayName String,
-    requiresCredentials bool,
-    supportsSearch bool,
-    $onChoices fn(String, Option<gio.Cancellable>, WallpaperChoicesReply) void,
-    $onBrowse fn(
-        String,
-        String,
-        i32,
-        bool,
-        Option<gio.Cancellable>,
-        WallpaperBrowseReply
-    ) void,
-    $onImport fn(
-        WallpaperItem,
-        Option<gio.Cancellable>,
-        WallpaperImportReply
-    ) void
-) WallpaperProvider {
-    const handle = wpStatePtr()
-    SetObjectText(handle, "wp-id", id)
-    SetObjectText(handle, "wp-display-name", displayName)
-    const credsFlag = if requiresCredentials { "1" } else { "" }
-    const searchFlag = if supportsSearch { "1" } else { "" }
-    SetObjectText(handle, "wp-creds", credsFlag)
-    SetObjectText(handle, "wp-search", searchFlag)
-    OnObjectEvent(handle, "wp-choices", fn() void capture(handle, $onChoices) {
-        const cat = ObjectText(handle, "req-cat")
-        const cPtr = ObjectPointer(handle, "req-cancel")
-        const cancel = cancellableFromPointer(cPtr)
-        const token = ObjectPointer(handle, "req-token")
-        onChoices(cat, cancel, WallpaperChoicesReply { token = token })
-    })
-    OnObjectEvent(handle, "wp-browse", fn() void capture(handle, $onBrowse) {
-        const choice = ObjectText(handle, "req-choice")
-        const query = ObjectText(handle, "req-query")
-        const page = match i32.From(ObjectNumber(handle, "req-page", 1.0)) {
-            Ok(v): v
-            Err(err): {
-                discard err
-                1
-            }
-        }
-        const refresh = ObjectText(handle, "req-refresh") == "1"
-        const cPtr = ObjectPointer(handle, "req-cancel")
-        const cancel = cancellableFromPointer(cPtr)
-        const token = ObjectPointer(handle, "req-token")
-        onBrowse(
-            choice,
-            query,
-            page,
-            refresh,
-            cancel,
-            WallpaperBrowseReply { token = token }
-        )
-    })
-    OnObjectEvent(handle, "wp-import", fn() void capture(handle, $onImport) {
-        const item = deserializeItem(handle)
-        const cPtr = ObjectPointer(handle, "req-cancel")
-        const cancel = cancellableFromPointer(cPtr)
-        const token = ObjectPointer(handle, "req-token")
-        onImport(item, cancel, WallpaperImportReply { token = token })
-    })
-    WallpaperProvider { handle = handle }
-}
-
-fn stopHelperProcess(process *void) void {
-    if isNull(process) return
-    // SAFETY: process is a live GSubprocess pointer.
-    unsafe {
-        if subprocessGetIfExited(process) != 0 return
-        subprocessSendSignal(process, 9)
-        subprocessForceExit(process)
-    }
-}
-
-extern c fn helperCancelledCb(
-    cancellable *void,
-    userData *void
-) void as sinty_wp_helper_cancelled {
-    discard cancellable
-    stopHelperProcess(userData)
-}
-
-extern c fn helperDestroyNoop(
-    userData *void
-) void as sinty_wp_helper_destroy_noop {
-    discard userData
-}
-
-fn helperCancelledPointer() extern c fn(*void, *void) void {
-    helperCancelledCb
-}
-
-fn helperDestroyNoopPointer() extern c fn(*void) void {
-    helperDestroyNoop
-}
-
-fn makeValidUtf8Prefix(raw String, limit u64) String {
-    if text.ByteLen(raw) <= limit return text.Copy(raw)
-    const sliced = texts.Slice(raw, 0, limit)
-    const buf = newNativeText(sliced)
-    // SAFETY: g_utf8_make_valid returns a string freed by TextFromFull.
-    unsafe {
-        return glib.TextFromFull(utf8MakeValid(buf.Pointer(), -1))
-    }
-}
-
-fn finishHelperState(state *void, ok bool, payload String) void {
-    SetObjectText(state, "ok", if ok { "1" } else { "" })
-    SetObjectText(state, "payload", payload)
-    EmitObjectEvent(state, "done")
-    const proc = ObjectPointer(state, "proc")
-    if !isNull(proc) {
-        gobject.Unref(proc)
-    }
-    const cancel = ObjectPointer(state, "cancel")
-    if !isNull(cancel) {
-        gobject.Unref(cancel)
-    }
-    gobject.Unref(state)
-}
-
-fn cleanupHelperWatches(state *void) void {
-    const timedOut = ObjectText(state, "timed-out") == "1"
-    const timerId = match u32.From(ObjectNumber(state, "timer", 0.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
-    }
-    if !timedOut && timerId != 0 {
-        discard sit.RemoveSource(timerId)
-        SetObjectNumber(state, "timer", 0.0)
-    }
-    const cancel = ObjectPointer(state, "cancel")
-    const handlerId = match parse.U64(ObjectText(state, "cancel-id")) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
-    }
-    if !isNull(cancel) && handlerId != 0 {
-        // SAFETY: cancel is reffed in state until finishHelperState.
-        unsafe {
-            cancellableDisconnect(cancel, handlerId)
-        }
-        SetObjectText(state, "cancel-id", "")
-    }
-}
-
-extern c fn helperWaitDoneCb(
-    source *void,
-    result *void,
-    userData *void
-) void as sinty_wp_helper_wait_done {
-    // SAFETY: finish the wait and release any GError.
-    unsafe {
-        var err = nullPointer()
-        discard subprocessWaitFinish(source, result, addressOf(err))
-        if !isNull(err) {
-            errorFree(err)
-        }
-    }
-    const errText = ObjectText(userData, "comm-err")
-    finishHelperState(userData, false, errText)
-}
-
-fn helperWaitDonePointer() extern c fn(*void, *void, *void) void {
-    helperWaitDoneCb
-}
-
-fn gErrorMessage(err *void) String {
-    if isNull(err) return "Wallpaper helper failed."
-    // SAFETY: GError layout has gchar* message at offset 8 on 64-bit Linux.
-    unsafe {
-        const slot = pointerFromAddress<**const u8>(pointerAddress(err) + 8)
-        if isNull(pointerCast<*void>(*slot)) return "Wallpaper helper failed."
-        return textFromNative(*slot)
-    }
-}
-
-fn finishHelperCommunicate(
-    source *void,
-    userData *void,
-    outText String,
-    errText String
-) void {
-    const cancel = ObjectPointer(userData, "cancel")
-    if !isNull(cancel) {
-        // SAFETY: cancel is reffed in userData.
-        unsafe {
-            if cancellableIsCancelled(cancel) != 0 {
-                finishHelperState(userData, false, "Operation was cancelled")
-                return
-            }
-        }
-    }
-    if ObjectText(userData, "timed-out") == "1" {
-        finishHelperState(
-            userData,
-            false,
-            "Wallpaper request timed out. Try again."
-        )
-        return
-    }
-    var succeeded = false
-    // SAFETY: source is a live GSubprocess.
-    unsafe {
-        succeeded = subprocessGetSuccessful(source) != 0
-    }
-    if !succeeded {
-        const detail = makeValidUtf8Prefix(texts.Trim(errText), 300)
-        const msg = if detail != "" {
-            detail
-        } else {
-            "Wallpaper helper failed."
-        }
-        finishHelperState(userData, false, msg)
-        return
-    }
-    finishHelperState(userData, true, outText)
-}
-
-extern c fn helperCommunicateDoneCb(
-    source *void,
-    result *void,
-    userData *void
-) void as sinty_wp_helper_comm_done {
-    var outText = ""
-    var errText = ""
-    var commErr = ""
-    var commOk = false
-    // SAFETY: GLib allocates stdout/stderr and optional GError; all freed here.
-    unsafe {
-        var stdoutPtr = pointerCast<*u8>(nullPointer())
-        var stderrPtr = pointerCast<*u8>(nullPointer())
-        var gerr = nullPointer()
-        const ok = subprocessCommunicateUtf8Finish(
-            source,
-            result,
-            addressOf(stdoutPtr),
-            addressOf(stderrPtr),
-            addressOf(gerr)
-        )
-        if !isNull(pointerCast<*void>(stdoutPtr)) {
-            outText = glib.TextFromFull(stdoutPtr)
-        }
-        if !isNull(pointerCast<*void>(stderrPtr)) {
-            errText = glib.TextFromFull(stderrPtr)
-        }
-        if ok != 0 {
-            commOk = true
-        } else {
-            commErr = gErrorMessage(gerr)
-            if !isNull(gerr) {
-                errorFree(gerr)
-            }
-        }
-    }
-    cleanupHelperWatches(userData)
-    if !commOk {
-        stopHelperProcess(source)
-        SetObjectText(userData, "comm-err", commErr)
-        // SAFETY: source and userData stay alive until helperWaitDoneCb.
-        unsafe {
-            subprocessWaitAsync(
-                source,
-                nullPointer(),
-                helperWaitDonePointer(),
-                userData
-            )
-        }
-        return
-    }
-    finishHelperCommunicate(source, userData, outText, errText)
-}
-
-fn helperCommunicateDonePointer() extern c fn(*void, *void, *void) void {
-    helperCommunicateDoneCb
-}
-
-// Runs external wallpaper helper processes with a hard timeout and
-// cooperative cancellation.
-struct WallpaperHelperProvider {
-    // Path or executable name of the helper binary.
-    Helper String
-
-    // Runs the helper command asynchronously and delivers stdout or an error.
-    fn Command(
-        self,
-        argv texts.List,
-        cancel Option<gio.Cancellable>,
-        limitSeconds u32,
-        forceRefresh bool,
-        input Option<String>,
-        $done fn(Result<String, String>) void
+    fn Choices(
+        self, categoryIndex String, cancel Option<concurrent.Cancellation>,
+        $done fn(Result<col.Vec<WallpaperProviderChoice>, String>) void
     ) void {
-        const vector = newtextVector(argv)
-        var proc = nullPointer()
-        var spawnErr = ""
-        // SAFETY: launcher is unreffed after spawnv; vector outlives spawnv.
-        unsafe {
-            const flags = 1 | 4 | 16
-            const launcher = subprocessLauncherNew(flags)
-            if forceRefresh {
-                const envKey = newNativeText("SINGULARITY_WALLPAPER_REFRESH")
-                const envVal = newNativeText("1")
-                subprocessLauncherSetenv(
-                    launcher,
-                    envKey.Pointer(),
-                    envVal.Pointer(),
-                    1
-                )
-            }
-            var gerr = nullPointer()
-            proc = subprocessLauncherSpawnv(
-                launcher,
-                vector.Pointer(),
-                addressOf(gerr)
-            )
-            gobject.Unref(launcher)
-            if isNull(proc) {
-                spawnErr = gErrorMessage(gerr)
-                if !isNull(gerr) {
-                    errorFree(gerr)
-                }
-            }
-        }
-        if isNull(proc) {
-            done(.Err(spawnErr))
+        var handler Option<fn(String, Option<concurrent.Cancellation>, WallpaperChoicesReply) void> = .None
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&handler) {
+            handler = replace state.choices with .None
+        })
+        const call = replace handler with .None else {
+            done(.Err("The provider is already handling a choices request"))
             return
         }
-        const state = wpStatePtr()
-        SetObjectPointer(state, "proc", proc)
-        OnObjectEvent(state, "done", fn() void capture(state, $done) {
-            if ObjectText(state, "ok") == "1" {
-                done(.Ok(ObjectText(state, "payload")))
-            } else {
-                done(.Err(ObjectText(state, "payload")))
-            }
+        const token = wallpaperKey()
+        var pending Option<wallpaperChoicesPending> = .Some(wallpaperChoicesPending { provider = self.Clone() done = $done })
+        wallpaperChoices.Edit(fn(&requests col.Map<wallpaperChoicesPending>) void capture(token, &pending) {
+            const request = replace pending with .None else { return }
+            requests.Set(token, $request)
         })
-        const timerId = sit.AddTimeout(
-            0,
-            limitSeconds * 1000,
-            fn() bool capture(state, proc) {
-                SetObjectText(state, "timed-out", "1")
-                SetObjectNumber(state, "timer", 0.0)
-                stopHelperProcess(proc)
-                false
-            }
-        )
-        SetObjectNumber(state, "timer", f64.From(timerId))
-        match cancel {
-            Some(c): {
-                const cPtr = gobject.Ref(c.Pointer())
-                SetObjectPointer(state, "cancel", cPtr)
-                // SAFETY: cPtr and proc stay alive until finishHelperState.
-                unsafe {
-                    const hid = cancellableConnect(
-                        cPtr,
-                        helperCancelledPointer(),
-                        proc,
-                        helperDestroyNoopPointer()
-                    )
-                    SetObjectText(state, "cancel-id", format.U64(hid))
-                    if cancellableIsCancelled(cPtr) != 0 {
-                        stopHelperProcess(proc)
-                    }
-                }
-            }
-            None: {}
+        call(categoryIndex, cancel, WallpaperChoicesReply { token = token })
+        handler = .Some($call)
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&handler) {
+            state.choices = replace handler with .None
+        })
+    }
+
+    fn Browse(
+        self, choiceId String, query String, page i32, forceRefresh bool, cancel Option<concurrent.Cancellation>,
+        $done fn(Result<WallpaperProviderResult, String>) void
+    ) void {
+        var handler Option<fn(String, String, i32, bool, Option<concurrent.Cancellation>, WallpaperBrowseReply) void> = .None
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&handler) {
+            handler = replace state.browse with .None
+        })
+        const call = replace handler with .None else {
+            done(.Err("The provider is already handling a browse request"))
+            return
         }
-        match input {
-            Some(stdinText): {
-                const buf = newNativeText(stdinText)
-                // SAFETY: communicate copies stdin_buf before returning.
-                unsafe {
-                    subprocessCommunicateUtf8Async(
-                        proc,
-                        buf.Pointer(),
-                        nullPointer(),
-                        helperCommunicateDonePointer(),
-                        state
-                    )
-                }
-            }
-            None: {
-                // SAFETY: null stdin_buf passes no input.
-                unsafe {
-                    subprocessCommunicateUtf8Async(
-                        proc,
-                        null<*const u8>(),
-                        nullPointer(),
-                        helperCommunicateDonePointer(),
-                        state
-                    )
-                }
-            }
+        const token = wallpaperKey()
+        var pending Option<fn(Result<WallpaperProviderResult, String>) void> = .Some($done)
+        wallpaperBrowses.Edit(fn(&requests col.Map<fn(Result<WallpaperProviderResult, String>) void>) void capture(token, &pending) {
+            const callback = replace pending with .None else { return }
+            requests.Set(token, $callback)
+        })
+        call(choiceId, query, page, forceRefresh, cancel, WallpaperBrowseReply { token = token })
+        handler = .Some($call)
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&handler) {
+            state.browse = replace handler with .None
+        })
+    }
+
+    fn ImportItem(
+        self, item WallpaperItem, cancel Option<concurrent.Cancellation>,
+        $done fn(Result<String, String>) void
+    ) void {
+        var handler Option<fn(WallpaperItem, Option<concurrent.Cancellation>, WallpaperImportReply) void> = .None
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&handler) {
+            handler = replace state.install with .None
+        })
+        const call = replace handler with .None else {
+            done(.Err("The provider is already handling an import request"))
+            return
         }
+        const token = wallpaperKey()
+        var pending Option<fn(Result<String, String>) void> = .Some($done)
+        wallpaperImports.Edit(fn(&requests col.Map<fn(Result<String, String>) void>) void capture(token, &pending) {
+            const callback = replace pending with .None else { return }
+            requests.Set(token, $callback)
+        })
+        call(item, cancel, WallpaperImportReply { token = token })
+        handler = .Some($call)
+        editWallpaperProvider(self.key, fn(&state wallpaperProviderState) void capture(&handler) {
+            state.install = replace handler with .None
+        })
     }
 }
 
-// Creates a WallpaperHelperProvider for the given helper executable path.
+fn NewWallpaperProvider(
+    id String, displayName String, requiresCredentials bool, supportsSearch bool,
+    $onChoices fn(String, Option<concurrent.Cancellation>, WallpaperChoicesReply) void,
+    $onBrowse fn(String, String, i32, bool, Option<concurrent.Cancellation>, WallpaperBrowseReply) void,
+    $onImport fn(WallpaperItem, Option<concurrent.Cancellation>, WallpaperImportReply) void
+) WallpaperProvider {
+    const key = wallpaperKey()
+    var pending Option<wallpaperProviderState> = .Some(wallpaperProviderState {
+        owners = 1 id = text.Copy(id) name = text.Copy(displayName)
+        credentials = requiresCredentials search = supportsSearch
+        choices = .Some($onChoices) browse = .Some($onBrowse) install = .Some($onImport)
+    })
+    wallpaperProviders.Edit(fn(&providers col.Map<wallpaperProviderState>) void capture(key, &pending) {
+        const provider = replace pending with .None else { return }
+        providers.Set(key, $provider)
+    })
+    WallpaperProvider { key = key }
+}
+
+struct WallpaperHelperProvider {
+    Helper String
+
+    fn Command(
+        self, argv texts.List, cancel Option<concurrent.Cancellation>, limitSeconds u32,
+        forceRefresh bool, input Option<String>, $done fn(Result<String, String>) void
+    ) void {
+        if argv.Len() == 0 {
+            done(.Err("The command is empty"))
+            return
+        }
+        if commandStopped(cancel) {
+            done(.Err("Operation was cancelled"))
+            return
+        }
+        const source = concurrent.NewCancellationSource()
+        const stop = source.Token()
+        const deadline = monotonicMicros() + i64.From(limitSeconds) * 1000000
+        const actualCancel = match cancel {
+            Some(token): .Some(token.Clone())
+            None: .None
+        }
+        const callerCancel = match cancel {
+            Some(token): .Some(token.Clone())
+            None: .None
+        }
+        const stopped = source.Token()
+        const watcher = sit.AddTimeout(0, 20, fn() bool capture($actualCancel, $source, deadline) {
+            if commandStopped(actualCancel) || monotonicMicros() >= deadline {
+                source.Cancel()
+                return false
+            }
+            true
+        })
+        const executable = text.Copy(argv.At(0))
+        const args = NulSeparated(argv)
+        var variables = CurrentEnvironment()
+        if forceRefresh {
+            var refreshed = texts.NewList()
+            var index = 0
+            while index < variables.Len() {
+                const entry = variables.At(index)
+                index += 1
+                if !text.StartsWith(entry, "SINGULARITY_WALLPAPER_REFRESH=") { refreshed.Append(entry) }
+            }
+            refreshed.Append("SINGULARITY_WALLPAPER_REFRESH=1")
+            variables = $refreshed
+        }
+        const environment = NulSeparated(variables)
+        const stdin = match input {
+            Some(value): .Some(text.Copy(value))
+            None: .None
+        }
+        const queued = RunWithResult<Result<CommandResult, String>>(
+            fn() Result<CommandResult, String> capture($executable, $args, $environment, $stdin, $stop) {
+                collectCommand(executable, args, environment, commandCapture(), stdin, .Some(stop.Clone()))
+            },
+            fn(result Result<CommandResult, String>) void capture($done, $callerCancel, $stopped, watcher) {
+                discard sit.RemoveSource(watcher)
+                if commandStopped(callerCancel) {
+                    done(.Err("Operation was cancelled"))
+                    return
+                }
+                if stopped.IsRequested() {
+                    done(.Err("Wallpaper request timed out. Try again."))
+                    return
+                }
+                match result {
+                    Ok(found): {
+                        if found.Succeeded {
+                            done(.Ok(text.Copy(found.Output)))
+                            return
+                        }
+                        const diagnostic = texts.Trim(found.ErrorOutput)
+                        const detail = wallpaperErrorPrefix(diagnostic, 300)
+                        done(.Err(if detail != "" { text.Copy(detail) } else { "Wallpaper helper failed." }))
+                    }
+                    Err(problem): done(.Err(problem))
+                }
+            }
+        )
+        if !queued { discard sit.RemoveSource(watcher) }
+    }
+}
+
+fn wallpaperErrorPrefix(value String, limit u64) String {
+    if text.ByteLen(value) <= limit return text.Copy(value)
+    var end = limit
+    while end > 0 {
+        const byte = texts.ByteAt(value, end)
+        if byte < 128 || byte >= 192 { break }
+        end -= 1
+    }
+    const prefix = texts.Slice(value, 0, end)
+    if end == limit return prefix
+    prefix + "�"
+}
+
 fn NewWallpaperHelperProvider(helper String) WallpaperHelperProvider {
     WallpaperHelperProvider { Helper = text.Copy(helper) }
 }
 
-export c var wpRegistrySingleton usize as sinty_wp_registry_singleton = 0
+@threadlocal
+var wallpaperRegistry col.Vec<WallpaperProvider> = col.NewVec<WallpaperProvider>()
 
-fn registryCount(reg *void) i32 {
-    match i32.From(ObjectNumber(reg, "wp-reg-count", 0.0)) {
-        Ok(v): v
-        Err(err): {
-            discard err
-            0
-        }
+@threadlocal
+var wallpaperRegistryChanged uiEvent = newUiEvent()
+
+fn emitWallpaperRegistryChanged() void {
+    const count = wallpaperRegistryChanged.Edit(fn(&event uiEvent) i32 { event.handlers.Len() })
+    var index = 0
+    while index < count {
+        const slot = index
+        index += 1
+        const callback = wallpaperRegistryChanged.Edit(fn(&event uiEvent) Option<fn() void> capture(slot) {
+            event.TakeHandler(slot)
+        }) else { continue }
+        callback()
+        var pending Option<fn() void> = .Some($callback)
+        wallpaperRegistryChanged.Edit(fn(&event uiEvent) void capture(slot, &pending) {
+            const handler = replace pending with .None else { return }
+            event.RestoreHandler(slot, $handler)
+        })
     }
 }
 
-fn registrySlotKey(index i32) String {
-    "wp-reg-item-" + format.I64(i64.From(index))
-}
-
-// Global registry of wallpaper providers.
 struct WallpaperProviderRegistry {
-    handle *void
-
-    // Registers a provider if no provider with the same id is present.
     fn Add(self, provider WallpaperProvider) void {
-        const count = registryCount(self.handle)
-        const targetId = provider.Id()
-        var i = 0
-        while i < count {
-            const ptr = ObjectPointer(self.handle, registrySlotKey(i))
-            if !isNull(ptr) && ObjectText(ptr, "wp-id") == targetId return
-            i += 1
-        }
-        const kept = gobject.Ref(provider.handle)
-        SetObjectPointer(self.handle, registrySlotKey(count), kept)
-        SetObjectNumber(self.handle, "wp-reg-count", f64.From(count + 1))
-        EmitObjectEvent(self.handle, "changed")
+        const id = provider.Id()
+        if isPresent(self.Lookup(id)) return
+        var pending Option<WallpaperProvider> = .Some(provider.Clone())
+        wallpaperRegistry.Edit(fn(&entries col.Vec<WallpaperProvider>) void capture(&pending) {
+            const found = replace pending with .None else { return }
+            entries.Push($found)
+        })
+        emitWallpaperRegistryChanged()
     }
 
-    // Unregisters a provider matching the same handle or id.
     fn Remove(self, provider WallpaperProvider) void {
-        const count = registryCount(self.handle)
-        var found = -1
-        var i = 0
-        while i < count {
-            const ptr = ObjectPointer(self.handle, registrySlotKey(i))
-            if ptr == provider.handle {
-                found = i
-                break
-            }
-            i += 1
-        }
-        if found < 0 return
-        const removed = ObjectPointer(self.handle, registrySlotKey(found))
-        var j = found
-        while j + 1 < count {
-            const next = ObjectPointer(self.handle, registrySlotKey(j + 1))
-            SetObjectPointer(self.handle, registrySlotKey(j), next)
-            j += 1
-        }
-        SetObjectPointer(self.handle, registrySlotKey(count - 1), nullPointer())
-        SetObjectNumber(self.handle, "wp-reg-count", f64.From(count - 1))
-        if !isNull(removed) {
-            gobject.Unref(removed)
-        }
-        EmitObjectEvent(self.handle, "changed")
+        const removed = wallpaperRegistry.Edit(fn(&entries col.Vec<WallpaperProvider>) Option<WallpaperProvider> capture(provider) {
+            var at = -1
+            entries.Each(fn(index i32, entry WallpaperProvider) void capture(provider, &at) {
+                if entry.SameAs(provider) { at = index }
+            })
+            if at < 0 return .None
+            .Some(entries.RemoveAt(at))
+        })
+        if isPresent(removed) { emitWallpaperRegistryChanged() }
     }
 
-    // Returns all currently registered providers.
     fn List(self) col.Vec<WallpaperProvider> {
-        const count = registryCount(self.handle)
-        var out = col.NewVec<WallpaperProvider>()
-        var i = 0
-        while i < count {
-            const ptr = ObjectPointer(self.handle, registrySlotKey(i))
-            if !isNull(ptr) {
-                var entry = WallpaperProvider { handle = gobject.Ref(ptr) }
-                out.Push($entry)
-            }
-            i += 1
-        }
-        out
+        wallpaperRegistry.Edit(fn(&entries col.Vec<WallpaperProvider>) col.Vec<WallpaperProvider> {
+            var result = col.NewVec<WallpaperProvider>()
+            entries.Each(fn(index i32, entry WallpaperProvider) void capture(&result) {
+                discard index
+                result.Push(entry.Clone())
+            })
+            result
+        })
     }
 
-    // Finds a registered provider by id.
     fn Lookup(self, id String) Option<WallpaperProvider> {
-        const count = registryCount(self.handle)
-        var i = 0
-        while i < count {
-            const ptr = ObjectPointer(self.handle, registrySlotKey(i))
-            if !isNull(ptr) && ObjectText(ptr, "wp-id") == id {
-                return .Some(WallpaperProvider { handle = gobject.Ref(ptr) })
-            }
-            i += 1
-        }
-        .None
+        wallpaperRegistry.Edit(fn(&entries col.Vec<WallpaperProvider>) Option<WallpaperProvider> capture(id) {
+            var result Option<WallpaperProvider> = .None
+            entries.Each(fn(index i32, entry WallpaperProvider) void capture(id, &result) {
+                discard index
+                if entry.Id() == id { result = .Some(entry.Clone()) }
+            })
+            result
+        })
     }
 
-    // Returns the number of registered providers.
     fn Count(self) i32 {
-        registryCount(self.handle)
+        wallpaperRegistry.Edit(fn(&entries col.Vec<WallpaperProvider>) i32 { entries.Len() })
     }
 
-    // Subscribes to registry changes; returns a handler id for Disconnect.
     fn ConnectChanged(self, $handler fn() void) i32 {
-        ConnectObjectEvent(self.handle, "changed", $handler)
+        var pending Option<fn() void> = .Some($handler)
+        wallpaperRegistryChanged.Edit(fn(&event uiEvent) i32 capture(&pending) {
+            const callback = replace pending with .None else { return 0 }
+            event.Connect($callback) + 1
+        })
     }
 
-    // Unsubscribes a handler previously registered with ConnectChanged.
     fn DisconnectChanged(self, id i32) void {
-        DisconnectObjectEvent(self.handle, "changed", id)
-    }
-
-    // Subscribes to registry changes for the lifetime of the registry.
-    fn OnChanged(self, $handler fn() void) void {
-        OnObjectEvent(self.handle, "changed", $handler)
-    }
-}
-
-// Returns the process-wide default WallpaperProviderRegistry.
-fn WallpaperProviderRegistryDefault() WallpaperProviderRegistry {
-    // SAFETY: main thread only; singleton lives for the process.
-    unsafe {
-        if wpRegistrySingleton == 0 {
-            const obj = wpStatePtr()
-            wpRegistrySingleton = pointerAddress(obj)
-        }
-        return WallpaperProviderRegistry {
-            handle = pointerFromAddress<*void>(wpRegistrySingleton)
+        if id > 0 {
+            wallpaperRegistryChanged.Edit(fn(&event uiEvent) void capture(id) { event.Disconnect(id - 1) })
         }
     }
+
+    fn OnChanged(self, $handler fn() void) void { discard self.ConnectChanged($handler) }
 }
+
+fn WallpaperProviderRegistryDefault() WallpaperProviderRegistry { WallpaperProviderRegistry {} }
 
 fn localWallpaperKey() String {
     "background-picture-uri"
 }
 
 fn uriForPath(path String) String {
-    const file = gio.FileNewForPath(path)
-    // SAFETY: g_file_get_uri returns an allocated string freed by TextFromFull.
-    unsafe {
-        const uri = fileGetUri(file.Pointer())
-        if isNull(pointerCast<*void>(uri)) return ""
-        return glib.TextFromFull(uri)
-    }
+    const uri = gio.FilePathUri(path) else { return "" }
+    uri
 }
 
-fn pathForUri(uri String) Option<String> {
-    const textBuf = newNativeText(uri)
-    // SAFETY: file and path are owned and released here.
-    unsafe {
-        const file = fileNewForUri(textBuf.Pointer())
-        if isNull(file) return .None
-        const path = fileGetPath(file)
-        gobject.Unref(file)
-        if isNull(pointerCast<*void>(path)) return .None
-        return .Some(glib.TextFromFull(path))
-    }
-}
+fn pathForUri(uri String) Option<String> { gio.FileUriPath(uri) }
 
 fn clearLocalWallpaperAttribution(settings gio.Settings) void {
     const keys = texts.Split(
@@ -2288,17 +1689,12 @@ fn LocalWallpaperApply(path String) bool {
         }
     }
     if !hasKey(desktopSchema(), key) return false
-    if !glib.FileTest(path, glib.FileTestIsRegular()) return false
-    // SAFETY: settings is alive for delay/apply.
-    unsafe {
-        settingsDelay(settings.Pointer())
-    }
+    const status = linux.Status(path) else { return false }
+    if !status.IsRegular() return false
+    settings.Delay()
     discard settings.SetString(key, uriForPath(path))
     clearLocalWallpaperAttribution(settings)
-    // SAFETY: settings is alive for delay/apply.
-    unsafe {
-        settingsApply(settings.Pointer())
-    }
+    settings.Apply()
     true
 }
 
@@ -2335,15 +1731,9 @@ fn LocalWallpaperFallBackIfMissing() bool {
         }
     }
     if FileExists(path) return false
-    // SAFETY: settings is alive for delay/apply.
-    unsafe {
-        settingsDelay(settings.Pointer())
-    }
+    settings.Delay()
     settings.Reset(key)
     clearLocalWallpaperAttribution(settings)
-    // SAFETY: settings is alive for delay/apply.
-    unsafe {
-        settingsApply(settings.Pointer())
-    }
+    settings.Apply()
     true
 }

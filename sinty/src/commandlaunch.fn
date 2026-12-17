@@ -1,39 +1,15 @@
 package sinty
 
 import linux
-import sit.glib
-import sit.gobject
 import std.collections
+import texts
 
-extern c fn commandChildSetup(
-    launcher *void,
-    setup extern c fn(*void) void,
-    data *void,
-    free *void
-) void as g_subprocess_launcher_set_child_setup
-
-extern c fn commandIdentifier(child *void) *const u8
-as g_subprocess_get_identifier
-
-extern c fn endCommandWithParent(data *void) void as sinty_end_command {
-    discard data
-    // The child can still run if the parent signal is unavailable.
-    discard linux.EndWithParent(15)
-}
-
-// Specifies the streams inherited by a child process.
 enum CommandStreams {
-    // Inherit standard output and errors.
     Inherit
-    // Silence output and errors.
     Quiet
-    // Silence output and inherit errors.
     QuietOutput
-    // Read output and silence errors.
     Capture
-    // Write input and read output with inherited errors.
     Control
-    // Write input and read output with errors silenced.
     Pipe
 }
 
@@ -48,111 +24,66 @@ fn streamFlags(streams CommandStreams) u32 {
     }
 }
 
-// Launches a program with an explicit argument vector.
 fn LaunchCommand(
     $args own collections.List<String>,
     streams CommandStreams
 ) Result<CommandProcess, String> {
-    if args.Len() == 0 return .Err("The command is empty")
-    const vector = glib.NewCTextListOf($args)
-    const flags = streamFlags(streams)
-    // SAFETY: the launcher copies the vector and returns one child reference.
-    unsafe {
-        var problem = null<*void>()
-        const child = subprocessNewv(vector.Pointer(), flags,
-            addressOf(problem))
-        if isNull(child) return .Err(commandError(problem))
-        return .Ok(CommandProcess { child = gobject.ObjectFrom(child, true) })
-    }
+    launchCommandOn($args, streams, -2)
 }
 
-// Starts a quiet helper that receives SIGTERM when its parent exits.
-fn LaunchSessionHelper(
-    $args own collections.List<String>
+fn launchCommandOn(
+    $args own collections.List<String>,
+    streams CommandStreams,
+    stderr i32
 ) Result<CommandProcess, String> {
-    if args.Len() == 0 return .Err("The command is empty")
-    const vector = glib.NewCTextListOf($args)
-    // SAFETY: the setup hook consumes no parent state after fork.
-    unsafe {
-        const launcher = subprocessLauncherNew(40)
-        commandChildSetup(launcher, endCommandWithParent,
-            null<*void>(), null<*void>())
-        var problem = null<*void>()
-        const child = subprocessLauncherSpawnv(
-            launcher, vector.Pointer(), addressOf(problem)
-        )
-        gobject.Unref(launcher)
-        if isNull(child) return .Err(commandError(problem))
-        return .Ok(CommandProcess { child = gobject.ObjectFrom(child, true) })
+    var words = args
+    var argv = texts.NewList()
+    while true {
+        const word = words.PopFront() else { break }
+        argv.Append($word)
     }
+    startCommandProcess(argv, streamFlags(streams), stderr)
 }
 
-methods CommandProcess {
-    // Returns the child's identifier while running.
-    fn Identifier(self) String {
-        // SAFETY: the identifier is copied while the child is retained.
-        unsafe { return textFromNative(commandIdentifier(
-            self.Pointer())) }
-    }
-
-    // Requests a configuration reload with SIGHUP.
-    fn Reload(self) void {
-        // SAFETY: the receiver retains the subprocess.
-        unsafe { subprocessSendSignal(self.Pointer(), 1) }
-    }
-
-    // Reports a normal exit status, or -1 on a signal or wait failure.
-    fn WaitStatus(self, $done fn(i32, String) void) void {
-        const callback = cCallback<extern c fn(*void, *void, *void) void>(
-            fn(process *void, reply *void) void capture($done) {
-                // SAFETY: the callback consumes the result for this process.
-                unsafe {
-                    var error = null<*void>()
-                    if subprocessWaitFinish(process, reply,
-                        addressOf(error)) == 0 {
-                        done(-1, commandError(error))
-                        return
-                    }
-                    if subprocessIfExited(process) == 0 {
-                        done(-1, "")
-                        return
-                    }
-                    done(subprocessExitStatus(process), "")
-                }
-            }, userData = 3)
-        const native = $callback.IntoNativeOnce()
-        // SAFETY: GIO holds the process until the wait completes.
-        unsafe {
-            subprocessWaitAsync(self.Pointer(), null<*void>(),
-                native.Function, native.Data)
-        }
-    }
+fn startCommandProcess(argv texts.List, flags u32, stderr i32) Result<CommandProcess, String> {
+    if argv.Len() == 0 return .Err("The command is empty")
+    const output = commandPipe((flags & 4) != 0) else problem { return .Err(problem) }
+    const input = commandPipe((flags & 1) != 0) else problem { return .Err(problem) }
+    var outPipe = output
+    var inPipe = input
+    var program = linux.NewProgram(argv.At(0), NulSeparated(argv))
+    program.Environment = NulSeparated(CurrentEnvironment())
+    program.Input = if inPipe.reader >= 0 { inPipe.reader } else { -1 }
+    program.Output = if outPipe.writer >= 0 { outPipe.writer } else { if (flags & 8) != 0 { -1 } else { 1 } }
+    program.Error = if stderr != -2 { stderr } else { if (flags & 32) != 0 { -1 } else { 2 } }
+    const pid = startNativeCommand(&program) else problem { return .Err(problem) }
+    outPipe.closeWriter()
+    inPipe.closeReader()
+    const reader = replace outPipe.reader with -1
+    const writer = replace inPipe.writer with -1
+    .Ok(keepCommandProcess(pid, reader, writer))
 }
 
-// Collects UTF-8 output and reports transport and exit status separately.
-methods CommandProcess {
-    // Completes when the pipes have closed and the child has exited.
-    fn ReadOutput(self, $done fn(bool, bool, String) void) void {
-        const callback = cCallback<extern c fn(*void, *void, *void) void>(
-            fn(process *void, result *void) void capture($done) {
-                // SAFETY: the completion transfers its output to this call.
-                unsafe {
-                    var output = null<*u8>()
-                    const ok = subprocessCommunicateUtf8Finish(
-                        process, result, addressOf(output),
-                        null<**u8>(), null<**void>()
-                    ) != 0
-                    const success = ok && subprocessSucceeded(process) != 0
-                    done(ok, success, glib.TextFromFull(output))
-                }
-            }, userData = 3)
-        const native = $callback.IntoNativeOnce()
-        // SAFETY: GIO retains the process through the callback.
-        unsafe {
-            subprocessCommunicateUtf8Async(
-                self.Pointer(), null<*const u8>(), null<*void>(),
-                native.Function, native.Data
-            )
-        }
+fn LaunchCommandWithErrorFd(
+    $args own collections.List<String>, streams CommandStreams, stderr i32
+) Result<CommandProcess, String> {
+    launchCommandOn($args, streams, stderr)
+}
+
+extern c fn startBoundChild(argv **u8, error *i32) i32 as sinty_start_session_helper
+
+fn LaunchSessionHelper($args own collections.List<String>) Result<CommandProcess, String> {
+    var words = args
+    var argv = texts.NewList()
+    while true {
+        const word = words.PopFront() else { break }
+        argv.Append($word)
     }
+    if argv.Len() == 0 return .Err("The command is empty")
+    const vector = newtextVector(argv)
+    var error = 0
+    var pid = -1
+    unsafe { pid = startBoundChild(vector.Pointer(), addressOf(error)) }
+    if pid <= 0 return .Err(linux.Describe(.Other(error)))
+    .Ok(keepCommandProcess(pid, -1, -1))
 }

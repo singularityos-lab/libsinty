@@ -3,14 +3,23 @@ package sinty
 import sinty.collections as col
 import sinty.numeric as num
 import sit
-import sit.glib
-import sit.gobject
+import sit.gio
 import std.format
 import std.text
 import texts
 
-fn hlEngineKey() String {
-    "source-highlight"
+@threadlocal
+var highlightEngines col.Map<hlEngine> = col.NewMap<hlEngine>()
+
+fn highlightKey(buffer sit.TextBuffer) String {
+    format.U64(buffer.Identity())
+}
+
+fn editHighlight(buffer sit.TextBuffer, change fn(&hlEngine) void) void {
+    const key = highlightKey(buffer)
+    highlightEngines.Edit(fn(&engines col.Map<hlEngine>) void capture(key, change) {
+        discard engines.Edit(key, change)
+    })
 }
 
 fn hlTagPrefix() String {
@@ -48,13 +57,13 @@ fn hlChain(base String, style String) String {
 }
 
 fn hlRegexHit(
-    &regexes col.Vec<glib.Regex>,
+    &regexes col.Vec<gio.Regex>,
     rx i32,
-    subject glib.RegexSubject,
+    subject gio.RegexSubject,
     pos i32
-) Option<glib.RegexHit> {
+) Option<gio.RegexHit> {
     var regex = regexes.Take(rx)
-    const hit = glib.RegexMatchAt(regex, subject, pos, 0)
+    const hit = regex.MatchAt(subject, pos)
     regexes.Put(rx, $regex)
     hit
 }
@@ -94,7 +103,9 @@ struct hlEngine {
     scheme SourceStyleScheme
     hasScheme bool
     language String
-    buffer *void
+    schemeName String
+    source u32
+    buffer sit.TextBuffer
     states num.Numbers
     dirtyFrom i32
     dirtyTo i32
@@ -132,7 +143,7 @@ struct hlEngine {
     }
 
     fn lineCount(self) i32 {
-        sit.TextBufferFrom(self.buffer, false).GetLineCount()
+        self.buffer.GetLineCount()
     }
 
     fn push(&self, def i32, endRx i32, deep bool, style String) void {
@@ -232,7 +243,7 @@ struct hlEngine {
         }
     }
 
-    fn startOf(&self, rx i32, subject glib.RegexSubject, pos i32) i32 {
+    fn startOf(&self, rx i32, subject gio.RegexSubject, pos i32) i32 {
         self.ensureCache()
         if num.Int(self.cacheStamp.At(rx)) == self.stamp {
             const from = num.Int(self.cacheFrom.At(rx))
@@ -288,7 +299,7 @@ struct hlEngine {
         parentDeep || num.Int(self.model.resMode.At(entry)) == 2
     }
 
-    fn paintSubs(&self, def i32, place i32, hit glib.RegexHit, base String, deep bool) void {
+    fn paintSubs(&self, def i32, place i32, hit gio.RegexHit, base String, deep bool) void {
         if deep return
         const first = num.Int(self.model.subFirst.At(def))
         const count = num.Int(self.model.subCount.At(def))
@@ -308,7 +319,7 @@ struct hlEngine {
     }
 
     fn analyze(&self, line i32, lineText String) void {
-        const subject = glib.NewRegexSubject(lineText)
+        const subject = gio.NewRegexSubject(lineText)
         const length = subject.Length()
         self.stamp += 1
         self.marks.Truncate(0)
@@ -437,7 +448,7 @@ struct hlEngine {
         self.collectRuns(line, lineText)
     }
 
-    fn endLevel(&self, level i32, hit glib.RegexHit) void {
+    fn endLevel(&self, level i32, hit gio.RegexHit) void {
         const def = self.defAt(level)
         var chain = text.Copy(self.stChain.At(level))
         if self.model.option(def, hlStyleInside()) {
@@ -451,7 +462,7 @@ struct hlEngine {
         }
     }
 
-    fn enterChild(&self, top i32, entry i32, hit glib.RegexHit, lineText String) bool {
+    fn enterChild(&self, top i32, entry i32, hit gio.RegexHit, lineText String) bool {
         const child = num.Int(self.model.resDef.At(entry))
         const parentDeep = self.deepAt(top)
         const style = self.childStyle(entry, parentDeep)
@@ -542,7 +553,7 @@ struct hlEngine {
     }
 
     fn dropTags(&self) void {
-        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const buffer = self.buffer
         const table = buffer.GetTagTable()
         var index = 0
         while index < self.tagged.Len() {
@@ -556,7 +567,7 @@ struct hlEngine {
     }
 
     fn applyRuns(&self, from i32, to i32) void {
-        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const buffer = self.buffer
         const table = buffer.GetTagTable()
         var first = sit.TextBufferEndIter(buffer)
         match sit.TextBufferIterAtLine(buffer, from) {
@@ -610,7 +621,7 @@ struct hlEngine {
     }
 
     fn clearAll(&self) void {
-        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const buffer = self.buffer
         self.clearTags(buffer, sit.TextBufferStartIter(buffer), sit.TextBufferEndIter(buffer))
     }
 
@@ -618,7 +629,7 @@ struct hlEngine {
     // whether stale lines remain.
     fn work(&self, budget i32) bool {
         if !self.active() return false
-        const buffer = sit.TextBufferFrom(self.buffer, false)
+        const buffer = self.buffer
         const count = buffer.GetLineCount()
         if self.states.Len() != count {
             self.invalidateAll()
@@ -695,23 +706,21 @@ struct hlEngine {
     }
 
     fn schedule(&self) void {
-        if !self.active() return
-        if ObjectNumber(self.buffer, "source-highlight-busy", 0.0) > 0.5 return
-        SetObjectNumber(self.buffer, "source-highlight-busy", 1.0)
-        const held = gobject.ObjectFrom(self.buffer, false)
-        discard sit.AddIdle(hlIdlePriority(), fn() bool capture($held) {
-            const target = held.Pointer()
-            EmitObjectText(target, hlEngineKey(), "work")
-            if ObjectNumber(target, "source-highlight-more", 0.0) > 0.5 return true
-            SetObjectNumber(target, "source-highlight-busy", 0.0)
-            false
+        if !self.active() || self.source != 0 return
+        const buffer = self.buffer
+        self.source = sit.AddIdle(hlIdlePriority(), fn() bool capture(buffer) {
+            var more = false
+            editHighlight(buffer, fn(&engine hlEngine) void capture(&more) {
+                more = engine.work(hlLinesPerTick())
+                if !more { engine.source = 0 }
+            })
+            more
         })
     }
 
     fn setLanguage(&self, id String) void {
         self.clearAll()
         self.language = text.Copy(id)
-        SetObjectText(self.buffer, "source-language", id)
         if id == "" {
             self.model = hlNewModel()
             return
@@ -725,7 +734,7 @@ struct hlEngine {
         self.dropTags()
         const loaded = scheme.loaded
         if loaded {
-            SetObjectText(self.buffer, "source-style-scheme", scheme.Id)
+            self.schemeName = text.Copy(scheme.Id)
         }
         self.scheme = scheme
         self.hasScheme = loaded
@@ -748,66 +757,16 @@ struct hlEngine {
         self.invalidateAll()
     }
 
-    fn command(&self, line String) void {
-        var name = text.Copy(line)
-        var value = ""
-        match text.Find(line, "\t") {
-            Some(at): {
-                name = hlSlice(line, 0, at)
-                value = hlSlice(line, at + 1, text.ByteLen(line))
-            }
-            None: {}
-        }
-        if name == "at" {
-            self.pendingLine = num.ParseInt(value)
-            return
-        }
-        if name == "changed" {
-            self.edited()
-            self.schedule()
-            return
-        }
-        if name == "work" {
-            var more = 0.0
-            if self.work(hlLinesPerTick()) {
-                more = 1.0
-            }
-            SetObjectNumber(self.buffer, "source-highlight-more", more)
-            return
-        }
-        if name == "language" {
-            self.setLanguage(value)
-            self.schedule()
-            return
-        }
-        if name == "scheme" {
-            var scheme = hlSchemeById(value)
-            self.setScheme($scheme)
-            self.schedule()
-            return
-        }
-        if name == "scheme-xml" {
-            var scheme = hlLoadScheme(value, 0)
-            self.setScheme($scheme)
-            self.schedule()
-            return
-        }
-        if name == "all" {
-            const buffer = sit.TextBufferFrom(self.buffer, false)
-            var more = true
-            while more {
-                more = self.work(buffer.GetLineCount() + 1)
-            }
-        }
-    }
 }
 
-fn hlNewEngine(buffer *void) hlEngine {
+fn hlNewEngine(buffer sit.TextBuffer) hlEngine {
     hlEngine {
         model = hlNewModel()
         scheme = hlEmptyScheme("", "")
         hasScheme = false
         language = ""
+        schemeName = ""
+        source = 0
         buffer = buffer
         states = num.NewNumbers()
         dirtyFrom = 0
@@ -920,110 +879,121 @@ fn hlStyleTag(tag sit.TextTag, scheme SourceStyleScheme, model hlModel, chain St
             strikethrough = scheme.strikethrough.At(at)
         }
     }
-    const pointer = tag.Pointer()
     if foreground != "" {
-        gobject.SetStringProperty(pointer, "foreground", foreground)
+        tag.SetForeground(foreground)
     }
     if background != "" {
-        gobject.SetStringProperty(pointer, "background", background)
+        tag.SetBackground(background)
     }
     if lineBackground != "" {
-        gobject.SetStringProperty(pointer, "paragraph-background", lineBackground)
+        tag.SetParagraphBackground(lineBackground)
     }
     if underline != "" {
-        gobject.SetIntProperty(pointer, "underline", hlUnderline(underline))
+        tag.SetNumberProperty("underline", f64.From(hlUnderline(underline)))
     }
     if scale != "" {
-        gobject.SetDoubleProperty(pointer, "scale", hlScale(scale))
+        tag.SetScale(hlScale(scale))
     }
     if bold >= 0.0 {
         var weight = 400
         if bold > 0.5 {
             weight = 700
         }
-        gobject.SetIntProperty(pointer, "weight", weight)
+        tag.SetWeight(weight)
     }
     if italic >= 0.0 {
         var slant = 0
         if italic > 0.5 {
             slant = 2
         }
-        gobject.SetIntProperty(pointer, "style", slant)
+        tag.SetNumberProperty("style", f64.From(slant))
     }
     if strikethrough >= 0.0 {
-        gobject.SetBoolProperty(pointer, "strikethrough", strikethrough > 0.5)
+        tag.SetBoolProperty("strikethrough", strikethrough > 0.5)
     }
 }
 
-fn hlEnsureEngine(buffer *void) void {
-    if HasObjectHandlers(buffer, hlEngineKey()) return
-    const engine = hlNewEngine(buffer)
-    OnObjectText(buffer, hlEngineKey(), fn(line String) void capture(var $engine) {
-        engine.command(line)
+fn hlEnsureEngine(buffer sit.TextBuffer) void {
+    const key = highlightKey(buffer)
+    const exists = highlightEngines.Edit(fn(&engines col.Map<hlEngine>) bool capture(key, buffer) {
+        if engines.Has(key) return true
+        engines.Set(key, hlNewEngine(buffer))
+        false
     })
-    const wrapped = sit.TextBufferFrom(buffer, false)
-    discard sit.TextBufferConnectInsertText(wrapped, fn(at sit.TextIter, value String) void capture(buffer) {
+    if exists return
+    discard sit.TextBufferConnectInsertText(buffer, fn(at sit.TextIter, value String) void capture(buffer) {
         discard value
-        EmitObjectText(buffer, hlEngineKey(), "at\t" + format.I32(sit.TextIterLine(at)))
+        const line = sit.TextIterLine(at)
+        editHighlight(buffer, fn(&engine hlEngine) void capture(line) { engine.pendingLine = line })
     })
-    discard sit.TextBufferConnectDeleteRange(wrapped, fn(first sit.TextIter, last sit.TextIter) void capture(buffer) {
+    discard sit.TextBufferConnectDeleteRange(buffer, fn(first sit.TextIter, last sit.TextIter) void capture(buffer) {
         discard last
-        EmitObjectText(buffer, hlEngineKey(), "at\t" + format.I32(sit.TextIterLine(first)))
+        const line = sit.TextIterLine(first)
+        editHighlight(buffer, fn(&engine hlEngine) void capture(line) { engine.pendingLine = line })
     })
-    discard wrapped.ConnectChanged(fn() void capture(buffer) {
-        EmitObjectText(buffer, hlEngineKey(), "changed")
+    discard buffer.OnChanged(fn() void capture(buffer) {
+        editHighlight(buffer, fn(&engine hlEngine) void {
+            engine.edited()
+            engine.schedule()
+        })
+    })
+    discard buffer.OnDestroy(fn() void capture(key) {
+        const removed = highlightEngines.Edit(fn(&engines col.Map<hlEngine>) Option<hlEngine> capture(key) {
+            engines.Remove(key)
+        }) else { return }
+        if removed.source != 0 { discard sit.RemoveSource(removed.source) }
     })
 }
 
-// Highlights a text buffer with a language from the definition folders,
-// such as "c" or "python"; "" stops highlighting. The buffer keeps its
-// style scheme, or uses the desktop's terminal theme when it has none.
+/// Highlights a buffer using the language named by id.
 fn SetSourceBufferLanguage(buffer sit.TextBuffer, id String) void {
-    const pointer = buffer.Pointer()
-    hlEnsureEngine(pointer)
-    if ObjectText(pointer, "source-style-scheme") == "" {
-        EmitObjectText(pointer, hlEngineKey(), "scheme\tsinty-auto")
-    }
-    EmitObjectText(pointer, hlEngineKey(), "language\t" + id)
+    hlEnsureEngine(buffer)
+    editHighlight(buffer, fn(&engine hlEngine) void capture(id) {
+        if engine.schemeName == "" {
+            engine.setScheme(hlSchemeById("sinty-auto"))
+        }
+        engine.setLanguage(id)
+        engine.schedule()
+    })
 }
 
-// Picks the language of a buffer from a file name, and returns its id,
-// or "" when no language fits.
 fn SetSourceBufferLanguageForFile(buffer sit.TextBuffer, fileName String) String {
     const id = GuessSourceLanguage(fileName)
     SetSourceBufferLanguage(buffer, id)
     id
 }
 
-// Returns the language id a buffer is highlighted with, or "".
 fn SourceBufferLanguage(buffer sit.TextBuffer) String {
-    ObjectText(buffer.Pointer(), "source-language")
+    var id = ""
+    editHighlight(buffer, fn(&engine hlEngine) void capture(&id) { id = text.Copy(engine.language) })
+    id
 }
 
-// Colours a buffer with a style scheme by id from the scheme folders, or
-// a "sinty-" scheme made from a terminal theme.
 fn SetSourceBufferStyleScheme(buffer sit.TextBuffer, id String) void {
-    const pointer = buffer.Pointer()
-    hlEnsureEngine(pointer)
-    EmitObjectText(pointer, hlEngineKey(), "scheme\t" + id)
+    hlEnsureEngine(buffer)
+    editHighlight(buffer, fn(&engine hlEngine) void capture(id) {
+        engine.setScheme(hlSchemeById(id))
+        engine.schedule()
+    })
 }
 
-// Colours a buffer with a style scheme given as XML text.
 fn SetSourceBufferStyleSchemeXml(buffer sit.TextBuffer, source String) void {
-    const pointer = buffer.Pointer()
-    hlEnsureEngine(pointer)
-    EmitObjectText(pointer, hlEngineKey(), "scheme-xml\t" + source)
+    hlEnsureEngine(buffer)
+    editHighlight(buffer, fn(&engine hlEngine) void capture(source) {
+        engine.setScheme(hlLoadScheme(source, 0))
+        engine.schedule()
+    })
 }
 
-// Returns the id of the style scheme a buffer uses, or "".
 fn SourceBufferStyleScheme(buffer sit.TextBuffer) String {
-    ObjectText(buffer.Pointer(), "source-style-scheme")
+    var id = ""
+    editHighlight(buffer, fn(&engine hlEngine) void capture(&id) { id = text.Copy(engine.schemeName) })
+    id
 }
 
-// Highlights the whole buffer now instead of in idle steps, for printing
-// or exporting.
 fn HighlightSourceBufferNow(buffer sit.TextBuffer) void {
-    const pointer = buffer.Pointer()
-    if !HasObjectHandlers(pointer, hlEngineKey()) return
-    EmitObjectText(pointer, hlEngineKey(), "all")
+    editHighlight(buffer, fn(&engine hlEngine) void capture(buffer) {
+        var more = true
+        while more { more = engine.work(buffer.GetLineCount() + 1) }
+    })
 }

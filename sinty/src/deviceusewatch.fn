@@ -1,21 +1,12 @@
 package sinty
 
-import sit
-
 import linux
-import sit.glib
-import sit.gobject
+import sinty.collections as col
+import sit
+import std.format
+import std.path
 import std.text
 import texts
-
-extern c fn watchDeviceFd(
-    priority i32,
-    fd i32,
-    conditions u32,
-    callback extern c fn(i32, u32, *void) i32,
-    data *void,
-    destroy extern c fn(*void) void
-) u32 as g_unix_fd_add_full
 
 fn deviceOpenEvents() u32 { 56 }
 
@@ -27,13 +18,10 @@ struct deviceWatchFile {
     fd i32
 
     fn drain(self) void {
-        var reading = true
-        while reading {
-            const data = linux.ReadSome(self.fd, 4096) else {
-                return
-            }
+        while true {
+            const data = linux.ReadSome(self.fd, 4096) else { return }
             const size = data.Len() else { return }
-            reading = size > 0
+            if size == 0 return
         }
     }
 
@@ -42,141 +30,152 @@ struct deviceWatchFile {
     }
 }
 
-// Watches the device files whose path starts with a prefix, such as
-// "/dev/video", for being opened and closed, and their folder for devices
-// that come and go. Changed runs once a burst of events settles.
+struct deviceWatchState {
+    prefix String
+    presence texts.List
+    complete bool
+    source u32
+    settle u32
+    changed Option<fn() void>
+}
+
+@threadlocal
+var deviceWatchers col.Map<deviceWatchState> = col.NewMap<deviceWatchState>()
+
+@threadlocal
+var nextDeviceWatcher u64 = 0
+
+/// Watches the use of device files whose names start with a prefix.
 struct DeviceUseWatch {
-    // Holds the state of the watch.
-    State gobject.Object
+    key String
 
-    fn pointer(self) *void {
-        self.State.Pointer()
-    }
-
-    // Tells whether every present device is watched; when not, callers
-    // poll as well.
     fn Complete(self) bool {
-        ObjectText(self.pointer(), "device-watch-complete") == "1"
+        deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) bool capture(self) {
+            var complete = false
+            discard states.Visit(self.key, fn(state deviceWatchState) void capture(&complete) {
+                complete = state.complete
+            })
+            complete
+        })
     }
 
-    // Stops the watch and closes its descriptor.
     fn Stop(self) void {
-        const state = self.pointer()
-        const settle = ObjectNumber(state, "device-watch-settle", 0.0)
-        if settle > 0.0 {
-            discard sit.RemoveSource(RoundToUnsigned(settle))
-        }
-        SetObjectNumber(state, "device-watch-settle", 0.0)
-        StopAttributeWatch(RoundToUnsigned(ObjectNumber(state,
-            "device-watch-source", 0.0)))
-        SetObjectNumber(state, "device-watch-source", 0.0)
-        SetObjectText(state, "device-watch-complete", "")
+        const kept = deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) Option<deviceWatchState> capture(self) {
+            states.Remove(self.key)
+        }) else { return }
+        StopAttributeWatch(kept.settle)
+        StopAttributeWatch(kept.source)
+    }
+
+    fn drop(&self) void {
+        self.Stop()
     }
 }
 
-fn deviceWatchFolder(prefix String) String {
-    glib.PathGetDirname(prefix)
-}
-
-fn deviceWatchBase(prefix String) String {
-    glib.PathGetBasename(prefix)
-}
-
-fn watchDevices(state *void, fd i32) bool {
-    const prefix = ObjectText(state, "device-watch-prefix")
-    const folder = deviceWatchFolder(prefix)
-    const base = deviceWatchBase(prefix)
+fn updateDeviceWatches(&state deviceWatchState, fd i32) bool {
+    const folder = path.Parent(state.prefix)
     if !IsFolder(folder) return false
-    const watched = texts.Split(ObjectText(state, "device-watch-paths"), 10)
+    const base = path.FileName(state.prefix)
     var present = texts.NewList()
-    var all = true
+    var complete = true
     const names = FolderNames(folder)
     var index = 0
     while index < names.Len() {
         const name = names.At(index)
         index += 1
         if !text.StartsWith(name, base) continue
-        const path = folder + "/" + name
-        if watched.Contains(path) {
-            present.Append($path)
+        const target = path.Join(folder, name)
+        if state.presence.Contains(target) {
+            present.Append($target)
             continue
         }
-        match linux.WatchPath(fd, path, deviceOpenEvents()) {
+        match linux.WatchPath(fd, target, deviceOpenEvents()) {
             Ok(watch): {
                 discard watch
-                present.Append($path)
+                present.Append($target)
             }
-            Err(_): {
-                all = false
-            }
+            Err(_): { complete = false }
         }
     }
-    SetObjectText(state, "device-watch-paths", texts.Join(present, "\n"))
-    all
+    state.presence = $present
+    complete
 }
 
-fn deviceEventsArrived(state *void, file deviceWatchFile) void {
-    file.drain()
-    var complete = ""
-    if watchDevices(state, file.fd) { complete = "1" }
-    SetObjectText(state, "device-watch-complete", complete)
-    if ObjectNumber(state, "device-watch-settle", 0.0) > 0.0 return
-    const settle = sit.AddTimeout(0, deviceSettleMilliseconds(),
-        fn() bool capture(state) {
-            SetObjectNumber(state, "device-watch-settle", 0.0)
-            EmitObjectEvent(state, "device-watch-changed")
-            false
+fn deviceWatchSettled(key String) bool {
+    var pending Option<fn() void> = .None
+    deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) void capture(key, &pending) {
+        discard states.Edit(key, fn(&state deviceWatchState) void capture(&pending) {
+            state.settle = 0
+            pending = replace state.changed with .None
         })
-    SetObjectNumber(state, "device-watch-settle", FloatOfUnsigned(settle))
+    })
+    const changed = replace pending with .None else { return false }
+    changed()
+    pending = .Some($changed)
+    deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) void capture(key, &pending) {
+        discard states.Edit(key, fn(&state deviceWatchState) void capture(&pending) {
+            state.changed = replace pending with .None
+        })
+    })
+    false
 }
 
-// Starts watching the devices whose path starts with prefix. The watch
-// lives until Stop; Complete tells whether it covers every device.
+fn deviceEventsArrived(key String, file deviceWatchFile) bool {
+    file.drain()
+    deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) bool capture(key, file) {
+        states.Edit(key, fn(&state deviceWatchState) void capture(key, file) {
+            state.complete = updateDeviceWatches(&state, file.fd)
+            if state.settle != 0 return
+            state.settle = sit.AddTimeout(0, deviceSettleMilliseconds(), fn() bool capture(key) {
+                deviceWatchSettled(key)
+            })
+        })
+    })
+}
+
+fn deviceWatchLost(key String) bool {
+    deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) void capture(key) {
+        discard states.Edit(key, fn(&state deviceWatchState) void {
+            state.complete = false
+            state.source = 0
+        })
+    })
+    false
+}
+
+/// Starts watching matching devices and reports once a burst of events settles.
 fn WatchDeviceUse(prefix String, $changed fn() void) DeviceUseWatch {
-    const state = NewStateObject()
-    const pointer = state.Pointer()
-    const watch = DeviceUseWatch { State = state }
-    SetObjectText(pointer, "device-watch-prefix", prefix)
-    discard ConnectObjectEvent(pointer, "device-watch-changed", $changed)
-    const fd = linux.NewWatcher() else { return watch }
-    const folder = deviceWatchFolder(prefix)
-    match linux.WatchPath(fd, folder, deviceFolderEvents()) {
-        Ok(found): {
-            discard found
-        }
-        Err(_): {
-            linux.CloseDescriptor(fd)
-            return watch
-        }
-    }
+    const id = nextDeviceWatcher.Edit(fn(&value u64) u64 {
+        value += 1
+        value
+    })
+    const key = format.U64(id)
+    var callback Option<fn() void> = .Some($changed)
+    deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) void capture(key, prefix, &callback) {
+        states.Set(key, deviceWatchState {
+            prefix = text.Copy(prefix)
+            presence = texts.NewList()
+            complete = false
+            source = 0
+            settle = 0
+            changed = replace callback with .None
+        })
+    })
+    const watch = DeviceUseWatch { key = text.Copy(key) }
+    const fd = linux.NewWatcher() else { return $watch }
     const file = deviceWatchFile { fd = fd }
-    const held = gobject.ObjectFrom(pointer, false)
-    const callback = cCallback<extern c fn(i32, u32, *void) i32>(
-        fn(current i32, flags u32) i32 capture($file, $held) {
-            if current != file.fd || (flags & 56) != 0 return 0
-            deviceEventsArrived(held.Pointer(), file)
-            1
-        },
-        userData = 3
-    )
-    const native = $callback.IntoNative()
-    // SAFETY: GLib owns the closure and closes the watcher on removal.
-    unsafe {
-        const source = watchDeviceFd(
-            0, fd, 1, native.Function, native.Data, native.Destroy
-        )
-        SetObjectNumber(pointer, "device-watch-source",
-            FloatOfUnsigned(source))
-    }
-    var complete = ""
-    if watchDevices(pointer, fd) { complete = "1" }
-    SetObjectText(pointer, "device-watch-complete", complete)
-    watch
-}
-
-// Returns the watch whose state object is at a pointer.
-//
-// SAFETY: the pointer must be the state of a live watch.
-fn DeviceUseWatchFrom(pointer *void) DeviceUseWatch {
-    DeviceUseWatch { State = gobject.ObjectFrom(pointer, false) }
+    const directory = linux.WatchPath(fd, path.Parent(prefix), deviceFolderEvents()) else { return $watch }
+    discard directory
+    const source = sit.AddFd(0, fd, 57, fn(flags u32) bool capture($file, key) {
+        if (flags & 56) != 0 return deviceWatchLost(key)
+        deviceEventsArrived(key, file)
+    })
+    if source == 0 return $watch
+    deviceWatchers.Edit(fn(&states col.Map<deviceWatchState>) void capture(key, source, fd) {
+        discard states.Edit(key, fn(&state deviceWatchState) void capture(source, fd) {
+            state.source = source
+            state.complete = updateDeviceWatches(&state, fd)
+        })
+    })
+    $watch
 }

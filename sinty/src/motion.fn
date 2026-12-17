@@ -5,8 +5,6 @@ import sinty.collections as col
 import std.format
 import sit
 import sit.gio
-import sit.glib
-import sit.gobject
 import std.text
 import texts
 
@@ -252,203 +250,134 @@ fn RestEpsilon() f64 {
     0.001
 }
 
-export c var motionReady i32 as sinty_motion_ready = 0
-
-export c var motionReduce i32 as sinty_motion_reduce = 0
-
-export c var motionPaper i32 as sinty_motion_paper = 0
-
-export c var motionScaleValue f64 as sinty_motion_scale = 1.0
-
 export c var motionManual i32 as sinty_motion_manual = 0
 
 export c var motionManualTime f64 as sinty_motion_manual_time = 0.0
 
-export c var motionSettings usize as sinty_motion_settings = 0
-
 @threadlocal
 var motionProvider Option<sit.CssProvider> = .None
 
-export c var motionHandlers usize as sinty_motion_handlers = 0
-
-fn handlerSlots() usize {
-    64
+struct motionPreferences {
+    initialized bool
+    reduced bool
+    paper bool
+    scale f64
+    desktop Option<gio.Settings>
+    toolkit Option<sit.Subscription>
+    changed uiEvent
 }
 
-extern c fn motionSettingChanged(
-    settings *void,
-    key *const u8,
-    data *void
-) void as sinty_motion_setting_changed {
-    discard key
-    discard data
-    readMotionSettings(settings)
-    motionChanged()
+@threadlocal
+var motionState motionPreferences = motionPreferences {
+    initialized = false reduced = false paper = false scale = 1.0 desktop = .None toolkit = .None
+    changed = newUiEvent()
 }
 
-extern c fn motionSettingsChanged(
-    settings *void,
-    spec *void,
-    data *void
-) void as sinty_motion_settings_changed {
-    discard settings
-    discard spec
-    discard data
-    motionChanged()
-}
-
-fn motionSettingChangedPointer() extern c fn(*void, *const u8, *void) void {
-    motionSettingChanged
-}
-
-fn motionSettingsChangedPointer() extern c fn(*void, *void, *void) void {
-    motionSettingsChanged
-}
-
-fn readMotionSettings(settings *void) void {
-    // SAFETY: main thread only; the settings live for the process.
-    unsafe {
-        const shown = gio.SettingsFrom(settings, false)
-        motionReduce = glib.FromBool(shown.GetBoolean("reduce-motion"))
-        if desktopHas("motion-duration-scale") {
-            motionScaleValue = shown.GetDouble("motion-duration-scale")
+fn readMotionSettings(settings gio.Settings) void {
+    const reduced = settings.GetBoolean("reduce-motion")
+    const scale = if desktopHas("motion-duration-scale") { .Some(settings.GetDouble("motion-duration-scale")) } else { Option<f64>.None }
+    const paper = if desktopHas("dink") { .Some(settings.GetBoolean("dink")) } else { Option<bool>.None }
+    motionState.Edit(fn(&state motionPreferences) void capture(reduced, scale, paper) {
+        state.reduced = reduced
+        match scale {
+            Some(found): { state.scale = found }
+            None: {}
         }
-        if desktopHas("dink") {
-            motionPaper = glib.FromBool(shown.GetBoolean("dink"))
+        match paper {
+            Some(found): { state.paper = found }
+            None: {}
         }
-    }
+    })
 }
 
 fn ensureMotion() void {
-    // SAFETY: main thread only; the settings live for the process.
-    unsafe {
-        if motionReady != 0 return
-        motionReady = 1
-        if environmentText("SINGULARITY_MOTION_CLOCK") == "manual" {
+    const initialized = motionState.Edit(fn(&state motionPreferences) bool {
+        replace state.initialized with true
+    })
+    if initialized return
+    if environmentText("SINGULARITY_MOTION_CLOCK") == "manual" {
+        unsafe {
             motionManual = 1
             motionManualTime = 0.0
         }
-        if desktopHas("reduce-motion") {
-            const created = gio.NewSettings(desktopSchema())
-            const settings = gobject.Ref(created.Pointer())
-            motionSettings = pointerAddress(settings)
+    }
+    if desktopHas("reduce-motion") {
+        const settings = gio.NewSettings(desktopSchema())
+        motionState.Edit(fn(&state motionPreferences) void capture(settings) {
+            state.desktop = .Some(settings)
+        })
+        readMotionSettings(settings)
+        discard settings.OnChanged("", fn(key String) void capture(settings) {
+            discard key
             readMotionSettings(settings)
-            discard gobject.Connect(
-                settings,
-                "changed",
-                pointerAddress(motionSettingChangedPointer()),
-                null<*void>(),
-                0
-            )
+            motionChanged()
+        })
+    }
+    match sit.SettingsGetDefault() {
+        Some(settings): {
+            const subscription = settings.OnNotify("sit-enable-animations", motionChanged)
+            motionState.Edit(fn(&state motionPreferences) void capture(subscription) {
+                state.toolkit = .Some(subscription)
+            })
         }
-        const toolkitSettings = sit.DefaultSettings()
-        if !isNull(toolkitSettings) {
-            discard gobject.Connect(
-                toolkitSettings,
-                "notify::sit-enable-animations",
-                pointerAddress(motionSettingsChangedPointer()),
-                null<*void>(),
-                0
-            )
-        }
+        None: {}
     }
     ExportMotionDebugIfRequested()
 }
 
 fn motionChanged() void {
     refreshMotionCss()
-    // SAFETY: main thread only; live entries came from IntoNative.
-    unsafe {
-        if motionHandlers == 0 return
-        const table = pointerFromAddress<*usize>(motionHandlers)
-        var index usize = 0
-        while index < handlerSlots() {
-            const function = *(table + index * 3)
-            if function != 0 {
-                const handler = pointerFromAddress<
-                extern c fn(*void) void
-                >(function)
-                handler(pointerFromAddress<*void>(*(table + index * 3 + 1)))
-            }
-            index = index + 1
-        }
+    const count = motionState.Edit(fn(&state motionPreferences) i32 { state.changed.handlers.Len() })
+    var index = 0
+    while index < count {
+        const slot = index
+        index += 1
+        const callback = motionState.Edit(fn(&state motionPreferences) Option<fn() void> capture(slot) {
+            state.changed.TakeHandler(slot)
+        }) else { continue }
+        callback()
+        var pending Option<fn() void> = .Some($callback)
+        motionState.Edit(fn(&state motionPreferences) void capture(slot, &pending) {
+            const kept = replace pending with .None else { return }
+            state.changed.RestoreHandler(slot, $kept)
+        })
     }
 }
 
-// Removes a Motion change handler when dropped.
+/// Disconnects its Motion settings callback on drop.
 struct MotionWatch {
-    index usize
+    index i32
 
     fn drop(&self) void {
         removeMotionHandler(self.index)
     }
 }
 
-fn removeMotionHandler(index usize) void {
-    if index >= handlerSlots() return
-    // SAFETY: the entry came from IntoNative; destroy runs once.
-    unsafe {
-        if motionHandlers == 0 return
-        const table = pointerFromAddress<*usize>(motionHandlers)
-        const function = *(table + index * 3)
-        if function == 0 return
-        const destroy = pointerFromAddress<
-        extern c fn(*void) void
-        >(*(table + index * 3 + 2))
-        const data = pointerFromAddress<*void>(*(table + index * 3 + 1))
-        *(table + index * 3) = 0
-        *(table + index * 3 + 1) = 0
-        *(table + index * 3 + 2) = 0
-        destroy(data)
-    }
+fn removeMotionHandler(index i32) void {
+    motionState.Edit(fn(&state motionPreferences) void capture(index) {
+        state.changed.Disconnect(index)
+    })
 }
 
-fn addMotionHandler($handler fn() void) usize {
+fn addMotionHandler($handler fn() void) i32 {
     ensureMotion()
-    const callback = cCallback<extern c fn(*void) void>(
-        fn() void capture($handler)
-        {
-            handler()
-        })
-    const native = $callback.IntoNative()
-    // SAFETY: main thread only; the table has room for the index.
-    unsafe {
-        if motionHandlers == 0 {
-            const size = handlerSlots() * 3 * 8
-            motionHandlers = pointerAddress(glib.ZeroedMemory(size))
-        }
-        const table = pointerFromAddress<*usize>(motionHandlers)
-        var index usize = 0
-        while index < handlerSlots() && *(table + index * 3) != 0 {
-            index = index + 1
-        }
-        if index == handlerSlots() {
-            const destroy = native.Destroy
-            destroy(native.Data)
-            return index
-        }
-        *(table + index * 3) = pointerAddress(native.Function)
-        *(table + index * 3 + 1) = pointerAddress(native.Data)
-        *(table + index * 3 + 2) = pointerAddress(native.Destroy)
-        return index
-    }
+    var pending Option<fn() void> = .Some($handler)
+    motionState.Edit(fn(&state motionPreferences) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        state.changed.Connect($callback)
+    })
 }
 
-// Runs a handler whenever reduced motion, the duration scale or the
-// paper look change; dropping the watch removes it.
+/// Watches changes to reduced motion, timing scale and the paper look.
 fn OnMotionChanged($handler fn() void) MotionWatch {
     MotionWatch { index = addMotionHandler($handler) }
 }
 
-// Runs a handler whenever the Motion settings change, for as long as a
-// widget lives.
+/// Watches motion settings for the lifetime of the widget.
 fn OnMotionChangedFor(widget sit.Widget, $handler fn() void) void {
     const index = addMotionHandler($handler)
-    if index >= handlerSlots() return
-    discard widget.AsWidget().OnDestroy(
-        fn() void capture(index) {
-            removeMotionHandler(index)
-        })
+    if index < 0 return
+    discard widget.OnDestroy(fn() void capture(index) { removeMotionHandler(index) })
 }
 
 // Tells whether the toolkit runs animations at all.
@@ -462,71 +391,55 @@ fn AnimationsEnabled() bool {
 // paper look is on or the toolkit runs no animations.
 fn MotionReduced() bool {
     ensureMotion()
-    // SAFETY: the globals are only touched on the main thread.
-    unsafe {
-        if motionReduce != 0 || motionPaper != 0 return true
-    }
-    !AnimationsEnabled()
+    const reduced = motionState.Edit(fn(&state motionPreferences) bool { state.reduced || state.paper })
+    reduced || !AnimationsEnabled()
 }
 
-// Tells whether the paper look is on, which turns durations to zero.
+/// Reports whether the paper look calls for zero-length transitions.
 fn MotionPaper() bool {
     ensureMotion()
-    // SAFETY: the globals are only touched on the main thread.
-    unsafe {
-        return motionPaper != 0
-    }
+    motionState.Edit(fn(&state motionPreferences) bool { state.paper })
 }
 
-// Turns reduced motion on or off for the desktop.
+/// Changes the desktop reduced-motion preference.
 fn SetMotionReduced(reduce bool) void {
     ensureMotion()
-    // SAFETY: main thread only; the settings objects are live.
-    unsafe {
-        motionReduce = glib.FromBool(reduce)
-        if motionSettings != 0 {
-            discard gio.SettingsFrom(
-                pointerFromAddress<*void>(motionSettings),
-                false
-            ).SetBoolean("reduce-motion", reduce)
+    const desktop = motionState.Edit(fn(&state motionPreferences) Option<gio.Settings> capture(reduce) {
+        state.reduced = reduce
+        state.desktop
+    })
+    match desktop {
+        Some(settings): { discard settings.SetBoolean("reduce-motion", reduce) }
+        None: {}
+    }
+    if gio.SchemaHasKey(interfaceSchema(), "enable-animations") {
+        const settings = gio.NewSettings(interfaceSchema())
+        if settings.GetBoolean("enable-animations") == reduce {
+            discard settings.SetBoolean("enable-animations", !reduce)
         }
-    }
-    if !gio.SchemaHasKey(interfaceSchema(), "enable-animations") {
-        motionChanged()
-        return
-    }
-    const desktop = gio.NewSettings(interfaceSchema())
-    if desktop.GetBoolean("enable-animations") == reduce {
-        discard desktop.SetBoolean("enable-animations", !reduce)
+        settings.Close()
     }
     motionChanged()
 }
 
-// Returns the factor every duration is multiplied by.
+/// Returns the duration multiplier.
 fn MotionDurationScale() f64 {
     ensureMotion()
-    // SAFETY: the globals are only touched on the main thread.
-    unsafe {
-        return motionScaleValue
-    }
+    motionState.Edit(fn(&state motionPreferences) f64 { state.scale })
 }
 
-// Changes the factor every duration is multiplied by.
+/// Changes the factor applied to every duration.
 fn SetMotionDurationScale(scale f64) void {
     ensureMotion()
-    // SAFETY: main thread only; the settings object is live.
-    unsafe {
-        motionScaleValue = scale
-        if motionSettings != 0 && desktopHas("motion-duration-scale") {
-            discard gio.SettingsSetDouble(
-                gio.SettingsFrom(
-                    pointerFromAddress<*void>(motionSettings),
-                    false
-                ),
-                "motion-duration-scale",
-                scale
-            )
+    const desktop = motionState.Edit(fn(&state motionPreferences) Option<gio.Settings> capture(scale) {
+        state.scale = scale
+        state.desktop
+    })
+    match desktop {
+        Some(settings): {
+            if desktopHas("motion-duration-scale") { discard settings.SetDouble("motion-duration-scale", scale) }
         }
+        None: {}
     }
     motionChanged()
 }
@@ -995,8 +908,4 @@ fn TweenSize(
         })
     animation.Play()
     animation
-}
-
-fn setObjectDataPlain(instance *void, key *const u8, data *void) void {
-    gobject.SetPlainData(instance, key, data)
 }

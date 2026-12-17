@@ -1,36 +1,8 @@
 package sinty
 
-import sit.glib as glib
-import sit.gobject as gobject
+import std.concurrent
 import std.text
 import texts
-
-extern c fn subprocessNewv(
-    argv **u8,
-    flags u32,
-    error **void
-) *void as g_subprocess_newv
-
-extern c fn subprocessCommunicateUtf8(
-    process *void,
-    stdinBuf *const u8,
-    cancellable *void,
-    stdoutBuf **u8,
-    stderrBuf **u8,
-    error **void
-) i32 as g_subprocess_communicate_utf8
-
-extern c fn subprocessIfExited(
-    process *void
-) i32 as g_subprocess_get_if_exited
-
-extern c fn subprocessExitStatus(
-    process *void
-) i32 as g_subprocess_get_exit_status
-
-extern c fn subprocessSucceeded(
-    process *void
-) i32 as g_subprocess_get_successful
 
 fn commandSilence() u32 {
     8 | 32
@@ -40,234 +12,87 @@ fn commandCapture() u32 {
     4 | 16
 }
 
-// Runs a program and gives back its exit code and output.
+/// The exit status and captured streams of a command.
 struct CommandResult {
-    // Whether the program exited with status zero.
     Succeeded bool
-    // The exit status, or minus one when it did not exit normally.
     ExitCode i32
-    // What the program wrote to its standard output.
     Output String
-    // What the program wrote to its standard error.
     ErrorOutput String
 }
 
-// Hides the output of the program.
+/// Hides the output of the program.
 fn CommandFlagsQuiet() u32 {
     commandSilence()
 }
 
-// Captures the standard output and error of the program.
+/// Captures the standard output and error of the program.
 fn CommandFlagsCapture() u32 {
     commandCapture()
 }
 
-// Runs a program to completion and collects its output. It blocks, so
-// call it from a worker thread.
+/// Runs a program to completion and collects its output on the calling thread.
 fn RunCommand(argv texts.List, flags u32) Result<CommandResult, String> {
     if argv.Len() == 0 return .Err("The command is empty")
-    const vector = newtextVector(argv)
-    // SAFETY: the vector outlives the spawn, which copies its arguments.
-    unsafe {
-        var error = null<*void>()
-        const process = subprocessNewv(
-            vector.Pointer(),
-            flags,
-            addressOf(error)
-        )
-        if isNull(process) {
-            return .Err(commandError(error))
-        }
-        var outText = null<*u8>()
-        var errText = null<*u8>()
-        const finished = subprocessCommunicateUtf8(
-            process,
-            null<*const u8>(),
-            null<*void>(),
-            addressOf(outText),
-            addressOf(errText),
-            addressOf(error)
-        )
-        if finished == 0 {
-            const message = commandError(error)
-            gobject.Unref(process)
-            return .Err(message)
-        }
-        const output = glib.TextFromFull(outText)
-        const failure = glib.TextFromFull(errText)
-        var succeeded = false
-        var exitCode = -1
-        if subprocessIfExited(process) != 0 {
-            exitCode = subprocessExitStatus(process)
-        }
-        succeeded = subprocessSucceeded(process) != 0
-        gobject.Unref(process)
-        return .Ok(CommandResult {
-            Succeeded = succeeded
-            ExitCode = exitCode
-            Output = output
-            ErrorOutput = failure
-        })
-    }
+    runCommandCapture(argv.At(0), NulSeparated(argv), NulSeparated(CurrentEnvironment()), flags, .None)
 }
 
-extern c fn commandSetEnvironment(
-    launcher *void,
-    values **u8
-) void as g_subprocess_launcher_set_environ
-
-// Feeds a command on a worker thread without collecting its output.
-// An empty environment inherits the caller's environment.
+/// Feeds input to a command. An empty environment inherits the caller's environment.
 fn RunCommandWithInput(
     argv texts.List,
     input String,
     environment texts.List
 ) Result<CommandResult, String> {
-    if argv.Len() == 0 return .Err("The command is empty")
-    const vector = newtextVector(argv)
-    const variables = newtextVector(environment)
-    const content = newNativeText(input)
-    // SAFETY: the launcher copies both vectors before they go out of scope.
-    unsafe {
-        var error = null<*void>()
-        const launcher = subprocessLauncherNew(1 | 8 | 32)
-        if environment.Len() != 0 {
-            commandSetEnvironment(launcher, variables.Pointer())
-        }
-        const process = subprocessLauncherSpawnv(
-            launcher, vector.Pointer(), addressOf(error)
-        )
-        gobject.Unref(launcher)
-        if isNull(process) return .Err(commandError(error))
-        const finished = subprocessCommunicateUtf8(
-            process,
-            content.Pointer(),
-            null<*void>(),
-            null<**u8>(),
-            null<**u8>(),
-            addressOf(error)
-        )
-        if finished == 0 {
-            gobject.Unref(process)
-            return .Err(commandError(error))
-        }
-        var code = -1
-        if subprocessIfExited(process) != 0 {
-            code = subprocessExitStatus(process)
-        }
-        const success = subprocessSucceeded(process) != 0
-        gobject.Unref(process)
-        return .Ok(CommandResult {
-            Succeeded = success
-            ExitCode = code
-            Output = ""
-            ErrorOutput = ""
-        })
+    runCommandInput(argv, input, environment)
+}
+
+/// Owns the current output capture of a UI action.
+struct CommandCapture {
+    active Option<concurrent.CancellationSource>
+
+    fn drop(&self) void {
+        CancelCapturedCommand(&self)
     }
 }
 
-fn capturedResult(process *void, reply *void) Result<CommandResult, String> {
-    // SAFETY: the completion owns the response and both returned strings.
-    unsafe {
-        var error = null<*void>()
-        var output = null<*u8>()
-        var failure = null<*u8>()
-        const ok = subprocessCommunicateUtf8Finish(
-            process,
-            reply,
-            addressOf(output),
-            addressOf(failure),
-            addressOf(error)
-        )
-        if ok == 0 return .Err(commandError(error))
-        var status = -1
-        if subprocessIfExited(process) != 0 {
-            status = subprocessExitStatus(process)
-        }
-        return .Ok(CommandResult {
-            Succeeded = subprocessSucceeded(process) != 0
-            ExitCode = status
-            Output = glib.TextFromFull(output)
-            ErrorOutput = glib.TextFromFull(failure)
-        })
-    }
+fn NewCommandCapture() CommandCapture {
+    CommandCapture { active = .None }
 }
 
-// Cancels the pending capture on an object without delivering stale output.
-//
-// SAFETY: owner must be a live GObject.
-fn CancelCapturedCommand(owner *void) void {
-    const process = ObjectPointer(owner, "captured-command")
-    if isNull(process) return
-    // SAFETY: the object owns this subprocess until its reference is cleared.
-    unsafe { subprocessForceExit(process) }
-    ForgetObjectData(owner, "captured-command")
+/// Cancels the current command and suppresses its completion.
+fn CancelCapturedCommand(&owner CommandCapture) void {
+    const source = replace owner.active with .None else { return }
+    source.Cancel()
 }
 
-// Runs one command per owner and delivers its output on the main context.
-//
-// SAFETY: owner must be a live GObject. It is retained until completion.
+/// Starts a replacement command and delivers its result on the calling UI loop.
+/// Returns false if the worker could not be started.
 fn StartCapturedCommand(
-    owner *void,
+    &owner CommandCapture,
     argv texts.List,
     environment texts.List,
     $done fn(Result<CommandResult, String>) void
-) void {
-    CancelCapturedCommand(owner)
+) bool {
+    CancelCapturedCommand(&owner)
     if argv.Len() == 0 {
         done(.Err("The command is empty"))
-        return
+        return true
     }
-    const vector = newtextVector(argv)
-    const variables = newtextVector(environment)
-    var error = nullPointer()
-    var process = nullPointer()
-    // SAFETY: the launcher copies the argument and environment vectors.
-    unsafe {
-        const launcher = subprocessLauncherNew(4 | 16)
-        if environment.Len() != 0 {
-            commandSetEnvironment(launcher, variables.Pointer())
+    const source = concurrent.NewCancellationSource()
+    const workerToken = source.Token()
+    const callbackToken = source.Token()
+    owner.active = .Some($source)
+    const executable = text.Copy(argv.At(0))
+    const arguments = NulSeparated(argv)
+    const variables = if environment.Len() == 0 { CurrentEnvironment() } else { environment }
+    const nativeEnvironment = NulSeparated(variables)
+    const queued = RunWithResult<Result<CommandResult, String>>(
+        fn() Result<CommandResult, String> capture($executable, $arguments, $nativeEnvironment, $workerToken) {
+            runCommandCapture(executable, arguments, nativeEnvironment, commandCapture(), .Some(workerToken.Clone()))
+        },
+        fn(result Result<CommandResult, String>) void capture($callbackToken, $done) {
+            if !callbackToken.IsRequested() { done(result) }
         }
-        process = subprocessLauncherSpawnv(
-            launcher,
-            vector.Pointer(),
-            addressOf(error)
-        )
-        gobject.Unref(launcher)
-    }
-    if isNull(process) {
-        done(.Err(commandError(error)))
-        return
-    }
-    SetObjectReference(owner, "captured-command", process)
-    const held = gobject.ObjectFrom(owner, false)
-    const callback = cCallback<extern c fn(*void, *void, *void) void>(
-        fn(child *void, reply *void) void capture($held, $done) {
-            const target = held.Pointer()
-            if child != ObjectPointer(target, "captured-command") {
-                // Cancellation still requires finishing the GIO request.
-                discard capturedResult(child, reply)
-                return
-            }
-            ForgetObjectData(target, "captured-command")
-            done(capturedResult(child, reply))
-        }, userData = 3)
-    const native = $callback.IntoNativeOnce()
-    // SAFETY: GIO retains the process and calls the completion once.
-    unsafe {
-        subprocessCommunicateUtf8Async(
-            process,
-            null<*const u8>(),
-            nullPointer(),
-            native.Function,
-            native.Data
-        )
-        gobject.Unref(process)
-    }
-}
-
-fn commandError(error *void) String {
-    if isNull(error) return ""
-    const problem = glib.ErrorFrom(error)
-    text.Copy(problem.Message)
+    )
+    if !queued { CancelCapturedCommand(&owner) }
+    queued
 }

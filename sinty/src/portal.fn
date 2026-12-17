@@ -1,12 +1,16 @@
 package sinty
 
-import sit.glib
-import sit.gobject
+import sinty.collections as col
+import sit
 import std.format
 import std.text
 import texts
 
-export c var portalTokens usize as sinty_portal_tokens = 0
+@threadlocal
+var portalTokens u64 = 0
+
+@threadlocal
+var pendingPortals col.Map<portalPending> = col.NewMap<portalPending>()
 
 fn portalDesktop() String {
     "org.freedesktop.portal.Desktop"
@@ -17,12 +21,11 @@ fn portalRequestInterface() String {
 }
 
 fn nextPortalToken(prefix String) String {
-    // SAFETY: main thread only; the counter lives for the process.
-    unsafe {
-        const count = u64.From(portalTokens)
-        portalTokens += 1
-        return prefix + format.U64(count)
-    }
+    const token = portalTokens.Edit(fn(&count u64) u64 {
+        count += 1
+        count
+    })
+    prefix + format.U64(token)
 }
 
 fn portalSender(unique String) String {
@@ -33,114 +36,112 @@ fn portalSender(unique String) String {
     texts.Replace(unique, ".", "_")
 }
 
-// A request to the desktop portal that the user answers in a dialog,
-// such as choosing a file. Closing it dismisses the dialog.
+enum portalReply {
+    Response(Variant)
+    Failure(String)
+    Closed
+}
+
+struct portalPending {
+    token String
+    path String
+    bus Bus
+    subscription u32
+    done fn(portalReply) void
+}
+
+fn takePortal(key String, token String) Option<portalPending> {
+    pendingPortals.Edit(fn(&entries col.Map<portalPending>) Option<portalPending> capture(key, token) {
+        var current = false
+        discard entries.Visit(key, fn(entry portalPending) void capture(token, &current) {
+            current = token == "" || token == entry.token
+        })
+        if !current return .None
+        entries.Remove(key)
+    })
+}
+
+fn finishPortal(key String, token String, $reply portalReply) void {
+    const request = takePortal(key, token) else { return }
+    request.bus.Unsubscribe(request.subscription)
+    request.done($reply)
+}
+
+/// A file chooser or colour picker request to the desktop portal.
 struct PortalRequest {
-    // Holds the state of the request.
-    State gobject.Object
+    key String
 
-    fn pointer(self) *void {
-        self.State.Pointer()
-    }
-
-    // Tells whether the request still waits for an answer.
     fn Pending(self) bool {
-        ObjectText(self.pointer(), "portal-pending") == "1"
+        const key = self.key + ""
+        pendingPortals.Edit(fn(&entries col.Map<portalPending>) bool capture(key) { entries.Has(key) })
     }
 
-    // Dismisses the dialog; the request finishes with no answer.
     fn Close(self) void {
-        const handle = ObjectText(self.pointer(), "portal-handle")
-        if handle != "" {
-            match SessionBus() {
-                Some(bus): {
-                    bus.Call(
-                        portalDesktop(),
-                        handle,
-                        portalRequestInterface(),
-                        "Close",
-                        VariantTuple0(),
-                        -1,
-                        fn(reply Option<Variant>, failure String) void {
-                            discard reply
-                            discard failure
-                        }
-                    )
-                }
-                None: {}
+        const request = takePortal(self.key, "") else { return }
+        request.bus.Unsubscribe(request.subscription)
+        request.bus.Call(
+            portalDesktop(),
+            request.path,
+            portalRequestInterface(),
+            "Close",
+            VariantTuple0(),
+            -1,
+            fn(reply Option<Variant>, failure String) void {
+                discard reply
+                discard failure
             }
-        }
-        self.finish("")
+        )
+        request.done(.Closed)
     }
 
-    fn begin(self) void {
-        if self.Pending() return
-        SetObjectText(self.pointer(), "portal-pending", "1")
-        discard gobject.Ref(self.pointer())
-    }
-
-    fn finish(self, uri String) void {
-        if !self.Pending() return
-        SetObjectText(self.pointer(), "portal-pending", "")
-        const subscription =
-            ObjectNumber(self.pointer(), "portal-subscription", 0.0)
-        if subscription > 0.0 {
-            match SessionBus() {
-                Some(bus): {
-                    bus.Unsubscribe(RoundToUnsigned(subscription))
-                }
-                None: {}
-            }
-        }
-        SetObjectNumber(self.pointer(), "portal-subscription", 0.0)
-        EmitObjectText(self.pointer(), "portal-done", uri)
-        gobject.Unref(self.pointer())
-    }
-
-    // Asks the portal to let the user open one file. Patterns are globs
-    // such as "*.ics" shown under the filter name; none means any file.
-    // Done gets the chosen URI, or "" when the user cancels or the portal
-    // fails.
-    fn OpenFile(
-        self,
-        title String,
-        filterName String,
-        patterns texts.List,
-        $done fn(String) void
-    ) void {
-        OnObjectText(self.pointer(), "portal-done", $done)
-        self.begin()
-        const bus = match SessionBus() {
-            Some(found): found
-            None: {
-                self.finish("")
-                return
-            }
-        }
-        const token = nextPortalToken("singularity_files_")
+    fn subscribeResponse(self, bus Bus, token String, $done fn(portalReply) void) void {
+        const key = self.key + ""
         const handle = "/org/freedesktop/portal/desktop/request/" +
             portalSender(bus.UniqueName()) + "/" + token
-        SetObjectText(self.pointer(), "portal-handle", handle)
-        const state = self.pointer()
         const subscription = bus.Subscribe(
             portalDesktop(),
             portalRequestInterface(),
             "Response",
             handle,
             "",
-            fn(from String, parameters Variant) void capture(state) {
+            fn(from String, parameters Variant) void capture(key, token) {
                 discard from
-                PortalRequestFrom(state).finish(portalResponseUri(parameters))
+                finishPortal(key, token, .Response(parameters))
             }
         )
-        const stored = FloatOfUnsigned(subscription)
-        SetObjectNumber(state, "portal-subscription", stored)
+        var pending Option<portalPending> = .Some(portalPending {
+            token = token + "" path = handle bus = bus subscription = subscription done = $done
+        })
+        pendingPortals.Edit(fn(&entries col.Map<portalPending>) void capture(key, &pending) {
+            const request = replace pending with .None else { return }
+            entries.Set(key, $request)
+        })
+    }
+
+    /// Opens a file chooser. The callback receives a URI or an empty string.
+    fn OpenFile(self, title String, filterName String, patterns texts.List, $done fn(String) void) void {
+        if self.Pending() {
+            done("")
+            return
+        }
+        const bus = SessionBus() else {
+            done("")
+            return
+        }
+        const token = nextPortalToken("singularity_files_")
+        self.subscribeResponse(bus, token, fn(reply portalReply) void capture($done) {
+            match reply {
+                Response(parameters): done(portalResponseUri(parameters))
+                _: done("")
+            }
+        })
         var options = NewVariantBuilder("a{sv}")
         options.AddEntry("handle_token", VariantText(token))
         options.AddEntry("modal", VariantBool(true))
         if patterns.Len() > 0 {
             options.AddEntry("filters", portalFilters(filterName, patterns))
         }
+        const key = self.key + ""
         bus.Call(
             portalDesktop(),
             "/org/freedesktop/portal/desktop",
@@ -148,109 +149,43 @@ struct PortalRequest {
             "OpenFile",
             VariantTuple3(VariantText(""), VariantText(title), options.End()),
             -1,
-            fn(reply Option<Variant>, failure String) void capture(state) {
-                match reply {
-                    Some(found): {
-                        discard found
-                    }
-                    None: {
-                        discard failure
-                        PortalRequestFrom(state).finish("")
-                    }
-                }
-            }
-        )
-    }
-    fn subscribeResponse(
-        self,
-        bus Bus,
-        token String,
-        $answer fn(Variant) void
-    ) void {
-        self.begin()
-        const handle = "/org/freedesktop/portal/desktop/request/" +
-            portalSender(bus.UniqueName()) + "/" + token
-        SetObjectText(self.pointer(), "portal-handle", handle)
-        const subscription = bus.Subscribe(
-            portalDesktop(),
-            portalRequestInterface(),
-            "Response",
-            handle,
-            "",
-            fn(from String, parameters Variant) void capture($answer) {
-                discard from
-                answer(parameters)
-            }
-        )
-        SetObjectNumber(
-            self.pointer(),
-            "portal-subscription",
-            FloatOfUnsigned(subscription)
+            portalCallFinished(key, token)
         )
     }
 
-    // Asks the portal to let the user pick a colour on the screen. Done
-    // gets the colour, or nothing when the user cancels or the portal
-    // fails.
     fn PickColor(self, $done fn(Option<Color>) void) void {
         self.PickColorOutcome(fn(pick ColorPick) void capture($done) {
             match pick.Outcome {
                 Picked: done(.Some(pick.Color))
-                Cancelled: done(.None)
-                Unsupported: done(.None)
-                Refused: done(.None)
-                Missing: done(.None)
-                Invalid: done(.None)
                 Failed: {
-                    glib.Warning("Singularity", "eyedropper failed: " +
-                        pick.Detail)
+                    sit.Warning("Singularity", "eyedropper failed: " + pick.Detail)
                     done(.None)
                 }
+                _: done(.None)
             }
         })
     }
 
-    // Asks the portal to let the user pick a colour on the screen. Done
-    // learns how the pick ended, with the colour when one was picked.
     fn PickColorOutcome(self, $done fn(ColorPick) void) void {
-        const state = self.pointer()
-        OnObjectText(state, "portal-done", fn(answer String) void capture(
-                state,
-                $done
-            ) {
-                discard answer
-                done(ColorPick {
-                    Outcome = colorPickOutcomeOf(
-                        ObjectText(state, "portal-outcome")
-                    )
-                    Color = Rgba(
-                        ObjectNumber(state, "portal-red", 0.0),
-                        ObjectNumber(state, "portal-green", 0.0),
-                        ObjectNumber(state, "portal-blue", 0.0),
-                        1.0
-                    )
-                    Detail = ObjectText(state, "portal-detail")
-                })
-            })
-        SetObjectText(state, "portal-outcome", "failed")
-        const bus = match SessionBus() {
-            Some(found): found
-            None: {
-                SetObjectText(state, "portal-detail", "no session bus")
-                self.begin()
-                self.finish("")
-                return
-            }
+        if self.Pending() {
+            done(emptyColorPick(.Failed, "a portal request is already pending"))
+            return
+        }
+        const bus = SessionBus() else {
+            done(emptyColorPick(.Failed, "no session bus"))
+            return
         }
         const token = nextPortalToken("singularity_eyedrop_")
-        self.subscribeResponse(bus, token, fn(parameters Variant) void capture(
-                state
-            ) {
-                storePickedColor(state, parameters)
-                PortalRequestFrom(state).finish("")
-            })
+        self.subscribeResponse(bus, token, fn(reply portalReply) void capture($done) {
+            match reply {
+                Response(parameters): done(pickedColor(parameters))
+                Failure(failure): done(emptyColorPick(portalFailureOutcome(failure), failure))
+                Closed: done(emptyColorPick(.Failed, ""))
+            }
+        })
         var options = NewVariantBuilder("a{sv}")
         options.AddEntry("handle_token", VariantText(token))
+        const key = self.key + ""
         bus.Call(
             portalDesktop(),
             "/org/freedesktop/portal/desktop",
@@ -258,20 +193,19 @@ struct PortalRequest {
             "PickColor",
             VariantTuple2(VariantText(""), options.End()),
             -1,
-            fn(reply Option<Variant>, failure String) void capture(state) {
-                match reply {
-                    Some(found): {
-                        discard found
-                    }
-                    None: {
-                        SetObjectText(state, "portal-outcome",
-                            portalFailureOutcome(failure))
-                        SetObjectText(state, "portal-detail", failure)
-                        PortalRequestFrom(state).finish("")
-                    }
-                }
-            }
+            portalCallFinished(key, token)
         )
+    }
+}
+
+fn portalCallFinished(key String, token String) fn(Option<Variant>, String) void {
+    const owner = key + ""
+    const request = token + ""
+    fn(reply Option<Variant>, failure String) void capture($owner, $request) {
+        match reply {
+            Some(_): {}
+            None: finishPortal(owner, request, .Failure(failure + ""))
+        }
     }
 }
 
@@ -303,56 +237,32 @@ struct ColorPick {
     Detail String
 }
 
-fn colorPickOutcomeOf(token String) ColorPickOutcome {
-    if token == "picked" return .Picked
-    if token == "cancelled" return .Cancelled
-    if token == "unsupported" return .Unsupported
-    if token == "refused" return .Refused
-    if token == "missing" return .Missing
-    if token == "invalid" return .Invalid
+fn emptyColorPick(outcome ColorPickOutcome, detail String) ColorPick {
+    ColorPick { Outcome = outcome Color = Rgba(0.0, 0.0, 0.0, 1.0) Detail = detail + "" }
+}
+
+fn portalFailureOutcome(failure String) ColorPickOutcome {
+    if text.Contains(failure, "ServiceUnknown") return .Unsupported
+    if text.Contains(failure, "NameHasNoOwner") return .Unsupported
+    if text.Contains(failure, "UnknownMethod") return .Unsupported
+    if text.Contains(failure, "UnknownInterface") return .Unsupported
+    if text.Contains(failure, "UnknownObject") return .Unsupported
+    if text.Contains(failure, "NotSupported") return .Unsupported
     .Failed
 }
 
-fn portalFailureOutcome(failure String) String {
-    if text.Contains(failure, "ServiceUnknown") return "unsupported"
-    if text.Contains(failure, "NameHasNoOwner") return "unsupported"
-    if text.Contains(failure, "UnknownMethod") return "unsupported"
-    if text.Contains(failure, "UnknownInterface") return "unsupported"
-    if text.Contains(failure, "UnknownObject") return "unsupported"
-    if text.Contains(failure, "NotSupported") return "unsupported"
-    "failed"
-}
-
-fn storePickedColor(state *void, parameters Variant) void {
-    if parameters.Len() < 2 return
+fn pickedColor(parameters Variant) ColorPick {
+    if parameters.Len() < 2 return emptyColorPick(.Failed, "")
     const code = parameters.At(0).Uint32()
-    if code == 1 {
-        SetObjectText(state, "portal-outcome", "cancelled")
-        return
-    }
-    if code != 0 {
-        SetObjectText(state, "portal-outcome", "refused")
-        return
-    }
-    SetObjectText(state, "portal-outcome", "missing")
-    const color = match parameters.At(1).Lookup("color") {
-        Some(found): found
-        None: {
-            return
-        }
-    }
-    if !color.Is("(ddd)") return
+    if code == 1 return emptyColorPick(.Cancelled, "")
+    if code != 0 return emptyColorPick(.Refused, "")
+    const color = parameters.At(1).Lookup("color") else { return emptyColorPick(.Missing, "") }
+    if !color.Is("(ddd)") return emptyColorPick(.Missing, "")
     const red = color.At(0).Double()
     const green = color.At(1).Double()
     const blue = color.At(2).Double()
-    if red != red || green != green || blue != blue {
-        SetObjectText(state, "portal-outcome", "invalid")
-        return
-    }
-    SetObjectNumber(state, "portal-red", red)
-    SetObjectNumber(state, "portal-green", green)
-    SetObjectNumber(state, "portal-blue", blue)
-    SetObjectText(state, "portal-outcome", "picked")
+    if red != red || green != green || blue != blue return emptyColorPick(.Invalid, "")
+    ColorPick { Outcome = .Picked Color = Rgba(red, green, blue, 1.0) Detail = "" }
 }
 
 fn portalFilters(filterName String, patterns texts.List) Variant {
@@ -382,14 +292,7 @@ fn portalResponseUri(parameters Variant) String {
     uris.At(0).Text()
 }
 
-// Starts a portal request that has not asked anything yet.
+/// Creates a handle for a portal request.
 fn NewPortalRequest() PortalRequest {
-    PortalRequest { State = NewStateObject() }
-}
-
-// Returns the portal request whose state object is at a pointer.
-//
-// SAFETY: the pointer must be the state of a live request.
-fn PortalRequestFrom(pointer *void) PortalRequest {
-    PortalRequest { State = gobject.ObjectFrom(pointer, false) }
+    PortalRequest { key = nextPortalToken("request") }
 }

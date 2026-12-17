@@ -1,8 +1,7 @@
 package sinty
 
 import sit
-import sit.glib
-import sit.gobject
+import sit.gio
 import std.text
 
 // Names how the desktop picks light and dark.
@@ -15,11 +14,24 @@ enum ColorMode {
     Dark
 }
 
-export c var themeEmitter usize as sinty_theme_emitter = 0
+struct themeModeState {
+    initialized bool
+    timer u32
+    forced Option<ColorMode>
+    settings Option<gio.Settings>
+    subscription Option<sit.Subscription>
+    changed uiEvent
+}
 
-export c var themeTimer u32 as sinty_theme_timer = 0
-
-export c var themeOverride u32 as sinty_theme_override = 0
+@threadlocal
+var themeMode themeModeState = themeModeState {
+    initialized = false
+    timer = 0
+    forced = .None
+    settings = .None
+    subscription = .None
+    changed = newUiEvent()
+}
 
 fn themeKey(key String) bool {
     key == "theme-mode" || key == "theme-adaptive" ||
@@ -29,138 +41,72 @@ fn themeKey(key String) bool {
 
 fn emitThemeChanged() void {
     rescheduleTheme()
-    // SAFETY: main thread only; the emitter lives for the process.
-    unsafe {
-        if themeEmitter == 0 return
-        EmitObjectEvent(pointerFromAddress<*void>(themeEmitter), "changed")
+    const count = themeMode.Edit(fn(&state themeModeState) i32 { state.changed.handlers.Len() })
+    var index = 0
+    while index < count {
+        const slot = index
+        index += 1
+        const callback = themeMode.Edit(fn(&state themeModeState) Option<fn() void> capture(slot) {
+            state.changed.TakeHandler(slot)
+        }) else { continue }
+        callback()
+        var pending Option<fn() void> = .Some($callback)
+        themeMode.Edit(fn(&state themeModeState) void capture(slot, &pending) {
+            const kept = replace pending with .None else { return }
+            state.changed.RestoreHandler(slot, $kept)
+        })
     }
-}
-
-extern c fn themeSettingChanged(
-    settings *void,
-    key *const u8,
-    data *void
-) void as sinty_theme_setting_changed {
-    discard settings
-    discard data
-    if themeKey(textFromNative(key)) {
-        emitThemeChanged()
-    }
-}
-
-extern c fn themeSchemeChanged(
-    source *void,
-    detail *void,
-    data *void
-) void as sinty_theme_scheme_changed {
-    discard source
-    discard detail
-    discard data
-    emitThemeChanged()
-}
-
-extern c fn themeEdge(data *void) i32 as sinty_theme_edge {
-    discard data
-    // SAFETY: main thread only.
-    unsafe {
-        themeTimer = 0
-    }
-    emitThemeChanged()
-    0
-}
-
-extern c fn themeEdgeRemoved(
-    data *void
-) void as sinty_theme_edge_removed {
-    discard data
-}
-
-fn themeSettingChangedPointer() extern c fn(*void, *const u8, *void) void {
-    themeSettingChanged
-}
-
-fn themeSchemeChangedPointer() extern c fn(*void, *void, *void) void {
-    themeSchemeChanged
-}
-
-fn themeEdgePointer() extern c fn(*void) i32 {
-    themeEdge
-}
-
-fn themeEdgeRemovedPointer() extern c fn(*void) void {
-    themeEdgeRemoved
 }
 
 fn rescheduleTheme() void {
-    // SAFETY: main thread only.
-    unsafe {
-        if themeTimer != 0 {
-            discard sit.RemoveSource(themeTimer)
-            themeTimer = 0
-        }
-        if themeEmitter == 0 return
-        const seconds = nextEdgeSeconds()
-        if seconds == 0 return
-        themeTimer = glib.AddTimeoutCallback(
-            0,
-            seconds * 1000,
-            themeEdgePointer(),
-            null<*void>(),
-            themeEdgeRemovedPointer()
-        )
-    }
+    const previous = themeMode.Edit(fn(&state themeModeState) u32 { replace state.timer with 0 })
+    if previous != 0 { discard sit.RemoveSource(previous) }
+    const seconds = nextEdgeSeconds()
+    if seconds == 0 return
+    const source = sit.AddTimeout(0, seconds * 1000, fn() bool {
+        themeMode.Edit(fn(&state themeModeState) void { state.timer = 0 })
+        emitThemeChanged()
+        false
+    })
+    themeMode.Edit(fn(&state themeModeState) void capture(source) { state.timer = source })
 }
 
-fn connectRaw(instance *void, signal String, function usize) void {
-    discard gobject.Connect(instance, signal, function, nullPointer(), 0)
+fn ensureThemeMode() void {
+    const initialized = themeMode.Edit(fn(&state themeModeState) bool {
+        replace state.initialized with true
+    })
+    if initialized return
+    match SafeSettings(desktopSchema()) {
+        Some(settings): {
+            discard settings.OnChanged("", fn(key String) void {
+                if themeKey(key) { emitThemeChanged() }
+            })
+            keepThemeSettings(settings)
+        }
+        None: { watchStandaloneScheme() }
+    }
+    rescheduleTheme()
 }
 
-fn ensureThemeMode() *void {
-    // SAFETY: main thread only; emitter and settings live for good.
-    unsafe {
-        if themeEmitter != 0 return pointerFromAddress<*void>(themeEmitter)
-        const emitter = newObject(
-            typeFromName(cString("GObject")),
-            nullPointer()
-        )
-        themeEmitter = pointerAddress(emitter)
-        const desktop = SafeSettings(desktopSchema())
-        match desktop {
-            Some(settings): {
-                connectRaw(
-                    gobject.Ref(settings.Pointer()),
-                    "changed",
-                    pointerAddress(themeSettingChangedPointer())
-                )
-            }
-            None: {
-                watchStandaloneScheme()
-            }
-        }
-        rescheduleTheme()
-        return emitter
-    }
+fn keepThemeSettings(settings gio.Settings) void {
+    themeMode.Edit(fn(&state themeModeState) void capture(settings) {
+        state.settings = .Some(settings)
+    })
 }
 
 fn watchStandaloneScheme() void {
-    const face = SafeSettings(interfaceSchema())
-    match face {
+    match SafeSettings(interfaceSchema()) {
         Some(settings): {
-            connectRaw(
-                gobject.Ref(settings.Pointer()),
-                "changed::color-scheme",
-                pointerAddress(themeSchemeChangedPointer())
-            )
+            discard WatchSetting(settings, "color-scheme", emitThemeChanged)
+            keepThemeSettings(settings)
         }
         None: {}
     }
-    const toolkit = sit.DefaultSettings()
-    if isNull(toolkit) return
-    connectRaw(
-        toolkit,
-        "notify::sit-application-prefer-dark-theme",
-        pointerAddress(themeSchemeChangedPointer())
-    )
+    const toolkit = sit.SettingsGetDefault() else { return }
+    const subscription = toolkit.OnNotify("sit-application-prefer-dark-theme", emitThemeChanged)
+    themeMode.Edit(fn(&state themeModeState) void capture(subscription) {
+        state.subscription = .Some(subscription)
+    })
 }
 
 fn modeFromToken(token String) ColorMode {
@@ -173,20 +119,17 @@ fn systemPrefersDark() bool {
     if readString(interfaceSchema(), "color-scheme", "") == "prefer-dark" {
         return true
     }
-    const toolkit = sit.DefaultSettings()
-    if isNull(toolkit) return false
-    gobject.GetBoolProperty(toolkit, "sit-application-prefer-dark-theme")
+    const toolkit = sit.SettingsGetDefault() else { return false }
+    toolkit.GetBool("sit-application-prefer-dark-theme")
 }
 
 fn standaloneMode() ColorMode {
-    // SAFETY: main thread only.
-    unsafe {
-        if themeOverride == 1 return .Dual
-        if themeOverride == 2 return .Light
-        if themeOverride == 3 return .Dark
+    const mode = themeMode.Edit(fn(&state themeModeState) Option<ColorMode> { state.forced })
+    const selected = mode else {
+        if systemPrefersDark() return .Dark
+        return .Light
     }
-    if systemPrefersDark() return .Dark
-    .Light
+    selected
 }
 
 // Returns the colour mode the user picked, before any schedule.
@@ -247,74 +190,42 @@ fn ThemeAppDark() bool {
     }
 }
 
-fn overrideCode(mode ColorMode) u32 {
-    match mode {
-        Dual: {
-            return 1
-        }
-        Light: {
-            return 2
-        }
-        Dark: {
-            return 3
-        }
-    }
-}
-
-// Forces a colour mode when the desktop schema is missing, as when an
-// app runs outside Singularity.
+/// Forces a colour mode when the desktop schema is missing.
 fn SetThemeOverride(mode ColorMode) void {
-    discard ensureThemeMode()
-    // SAFETY: main thread only.
-    unsafe {
-        themeOverride = overrideCode(mode)
-    }
+    ensureThemeMode()
+    themeMode.Edit(fn(&state themeModeState) void capture(mode) { state.forced = .Some(mode) })
     emitThemeChanged()
 }
 
-// Drops the forced colour mode.
+/// Drops the forced colour mode.
 fn ClearThemeOverride() void {
-    discard ensureThemeMode()
-    // SAFETY: main thread only.
-    unsafe {
-        themeOverride = 0
-    }
+    ensureThemeMode()
+    themeMode.Edit(fn(&state themeModeState) void { state.forced = .None })
     emitThemeChanged()
 }
 
-// Holds a theme mode handler; dropping it removes the handler.
+/// Disconnects its handler when dropped.
 struct ThemeModeWatch {
     index i32
 
     fn drop(&self) void {
-        // SAFETY: main thread only; the emitter lives for the process.
-        unsafe {
-            if themeEmitter == 0 return
-            RemoveObjectHandler(
-                pointerFromAddress<*void>(themeEmitter),
-                "changed",
-                self.index
-            )
-        }
+        DisconnectThemeModeChanged(self.index)
     }
 }
 
-// Runs a handler whenever the colour mode may have changed, while the
-// returned watch lives.
 fn OnThemeModeChanged($handler fn() void) ThemeModeWatch {
-    const emitter = ensureThemeMode()
-    const index = ObjectHandlerCount(emitter, "changed")
-    OnObjectEvent(emitter, "changed", $handler)
-    ThemeModeWatch { index = index }
+    ThemeModeWatch { index = ConnectThemeModeChanged($handler) }
 }
 
-// Runs a handler whenever the colour mode may have changed, until the
-// returned id goes to DisconnectThemeModeChanged.
 fn ConnectThemeModeChanged($handler fn() void) i32 {
-    ConnectObjectEvent(ensureThemeMode(), "changed", $handler)
+    ensureThemeMode()
+    var pending Option<fn() void> = .Some($handler)
+    themeMode.Edit(fn(&state themeModeState) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        state.changed.Connect($callback)
+    })
 }
 
-// Stops a handler added with ConnectThemeModeChanged.
 fn DisconnectThemeModeChanged(id i32) void {
-    DisconnectObjectEvent(ensureThemeMode(), "changed", id)
+    themeMode.Edit(fn(&state themeModeState) void capture(id) { state.changed.Disconnect(id) })
 }

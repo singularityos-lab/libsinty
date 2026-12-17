@@ -3,9 +3,6 @@ package sinty
 import sit
 
 import sinty.collections as vectors
-import sit.gio
-import sit.glib
-import sit.gobject
 import std.bytes
 import std.concurrent
 import texts
@@ -39,10 +36,8 @@ struct StartupMilestoneAt {
 struct startupDone {
     index i32
     elapsedUs i64
-    object usize
-    data usize
-    size u64
-    hasData bool
+    value Option<Variant>
+    data Option<own bytes.Bytes>
     reused bool
     failed bool
     cancelled bool
@@ -119,6 +114,11 @@ struct StartupRunner<A> {
 
     // Returns the code of the messages the runner owns: this one and the
     // next.
+    fn drop(&self) void {
+        self.source.Cancel()
+        self.Context.close()
+    }
+
     fn Code(self) u64 {
         self.code
     }
@@ -207,7 +207,7 @@ struct StartupRunner<A> {
     fn Cancel(&self) void {
         if !self.Running return
         self.source.Cancel()
-        SetObjectNumber(self.Context.pointer, contextKeyCancelled(), 1.0)
+        self.Context.setNumber(contextKeyCancelled(), 1.0)
         var index = 0
         while index < self.Plan.Len() {
             const entry = self.Plan.At(index)
@@ -255,7 +255,7 @@ struct StartupRunner<A> {
             priorityDefault(),
             StartupLingerMs(),
             fn() bool capture(context, index) {
-                SetObjectNumber(context.pointer, lingerKey(index), 1.0)
+                context.setNumber(lingerKey(index), 1.0)
                 context.wake()
                 false
             }
@@ -678,7 +678,7 @@ struct StartupRunner<A> {
         discard sit.AddIdle(
             priority,
             fn() bool capture(context, index) {
-                SetObjectNumber(context.pointer, idleKey(index), 1.0)
+                context.setNumber(idleKey(index), 1.0)
                 context.wake()
                 false
             }
@@ -905,7 +905,6 @@ struct StartupRunner<A> {
         if !hasFailure(error) {
             error = self.applyWorker(&state, index, done)
         }
-        releaseDone(done)
         self.endTask(index, error)
         self.workers = self.workers - 1
         self.pump(&state)
@@ -933,7 +932,7 @@ struct StartupRunner<A> {
                     Some(run): {
                         self.openSlice(index, false)
                         const value = StartupResult {
-                            pointer = donePointer(done)
+                            value = done.value
                         }
                         const context = self.Context.copy()
                         failure = failureOf(run(&state, context, value))
@@ -980,11 +979,11 @@ struct StartupRunner<A> {
     }
 
     fn wakeUp(&self, &state A) void {
-        const pointer = self.Context.pointer
+        const context = self.Context.copy()
         var index = 0
         while index < self.Plan.Len() {
-            if ObjectNumber(pointer, lingerKey(index), 0.0) != 0.0 {
-                ForgetObjectData(pointer, lingerKey(index))
+            if context.number(lingerKey(index), 0.0) != 0.0 {
+                context.forget(lingerKey(index))
                 const entry = self.Plan.At(index)
                 const running = match entry.State {
                     Running: true
@@ -1008,8 +1007,8 @@ struct StartupRunner<A> {
         }
         index = 0
         while index < self.Plan.Len() {
-            if ObjectNumber(pointer, idleKey(index), 0.0) != 0.0 {
-                ForgetObjectData(pointer, idleKey(index))
+            if context.number(idleKey(index), 0.0) != 0.0 {
+                context.forget(idleKey(index))
                 self.runIdle(&state, index)
             }
             if self.Context.released(index) {
@@ -1113,7 +1112,7 @@ struct StartupRunner<A> {
 // code and the code after it.
 fn NewStartupRunner<A>(
     $plan StartupPlan<A>,
-    app gio.Application,
+    app sit.Application,
     request StartupRequest,
     emitter Emitter,
     code u64
@@ -1133,9 +1132,7 @@ fn NewStartupRunner<A>(
         predicted.Push(-1)
         index = index + 1
     }
-    const cpus = i32.From(glib.GetNumProcessors()) else {
-        panic("processor count out of range")
-    }
+    const cpus = processorCount()
     var workers = cpus / 2
     if workers > 4 {
         workers = 4
@@ -1178,10 +1175,8 @@ fn emptyDone(index i32, elapsed i64) startupDone {
     startupDone {
         index = index
         elapsedUs = elapsed
-        object = 0
-        data = 0
-        size = 0
-        hasData = false
+        value = .None
+        data = .None
         reused = false
         failed = false
         cancelled = false
@@ -1192,18 +1187,11 @@ fn emptyDone(index i32, elapsed i64) startupDone {
 fn workerDone(
     index i32,
     elapsed i64,
-    result Result<Option<gobject.Object>, StartupError>
+    result Result<Option<Variant>, StartupError>
 ) startupDone {
     var done = emptyDone(index, elapsed)
     match result {
-        Ok(found): {
-            match found {
-                Some(object): {
-                    done.object = pointerAddress(gobject.Ref(object.Pointer()))
-                }
-                None: {}
-            }
-        }
+        Ok(found): { done.value = found }
         Err(error): {
             done.failed = true
             done.cancelled = error.Cancelled
@@ -1221,14 +1209,7 @@ fn cachedDone(
     var done = emptyDone(index, elapsed)
     match result {
         Ok(made): {
-            const size = made.data.Len() else {
-                done.failed = true
-                done.message = "cached result is closed"
-                return done
-            }
-            done.data = rawCopyOf(made.data, size)
-            done.size = size
-            done.hasData = true
+            done.data = .Some($made.data)
             done.reused = made.reused
         }
         Err(error): {
@@ -1241,49 +1222,17 @@ fn cachedDone(
 }
 
 fn deliverDone($done startupDone) transferable fn(&startupInbox) void {
-    fn(&inbox startupInbox) void capture($done) {
-        inbox.done.Push(copyDone(done))
-    }
-}
-
-fn copyDone(done startupDone) startupDone {
-    startupDone {
-        index = done.index
-        elapsedUs = done.elapsedUs
-        object = done.object
-        data = done.data
-        size = done.size
-        hasData = done.hasData
-        reused = done.reused
-        failed = done.failed
-        cancelled = done.cancelled
-        message = done.message + ""
-    }
-}
-
-fn donePointer(done startupDone) *void {
-    if done.object == 0 return noPointer()
-    // SAFETY: the worker took a reference, released after the apply.
-    unsafe {
-        return pointerFromAddress<*void>(done.object)
+    var pending Option<startupDone> = .Some($done)
+    fn(&inbox startupInbox) void capture(var $pending) {
+        const report = replace pending with .None else { return }
+        inbox.done.Push($report)
     }
 }
 
 fn doneBytes(done startupDone) own bytes.Bytes {
-    if !done.hasData return bytes.FromText("")
-    rawToBytes(done.data, done.size)
-}
-
-fn releaseDone(done startupDone) void {
-    if done.object != 0 {
-        // SAFETY: drops the reference the worker took.
-        unsafe {
-            gobject.Unref(pointerFromAddress<*void>(done.object))
-        }
-    }
-    if done.hasData {
-        releaseRaw(done.data)
-    }
+    const found = done.data else { return bytes.FromText("") }
+    const copied = found.Copy() else { return bytes.FromText("") }
+    $copied
 }
 
 fn releaseStartupMemory() void {

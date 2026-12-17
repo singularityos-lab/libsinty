@@ -3,7 +3,7 @@ package sinty
 import sinty.collections as col
 import sinty.json as sjson
 import sit.gio
-import sit.glib
+import sit
 import std.json as tree
 import std.parse
 import std.text
@@ -389,19 +389,43 @@ fn ProfileAreaPathSegment(id String) String {
 
 // A settings area a process offers to profiles over D-Bus: profiles read
 // a snapshot of its options and apply saved values to it.
+struct profileBinding {
+    settings gio.Settings
+    key String
+    listener u64
+}
+
+struct profileAreaState {
+    info String
+    bindings col.Map<profileBinding>
+    bus Option<Bus>
+}
+
+@threadlocal
+var profileAreas col.Map<profileAreaState> = col.NewMap<profileAreaState>()
+
+fn editProfileArea(id String, change fn(&profileAreaState) void) void {
+    profileAreas.Edit(fn(&areas col.Map<profileAreaState>) void capture(id, change) {
+        discard areas.Edit(id, change)
+    })
+}
+
 struct ProfileArea {
-    pointer *void
+    id String
 
     // Returns what the area is called and which options it has.
     fn Info(self) ProfileAreaInfo {
-        match ProfileAreaInfoFromData(ObjectText(self.pointer, "info")) {
+        var data = ""
+        editProfileArea(self.id, fn(&state profileAreaState) void capture(&data) { data = text.Copy(state.info) })
+        match ProfileAreaInfoFromData(data) {
             Some(info): info
             None: NewProfileAreaInfo("", "", "")
         }
     }
 
     fn storeInfo(self, info ProfileAreaInfo) void {
-        SetObjectText(self.pointer, "info", info.ToData())
+        const data = info.ToData()
+        editProfileArea(self.id, fn(&state profileAreaState) void capture(data) { state.info = text.Copy(data) })
     }
 
     // Adds an option whose value the read and write handlers of Export
@@ -451,27 +475,29 @@ struct ProfileArea {
     ) ProfileOption {
         const key = text.Copy(option.Key)
         discard self.Add(option.Clone())
-        SetObjectReference(self.pointer, "settings." + key, settings.Pointer())
-        SetObjectText(self.pointer, "settings-key." + key, settingsKey)
-        const pointer = self.pointer
-        // FCS4001: the handler lives as long as the settings object.
-        discard WatchSetting(
-            settings,
-            settingsKey,
-            fn() void capture(pointer, $key) {
-                var keys = texts.NewList()
-                keys.Append(text.Copy(key))
-                ProfileArea { pointer = pointer }.NotifyChanged(keys)
-            }
-        )
+        const id = self.id + ""
+        const listener = WatchSetting(settings, settingsKey, fn() void capture(id, key) {
+            var keys = texts.NewList()
+            keys.Append(text.Copy(key))
+            ProfileArea { id = id + "" }.NotifyChanged(keys)
+        })
+        var previous Option<profileBinding> = .None
+        editProfileArea(id, fn(&state profileAreaState) void capture(key, settings, settingsKey, listener, &previous) {
+            previous = state.bindings.Remove(key)
+            state.bindings.Set(key, profileBinding { settings = settings key = text.Copy(settingsKey) listener = listener })
+        })
+        match previous {
+            Some(bound): bound.settings.Disconnect(bound.listener)
+            None: {}
+        }
         option.Clone()
     }
 
     // Announces that options changed, once the area is exported.
     fn NotifyChanged(self, keys texts.List) void {
-        const connection = ObjectPointer(self.pointer, "bus")
-        if isNull(connection) return
-        const bus = Bus { pointer = connection }
+        var connection Option<Bus> = .None
+        editProfileArea(self.id, fn(&state profileAreaState) void capture(&connection) { connection = state.bus })
+        const bus = connection else { return }
         bus.Emit(
             self.ObjectPath(),
             ProfileAreaInterface(),
@@ -485,30 +511,22 @@ struct ProfileArea {
         ProfileAreaPathPrefix() + ProfileAreaPathSegment(self.Info().Id)
     }
 
-    fn boundSettings(self, key String) Option<gio.Settings> {
-        const found = ObjectPointer(self.pointer, "settings." + key)
-        if isNull(found) return .None
-        .Some(gio.SettingsFrom(found, false))
+    fn boundSettings(self, key String) Option<profileBinding> {
+        var binding Option<profileBinding> = .None
+        editProfileArea(self.id, fn(&state profileAreaState) void capture(key, &binding) {
+            discard state.bindings.Visit(key, fn(bound profileBinding) void capture(&binding) {
+                binding = .Some(profileBinding {
+                    settings = bound.settings key = text.Copy(bound.key) listener = bound.listener
+                })
+            })
+        })
+        binding
     }
 
-    fn readValue(
-        self,
-        key String,
-        read fn(String) Option<String>
-    ) Option<String> {
-        match self.boundSettings(key) {
-            Some(settings): {
-                const settingsKey = ObjectText(
-                    self.pointer,
-                    "settings-key." + key
-                )
-                match SettingsValue(settings, settingsKey) {
-                    Some(value): .Some(VariantToJson(value))
-                    None: .None
-                }
-            }
-            None: read(key)
-        }
+    fn readValue(self, key String, read fn(String) Option<String>) Option<String> {
+        const bound = self.boundSettings(key) else { return read(key) }
+        const value = SettingsValue(bound.settings, bound.key) else { return .None }
+        .Some(VariantToJson(value))
     }
 
     fn writeValue(
@@ -517,14 +535,12 @@ struct ProfileArea {
         json String,
         write fn(String, String) void
     ) void {
-        const settings = match self.boundSettings(key) {
-            Some(found): found
-            None: {
-                write(key, json)
-                return
-            }
+        const bound = self.boundSettings(key) else {
+            write(key, json)
+            return
         }
-        const settingsKey = ObjectText(self.pointer, "settings-key." + key)
+        const settings = bound.settings
+        const settingsKey = bound.key
         const current = match SettingsValue(settings, settingsKey) {
             Some(found): found
             None: {
@@ -537,7 +553,7 @@ struct ProfileArea {
                 discard SetSettingsValue(settings, settingsKey, value)
             }
             None: {
-                glib.Warning(
+                sit.Warning(
                     "",
                     "profiles: bad value for " + self.Info().Id + "." + key
                 )
@@ -637,27 +653,27 @@ struct ProfileArea {
         $read fn(String) Option<String>,
         $write fn(String, String) void
     ) Option<own Export> {
-        const pointer = self.pointer
+        const id = self.id + ""
         const exported = bus.Export(
             self.ObjectPath(),
             profileAreaXml(),
             ProfileAreaInterface(),
             fn(invocation Invocation, parameters Variant) void capture(
-                pointer,
+                id,
                 $read,
                 $write
             ) {
-                const area = ProfileArea { pointer = pointer }
+                const area = ProfileArea { id = id + "" }
                 area.call(invocation, parameters, read, write)
             }
         )
         match exported {
             Ok(found): {
-                SetObjectReference(self.pointer, "bus", bus.Pointer())
+                editProfileArea(self.id, fn(&state profileAreaState) void capture(bus) { state.bus = .Some(bus) })
                 .Some(found)
             }
             Err(problem): {
-                glib.Warning(
+                sit.Warning(
                     "",
                     "profiles: could not export area " + self.Info().Id +
                     ": " + problem
@@ -684,21 +700,20 @@ struct ProfileArea {
 
     // Forgets the bus once the export is dropped.
     fn Unexported(self) void {
-        ForgetObjectData(self.pointer, "bus")
+        editProfileArea(self.id, fn(&state profileAreaState) void { state.bus = .None })
     }
 }
 
 // Returns an area with no options, not yet exported.
 fn NewProfileArea(id String, label String, iconName String) ProfileArea {
-    const owner = profilesClientObject()
-    const key = "profile-area." + id
-    const kept = ObjectPointer(owner, key)
-    if !isNull(kept) return ProfileArea { pointer = kept }
-    const object = NewStateObject()
-    const area = ProfileArea { pointer = object.Pointer() }
-    SetObjectReference(owner, key, object.Pointer())
-    area.storeInfo(NewProfileAreaInfo(id, label, iconName))
-    area
+    const info = NewProfileAreaInfo(id, label, iconName)
+    profileAreas.Edit(fn(&areas col.Map<profileAreaState>) void capture(id, info) {
+        if areas.Has(id) return
+        areas.Set(id, profileAreaState {
+            info = info.ToData() bindings = col.NewMap<profileBinding>() bus = .None
+        })
+    })
+    ProfileArea { id = text.Copy(id) }
 }
 
 fn requiredText(&object tree.Object, key String) Option<String> {

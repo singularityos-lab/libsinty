@@ -5,17 +5,6 @@ import sit
 import std.text
 import texts
 
-extern c fn bufferSaveHistory(buffer *void) *void
-as sit_text_buffer_save_history
-
-extern c fn bufferRestoreHistory(buffer *void, history *void) i32
-as sit_text_buffer_restore_history
-
-extern c fn entrySaveHistory(entry *void) *void as sit_text_save_history
-
-extern c fn entryRestoreHistory(entry *void, history *void) i32
-as sit_text_restore_history
-
 struct pendingScroll {
     scrolled sit.ScrolledWindow
     horizontal f64
@@ -34,7 +23,7 @@ struct MigrationWidgets {
     focusWindow Option<sit.Window>
     focusPath String
     focusState Option<Variant>
-    buffers vectors.Vec<usize>
+    buffers vectors.Vec<u64>
 
     // Lists the saved widgets the last Apply did not find.
     fn Missing(self) texts.List {
@@ -90,9 +79,12 @@ struct MigrationWidgets {
                 None: {}
             }
         }
-        if isKind(widget, sit.WindowType()) {
-            captureWindow(sit.WindowFrom(widget.Pointer(), false), &values)
-            any = true
+        match widget.AsWindow() {
+            Some(window): {
+                captureWindow(window, &values)
+                any = true
+            }
+            None: {}
         }
         if self.captureText(widget, &values, path) {
             any = true
@@ -115,38 +107,39 @@ struct MigrationWidgets {
         &values VariantBuilder,
         path String
     ) bool {
-        if isKind(widget, sit.TextViewType()) && !stateful(widget) {
-            const textView = sit.TextViewFrom(widget.Pointer(), false)
-            const buffer = textView.GetBuffer()
-            const address = pointerAddress(buffer.Pointer())
-            if usizeSeen(self.buffers, address) return false
-            self.buffers.Push(address)
-            self.captureBuffer(buffer, &values, path)
-            return true
+        if !stateful(widget) {
+            match widget.AsTextView() {
+                Some(textView): {
+                    const buffer = textView.GetBuffer()
+                    const identity = buffer.Identity()
+                    if migrationBufferSeen(self.buffers, identity) return false
+                    self.buffers.Push(identity)
+                    self.captureBuffer(buffer, &values, path)
+                    return true
+                }
+                None: {}
+            }
         }
-        if isKind(widget, sit.LabelType()) {
-            const label = sit.LabelFrom(widget.Pointer(), false)
-            if !label.GetSelectable() return false
-            values.AddEntry("selection", labelSelection(label))
-            return true
+        match widget.AsLabel() {
+            Some(label): {
+                if !label.GetSelectable() return false
+                values.AddEntry("selection", labelSelection(label))
+                return true
+            }
+            None: {}
         }
-        if !isKind(widget, sit.TextType()) return false
-        const entry = sit.TextFrom(widget.Pointer(), false)
+        const entry = widget.AsText() else { return false }
         values.AddEntry("text", VariantText(entry.GetText()))
         values.AddEntry("position", VariantInt32(entry.GetPosition()))
         values.AddEntry("selection", entrySelection(entry))
         if !entry.GetEnableUndo() return true
-        // SAFETY: the entry is live and the history comes back owned.
-        unsafe {
-            const history = VariantFromFull(entrySaveHistory(entry.Pointer()))
-            match history {
-                Some(saved): {
-                    values.AddEntry("history", saved)
-                }
-                None: {
-                    self.unsupported.Append(text.Copy(path))
-                }
-            }
+        const history = entry.SaveHistory() else {
+            self.unsupported.Append(text.Copy(path))
+            return true
+        }
+        match variantFromFoundation(history) {
+            Some(saved): values.AddEntry("history", saved)
+            None: self.unsupported.Append(text.Copy(path))
         }
         true
     }
@@ -178,17 +171,13 @@ struct MigrationWidgets {
         values.AddEntry("modified", VariantBool(buffer.GetModified()))
         values.AddEntry("tags", bufferTags(buffer))
         if !buffer.GetEnableUndo() return
-        // SAFETY: the buffer is live and the history comes back owned.
-        unsafe {
-            const history = VariantFromFull(bufferSaveHistory(buffer.Pointer()))
-            match history {
-                Some(saved): {
-                    values.AddEntry("history", saved)
-                }
-                None: {
-                    self.unsupported.Append(text.Copy(path))
-                }
-            }
+        const history = buffer.SaveHistory() else {
+            self.unsupported.Append(text.Copy(path))
+            return
+        }
+        match variantFromFoundation(history) {
+            Some(saved): values.AddEntry("history", saved)
+            None: self.unsupported.Append(text.Copy(path))
         }
     }
 
@@ -211,7 +200,7 @@ struct MigrationWidgets {
             match saved {
                 Some(values): {
                     found.Append($text.Copy(at.path))
-                    if isKind(at.widget, sit.WindowType()) {
+                    if at.path == "/" {
                         focus = values.LookupText("focus", "")
                         focusVisible = optionalBool(values, "focus-visible")
                     }
@@ -226,9 +215,7 @@ struct MigrationWidgets {
         self.focusState = .None
         if focus != "" {
             if !grabPath(window, focus, findWidget(state, focus)) {
-                self.focusWindow = .Some(
-                    sit.WindowFrom(window.Pointer(), false)
-                )
+                self.focusWindow = .Some(window)
                 self.focusPath = text.Copy(focus)
                 self.focusState = findWidget(state, focus)
             }
@@ -236,7 +223,7 @@ struct MigrationWidgets {
         match focusVisible {
             Some(visible): {
                 if focus == "" {
-                    window.UnsetRootFocus()
+                    window.UnsetFocus()
                 }
                 window.SetFocusVisible(visible)
             }
@@ -259,31 +246,34 @@ struct MigrationWidgets {
     }
 
     fn applyWidget(&self, widget sit.Widget, values Variant) void {
-        if isKind(widget, sit.WindowType()) {
-            applyWindow(sit.WindowFrom(widget.Pointer(), false), values)
+        match widget.AsWindow() {
+            Some(window): applyWindow(window, values)
+            None: {}
         }
         applyText(widget, values)
         applySelection(widget, values)
         match values.Lookup("scroll") {
             Some(scroll): {
-                if isKind(widget, sit.ScrolledWindowType()) {
-                    self.scrolls.Push(pendingScroll {
-                        scrolled = sit.ScrolledWindowFrom(
-                            widget.Pointer(),
-                            false
-                        )
-                        horizontal = scroll.At(0).Double()
-                        vertical = scroll.At(1).Double()
-                    })
+                match widget.AsScrolledWindow() {
+                    Some(scrolled): {
+                        self.scrolls.Push(pendingScroll {
+                            scrolled = scrolled
+                            horizontal = scroll.At(0).Double()
+                            vertical = scroll.At(1).Double()
+                        })
+                    }
+                    None: {}
                 }
             }
             None: {}
         }
         applyValues(widget, values)
         applyContainers(widget, values)
-        if values.LookupBool("open", false) &&
-            isKind(widget, sit.PopoverType()) {
-            self.popovers.Push(sit.PopoverFrom(widget.Pointer(), false))
+        if values.LookupBool("open", false) {
+            match widget.AsPopover() {
+                Some(popover): self.popovers.Push(popover)
+                None: {}
+            }
         }
         applyLists(widget, values)
         match values.Lookup("stateful") {
@@ -343,9 +333,7 @@ struct MigrationWidgets {
         match window {
             Some(target): {
                 if !grabPath(target, self.focusPath, self.focusState) {
-                    self.focusWindow = .Some(
-                        sit.WindowFrom(target.Pointer(), false)
-                    )
+                    self.focusWindow = .Some(target)
                     return false
                 }
             }
@@ -368,13 +356,13 @@ fn NewMigrationWidgets() MigrationWidgets {
         focusWindow = .None
         focusPath = ""
         focusState = .None
-        buffers = vectors.NewVec<usize>()
+        buffers = vectors.NewVec<u64>()
     }
 }
 
-fn usizeSeen(list vectors.Vec<usize>, value usize) bool {
+fn migrationBufferSeen(list vectors.Vec<u64>, value u64) bool {
     var seen = false
-    list.Each(fn(index i32, item usize) void capture(&seen, value) {
+    list.Each(fn(index i32, item u64) void capture(&seen, value) {
         discard index
         if item == value {
             seen = true

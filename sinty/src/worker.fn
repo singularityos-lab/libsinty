@@ -1,46 +1,58 @@
 package sinty
 
-import sit.gio
+import sinty.collections as col
+import sit
+import std.concurrent
+import std.format
 
-extern c fn workerRun(
-    work *void,
-    workData *void,
-    workDestroy *void,
-    done *void,
-    doneData *void,
-    doneDestroy *void
-) i32 as sinty_worker_run
+extern c fn workerRun(work *void, data *void, destroy *void) i32 as sinty_worker_run
 
-// Runs work on a worker thread, then done on the thread of the default
-// main context. Work must only touch values that are safe to share, such
-// as data it hands to done through a state object. Returns false when the
-// job could not be queued.
+@threadlocal
+var workerCompletions col.Map<fn() void> = col.NewMap<fn() void>()
+
+@threadlocal
+var nextWorkerCompletion u64 = 0
+
+fn takeWorkerCompletion(key String) Option<fn() void> {
+    workerCompletions.Edit(fn(&callbacks col.Map<fn() void>) Option<fn() void> capture(key) {
+        callbacks.Remove(key)
+    })
+}
+
+/// Runs work on a worker thread and delivers done on the calling UI loop.
 fn RunInThread($work fn() void, $done fn() void) bool {
+    const id = nextWorkerCompletion.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const key = format.U64(id)
+    var pending Option<fn() void> = .Some($done)
+    workerCompletions.Edit(fn(&callbacks col.Map<fn() void>) void capture(key, &pending) {
+        const callback = replace pending with .None else { return }
+        callbacks.Set(key, $callback)
+    })
+    const dispatcher = sit.GetUiDispatcher()
     const job = cCallback<extern c fn(*void) void>(
-        fn() void capture($work) {
+        fn() void capture($work, dispatcher, key) {
             work()
+            dispatcher.Post(fn() void capture(key) {
+                const done = takeWorkerCompletion(key) else { return }
+                done()
+            })
         },
         userData = 1
     )
-    const finish = cCallback<extern c fn(*void) void>(
-        fn() void capture($done) {
-            done()
-        },
-        userData = 1
-    )
-    const jobNative = $job.IntoNative()
-    const finishNative = $finish.IntoNative()
-    // SAFETY: the native side calls each trampoline once, then its release.
+    const native = $job.IntoNative()
+    var queued = false
     unsafe {
-        return workerRun(
-            pointerFromAddress<*void>(pointerAddress(jobNative.Function)),
-            jobNative.Data,
-            pointerFromAddress<*void>(pointerAddress(jobNative.Destroy)),
-            pointerFromAddress<*void>(pointerAddress(finishNative.Function)),
-            finishNative.Data,
-            pointerFromAddress<*void>(pointerAddress(finishNative.Destroy))
+        queued = workerRun(
+            pointerFromAddress<*void>(pointerAddress(native.Function)),
+            native.Data,
+            pointerFromAddress<*void>(pointerAddress(native.Destroy))
         ) != 0
     }
+    if !queued { discard takeWorkerCompletion(key) }
+    queued
 }
 
 // Runs work on a worker thread, then hands what it returns to done on the
@@ -52,11 +64,11 @@ fn RunWithResult<T>($work transferable fn() T, $done fn(T) void) bool {
 
 // Keeps a worker cancellation request alive through the blocking call.
 fn RunCancellable<T>(
-    stop gio.Cancellable,
-    $work transferable fn(gio.Cancellable) T,
+    stop concurrent.Cancellation,
+    $work transferable fn(concurrent.Cancellation) T,
     $done fn(T) void
 ) bool {
-    const request = gio.CancellableFrom(stop.Pointer(), false)
+    const request = stop.Clone()
     runWorker<T>(fn() T capture($work, $request) { work(request) }, $done)
 }
 
