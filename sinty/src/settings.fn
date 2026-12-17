@@ -2,7 +2,6 @@ package sinty
 
 import sit.gio
 import sit.glib
-import sit.gobject
 import std.process
 import std.text
 import texts
@@ -34,27 +33,10 @@ extern c fn settingsNewFull(
     path *const u8
 ) *void as g_settings_new_full
 
-extern c fn settingsGetStrv(
-    settings *void,
-    key *const u8
-) **u8 as g_settings_get_strv
-
-extern c fn settingsSetStrv(
-    settings *void,
-    key *const u8,
-    values **u8
-) i32 as g_settings_set_strv
-
-extern c fn schemaListKeys(schema *void) **u8 as g_settings_schema_list_keys
-
-extern c fn settingsReset(
-    settings *void,
-    key *const u8
-) void as g_settings_reset
-
 // Opens a settings schema when it is installed.
 fn SafeSettings(schema String) Option<gio.Settings> {
-    if !gio.SchemaHasKey(schema, "") return .None
+    const installed = gio.SettingsSchemaLookup(schema) else { return .None }
+    discard installed
     .Some(gio.NewSettings(schema))
 }
 
@@ -102,7 +84,10 @@ fn executableDirectory() String {
 // installed, a data/gschemas.compiled beside the executable is used, as
 // in a development build.
 fn AppSettings(schema String) Option<gio.Settings> {
-    if gio.SchemaHasKey(schema, "") return .Some(gio.NewSettings(schema))
+    match SafeSettings(schema) {
+        Some(found): { return .Some(found) }
+        None: {}
+    }
     const directory = executableDirectory()
     if directory == "" return .None
     const data = directory + "/data"
@@ -134,49 +119,15 @@ fn AppSettings(schema String) Option<gio.Settings> {
 
 // Opens a relocatable schema at a path, when the schema is installed.
 fn PathSettings(schema String, path String) Option<gio.Settings> {
-    const named = glib.NewCText(schema)
-    const located = glib.NewCText(path)
-    // SAFETY: the schema is released once; the settings keep a ref.
-    unsafe {
-        const source = schemaSourceDefault()
-        if isNull(source) return .None
-        const found = schemaSourceLookup(source, named.Pointer(), 1)
-        if isNull(found) return .None
-        const settings = settingsNewFull(
-            found,
-            nullPointer(),
-            located.Pointer()
-        )
-        schemaUnref(found)
-        return .Some(gio.SettingsFrom(settings, true))
-    }
+    const installed = gio.SettingsSchemaLookup(schema) else { return .None }
+    discard installed
+    .Some(gio.NewSettingsWithPath(schema, path))
 }
 
 // Returns every key of an installed schema.
 fn SchemaKeys(schema String) texts.List {
-    var found = texts.NewList()
-    const named = glib.NewCText(schema)
-    // SAFETY: the schema and the key vector are released here.
-    unsafe {
-        const source = schemaSourceDefault()
-        if isNull(source) return found
-        const located = schemaSourceLookup(source, named.Pointer(), 1)
-        if isNull(located) return found
-        const keys = schemaListKeys(located)
-        schemaUnref(located)
-        if isNull(pointerCast<*void>(keys)) return found
-        var index usize = 0
-        while true {
-            const slot = pointerFromAddress<**u8>(
-                pointerAddress(pointerCast<*void>(keys)) + index * 8
-            )
-            if isNull(*slot) break
-            found.Append(glib.TextFromPointer(*slot))
-            index += 1
-        }
-        freeVector(keys)
-    }
-    found
+    const located = gio.SettingsSchemaLookup(schema) else { return texts.NewList() }
+    located.ListKeys()
 }
 
 // Resets every key of a schema to its default.
@@ -184,35 +135,14 @@ fn ResetSettings(settings gio.Settings, schema String) void {
     const keys = SchemaKeys(schema)
     var index = 0
     while index < keys.Len() {
-        const named = glib.NewCText(keys.At(index))
-        // SAFETY: the key outlives the call.
-        unsafe {
-            settingsReset(settings.Pointer(), named.Pointer())
-        }
+        settings.Reset(keys.At(index))
         index += 1
     }
 }
 
 // Reads a list of strings.
 fn SettingsStrings(settings gio.Settings, key String) texts.List {
-    var found = texts.NewList()
-    const named = glib.NewCText(key)
-    // SAFETY: the vector is owned, copied and freed here.
-    unsafe {
-        const values = settingsGetStrv(settings.Pointer(), named.Pointer())
-        if isNull(pointerCast<*void>(values)) return found
-        var index usize = 0
-        while true {
-            const slot = pointerFromAddress<**u8>(
-                pointerAddress(pointerCast<*void>(values)) + index * 8
-            )
-            if isNull(*slot) break
-            found.Append(glib.TextFromPointer(*slot))
-            index += 1
-        }
-        freeVector(values)
-    }
-    found
+    settings.GetStrv(key)
 }
 
 // Writes a list of strings.
@@ -221,21 +151,15 @@ fn SetSettingsStrings(
     key String,
     values texts.List
 ) void {
-    const named = glib.NewCText(key)
-    const vector = newtextVector(values)
-    // SAFETY: the key and the vector outlive the call, which copies them.
-    unsafe {
-        discard settingsSetStrv(
-            settings.Pointer(),
-            named.Pointer(),
-            vector.Pointer()
-        )
-    }
+    discard settings.SetStrv(key, values)
 }
 
 // Calls a handler whenever a key changes; returns the handler id.
 fn WatchSetting(settings gio.Settings, key String, $changed fn() void) u64 {
-    gobject.ConnectNotice(settings.Pointer(), "changed::" + key, $changed)
+    settings.OnChanged(key, fn(changedKey String) void capture($changed) {
+        discard changedKey
+        changed()
+    })
 }
 
 fn desktopHas(key String) bool {
@@ -272,7 +196,7 @@ fn SetSettingsValue(settings gio.Settings, key String, value Variant) bool {
 }
 
 fn settingsAccepts(settings gio.Settings, key String) bool {
-    if gio.SettingsHasKey(settings, key) return true
+    if settings.ListKeys().Contains(key) return true
     glib.Warning(
         "Singularity",
         "Attempt to write unknown gsettings key '" + key + "'; ignored."
@@ -311,21 +235,12 @@ fn FileHistoryEnabled() bool {
             return true
         }
     }
-    if !gio.SettingsHasKey(settings, "remember-recent-files") return true
+    if !settings.ListKeys().Contains("remember-recent-files") return true
     settings.GetBoolean("remember-recent-files")
 }
 
 // Calls handler with the key each time a setting changes, and returns the
 // handler id.
 fn OnSettingsChanged(settings gio.Settings, $handler fn(String) void) u64 {
-    const callback = cCallback<extern c fn(*void, *const u8, *void) void>(
-        fn(source *void, key *const u8) void capture($handler) {
-            discard source
-            handler(glib.TextFromPointer(key))
-        },
-        userData = 3
-    )
-    const native = $callback.IntoNative()
-    gobject.Connect(settings.Pointer(), "changed", pointerAddress(native.Function), native.Data,
-        pointerAddress(native.Destroy))
+    settings.OnChanged("", $handler)
 }
