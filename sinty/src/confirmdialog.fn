@@ -1,11 +1,24 @@
 package sinty
 
+import sinty.collections as col
 import sinty.i18n
 import sit
+import std.format
 import std.text
 
-fn confirmDialogKey(key String) String {
-    "confirm-dialog-" + key
+struct confirmState {
+    answered bool
+    keepsOpen bool
+    escape ConfirmResponse
+    handlers col.Vec<fn(ConfirmResponse) void>
+}
+
+@threadlocal
+var confirmations col.Map<confirmState> = col.NewMap<confirmState>()
+
+fn confirmId(window sit.Window) String {
+    const id = window.Id()
+    format.U64((u64.From(id.Generation) << 32) | u64.From(id.Slot))
 }
 
 // Holds an app dialog that asks one question: an optional icon and text,
@@ -14,81 +27,86 @@ struct ConfirmDialog {
     // Holds the dialog.
     Dialog AppDialog
 
-    fn pointer(self) *void {
-        self.Dialog.Window.Pointer()
-    }
+    cancel sit.Button
+    primary sit.Button
+    secondary sit.Button
+    custom sit.Box
 
-    fn part(self, key String) sit.Widget {
-        sit.WidgetFrom(ObjectPointer(self.pointer(), confirmDialogKey(key)),
-            false)
-    }
-
-    fn button(self, key String) sit.Button {
-        sit.ButtonFrom(ObjectPointer(self.pointer(), confirmDialogKey(key)),
-            false)
-    }
-
-    // Calls a handler with the answer; closing the window answers Cancel.
+    /// Calls a handler with the answer.
     fn OnResponse(self, $handler fn(ConfirmResponse) void) void {
-        OnObjectText(self.pointer(), confirmDialogKey("response"),
-            fn(word String) void capture($handler) {
-                handler(confirmResponseOf(word))
+        const key = confirmId(self.Dialog.Window)
+        var pending = Option<fn(ConfirmResponse) void>.Some(handler)
+        confirmations.Edit(fn(&records col.Map<confirmState>) void capture(key, &pending) {
+            discard records.Edit(key, fn(&state confirmState) void capture(&pending) {
+                const call = replace pending with .None else { return }
+                state.handlers.Push($call)
             })
+        })
     }
 
     // Tells whether Cancel is shown.
     fn HasCancel(self) bool {
-        self.part("cancel").GetVisible()
+        self.cancel.GetVisible()
     }
 
     // Shows or hides Cancel; without it Escape answers with the main
     // action.
     fn SetHasCancel(self, shown bool) void {
-        self.part("cancel").SetVisible(shown)
-        SetObjectText(self.pointer(), confirmDialogKey("escape"),
-            "cancel" if shown else "primary")
+        self.cancel.SetVisible(shown)
+        const response = if shown { ConfirmResponse.Cancel } else { ConfirmResponse.Primary }
+        const key = confirmId(self.Dialog.Window)
+        confirmations.Edit(fn(&records col.Map<confirmState>) void capture(key, response) {
+            discard records.Edit(key, fn(&state confirmState) void capture(response) { state.escape = response })
+        })
     }
 
     // Returns the label of Cancel.
     fn CancelLabel(self) String {
-        self.button("cancel").GetLabel()
+        self.cancel.GetLabel()
     }
 
     // Changes the label of Cancel.
     fn SetCancelLabel(self, label String) void {
-        self.button("cancel").SetLabel(label)
+        self.cancel.SetLabel(label)
     }
 
     // Returns the label of the main action.
     fn PrimaryLabel(self) String {
-        self.button("primary").GetLabel()
+        self.primary.GetLabel()
     }
 
     // Changes the label of the main action.
     fn SetPrimaryLabel(self, label String) void {
-        self.button("primary").SetLabel(label)
+        self.primary.SetLabel(label)
     }
 
     // Tells whether the main action closes the dialog.
     fn ClosesOnPrimary(self) bool {
-        ObjectText(self.pointer(), confirmDialogKey("keeps")) != "1"
+        const key = confirmId(self.Dialog.Window)
+        confirmations.Edit(fn(&records col.Map<confirmState>) bool capture(key) {
+            var closes = true
+            discard records.Visit(key, fn(state confirmState) void capture(&closes) { closes = !state.keepsOpen })
+            closes
+        })
     }
 
     // Keeps the dialog open after the main action, for one that checks
     // what was typed first.
     fn SetClosesOnPrimary(self, closes bool) void {
-        SetObjectText(self.pointer(), confirmDialogKey("keeps"),
-            "" if closes else "1")
+        const key = confirmId(self.Dialog.Window)
+        confirmations.Edit(fn(&records col.Map<confirmState>) void capture(key, closes) {
+            discard records.Edit(key, fn(&state confirmState) void capture(closes) { state.keepsOpen = !closes })
+        })
     }
 
     // Moves the keyboard focus to the main action.
     fn FocusPrimary(self) void {
-        discard self.button("primary").GrabFocus()
+        discard self.primary.GrabFocus()
     }
 
     // Shows the other action with a label and a colour.
     fn SetSecondary(self, label String, style ConfirmActionStyle) void {
-        const secondary = self.button("secondary")
+        const secondary = self.secondary
         secondary.SetLabel(label)
         secondary.SetVisible(true)
         confirmStyle(secondary, style)
@@ -97,18 +115,17 @@ struct ConfirmDialog {
     // Returns the box between the text and the buttons, for extra
     // controls.
     fn CustomArea(self) sit.Box {
-        sit.BoxFrom(ObjectPointer(self.pointer(), confirmDialogKey("custom")),
-            false)
+        self.custom
     }
 
     // Tells whether the main action can be pressed.
     fn PrimarySensitive(self) bool {
-        self.part("primary").GetSensitive()
+        self.primary.GetSensitive()
     }
 
     // Enables or disables the main action.
     fn SetPrimarySensitive(self, sensitive bool) void {
-        self.part("primary").SetSensitive(sensitive)
+        self.primary.SetSensitive(sensitive)
     }
 
     // Shows the dialog.
@@ -122,35 +139,57 @@ struct ConfirmDialog {
     }
 }
 
-// Wraps a dialog made by NewConfirmDialog.
-fn ConfirmDialogFrom(pointer *void) ConfirmDialog {
-    ConfirmDialog {
-        Dialog = AppDialog {
-            Window = sit.WindowFrom(pointer, false)
-            Content = sit.BoxFrom(
-                ObjectPointer(pointer, confirmDialogKey("content")), false)
-            close = sit.ButtonFrom(
-                ObjectPointer(pointer, confirmDialogKey("close")), false)
-        }
+fn confirmDialogRespond(window sit.Window, response ConfirmResponse, destroyed bool) void {
+    const key = confirmId(window)
+    var handlers = col.NewVec<fn(ConfirmResponse) void>()
+    const accepted = confirmations.Edit(fn(&records col.Map<confirmState>) bool capture(key, &handlers) {
+        var ready = false
+        discard records.Edit(key, fn(&state confirmState) void capture(&ready, &handlers) {
+            if state.answered return
+            state.answered = true
+            handlers = replace state.handlers with col.NewVec<fn(ConfirmResponse) void>()
+            ready = true
+        })
+        ready
+    })
+    if !accepted return
+    var index = 0
+    while index < handlers.Len() {
+        handlers.Visit(index, fn(handler fn(ConfirmResponse) void) void capture(response) { handler(response) })
+        index += 1
     }
-}
-
-fn confirmDialogRespond(pointer *void, response ConfirmResponse) void {
-    if ObjectText(pointer, confirmDialogKey("answered")) == "1" return
-    SetObjectText(pointer, confirmDialogKey("answered"), "1")
-    EmitObjectText(pointer, confirmDialogKey("response"),
-        confirmWord(response))
-    const keeps = ObjectText(pointer, confirmDialogKey("keeps")) == "1"
+    if destroyed return
     const primary = match response {
         Primary: true
         Secondary: false
         Cancel: false
     }
-    if primary && keeps {
-        SetObjectText(pointer, confirmDialogKey("answered"), "")
-        return
-    }
-    sit.WindowFrom(pointer, false).Destroy()
+    const closes = confirmations.Edit(fn(&records col.Map<confirmState>) bool capture(key, primary, &handlers) {
+        var closes = false
+        discard records.Edit(key, fn(&state confirmState) void capture(primary, &handlers, &closes) {
+            closes = !primary || !state.keepsOpen
+            if closes return
+            var additional = replace state.handlers with col.NewVec<fn(ConfirmResponse) void>()
+            while additional.Len() > 0 {
+                handlers.Push(additional.RemoveAt(0))
+            }
+            state.handlers = replace handlers with col.NewVec<fn(ConfirmResponse) void>()
+            state.answered = false
+        })
+        closes
+    })
+    if closes { window.Destroy() }
+}
+
+fn confirmDialogDestroyed(window sit.Window) void {
+    const key = confirmId(window)
+    const response = confirmations.Edit(fn(&records col.Map<confirmState>) ConfirmResponse capture(key) {
+        var response ConfirmResponse = .Cancel
+        discard records.Visit(key, fn(state confirmState) void capture(&response) { response = state.escape })
+        response
+    })
+    confirmDialogRespond(window, response, true)
+    confirmations.Edit(fn(&records col.Map<confirmState>) void capture(key) { discard records.Remove(key) })
 }
 
 fn confirmDialogButton(label String) sit.Button {
@@ -172,7 +211,7 @@ fn NewConfirmDialog(
     primaryStyle ConfirmActionStyle
 ) ConfirmDialog {
     const dialog = NewAppDialog(parent, title, 380, false)
-    const pointer = dialog.Window.Pointer()
+    const window = dialog.Window
     const box = sit.NewBox(.Vertical, 12)
     box.SetMarginTop(24)
     box.SetMarginBottom(20)
@@ -182,7 +221,7 @@ fn NewConfirmDialog(
         const shown = LargeIconName(iconName)
         const icon = sit.NewImageFromIconName(shown)
         icon.SetPixelSize(48)
-        IconMotionPlayWhenShown(sit.ImageFrom(icon.Pointer(), false))
+        IconMotionPlayWhenShown(icon)
         if text.EndsWith(shown, "-symbolic") {
             icon.AddCssClass("dim-label")
         }
@@ -201,40 +240,27 @@ fn NewConfirmDialog(
     row.SetHalign(.Center)
     row.SetMarginTop(8)
     const cancel = confirmDialogButton(i18n.Tr("Cancel"))
-    discard cancel.ConnectClicked(fn() void capture(pointer) {
-        confirmDialogRespond(pointer, .Cancel)
-    })
     row.Append(cancel)
     const secondary = confirmDialogButton("")
     secondary.SetVisible(false)
-    discard secondary.ConnectClicked(fn() void capture(pointer) {
-        confirmDialogRespond(pointer, .Secondary)
-    })
     row.Append(secondary)
     const primary = confirmDialogButton(primaryLabel)
     confirmStyle(primary, primaryStyle)
-    discard primary.ConnectClicked(fn() void capture(pointer) {
-        confirmDialogRespond(pointer, .Primary)
-    })
     row.Append(primary)
     box.Append(row)
     dialog.Content.Append(box)
-    SetObjectPointer(pointer, confirmDialogKey("content"),
-        dialog.Content.Pointer())
-    SetObjectPointer(pointer, confirmDialogKey("close"), dialog.close.Pointer())
-    SetObjectPointer(pointer, confirmDialogKey("custom"), custom.Pointer())
-    SetObjectPointer(pointer, confirmDialogKey("cancel"), cancel.Pointer())
-    SetObjectPointer(pointer, confirmDialogKey("secondary"),
-        secondary.Pointer())
-    SetObjectPointer(pointer, confirmDialogKey("primary"), primary.Pointer())
-    SetObjectText(pointer, confirmDialogKey("escape"), "cancel")
-    discard dialog.Window.ConnectDestroy(fn() void capture(pointer) {
-        if ObjectText(pointer, confirmDialogKey("answered")) == "1" return
-        SetObjectText(pointer, confirmDialogKey("answered"), "1")
-        const word = ObjectText(pointer, confirmDialogKey("escape"))
-        EmitObjectText(pointer, confirmDialogKey("response"), word)
+    const key = confirmId(window)
+    confirmations.Edit(fn(&records col.Map<confirmState>) void capture(key) {
+        records.Set(key, confirmState {
+            answered = false keepsOpen = false escape = .Cancel
+            handlers = col.NewVec<fn(ConfirmResponse) void>()
+        })
     })
-    ConfirmDialogFrom(pointer)
+    discard cancel.OnClicked(fn() void capture(window) { confirmDialogRespond(window, .Cancel, false) })
+    discard secondary.OnClicked(fn() void capture(window) { confirmDialogRespond(window, .Secondary, false) })
+    discard primary.OnClicked(fn() void capture(window) { confirmDialogRespond(window, .Primary, false) })
+    discard window.OnDestroy(fn() void capture(window) { confirmDialogDestroyed(window) })
+    ConfirmDialog { Dialog = dialog cancel = cancel primary = primary secondary = secondary custom = custom }
 }
 
 // Creates a message with a single button, OK unless a label is given.
