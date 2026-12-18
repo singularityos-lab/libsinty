@@ -50,7 +50,11 @@ static int load_zbar(void) {
     zb.lib = dlopen("libzbar.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (zb.lib == NULL)
         return 0;
-#define SYM(field, name) zb.field = dlsym(zb.lib, name); if (zb.field == NULL) { dlclose(zb.lib); zb.lib = NULL; return 0; }
+#define SYM(field, name) do { \
+        void *symbol = dlsym(zb.lib, name); \
+        memcpy(&zb.field, &symbol, sizeof(symbol)); \
+        if (zb.field == NULL) { dlclose(zb.lib); zb.lib = NULL; return 0; } \
+    } while (0);
     SYM(scanner_create, "zbar_image_scanner_create")
     SYM(scanner_config, "zbar_image_scanner_set_config")
     SYM(scanner_destroy, "zbar_image_scanner_destroy")

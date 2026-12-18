@@ -1,31 +1,17 @@
 #include "registry.h"
 #include "singularity-motion-unstable-v1-client-protocol.h"
 
-#ifdef SIT_WINDOWING_WAYLAND
-#include <sit/display/wayland/sitwayland.h>
-#endif
 
 void *
-sinty_wayland_motion_bind(SitDisplay *display)
+sinty_wayland_motion_bind(void)
 {
-    return sinty_wayland_bind_manager(display, &zsingularity_motion_manager_v1_interface, 3);
-}
-
-static struct wl_surface *
-motion_surface(SitSurface *surface)
-{
-#ifdef SIT_WINDOWING_WAYLAND
-    if (SIT_IS_WAYLAND_SURFACE(surface))
-        return sit_wayland_surface_get_wl_surface(SIT_WAYLAND_SURFACE(surface));
-#endif
-    return NULL;
+    return sinty_wayland_bind_manager(&zsingularity_motion_manager_v1_interface, 3);
 }
 
 int
 sinty_wayland_motion_icon(struct zsingularity_motion_manager_v1 *manager,
-        SitSurface *surface, const char *app_id, int x, int y, int width, int height)
+        struct wl_surface *target, const char *app_id, int x, int y, int width, int height)
 {
-    struct wl_surface *target = motion_surface(surface);
     if (!target)
         return 0;
     zsingularity_motion_manager_v1_set_icon_rect(manager, target, app_id, x, y, width, height);
@@ -34,9 +20,8 @@ sinty_wayland_motion_icon(struct zsingularity_motion_manager_v1 *manager,
 
 void
 sinty_wayland_motion_clear(struct zsingularity_motion_manager_v1 *manager,
-        SitSurface *surface)
+        struct wl_surface *target)
 {
-    struct wl_surface *target = motion_surface(surface);
     if (target)
         zsingularity_motion_manager_v1_clear_icon_rects(manager, target);
 }

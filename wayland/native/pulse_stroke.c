@@ -1,12 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
-#include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef SIT_WINDOWING_WAYLAND
-#include <sit/display/wayland/sitwayland.h>
-#endif
+#include "connection.h"
 
 #include "singularity-pulse-unstable-v1-client-protocol.h"
 #include "pulse_stroke.h"
@@ -119,20 +116,14 @@ singularity_pulse_stroke_init(SingularityPulseBeginCallback begin,
 	if (pulse.registry) {
 		return pulse.manager != NULL;
 	}
-#ifdef SIT_WINDOWING_WAYLAND
-	SitDisplay *sit_display = sit_display_get_default();
-	if (!sit_display || !SIT_IS_WAYLAND_DISPLAY(sit_display)) {
+	pulse.display = sinty_wayland_display();
+	if (!pulse.display) {
 		return 0;
 	}
-	pulse.display = sit_wayland_display_get_wl_display(
-		SIT_WAYLAND_DISPLAY(sit_display));
 	pulse.registry = wl_display_get_registry(pulse.display);
 	wl_registry_add_listener(pulse.registry, &registry_listener, NULL);
 	wl_display_roundtrip(pulse.display);
 	return pulse.manager != NULL;
-#else
-	return 0;
-#endif
 }
 
 int

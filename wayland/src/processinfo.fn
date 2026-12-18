@@ -1,26 +1,45 @@
 package sinty.wayland
 
-import sinty
-import sit.gio as gio
-
 extern c fn appToplevelPid(window *void, pid *i32, source *u32) i32
 as singularity_process_info_get_pid
+
+extern c fn processInfoAvailableNative() i32 as singularity_process_info_available
 
 extern c fn appScopeResumeWatch(
     callback extern c fn(*void, *void) void,
     state *void
 ) i32 as singularity_process_info_watch_resume
 
-// Current owner of compositor resume requests.
-export c var scopeResumeOwner usize as shell_scope_resume_owner = 0
+struct resumeState {
+    owner u32
+    handler Option<fn(String) void>
+}
 
-extern c fn desktopResumeScopeFromWayland(handle *void, owner *void) void
+@threadlocal
+var resume resumeState = resumeState { owner = 0 handler = .None }
+
+extern c fn desktopResumeScopeFromWayland(handle *void, data *void) void
 as shell_desktop_scope_resume {
-    // SAFETY: only the current living watcher may emit this event.
-    unsafe {
-        if pointerAddress(owner) != scopeResumeOwner || isNull(owner) return
-        sinty.EmitObjectText(owner, "desktop-scope-resume", windowKey(handle))
+    discard data
+    const key = windowKey(handle)
+    const taken = resume.Edit(fn(&state resumeState) Option<fn(String) void> {
+        replace state.handler with .None
+    })
+    match taken {
+        Some(handler): {
+            handler(key)
+            restoreResume($handler)
+        }
+        None: {}
     }
+}
+
+fn restoreResume($handler fn(String) void) void {
+    var pending Option<fn(String) void> = .Some(handler)
+    resume.Edit(fn(&state resumeState) void capture(&pending) {
+        if state.owner == 0 return
+        if state.handler.IsNone() { state.handler = replace pending with .None }
+    })
 }
 
 // Returns the process reported for a tracked window, or zero.
@@ -38,22 +57,57 @@ fn WindowPid(key String) i32 {
     pid
 }
 
-// Routes resume requests to the current session.
-fn WatchResume(receiver gio.Cancellable) void {
-    const owner = receiver.Pointer()
-    // SAFETY: the owner stays registered until StopResume.
+/// The process behind a tracked window and the source that reported it, as
+/// zsingularity_process_manager_v1.pid sends them.
+struct WindowProcess {
+    Pid i32
+    Source u32
+}
+
+/// singularity_process_info_get_pid: the process of a tracked window, None when the compositor does not report one.
+fn WindowProcessOf(key String) Option<WindowProcess> {
+    const window = liveHandle(key)
+    if isNull(window) return .None
+    var pid = 0
+    var source u32 = 0
+    // SAFETY: the live toplevel belongs to the desktop Wayland thread.
     unsafe {
-        scopeResumeOwner = pointerAddress(owner)
-        discard appScopeResumeWatch(desktopResumeScopeFromWayland, owner)
+        if appToplevelPid(window, addressOf(pid), addressOf(source)) == 0 {
+            return .None
+        }
     }
+    .Some(WindowProcess { Pid = pid Source = source })
+}
+
+/// singularity_process_info_available: whether the compositor offers zsingularity_process_manager_v1.
+fn ProcessInfoAvailable() bool {
+    var found i32 = 0
+    // SAFETY: binds the manager on the desktop Wayland connection.
+    unsafe { found = processInfoAvailableNative() }
+    found != 0
+}
+
+// Routes resume requests, keyed by window, to this session; false when the
+// compositor offers no manager of version 2, which sends them.
+fn WatchResume(session Session, $handler fn(String) void) bool {
+    const owner = session.id
+    var pending Option<fn(String) void> = .Some(handler)
+    resume.Edit(fn(&state resumeState) void capture(owner, &pending) {
+        state.owner = owner
+        state.handler = replace pending with .None
+    })
+    var bound i32 = 0
+    // SAFETY: the callback reads only the thread-local resume state.
+    unsafe { bound = appScopeResumeWatch(desktopResumeScopeFromWayland, noSeatData()) }
+    bound != 0
 }
 
 // Detaches the session from resume notifications.
-fn StopResume(receiver gio.Cancellable) void {
-    // SAFETY: the owner is only updated on this thread.
-    unsafe {
-        if scopeResumeOwner == pointerAddress(receiver.Pointer()) {
-            scopeResumeOwner = 0
-        }
-    }
+fn StopResume(session Session) void {
+    const owner = session.id
+    resume.Edit(fn(&state resumeState) void capture(owner) {
+        if state.owner != owner return
+        state.owner = 0
+        state.handler = .None
+    })
 }

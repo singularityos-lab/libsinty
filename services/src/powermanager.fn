@@ -1,95 +1,124 @@
 package sinty.services
 
 import sinty
-import sit.gobject
+import sinty.collections as col
+import std.format
+import std.text
+
+struct powerManagerState {
+    power PowerState
+    changed sinty.Handlers
+}
+
+@threadlocal
+var powerManagers col.Map<powerManagerState> = col.NewMap<powerManagerState>()
 
 // Follows the UPower display device: the charge, the charging state and the
 // icon the shell shows for the batteries.
 struct PowerManager {
-    // Holds the state object.
-    State *void
+    id u64
+
+    fn current(self) PowerState {
+        const key = format.U64(self.id)
+        powerManagers.Edit(fn(&managers col.Map<powerManagerState>) PowerState capture(key) {
+            var found = NoPowerState()
+            discard managers.Visit(key, fn(state powerManagerState) void capture(&found) { found = copyPowerState(state.power) })
+            found
+        })
+    }
 
     // Returns the charge in percent.
-    fn Percentage(self) f64 { sinty.ObjectNumber(self.State, "percentage", 0.0) }
+    fn Percentage(self) f64 { self.current().Percentage }
 
     // Tells whether the batteries charge.
-    fn IsCharging(self) bool { sinty.ObjectHas(self.State, "is-charging") }
+    fn IsCharging(self) bool { self.current().IsCharging }
 
     // Tells whether a battery or UPS is present.
-    fn IsPresent(self) bool { sinty.ObjectHas(self.State, "is-present") }
+    fn IsPresent(self) bool { self.current().IsPresent }
 
     // Returns the symbolic icon of the batteries.
-    fn IconName(self) String { sinty.ObjectText(self.State, "icon-name") }
+    fn IconName(self) String { text.Copy(self.current().IconName) }
 
     // Returns the seconds left on battery, 0 when unknown.
-    fn TimeToEmpty(self) i64 {
-        match i64.From(sinty.ObjectNumber(self.State, "time-to-empty", 0.0)) {
-            Ok(value): value
-            Err(_): 0
-        }
-    }
+    fn TimeToEmpty(self) i64 { self.current().TimeToEmpty }
 
     // Returns the seconds to a full charge, 0 when unknown.
-    fn TimeToFull(self) i64 {
-        match i64.From(sinty.ObjectNumber(self.State, "time-to-full", 0.0)) {
-            Ok(value): value
-            Err(_): 0
-        }
-    }
+    fn TimeToFull(self) i64 { self.current().TimeToFull }
 
     // Calls handler after every change of the state.
     fn ConnectStateChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.State, "state-changed", $handler)
+        const key = format.U64(self.id)
+        var pending Option<fn() void> = .Some(handler)
+        powerManagers.Edit(fn(&managers col.Map<powerManagerState>) i32 capture(key, &pending) {
+            var id = -1
+            discard managers.Edit(key, fn(&state powerManagerState) void capture(&pending, &id) {
+                const added = replace pending with .None
+                const found = added else { return }
+                id = state.changed.Add($found)
+            })
+            id
+        })
     }
 
     // Disconnects a handler ConnectStateChanged returned.
     fn DisconnectStateChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.State, "state-changed", id)
+        const key = format.U64(self.id)
+        powerManagers.Edit(fn(&managers col.Map<powerManagerState>) void capture(key, id) {
+            discard managers.Edit(key, fn(&state powerManagerState) void capture(id) { state.changed.Remove(id) })
+        })
     }
 }
 
-fn powerManagerStore(state *void, power PowerState) void {
-    sinty.SetObjectNumber(state, "percentage", power.Percentage)
-    setPowerFlag(state, "is-charging", power.IsCharging)
-    setPowerFlag(state, "is-present", power.IsPresent)
-    sinty.SetObjectText(state, "icon-name", power.IconName)
-    sinty.SetObjectNumber(state, "time-to-empty", powerSeconds(power.TimeToEmpty))
-    sinty.SetObjectNumber(state, "time-to-full", powerSeconds(power.TimeToFull))
-    sinty.EmitObjectEvent(state, "state-changed")
+fn powerManagerStore(id u64, power PowerState) void {
+    const key = format.U64(id)
+    const batch = powerManagers.Edit(fn(&managers col.Map<powerManagerState>) Option<sinty.HandlerBatch> capture(key, power) {
+        var taken Option<sinty.HandlerBatch> = .None
+        discard managers.Edit(key, fn(&state powerManagerState) void capture(power, &taken) {
+            state.power = copyPowerState(power)
+            taken = .Some(state.changed.Take())
+        })
+        taken
+    })
+    const handlers = batch else { return }
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    powerManagers.Edit(fn(&managers col.Map<powerManagerState>) void capture(key, &restored) {
+        discard managers.Edit(key, fn(&state powerManagerState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.changed.Restore($found)
+        })
+    })
 }
 
-fn setPowerFlag(state *void, key String, value bool) void {
-    if value {
-        sinty.SetObjectText(state, key, "1")
-        return
-    }
-    sinty.ForgetObjectData(state, key)
-}
-
-fn powerManagerRead(state *void, bus sinty.Bus) void {
-    ReadPowerState(bus, fn(power PowerState) void capture(state) {
-        powerManagerStore(state, power)
+fn powerManagerRead(id u64, bus sinty.Bus) void {
+    ReadPowerState(bus, fn(power PowerState) void capture(id) {
+        powerManagerStore(id, power)
     })
 }
 
 // Returns a power manager that reads the display device and follows it.
 fn NewPowerManager() PowerManager {
-    const created = sinty.NewStateObject()
-    const state = gobject.Ref(created.Pointer())
-    sinty.SetObjectText(state, "icon-name", "battery-missing-symbolic")
-    const manager = PowerManager { State = state }
-    const bus = match sinty.SystemBus() {
-        Some(found): found
-        None: { return manager }
-    }
-    powerManagerRead(state, bus)
-    discard WatchPowerState(bus, fn() void capture(state, bus) { powerManagerRead(state, bus) })
+    const id = sinty.NewStateId()
+    const initial = NoPowerState()
+    const key = format.U64(id)
+    powerManagers.Edit(fn(&managers col.Map<powerManagerState>) void capture(key, initial) {
+        managers.Set(key, powerManagerState { power = copyPowerState(initial) changed = sinty.NewHandlers() })
+    })
+    const manager = PowerManager { id = id }
+    const bus = sinty.SystemBus() else { return manager }
+    powerManagerRead(id, bus)
+    discard WatchPowerState(bus, fn() void capture(id, bus) { powerManagerRead(id, bus) })
     manager
 }
 
-fn powerSeconds(value i64) f64 {
-    match f64.From(value) {
-        Ok(seconds): seconds
-        Err(_): 0.0
+fn copyPowerState(power PowerState) PowerState {
+    PowerState {
+        Percentage = power.Percentage
+        IsCharging = power.IsCharging
+        IsPresent = power.IsPresent
+        IconName = text.Copy(power.IconName)
+        TimeToEmpty = power.TimeToEmpty
+        TimeToFull = power.TimeToFull
     }
 }

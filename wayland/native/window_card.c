@@ -10,9 +10,9 @@
 struct window_card {
 	struct zsingularity_motion_card_v1 *proxy;
 	SingularityMotionCardDone done;
-	gpointer user_data;
-	GDestroyNotify notify;
-	gboolean finished;
+	void *user_data;
+	SintyDestroyFunc notify;
+	int finished;
 };
 
 static struct zsingularity_motion_manager_v1 *manager;
@@ -75,7 +75,7 @@ handle_done(void *data, struct zsingularity_motion_card_v1 *proxy)
 	struct window_card *card = data;
 	if (card->finished)
 		return;
-	card->finished = TRUE;
+	card->finished = 1;
 	if (card->done)
 		card->done(card->user_data);
 }
@@ -84,15 +84,15 @@ static const struct zsingularity_motion_card_v1_listener card_listener = {
 	.done = handle_done,
 };
 
-gboolean
+int
 singularity_motion_card_available(void)
 {
 	return get_manager() != NULL;
 }
 
-gpointer
-singularity_motion_card_new(gpointer toplevel, SingularityMotionCardDone done,
-		gpointer user_data, GDestroyNotify notify)
+void *
+singularity_motion_card_new(void *toplevel, SingularityMotionCardDone done,
+		void *user_data, SintyDestroyFunc notify)
 {
 	struct zsingularity_motion_manager_v1 *mgr = get_manager();
 	if (!mgr || !singularity_wayland_handle_is_valid(toplevel)) {
@@ -116,7 +116,7 @@ singularity_motion_card_new(gpointer toplevel, SingularityMotionCardDone done,
 }
 
 void
-singularity_motion_card_set_rect(gpointer data, int x, int y, int width,
+singularity_motion_card_set_rect(void *data, int x, int y, int width,
 		int height, int radius)
 {
 	struct window_card *card = data;
@@ -128,7 +128,7 @@ singularity_motion_card_set_rect(gpointer data, int x, int y, int width,
 }
 
 void
-singularity_motion_card_release(gpointer data, gboolean minimize, int x, int y,
+singularity_motion_card_release(void *data, int minimize, int x, int y,
 		int width, int height, int radius, int velocity_x, int velocity_y)
 {
 	struct window_card *card = data;
@@ -142,7 +142,7 @@ singularity_motion_card_release(gpointer data, gboolean minimize, int x, int y,
 }
 
 void
-singularity_motion_card_free(gpointer data)
+singularity_motion_card_free(void *data)
 {
 	struct window_card *card = data;
 	if (!card)

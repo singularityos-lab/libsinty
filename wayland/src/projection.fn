@@ -1,8 +1,9 @@
 package sinty.wayland
 
-import sinty
-import sit.gio
-import sit.glib
+import sit
+import texts
+import sinty.collections as col
+import std.text
 
 extern c fn hasWaylandProjection() i32 as singularity_projection_available
 extern c fn createWaylandProjection(
@@ -53,53 +54,106 @@ struct ProjectionOutput {
     Height i32
 }
 
+struct projectionEntry {
+    owner u32
+    name String
+    handle u64
+}
+
+@threadlocal
+var projections col.Vec<projectionEntry> = col.NewVec<projectionEntry>()
+
+fn projectionIndex(&entries col.Vec<projectionEntry>, owner u32, name String) i32 {
+    var index = 0
+    while index < entries.Len() {
+        var matched = false
+        entries.Visit(index, fn(entry projectionEntry) void capture(owner, name, &matched) {
+            matched = entry.owner == owner && text.Equal(entry.name, name)
+        })
+        if matched return index
+        index += 1
+    }
+    -1
+}
+
+fn projectionHandle(owner u32, name String) u64 {
+    projections.Edit(fn(&entries col.Vec<projectionEntry>) u64 capture(owner, name) {
+        const index = projectionIndex(&entries, owner, name)
+        if index < 0 return 0
+        var handle u64 = 0
+        entries.Visit(index, fn(entry projectionEntry) void capture(&handle) { handle = entry.handle })
+        handle
+    })
+}
+
+fn destroyProjection(handle u64) void {
+    if handle == 0 return
+    // SAFETY: the entry was removed first, so each proxy is destroyed once.
+    unsafe { destroyWaylandProjection(managerPointer(handle)) }
+}
+
 // A named output on a projection session.
 struct Projection {
-    session gio.Cancellable
-    slot String
+    owner u32
+    name String
 
     fn handle(self) *void {
-        sinty.ObjectPointer(self.session.Pointer(), self.slot)
+        managerPointer(projectionHandle(self.owner, self.name))
     }
 
     // Maps the touch device to this projection.
     fn MapTouch(self, device String) void {
-        const name = glib.NewCText(device)
+        const handle = self.handle()
+        if isNull(handle) return
+        const name = texts.NewCText(device)
         // SAFETY: the compositor copies the name before returning.
-        unsafe { mapWaylandProjectionTouch(self.handle(), name.Pointer()) }
+        unsafe { mapWaylandProjectionTouch(handle, name.Pointer()) }
     }
 
     // Appends one contact to the current frame.
     fn Touch(self, actionName u32, id i32, x i32, y i32) void {
+        const handle = self.handle()
+        if isNull(handle) return
         // SAFETY: the session owns the output for the duration of the request.
-        unsafe { sendWaylandProjectionTouch(self.handle(), actionName, id, x,
-            y) }
+        unsafe { sendWaylandProjectionTouch(handle, actionName, id, x, y) }
     }
 
     // Commits the current touch frame.
     fn Frame(self) void {
+        const handle = self.handle()
+        if isNull(handle) return
         // SAFETY: the display serializes frame delivery with output removal.
-        unsafe { frameWaylandProjectionTouch(self.handle()) }
+        unsafe { frameWaylandProjectionTouch(handle) }
     }
 
     // Delivers one key transition.
     fn Key(self, code u32, pressed bool) void {
+        const handle = self.handle()
+        if isNull(handle) return
         // SAFETY: the native request copies both values.
-        unsafe { sendWaylandProjectionKey(self.handle(), code,
-            if pressed { 1 } else { 0 }) }
+        unsafe { sendWaylandProjectionKey(handle, code, if pressed { 1 } else { 0 }) }
     }
 
     // Applies a new size and refresh rate.
     fn SetMode(self, width i32, height i32, refresh i32) bool {
         if width <= 0 || height <= 0 || refresh < 0 return false
+        const handle = self.handle()
+        if isNull(handle) return false
         // SAFETY: replies are dispatched on the projection's private queue.
-        unsafe { return modeWaylandProjection(self.handle(), width, height,
-            refresh) != 0 }
+        unsafe { return modeWaylandProjection(handle, width, height, refresh) != 0 }
     }
 
     // Removes this output and releases the native proxy.
     fn Release(self) void {
-        sinty.ForgetObjectData(self.session.Pointer(), self.slot)
+        const owner = self.owner
+        const name = text.Copy(self.name)
+        const handle = projections.Edit(fn(&entries col.Vec<projectionEntry>) u64 capture(owner, name) {
+            const index = projectionIndex(&entries, owner, name)
+            if index < 0 return 0
+            const removed = entries.RemoveAt(index)
+            removed.handle
+        })
+        destroyProjection(handle)
     }
 }
 
@@ -109,27 +163,42 @@ fn ProjectionAvailable() bool {
     unsafe { return hasWaylandProjection() != 0 }
 }
 
-fn projectionSlot(name String) String {
-    "wayland-projection:" + name
-}
-
 // Reports whether the session holds a named output.
-fn HasProjection(session gio.Cancellable, name String) bool {
-    sinty.ObjectHas(session.Pointer(), projectionSlot(name))
+fn HasProjection(session Session, name String) bool {
+    projectionHandle(session.id, name) != 0
 }
 
 // Returns a reference to a named output until its lease is released.
-fn FindProjection(session gio.Cancellable, name String) Option<Projection> {
-    if !HasProjection(session, name) { return .None }
-    .Some(Projection {
-        session = gio.CancellableFrom(session.Pointer(), false)
-        slot = projectionSlot(name)
-    })
+fn FindProjection(session Session, name String) Option<Projection> {
+    if !HasProjection(session, name) return .None
+    .Some(Projection { owner = session.id name = text.Copy(name) })
 }
 
-// Creates a projection and binds its lifetime to the session.
+// Releases every output the session still holds.
+fn ReleaseProjections(session Session) void {
+    const owner = session.id
+    while true {
+        const handle = projections.Edit(fn(&entries col.Vec<projectionEntry>) u64 capture(owner) {
+            var index = 0
+            while index < entries.Len() {
+                var matched = false
+                entries.Visit(index, fn(entry projectionEntry) void capture(owner, &matched) { matched = entry.owner == owner })
+                if matched {
+                    const removed = entries.RemoveAt(index)
+                    return removed.handle
+                }
+                index += 1
+            }
+            0
+        })
+        if handle == 0 return
+        destroyProjection(handle)
+    }
+}
+
+// Creates a projection owned by the session until released.
 fn CreateProjection(
-    session gio.Cancellable,
+    session Session,
     name String,
     width i32,
     height i32,
@@ -138,27 +207,30 @@ fn CreateProjection(
 ) Option<ProjectionOutput> {
     if name == "" || width <= 0 || height <= 0 || refresh < 0 ||
         HasProjection(session, name) { return .None }
-    const title = glib.NewCText(name)
-    const form = glib.NewCText(factor)
-    const key = glib.NewCText("singularity-" + projectionSlot(name))
+    const title = texts.NewCText(name)
+    const form = texts.NewCText(factor)
     var actualWidth = 0
     var actualHeight = 0
+    var handle u64 = 0
+    var created = ""
     // SAFETY: the compositor fills the out parameters and transfers the proxy.
     unsafe {
         var output = null<*u8>()
-        const handle = createWaylandProjection(title.Pointer(), width, height,
+        const proxy = createWaylandProjection(title.Pointer(), width, height,
             refresh, form.Pointer(), addressOf(output), addressOf(actualWidth),
             addressOf(actualHeight))
-        if isNull(handle) return .None
-        const created = glib.TextFromFull(output)
+        if isNull(proxy) return .None
+        created = texts.TextFromMalloc(output)
         if created == "" {
-            destroyWaylandProjection(handle)
+            destroyWaylandProjection(proxy)
             return .None
         }
-        retainPreview(session.Pointer(), key.Pointer(), handle,
-            destroyWaylandProjection)
-        return .Some(ProjectionOutput {
-            Name = $created Width = actualWidth Height = actualHeight
-        })
+        handle = u64.From(pointerAddress(proxy))
     }
+    const owner = session.id
+    const key = text.Copy(name)
+    projections.Edit(fn(&entries col.Vec<projectionEntry>) void capture(owner, key, handle) {
+        entries.Push(projectionEntry { owner = owner name = text.Copy(key) handle = handle })
+    })
+    .Some(ProjectionOutput { Name = created Width = actualWidth Height = actualHeight })
 }

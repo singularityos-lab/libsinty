@@ -4,8 +4,8 @@ import sinty
 import sinty.collections as col
 import sinty.i18n
 import sinty.json as sjson
-import sit.glib
-import sit.gobject
+import sit
+import sit.gio as gio
 import std.bytes
 import std.format
 import std.parse
@@ -31,75 +31,154 @@ fn usageOrder(first AppUsage, second AppUsage) i32 {
 
 fn usageKey(day String, appId String) String { "u\t" + day + "\t" + appId }
 
-fn appsKey(day String) String { "apps\t" + day }
-
-fn lineList(value String) texts.List {
-    if value == "" return texts.NewList()
-    texts.Split(value, 10)
+struct usageState {
+    path String
+    retentionDays i32
+    dirty bool
+    unreadable bool
+    days texts.List
+    apps col.Map<texts.List>
+    seconds col.Map<i64>
 }
 
-// The daily app usage of one account, kept in a JSON file.
+@threadlocal
+var usageStores col.Map<usageState> = col.NewMap<usageState>()
+
+fn usageStoreKey(id u64) String { format.U64(id) }
+
+fn usageRead<T>(id u64, read fn(&usageState) T) Option<T> {
+    const key = usageStoreKey(id)
+    var result Option<T> = .None
+    usageStores.Edit(fn(&table col.Map<usageState>) void capture(key, read, &result) {
+        discard table.Edit(key, fn(&state usageState) void capture(read, &result) { result = .Some(read(&state)) })
+    })
+    result
+}
+
+fn usageChange(id u64, change fn(&usageState) void) void {
+    const key = usageStoreKey(id)
+    usageStores.Edit(fn(&table col.Map<usageState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state usageState) void capture(change) { change(&state) })
+    })
+}
+
+fn copyLines(list texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        copied.Append(list.At(index))
+        index += 1
+    }
+    copied
+}
+
+// The daily app usage of one account, kept in a JSON file. Copies share the usage.
 struct UsageStore {
-    State *void
+    id u64
 
-    fn path(self) String { sinty.ObjectText(self.State, "path") }
+    fn path(self) String {
+        const found = usageRead<String>(self.id, fn(&state usageState) String { text.Copy(state.path) }) else { "" }
+        found
+    }
 
-    fn retentionDays(self) i32 { sinty.RoundToInt(sinty.ObjectNumber(self.State, "retention-days", 35.0)) }
+    fn retentionDays(self) i32 {
+        const found = usageRead<i32>(self.id, fn(&state usageState) i32 { state.retentionDays }) else { 35 }
+        found
+    }
 
-    fn dirty(self) bool { sinty.ObjectText(self.State, "dirty") == "1" }
+    fn dirty(self) bool {
+        const found = usageRead<bool>(self.id, fn(&state usageState) bool { state.dirty }) else { false }
+        found
+    }
 
-    fn setDirty(self, value bool) void { sinty.SetObjectText(self.State, "dirty", if value { "1" } else { "" }) }
+    fn setDirty(self, value bool) void {
+        usageChange(self.id, fn(&state usageState) void capture(value) { state.dirty = value })
+    }
 
-    fn days(self) texts.List { lineList(sinty.ObjectText(self.State, "days")) }
+    fn days(self) texts.List {
+        const found = usageRead<texts.List>(self.id, fn(&state usageState) texts.List { copyLines(state.days) }) else {
+            texts.NewList()
+        }
+        found
+    }
 
-    fn appsOf(self, day String) texts.List { lineList(sinty.ObjectText(self.State, appsKey(day))) }
+    fn appsOf(self, day String) texts.List {
+        const found = usageRead<texts.List>(self.id, fn(&state usageState) texts.List capture(day) {
+            var apps = texts.NewList()
+            discard state.apps.Visit(day, fn(list texts.List) void capture(&apps) { apps = copyLines(list) })
+            apps
+        }) else { texts.NewList() }
+        found
+    }
+
+    fn secondsOf(self, day String, appId String) i64 {
+        const key = usageKey(day, appId)
+        const found = usageRead<i64>(self.id, fn(&state usageState) i64 capture(key) {
+            var seconds i64 = 0
+            discard state.seconds.Visit(key, fn(value i64) void capture(&seconds) { seconds = value })
+            seconds
+        }) else { 0 }
+        found
+    }
+
+    fn forgetDay(self, day String) void {
+        const apps = self.appsOf(day)
+        usageChange(self.id, fn(&state usageState) void capture(day, apps) {
+            var app = 0
+            while app < apps.Len() {
+                discard state.seconds.Remove(usageKey(day, apps.At(app)))
+                app += 1
+            }
+            discard state.apps.Remove(day)
+        })
+    }
 
     // Returns the file the usage is kept in.
     fn Path(self) String { self.path() }
 
     // Tells whether the file could be read; false when access was denied.
-    fn Readable(self) bool { sinty.ObjectText(self.State, "unreadable") != "1" }
+    fn Readable(self) bool {
+        const unreadable = usageRead<bool>(self.id, fn(&state usageState) bool { state.unreadable }) else { false }
+        !unreadable
+    }
+
+    fn setUnreadable(self, value bool) void {
+        usageChange(self.id, fn(&state usageState) void capture(value) { state.unreadable = value })
+    }
 
     fn forgetAll(self) void {
-        const known = self.days()
-        var index = 0
-        while index < known.Len() {
-            const day = known.At(index)
-            const apps = self.appsOf(day)
-            var app = 0
-            while app < apps.Len() {
-                sinty.ForgetObjectData(self.State, usageKey(day, apps.At(app)))
-                app += 1
-            }
-            sinty.ForgetObjectData(self.State, appsKey(day))
-            index += 1
-        }
-        sinty.SetObjectText(self.State, "days", "")
+        usageChange(self.id, fn(&state usageState) void {
+            state.days = texts.NewList()
+            state.apps = col.NewMap<texts.List>()
+            state.seconds = col.NewMap<i64>()
+        })
     }
 
     fn put(self, day String, appId String, seconds i64) void {
         var known = self.days()
         if !known.Contains(day) {
             known.Append(text.Copy(day))
-            sinty.SetObjectText(self.State, "days", texts.Join(known.Sorted(), "\n"))
+            const sorted = known.Sorted()
+            usageChange(self.id, fn(&state usageState) void capture(sorted) { state.days = copyLines(sorted) })
         }
         var apps = self.appsOf(day)
         if !apps.Contains(appId) {
             apps.Append(text.Copy(appId))
-            sinty.SetObjectText(self.State, appsKey(day), texts.Join(apps, "\n"))
+            usageChange(self.id, fn(&state usageState) void capture(day, apps) { state.apps.Set(text.Copy(day), copyLines(apps)) })
         }
-        sinty.SetObjectInt64(self.State, usageKey(day, appId), seconds)
+        const key = usageKey(day, appId)
+        usageChange(self.id, fn(&state usageState) void capture(key, seconds) { state.seconds.Set(text.Copy(key), seconds) })
     }
 
     // Reads the file again, dropping what was not saved.
     fn Load(self) void {
         self.forgetAll()
-        sinty.SetObjectText(self.State, "unreadable", "")
+        self.setUnreadable(false)
         const file = self.path()
-        if !glib.FileTest(file, glib.FileTestExists()) {
+        if !gio.FileTest(file, gio.FileTestExists()) {
             const folder = paths.Parent(file)
-            if glib.FileTest(folder, glib.FileTestExists()) && !glib.FileTest(folder, glib.FileTestIsDir()) {
-                sinty.SetObjectText(self.State, "unreadable", "1")
+            if gio.FileTest(folder, gio.FileTestExists()) && !gio.FileTest(folder, gio.FileTestIsDir()) {
+                self.setUnreadable(true)
             }
             return
         }
@@ -107,14 +186,14 @@ struct UsageStore {
             Ok(found): found
             Err(problem): {
                 match problem {
-                    Permission: { sinty.SetObjectText(self.State, "unreadable", "1") }
-                    _: { glib.Warning("", "Screen time: cannot read " + file) }
+                    Permission: { self.setUnreadable(true) }
+                    _: { sit.Warning("", "Screen time: cannot read " + file) }
                 }
                 return
             }
         }
         const root = json.Parse(content) else {
-            glib.Warning("", "Screen time: cannot read " + file)
+            sit.Warning("", "Screen time: cannot read " + file)
             return
         }
         match root {
@@ -171,7 +250,7 @@ struct UsageStore {
     // Adds seconds of use of an app to a day.
     fn Add(self, day String, appId String, seconds i64) void {
         if seconds <= 0 || appId == "" return
-        const current = sinty.ObjectInt64(self.State, usageKey(day, appId), 0)
+        const current = self.secondsOf(day, appId)
         self.put(day, appId, current + seconds)
         self.setDirty(true)
     }
@@ -183,7 +262,7 @@ struct UsageStore {
         var index = 0
         while index < apps.Len() {
             const appId = apps.At(index)
-            list.Push(AppUsage { AppId = text.Copy(appId) Seconds = sinty.ObjectInt64(self.State, usageKey(day, appId), 0) })
+            list.Push(AppUsage { AppId = text.Copy(appId) Seconds = self.secondsOf(day, appId) })
             index += 1
         }
         list.Sort(usageOrder)
@@ -191,8 +270,9 @@ struct UsageStore {
     }
 
     fn prune(self) void {
-        const earlier = glib.GetRealTime() / 1000000 - i64.From(self.retentionDays()) * 86400
-        const cutoff = glib.FormatLocalTime(glib.LocalTimeAt(earlier), "%Y-%m-%d")
+        const earlier = gio.GetRealTime() / 1000000 - i64.From(self.retentionDays()) * 86400
+        const moment = gio.NewDateTimeFromUnixLocal(earlier) else { return }
+        const cutoff = moment.Format("%Y-%m-%d") else { return }
         const known = self.days()
         var kept = texts.NewList()
         var index = 0
@@ -203,15 +283,9 @@ struct UsageStore {
                 kept.Append(text.Copy(day))
                 continue
             }
-            const apps = self.appsOf(day)
-            var app = 0
-            while app < apps.Len() {
-                sinty.ForgetObjectData(self.State, usageKey(day, apps.At(app)))
-                app += 1
-            }
-            sinty.ForgetObjectData(self.State, appsKey(day))
+            self.forgetDay(day)
         }
-        sinty.SetObjectText(self.State, "days", texts.Join(kept, "\n"))
+        usageChange(self.id, fn(&state usageState) void capture(kept) { state.days = copyLines(kept) })
     }
 
     // Writes the usage to the file when it changed.
@@ -234,7 +308,7 @@ struct UsageStore {
             var app = 0
             while app < apps.Len() {
                 writer.SetMemberName(apps.At(app))
-                writer.AddIntValue(sinty.ObjectInt64(self.State, usageKey(day, apps.At(app)), 0))
+                writer.AddIntValue(self.secondsOf(day, apps.At(app)))
                 app += 1
             }
             writer.EndObject()
@@ -243,8 +317,8 @@ struct UsageStore {
         writer.EndObject()
         writer.EndObject()
         const file = self.path()
-        discard glib.MkdirWithParents(paths.Parent(file), 448)
-        match glib.FileSetContents(file, bytes.FromText(writer.Text()), glib.FileSetContentsFlagsConsistent(), 384) {
+        discard gio.MkdirWithParents(paths.Parent(file), 448)
+        match gio.FileSetContentsFull(file, bytes.FromText(writer.Text()), gio.FileSetContentsFlagsConsistent(), 384) {
             Ok: {}
             Err(problem): { return .Err(text.Copy(problem.Message)) }
         }
@@ -260,31 +334,50 @@ struct UsageStore {
     }
 }
 
-// Owns a usage store; the store lives while this or a reference to its
-// state is kept.
+// Owns a usage store until it is released.
 struct JsonUsageStore {
-    object gobject.Object
+    store UsageStore
 
     // Returns the store.
-    fn Store(self) UsageStore { UsageStore { State = self.object.Pointer() } }
+    fn Store(self) UsageStore { UsageStore { id = self.store.id } }
+
+    // Drops the usage held in memory; what was not flushed is lost.
+    fn Release(self) void {
+        const key = usageStoreKey(self.store.id)
+        usageStores.Edit(fn(&table col.Map<usageState>) void capture(key) { discard table.Remove(key) })
+    }
 }
 
 // Opens the usage kept in a file, holding days for the given number of
 // days when saved.
 fn NewJsonUsageStore(file String, retentionDays i32) JsonUsageStore {
-    const object = sinty.NewStateObject()
-    sinty.SetObjectText(object.Pointer(), "path", file)
-    sinty.SetObjectNumber(object.Pointer(), "retention-days", f64.From(retentionDays))
-    const owned = JsonUsageStore { object = object }
+    const id = sinty.NewStateId()
+    const key = usageStoreKey(id)
+    usageStores.Edit(fn(&table col.Map<usageState>) void capture(key, file, retentionDays) {
+        table.Set(text.Copy(key), usageState {
+            path = text.Copy(file)
+            retentionDays = retentionDays
+            dirty = false
+            unreadable = false
+            days = texts.NewList()
+            apps = col.NewMap<texts.List>()
+            seconds = col.NewMap<i64>()
+        })
+    })
+    const owned = JsonUsageStore { store = UsageStore { id = id } }
     owned.Store().Load()
     owned
 }
 
 // Returns the day key of a moment, YYYY-MM-DD.
-fn DayKey(moment glib.LocalTime) String { glib.FormatLocalTime(moment, "%Y-%m-%d") }
+fn DayKey(moment gio.DateTime) String {
+    const formatted = moment.Format("%Y-%m-%d") else { return "" }
+    formatted
+}
 
-fn dayBefore(lastDay glib.LocalTime, daysBack i32) String {
-    DayKey(glib.LocalAddDays(lastDay, -daysBack))
+fn dayBefore(lastDay gio.DateTime, daysBack i32) String {
+    const moved = lastDay.AddDays(-daysBack) else { return "" }
+    DayKey(moved)
 }
 
 // Adds up the seconds of a list.
@@ -300,7 +393,7 @@ fn UsageTotal(apps col.Vec<AppUsage>) i64 {
 
 // Returns the totals of the seven days ending with the given one, oldest
 // first.
-fn WeekTotals(store UsageStore, lastDay glib.LocalTime) col.Vec<i64> {
+fn WeekTotals(store UsageStore, lastDay gio.DateTime) col.Vec<i64> {
     var totals = col.NewVec<i64>()
     var index = 0
     while index < 7 {
@@ -312,7 +405,7 @@ fn WeekTotals(store UsageStore, lastDay glib.LocalTime) col.Vec<i64> {
 
 // Returns the apps used in the seven days ending with the given one, most
 // used first.
-fn WeekApps(store UsageStore, lastDay glib.LocalTime) col.Vec<AppUsage> {
+fn WeekApps(store UsageStore, lastDay gio.DateTime) col.Vec<AppUsage> {
     var sums = col.NewVec<AppUsage>()
     var index = 0
     while index < 7 {

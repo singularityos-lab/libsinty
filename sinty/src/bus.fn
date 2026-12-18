@@ -90,6 +90,9 @@ fn claimInvocation(call Invocation) bool {
 struct Bus {
     Connection BusConnection
 
+    /// Another handle to the same connection.
+    fn Share(self) Bus { Bus { Connection = BusConnection { id = self.Connection.id } } }
+
     fn Call(
         self, name String, path String, iface String, method String, parameters Variant,
         limit i32, $done fn(Option<Variant>, String) void
@@ -148,6 +151,25 @@ struct Bus {
         synchronousBusCall(self.Connection, $message, limit)
     }
 
+    /// Calls a method and blocks for its reply, passing each file of files opened to read as a
+    /// handle; the parameters refer to them by their index, as g_dbus_connection_call_with_unix_fd_list_sync.
+    fn CallSyncWithFiles(
+        self, name String, path String, iface String, method String, parameters Variant,
+        files [String], flags u32, limit i32
+    ) Result<Variant, String> {
+        const built = callBusMessage(name, path, iface, method, parameters, flags) else problem {
+            return .Err(problem)
+        }
+        var message = built
+        for file in files {
+            const descriptor = linux.OpenToRead(file) else { return .Err("Cannot open " + file) }
+            const added = message.AddDescriptor(descriptor)
+            linux.CloseDescriptor(descriptor)
+            if !added return .Err("Cannot pass " + file)
+        }
+        synchronousBusCall(self.Connection, $message, limit)
+    }
+
     fn Emit(self, path String, iface String, event String, parameters Variant) void {
         self.sendSignal("", path, iface, event, parameters)
     }
@@ -175,8 +197,24 @@ struct Bus {
         self, sender String, iface String, member String, path String, first String, flags u32,
         $handler fn(String, Variant) void
     ) u32 {
+        busSubscribe(self.Connection, sender, iface, member, path, first, flags,
+            fn(origin BusSignal, parameters Variant) void capture($handler) {
+                handler(origin.Sender, parameters)
+            })
+    }
+
+    /// g_dbus_connection_signal_subscribe: the handler receives where the signal came from.
+    fn SubscribeSignal(
+        self, sender String, iface String, member String, path String, first String, flags u32,
+        $handler fn(BusSignal, Variant) void
+    ) u32 {
         busSubscribe(self.Connection, sender, iface, member, path, first, flags, $handler)
     }
+
+    /// GDBusConnection::closed: handler runs once when the connection is lost.
+    fn OnClosed(self, $handler fn() void) u32 { busWatchClosed(self.Connection, $handler) }
+
+    fn DisconnectClosed(self, id u32) void { busUnwatchClosed(id) }
 
     fn UniqueName(self) String {
         self.Connection.UniqueName()
@@ -227,6 +265,49 @@ struct Bus {
             return .Err(problem)
         }
         .Ok(own Export { connection = self.Connection id = id })
+    }
+
+    /// Calls a method passing the file opened to read as handle 0, as g_dbus_connection_call_with_unix_fd_list.
+    fn CallReadingFile(
+        self, name String, path String, iface String, method String, parameters Variant,
+        file String, flags u32, limit i32, $done fn(Option<Variant>, String) void
+    ) void {
+        const callback = busReply($done)
+        const message = callBusMessage(name, path, iface, method, parameters, flags) else problem {
+            rejectBusCall(problem, $callback)
+            return
+        }
+        const descriptor = linux.OpenToRead(file) else problem {
+            rejectBusCall(linux.Describe(problem), $callback)
+            return
+        }
+        var outgoing = message
+        const appended = outgoing.AddDescriptor(descriptor)
+        linux.CloseDescriptor(descriptor)
+        if !appended {
+            rejectBusCall("Cannot attach D-Bus file descriptor", $callback)
+            return
+        }
+        scheduleBusCall(self.Connection, $outgoing, limit, .None, $callback)
+    }
+
+    /// Calls a method passing descriptor as handle 0, as g_dbus_connection_call_with_unix_fd_list with one
+    /// descriptor; the message carries its own duplicate, so the caller still owns and closes descriptor.
+    fn CallPassingDescriptor(
+        self, name String, path String, iface String, method String, parameters Variant,
+        descriptor i32, flags u32, limit i32, $cancel Option<concurrent.Cancellation>, $done fn(Option<Variant>, String) void
+    ) void {
+        const callback = busReply($done)
+        const message = callBusMessage(name, path, iface, method, parameters, flags) else problem {
+            rejectBusCall(problem, $callback)
+            return
+        }
+        var outgoing = message
+        if !outgoing.AddDescriptor(descriptor) {
+            rejectBusCall("Cannot attach D-Bus file descriptor", $callback)
+            return
+        }
+        scheduleBusCall(self.Connection, $outgoing, limit, $cancel, $callback)
     }
 
     fn CallWritingFile(
@@ -309,48 +390,60 @@ fn copyOptionalVariant(reply Option<Variant>) Option<Variant> {
 }
 
 fn SessionBus() Option<Bus> {
+    const bus = SessionBusResult() else { return .None }
+    .Some(bus)
+}
+
+/// g_bus_get_sync (G_BUS_TYPE_SESSION): the shared session bus, or the message of the GError GLib sets.
+fn SessionBusResult() Result<Bus, String> {
     const stored = sessionConnection.With(fn(id u64) u64 { id })
     if stored != 0 {
         const connection = BusConnection { id = stored }
-        if busAvailable(connection) return .Some(Bus { Connection = connection })
+        if busAvailable(connection) return .Ok(Bus { Connection = connection })
     }
     const address = env.Get("DBUS_SESSION_BUS_ADDRESS") else { .None }
     const connection = match address {
         Some(value): {
-            const connected = connectBusAddress(value) else { return .None }
+            const connected = connectBusAddress(value) else problem { return .Err(problem) }
             connected
         }
         None: {
-            const path = dbus.SessionBusPath() else { return .None }
-            const connected = connectBus(path) else { return .None }
+            const path = dbus.SessionBusPath() else { return .Err("Cannot autolaunch D-Bus without X11 $DISPLAY") }
+            const connected = connectBus(path) else problem { return .Err(problem) }
             connected
         }
     }
     const id = connection.id
     sessionConnection.Edit(fn(&saved u64) void capture(id) { saved = id })
-    .Some(Bus { Connection = connection })
+    .Ok(Bus { Connection = connection })
 }
 
 fn SystemBus() Option<Bus> {
+    const bus = SystemBusResult() else { return .None }
+    .Some(bus)
+}
+
+/// g_bus_get_sync (G_BUS_TYPE_SYSTEM): the shared system bus, or the message of the GError GLib sets.
+fn SystemBusResult() Result<Bus, String> {
     const stored = systemConnection.With(fn(id u64) u64 { id })
     if stored != 0 {
         const connection = BusConnection { id = stored }
-        if busAvailable(connection) return .Some(Bus { Connection = connection })
+        if busAvailable(connection) return .Ok(Bus { Connection = connection })
     }
     const address = env.Get("DBUS_SYSTEM_BUS_ADDRESS") else { .None }
     const connection = match address {
         Some(value): {
-            const connected = connectBusAddress(value) else { return .None }
+            const connected = connectBusAddress(value) else problem { return .Err(problem) }
             connected
         }
         None: {
-            const connected = connectBus(dbus.SystemBusPath()) else { return .None }
+            const connected = connectBus(dbus.SystemBusPath()) else problem { return .Err(problem) }
             connected
         }
     }
     const id = connection.id
     systemConnection.Edit(fn(&saved u64) void capture(id) { saved = id })
-    .Some(Bus { Connection = connection })
+    .Ok(Bus { Connection = connection })
 }
 
 fn UnownBusName(id u32) void {
@@ -434,6 +527,15 @@ fn ActivateRemoteAction(
             }
         }
     )
+}
+
+/// g_dbus_error_get_remote_error: the D-Bus error name a remote failure message carries, None for a local failure.
+fn RemoteErrorName(message String) Option<String> {
+    if !text.StartsWith(message, "GDBus.Error:") return .None
+    const rest = texts.Slice(message, 12, text.ByteLen(message))
+    const split = texts.Cut(rest, ":")
+    if !split.Found || !text.StartsWith(split.After, " ") return .None
+    .Some(text.Copy(split.Before))
 }
 
 fn StripRemoteError(message String) String {

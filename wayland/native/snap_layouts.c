@@ -8,10 +8,10 @@
 
 static struct zsingularity_snap_manager_v1 *manager;
 static SingularitySnapEventFunc callback;
-static gpointer callback_data;
+static void *callback_data;
 
 static void
-emit(SingularitySnapEventKind kind, void *toplevel, guint source, int x, int y,
+emit(SingularitySnapEventKind kind, void *toplevel, unsigned int source, int x, int y,
      int width, int height, int ax, int ay, int aw, int ah)
 {
     if (callback)
@@ -88,20 +88,20 @@ flush(void)
         wl_display_flush(display);
 }
 
-gboolean
-singularity_snap_bridge_start(SingularitySnapEventFunc func, gpointer user_data)
+int
+singularity_snap_bridge_start(SingularitySnapEventFunc func, void *user_data)
 {
     callback = func;
     callback_data = user_data;
     if (manager)
-        return TRUE;
+        return 1;
     struct wl_display *display = singularity_wayland_display();
     if (!display)
-        return FALSE;
+        return 0;
     struct zsingularity_snap_manager_v1 *found = NULL;
     struct wl_event_queue *queue = wl_display_create_queue(display);
     if (!queue)
-        return FALSE;
+        return 0;
     struct wl_registry *registry = wl_display_get_registry(display);
     wl_proxy_set_queue((struct wl_proxy *)registry, queue);
     wl_registry_add_listener(registry, &registry_listener, &found);
@@ -116,14 +116,14 @@ singularity_snap_bridge_start(SingularitySnapEventFunc func, gpointer user_data)
     return manager != NULL;
 }
 
-gboolean
+int
 singularity_snap_bridge_available(void)
 {
     return manager != NULL;
 }
 
 void
-singularity_snap_bridge_set_enabled(gboolean enabled)
+singularity_snap_bridge_set_enabled(int enabled)
 {
     if (!manager)
         return;
@@ -141,7 +141,7 @@ singularity_snap_bridge_set_picker_area(int x, int y, int width, int height)
 }
 
 void
-singularity_snap_bridge_set_zone_preview(int x, int y, int width, int height, gboolean visible)
+singularity_snap_bridge_set_zone_preview(int x, int y, int width, int height, int visible)
 {
     if (!manager)
         return;

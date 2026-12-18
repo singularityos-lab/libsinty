@@ -1,70 +1,118 @@
 package sinty.services
 
 import sinty
+import sinty.collections as col
 import sinty.system as system
+import sit
 import sit.gio
-import sit.glib
-import sit.gobject
+import std.format
 import std.text
 import texts
+
+struct localeManagerState {
+    connected bool
+    current texts.List
+    stateChanged sinty.Handlers
+}
+
+@threadlocal
+var localeManagers col.Map<localeManagerState> = col.NewMap<localeManagerState>()
+
+fn localeManagerRead<T>(id u64, $fallback T, read fn(&localeManagerState) T) T {
+    const key = format.U64(id)
+    var result Option<T> = .None
+    localeManagers.Edit(fn(&managers col.Map<localeManagerState>) void capture(key, &result, read) {
+        discard managers.Edit(key, fn(&state localeManagerState) void capture(&result, read) { result = .Some(read(&state)) })
+    })
+    const found = result else { return fallback }
+    found
+}
+
+fn localeManagerChange(id u64, change fn(&localeManagerState) void) void {
+    const key = format.U64(id)
+    localeManagers.Edit(fn(&managers col.Map<localeManagerState>) void capture(key, change) {
+        discard managers.Edit(key, change)
+    })
+}
 
 // Follows systemd-localed: the system locale settings, such as
 // LANG=it_IT.UTF-8, and changes to them.
 struct LocaleManager {
-    // Holds the state object.
-    State *void
+    id u64
 
     // Returns the locale settings in effect.
     fn CurrentLocale(self) texts.List {
-        const raw = sinty.ObjectText(self.State, "current-locale")
-        if raw == "" return texts.NewList()
-        texts.Split(raw, 10)
+        localeManagerRead<texts.List>(self.id, texts.NewList(), fn(&state localeManagerState) texts.List {
+            copyTextList(state.current)
+        })
     }
 
     // Calls handler after every change of the locale settings.
     fn ConnectStateChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.State, "state-changed", $handler)
+        var id = 0
+        var pending Option<fn() void> = .Some(handler)
+        localeManagerChange(self.id, fn(&state localeManagerState) void capture(&id, &pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            id = state.stateChanged.Add($callback)
+        })
+        id
     }
 
     // Disconnects a handler ConnectStateChanged returned.
     fn DisconnectStateChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.State, "state-changed", id)
+        localeManagerChange(self.id, fn(&state localeManagerState) void capture(id) { state.stateChanged.Remove(id) })
     }
 
     fn initAsync(self) void {
-        const state = self.State
+        const state = self.id
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: {
-                localeLog(glib.LogLevelFlagsLevelWarning(), "Failed to connect to locale1: no system bus")
+                sit.Warning("", "Failed to connect to locale1: no system bus")
                 return
             }
         }
-        sinty.SetObjectNumber(state, "connected", 1.0)
-        localeLog(glib.LogLevelFlagsLevelMessage(), "LocaleManager: Connected to org.freedesktop.locale1")
+        localeManagerChange(state, fn(&current localeManagerState) void { current.connected = true })
+        sit.Message("", "LocaleManager: Connected to org.freedesktop.locale1")
         discard WatchLocale(bus, fn() void capture(state, bus) {
-            LocaleManager { State = state }.updateProperties(bus)
+            LocaleManager { id = state }.updateProperties(bus)
         })
         self.updateProperties(bus)
     }
 
     fn updateProperties(self, bus sinty.Bus) void {
-        const state = self.State
+        const state = self.id
         ReadLocale(bus, fn(values texts.List) void capture(state) {
-            sinty.SetObjectText(state, "current-locale", texts.Join(values, "\n"))
-            sinty.EmitObjectEvent(state, "state-changed")
+            var pending Option<texts.List> = .Some(copyTextList(values))
+            localeManagerChange(state, fn(&current localeManagerState) void capture(&pending) {
+                const taken = replace pending with .None
+                const list = taken else { return }
+                current.current = list
+            })
+            var none = sinty.NewHandlers()
+            const handlers = localeManagerRead<sinty.HandlerBatch>(state, none.Take(),
+                fn(&current localeManagerState) sinty.HandlerBatch { current.stateChanged.Take() })
+            handlers.Call()
+            var restored Option<sinty.HandlerBatch> = .Some(handlers)
+            localeManagerChange(state, fn(&current localeManagerState) void capture(&restored) {
+                const back = replace restored with .None
+                const found = back else { return }
+                current.stateChanged.Restore($found)
+            })
         })
     }
 
     // Sets locale settings, keeping the current ones they do not replace.
     fn UpdateLocale(self, localeSettings texts.List) void {
-        if !sinty.ObjectHas(self.State, "connected") return
+        const connected = localeManagerRead<bool>(self.id, false, fn(&state localeManagerState) bool { state.connected })
+        if !connected return
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: { return }
         }
         UpdateLocale(bus, localeSettings, self.CurrentLocale(), fn(failure String) void {
-            if failure != "" { localeLog(glib.LogLevelFlagsLevelWarning(), "Failed to set locale: " + failure) }
+            if failure != "" { sit.Warning("", "Failed to set locale: " + failure) }
         })
     }
 
@@ -81,7 +129,7 @@ struct LocaleManager {
 // Returns the keyboard layout in use as Before and its variant as After.
 fn LocaleManagerEffectiveKeyboardLayout(settings gio.Settings) texts.Halves {
     var chosen = ""
-    if gio.SettingsHasUserValue(settings, "xkb-layout") { chosen = settings.GetString("xkb-layout") }
+    if settings.GetUserValue("xkb-layout").IsSome() { chosen = settings.GetString("xkb-layout") }
     system.EffectiveKeyboardLayout(chosen, settings.GetString("xkb-variant"))
 }
 
@@ -90,12 +138,12 @@ fn LocaleManagerKeyboardLayoutsFor(locale String) texts.List { system.KeyboardLa
 
 // Returns a locale manager connected to systemd-localed.
 fn NewLocaleManager() LocaleManager {
-    const created = sinty.NewStateObject()
-    const manager = LocaleManager { State = gobject.Ref(created.Pointer()) }
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    localeManagers.Edit(fn(&managers col.Map<localeManagerState>) void capture(key) {
+        managers.Set(key, localeManagerState { connected = false current = texts.NewList() stateChanged = sinty.NewHandlers() })
+    })
+    const manager = LocaleManager { id = id }
     manager.initAsync()
     manager
-}
-
-fn localeLog(level u32, message String) void {
-    glib.Log("", level, message)
 }

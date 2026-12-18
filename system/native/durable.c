@@ -1,28 +1,14 @@
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct {
-	unsigned int domain;
-	int code;
-	char *message;
-} sinty_durable_error;
-
-extern char *g_path_get_dirname(const char *path);
-extern int g_mkdir_with_parents(const char *path, int mode);
-extern int g_file_set_contents_full(const char *path, const char *contents,
-				    long length, int flags, int mode,
-				    sinty_durable_error **error);
-extern void g_error_free(sinty_durable_error *error);
-extern void g_free(void *memory);
-extern void g_log(const char *domain, int level, const char *format, ...);
-
-enum {
-	SINTY_DURABLE_CONSISTENT = 1,
-	SINTY_DURABLE_LOG_WARNING = 1 << 4,
-};
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
 	char *path;
@@ -46,21 +32,175 @@ sinty_durable_file_unref(sinty_durable_file *file)
 	free(file);
 }
 
+static char *
+sinty_durable_dirname(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+	size_t length;
+	char *directory;
+
+	if (slash == NULL)
+		return strdup(".");
+	while (slash > path && *slash == '/')
+		slash--;
+	length = (size_t)(slash - path) + 1;
+	directory = malloc(length + 1);
+	if (directory == NULL)
+		abort();
+	memcpy(directory, path, length);
+	directory[length] = '\0';
+	return directory;
+}
+
+static void
+sinty_durable_mkdir_with_parents(const char *path, int mode)
+{
+	char *copy = strdup(path);
+	char *cursor;
+
+	if (copy == NULL)
+		abort();
+	cursor = copy;
+	while (*cursor == '/')
+		cursor++;
+	for (;;) {
+		char *next = strchr(cursor, '/');
+		struct stat info;
+
+		if (next != NULL)
+			*next = '\0';
+		if (stat(copy, &info) != 0) {
+			if (mkdir(copy, mode) != 0 && errno != EEXIST) {
+				free(copy);
+				return;
+			}
+		} else if (!S_ISDIR(info.st_mode)) {
+			free(copy);
+			return;
+		}
+		if (next == NULL)
+			break;
+		*next = '/';
+		cursor = next + 1;
+		while (*cursor == '/')
+			cursor++;
+		if (*cursor == '\0')
+			break;
+	}
+	free(copy);
+}
+
+static int
+sinty_durable_mkstemp(char *template, int mode)
+{
+	static const char letters[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+	size_t length = strlen(template);
+	char *suffix = template + length - 6;
+	int attempt;
+
+	for (attempt = 0; attempt < 100; attempt++) {
+		unsigned char random[6];
+		int index;
+		int fd;
+
+		if (getrandom(random, sizeof(random), 0) != sizeof(random))
+			abort();
+		for (index = 0; index < 6; index++)
+			suffix[index] = letters[random[index] % 62];
+		fd = open(template, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+		if (fd >= 0)
+			return fd;
+		if (errno != EEXIST)
+			return -1;
+	}
+	errno = EEXIST;
+	return -1;
+}
+
+static void
+sinty_durable_warn(const char *format, const char *first, const char *second,
+		   int number)
+{
+	char message[4096];
+
+	if (second == NULL)
+		snprintf(message, sizeof(message), format, first,
+			 strerror(number));
+	else
+		snprintf(message, sizeof(message), format, first, second,
+			 strerror(number));
+	fprintf(stderr, "WARNING **: %s\n", message);
+}
+
 static void
 sinty_durable_file_store(sinty_durable_file *file, const char *contents)
 {
-	char *directory = g_path_get_dirname(file->path);
-	sinty_durable_error *error = NULL;
+	char *directory = sinty_durable_dirname(file->path);
+	size_t length = strlen(contents);
+	size_t size = strlen(file->path) + 8;
+	char *temporary = malloc(size);
+	int fd;
+	int number;
 
-	g_mkdir_with_parents(directory, 0700);
-	g_free(directory);
-	if (!g_file_set_contents_full(file->path, contents, -1,
-				      SINTY_DURABLE_CONSISTENT, file->mode,
-				      &error)) {
-		g_log(NULL, SINTY_DURABLE_LOG_WARNING, "%s: %s", file->path,
-		      error->message);
-		g_error_free(error);
+	if (temporary == NULL)
+		abort();
+	sinty_durable_mkdir_with_parents(directory, 0700);
+	snprintf(temporary, size, "%s.XXXXXX", file->path);
+	fd = sinty_durable_mkstemp(temporary, file->mode);
+	if (fd == -1) {
+		sinty_durable_warn("Failed to create file \u201c%s\u201d: %s",
+				   temporary, NULL, errno);
+		goto out;
 	}
+	if (length > 0)
+		(void)fallocate(fd, 0, 0, (off_t)length);
+	while (length > 0) {
+		ssize_t written = write(fd, contents, length);
+
+		if (written < 0) {
+			number = errno;
+			if (number == EINTR)
+				continue;
+			sinty_durable_warn("Failed to write file \u201c%s\u201d: write() failed: %s",
+					   temporary, NULL, number);
+			close(fd);
+			unlink(temporary);
+			goto out;
+		}
+		contents += written;
+		length -= (size_t)written;
+	}
+	if (fsync(fd) != 0) {
+		number = errno;
+		sinty_durable_warn("Failed to write file \u201c%s\u201d: fsync() failed: %s",
+				   temporary, NULL, number);
+		close(fd);
+		unlink(temporary);
+		goto out;
+	}
+	if (close(fd) != 0) {
+		number = errno;
+		sinty_durable_warn("Failed to close file \u201c%s\u201d: %s",
+				   temporary, NULL, number);
+		unlink(temporary);
+		goto out;
+	}
+	if (rename(temporary, file->path) != 0) {
+		number = errno;
+		sinty_durable_warn("Failed to rename file \u201c%s\u201d to \u201c%s\u201d: g_rename() failed: %s",
+				   temporary, file->path, number);
+		unlink(temporary);
+		goto out;
+	}
+	fd = open(directory, O_RDONLY | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		fsync(fd);
+		close(fd);
+	}
+out:
+	free(temporary);
+	free(directory);
 }
 
 static void *

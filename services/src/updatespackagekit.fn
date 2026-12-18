@@ -4,7 +4,10 @@ import sinty
 import sinty.collections as col
 import sinty.i18n
 import sinty.system as system
-import sit.glib
+import sit
+import sit.gio as gio
+import std.format
+import std.text
 import texts
 
 fn packageKitName() String {
@@ -80,9 +83,9 @@ fn PackageKitHistoryEntry(
         detail = i18n.Fill2(i18n.Tr("%s and %d more"), detail, "${more}")
     }
     var time i64 = 0
-    match glib.UnixFromIso8601(timespec) {
-        Some(seconds): {
-            time = seconds
+    match gio.NewDateTimeFromIso8601(timespec, .None) {
+        Some(moment): {
+            time = moment.ToUnix()
         }
         None: {}
     }
@@ -94,58 +97,201 @@ fn PackageKitHistoryEntry(
     }
 }
 
-fn pkSubscriptionKeys() [6]String {
-    ["sub-0", "sub-1", "sub-2", "sub-3", "sub-4", "sub-5"]
+struct pkTransactionState {
+    path String
+    subscriptions col.Vec<u32>
+    exit f64
+    errorText String
+    finished bool
+    returned bool
+    completed bool
+    complete Option<fn(String) void>
+    packages sinty.HandlersOf<sinty.Variant>
+    transactions sinty.HandlersOf<sinty.Variant>
+    percentage sinty.HandlersOf<f64>
+    entries col.Vec<UpdateHistoryEntry>
+    found col.Vec<sinty.Variant>
 }
 
-fn pkComplete(transaction *void, failure String) void {
-    if sinty.ObjectHas(transaction, "completed") return
-    sinty.SetObjectText(transaction, "completed", "1")
+@threadlocal
+var pkTransactions col.Map<pkTransactionState> = col.NewMap<pkTransactionState>()
+
+// A PackageKit transaction this process follows; id 0 is none.
+struct pkTransaction {
+    id u64
+}
+
+fn pkRead<T>(transaction pkTransaction, $fallback T, read fn(&pkTransactionState) T) T {
+    const key = format.U64(transaction.id)
+    var found Option<T> = .None
+    pkTransactions.Edit(fn(&states col.Map<pkTransactionState>) void capture(key, read, &found) {
+        discard states.Edit(key, fn(&state pkTransactionState) void capture(&found, read) { found = .Some(read(&state)) })
+    })
+    match found {
+        Some(value): value
+        None: fallback
+    }
+}
+
+fn pkChange(transaction pkTransaction, change fn(&pkTransactionState) void) void {
+    const key = format.U64(transaction.id)
+    pkTransactions.Edit(fn(&states col.Map<pkTransactionState>) void capture(key, change) {
+        discard states.Edit(key, change)
+    })
+}
+
+fn pkPath(transaction pkTransaction) String {
+    pkRead<String>(transaction, "", fn(&state pkTransactionState) String { text.Copy(state.path) })
+}
+
+fn pkOpen(path String) pkTransaction {
+    const transaction = pkTransaction { id = sinty.NewStateId() }
+    const key = format.U64(transaction.id)
+    pkTransactions.Edit(fn(&states col.Map<pkTransactionState>) void capture(key, path) {
+        states.Set(key, pkTransactionState {
+            path = text.Copy(path)
+            subscriptions = col.NewVec<u32>()
+            exit = 0.0
+            errorText = ""
+            finished = false
+            returned = false
+            completed = false
+            complete = .None
+            packages = sinty.NewHandlersOf<sinty.Variant>()
+            transactions = sinty.NewHandlersOf<sinty.Variant>()
+            percentage = sinty.NewHandlersOf<f64>()
+            entries = col.NewVec<UpdateHistoryEntry>()
+            found = col.NewVec<sinty.Variant>()
+        })
+    })
+    transaction
+}
+
+fn pkForget(transaction pkTransaction) void {
+    const key = format.U64(transaction.id)
+    pkTransactions.Edit(fn(&states col.Map<pkTransactionState>) void capture(key) { discard states.Remove(key) })
+}
+
+fn pkOnPackage(transaction pkTransaction, $handler fn(sinty.Variant) void) void {
+    var pending Option<fn(sinty.Variant) void> = .Some(handler)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&pending) {
+        const added = replace pending with .None
+        const found = added else { return }
+        discard state.packages.Add($found)
+    })
+}
+
+fn pkOnTransaction(transaction pkTransaction, $handler fn(sinty.Variant) void) void {
+    var pending Option<fn(sinty.Variant) void> = .Some(handler)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&pending) {
+        const added = replace pending with .None
+        const found = added else { return }
+        discard state.transactions.Add($found)
+    })
+}
+
+fn pkOnPercentage(transaction pkTransaction, $handler fn(f64) void) void {
+    var pending Option<fn(f64) void> = .Some(handler)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&pending) {
+        const added = replace pending with .None
+        const found = added else { return }
+        discard state.percentage.Add($found)
+    })
+}
+
+fn pkEmitPackage(transaction pkTransaction, value sinty.Variant) void {
+    const taken = pkRead<Option<sinty.HandlerBatchOf<sinty.Variant>>>(transaction, .None,
+        fn(&state pkTransactionState) Option<sinty.HandlerBatchOf<sinty.Variant>> { .Some(state.packages.Take()) })
+    const handlers = taken else { return }
+    handlers.Call(value)
+    var restored Option<sinty.HandlerBatchOf<sinty.Variant>> = .Some(handlers)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.packages.Restore($found)
+    })
+}
+
+fn pkEmitTransaction(transaction pkTransaction, value sinty.Variant) void {
+    const taken = pkRead<Option<sinty.HandlerBatchOf<sinty.Variant>>>(transaction, .None,
+        fn(&state pkTransactionState) Option<sinty.HandlerBatchOf<sinty.Variant>> { .Some(state.transactions.Take()) })
+    const handlers = taken else { return }
+    handlers.Call(value)
+    var restored Option<sinty.HandlerBatchOf<sinty.Variant>> = .Some(handlers)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.transactions.Restore($found)
+    })
+}
+
+fn pkEmitPercentage(transaction pkTransaction, value f64) void {
+    const taken = pkRead<Option<sinty.HandlerBatchOf<f64>>>(transaction, .None,
+        fn(&state pkTransactionState) Option<sinty.HandlerBatchOf<f64>> { .Some(state.percentage.Take()) })
+    const handlers = taken else { return }
+    handlers.Call(value)
+    var restored Option<sinty.HandlerBatchOf<f64>> = .Some(handlers)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.percentage.Restore($found)
+    })
+}
+
+fn pkComplete(transaction pkTransaction, failure String) void {
+    const already = pkRead<bool>(transaction, true, fn(&state pkTransactionState) bool {
+        const was = state.completed
+        state.completed = true
+        was
+    })
+    if already return
     match sinty.SystemBus() {
         Some(bus): {
-            const keys = pkSubscriptionKeys()
-            var index usize = 0
-            while index < 6 {
-                const id = u32.From(sinty.ObjectNumber(transaction, keys[index],
-                        0.0)) else {
-                    index += 1
-                    continue
-                }
-                index += 1
+            var ids = col.NewVec<u32>()
+            pkChange(transaction, fn(&state pkTransactionState) void capture(&ids) {
+                state.subscriptions.Each(fn(index i32, id u32) void capture(&ids) {
+                    discard index
+                    ids.Push(id)
+                })
+            })
+            ids.Each(fn(index i32, id u32) void capture(bus) {
+                discard index
                 bus.Unsubscribe(id)
-            }
+            })
         }
         None: {}
     }
     var problem = failure + ""
-    const exit = sinty.ObjectNumber(transaction, "exit", 0.0)
+    const exit = pkRead<f64>(transaction, 0.0, fn(&state pkTransactionState) f64 { state.exit })
     if problem == "" && exit == 3.0 {
         problem = i18n.Tr("The update was cancelled")
     }
     if problem == "" && exit != 1.0 {
-        problem = sinty.ObjectText(transaction, "error-text")
+        problem = pkRead<String>(transaction, "", fn(&state pkTransactionState) String { text.Copy(state.errorText) })
         if problem == "" {
             problem = i18n.Tr("PackageKit could not finish the request")
         }
     }
-    sinty.EmitObjectText(transaction, "complete", problem)
-    const owner = sinty.ObjectPointer(transaction, "owner")
-    sinty.ForgetObjectData(owner, sinty.ObjectText(transaction, "key"))
+    const complete = pkRead<Option<fn(String) void>>(transaction, .None,
+        fn(&state pkTransactionState) Option<fn(String) void> { replace state.complete with .None })
+    match complete {
+        Some(done): done(problem)
+        None: {}
+    }
+    pkForget(transaction)
 }
 
 fn pkSubscribe(
     bus sinty.Bus,
-    transaction *void,
-    index usize,
+    transaction pkTransaction,
     member String
 ) void {
-    const path = sinty.ObjectText(transaction, "path")
     const memberName = member + ""
     const id = bus.Subscribe(
         packageKitName(),
         packageKitTransaction(),
         member,
-        path,
+        pkPath(transaction),
         "",
         fn(sender String, parameters sinty.Variant) void capture(
             transaction,
@@ -155,13 +301,12 @@ fn pkSubscribe(
             pkSignal(transaction, memberName, parameters)
         }
     )
-    sinty.SetObjectNumber(transaction, pkSubscriptionKeys()[index],
-        f64.From(id))
+    pkChange(transaction, fn(&state pkTransactionState) void capture(id) { state.subscriptions.Push(id) })
 }
 
-fn pkSignal(transaction *void, member String, parameters sinty.Variant) void {
+fn pkSignal(transaction pkTransaction, member String, parameters sinty.Variant) void {
     if member == "Package" {
-        sinty.EmitObjectPointer(transaction, "package", parameters.Pointer())
+        pkEmitPackage(transaction, parameters)
         return
     }
     if member == "Packages" {
@@ -170,67 +315,69 @@ fn pkSignal(transaction *void, member String, parameters sinty.Variant) void {
         while index < items.Len() {
             const item = items.At(index)
             index += 1
-            sinty.EmitObjectPointer(transaction, "package", item.Pointer())
+            pkEmitPackage(transaction, item)
         }
         return
     }
     if member == "Transaction" {
-        sinty.EmitObjectPointer(transaction, "transaction",
-            parameters.Pointer())
+        pkEmitTransaction(transaction, parameters)
         return
     }
     if member == "ErrorCode" {
-        sinty.SetObjectText(transaction, "error-text", parameters.At(1).Text())
+        const problem = parameters.At(1).Text()
+        pkChange(transaction, fn(&state pkTransactionState) void capture(problem) { state.errorText = text.Copy(problem) })
         return
     }
-    sinty.SetObjectNumber(transaction, "exit",
-        f64.From(parameters.At(0).Uint32()))
-    sinty.SetObjectText(transaction, "finished", "1")
-    if sinty.ObjectHas(transaction, "returned") {
+    const exit = f64.From(parameters.At(0).Uint32())
+    const returned = pkRead<bool>(transaction, false, fn(&state pkTransactionState) bool capture(exit) {
+        state.exit = exit
+        state.finished = true
+        state.returned
+    })
+    if returned {
         pkComplete(transaction, "")
     }
 }
 
-fn pkWatch(bus sinty.Bus, transaction *void) void {
-    pkSubscribe(bus, transaction, 0, "Package")
-    pkSubscribe(bus, transaction, 1, "Packages")
-    pkSubscribe(bus, transaction, 2, "Transaction")
-    pkSubscribe(bus, transaction, 3, "ErrorCode")
-    pkSubscribe(bus, transaction, 4, "Finished")
+fn pkWatch(bus sinty.Bus, transaction pkTransaction) void {
+    pkSubscribe(bus, transaction, "Package")
+    pkSubscribe(bus, transaction, "Packages")
+    pkSubscribe(bus, transaction, "Transaction")
+    pkSubscribe(bus, transaction, "ErrorCode")
+    pkSubscribe(bus, transaction, "Finished")
     const id = bus.Subscribe(
         packageKitName(),
         "org.freedesktop.DBus.Properties",
         "PropertiesChanged",
-        sinty.ObjectText(transaction, "path"),
+        pkPath(transaction),
         "",
         fn(sender String, parameters sinty.Variant) void capture(transaction) {
             discard sender
             match parameters.At(1).Lookup("Percentage") {
                 Some(value): {
                     if value.Is("u") {
-                        sinty.EmitObjectNumber(
-                            transaction,
-                            "percentage",
-                            f64.From(value.Uint32())
-                        )
+                        pkEmitPercentage(transaction, f64.From(value.Uint32()))
                     }
                 }
                 None: {}
             }
         }
     )
-    sinty.SetObjectNumber(transaction, pkSubscriptionKeys()[5], f64.From(id))
+    pkChange(transaction, fn(&state pkTransactionState) void capture(id) { state.subscriptions.Push(id) })
 }
 
 // Runs a method on a PackageKit transaction and calls done with an empty
 // text once it finished, or with the error.
 fn pkRun(
-    transaction *void,
+    transaction pkTransaction,
     method String,
     parameters sinty.Variant,
     $done fn(String) void
 ) void {
-    sinty.OnObjectText(transaction, "complete", $done)
+    var pending Option<fn(String) void> = .Some(done)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&pending) {
+        state.complete = replace pending with .None
+    })
     const bus = match sinty.SystemBus() {
         Some(found): found
         None: {
@@ -240,7 +387,7 @@ fn pkRun(
     }
     bus.CallWith(
         packageKitName(),
-        sinty.ObjectText(transaction, "path"),
+        pkPath(transaction),
         packageKitTransaction(),
         method,
         parameters,
@@ -252,8 +399,11 @@ fn pkRun(
             match reply {
                 Some(value): {
                     discard value
-                    sinty.SetObjectText(transaction, "returned", "1")
-                    if sinty.ObjectHas(transaction, "finished") {
+                    const finished = pkRead<bool>(transaction, false, fn(&state pkTransactionState) bool {
+                        state.returned = true
+                        state.finished
+                    })
+                    if finished {
                         pkComplete(transaction, "")
                     }
                 }
@@ -263,41 +413,23 @@ fn pkRun(
     )
 }
 
-fn appendHistory(transaction *void, entry UpdateHistoryEntry) void {
-    var builder = sinty.NewVariantBuilder("a(ssxb)")
-    match sinty.ObjectVariant(transaction, "entries") {
-        Some(stored): {
-            var index = 0
-            while index < stored.Len() {
-                builder.Add(stored.At(index))
-                index += 1
-            }
-        }
-        None: {}
-    }
-    var item = sinty.NewVariantBuilder("(ssxb)")
-    item.Add(sinty.VariantText(entry.Title))
-    item.Add(sinty.VariantText(entry.Detail))
-    item.Add(sinty.VariantInt64(entry.Time))
-    item.Add(sinty.VariantBool(entry.Success))
-    builder.Add(item.End())
-    sinty.SetObjectVariant(transaction, "entries", builder.End())
+fn appendHistory(transaction pkTransaction, $entry UpdateHistoryEntry) void {
+    var pending Option<UpdateHistoryEntry> = .Some(entry)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&pending) {
+        const taken = replace pending with .None
+        const found = taken else { return }
+        state.entries.Push($found)
+    })
 }
 
-fn appendFound(transaction *void, item sinty.Variant) void {
-    var builder = sinty.NewVariantBuilder("a(uss)")
-    match sinty.ObjectVariant(transaction, "found") {
-        Some(stored): {
-            var index = 0
-            while index < stored.Len() {
-                builder.Add(stored.At(index))
-                index += 1
-            }
-        }
-        None: {}
-    }
-    builder.Add(item)
-    sinty.SetObjectVariant(transaction, "found", builder.End())
+fn appendFound(transaction pkTransaction, item sinty.Variant) void {
+    const kept = item.Copy()
+    var pending Option<sinty.Variant> = .Some(kept)
+    pkChange(transaction, fn(&state pkTransactionState) void capture(&pending) {
+        const taken = replace pending with .None
+        const found = taken else { return }
+        state.found.Push($found)
+    })
 }
 
 methods UpdateProvider {
@@ -401,7 +533,7 @@ methods UpdateProvider {
                                 }
                             }
                             None: {
-                                glib.Warning(
+                                sit.Warning(
                                     "",
                                     "Updates: PackageKit is not usable: " +
                                     failure
@@ -420,7 +552,7 @@ methods UpdateProvider {
     }
 
     fn packageKitProbed(self, backend String, $done fn() void) void {
-        self.setText("name", i18n.Tr("System Packages"))
+        self.setText(fn(&s updateState, v String) void { s.name = text.Copy(v) }, i18n.Tr("System Packages"))
         var description = i18n.Tr("Updated through PackageKit")
         if backend != "" {
             description = i18n.Fill1(
@@ -428,12 +560,12 @@ methods UpdateProvider {
                 backend
             )
         }
-        self.setText("description", description)
-        self.setText("current", system.OsName())
-        self.setFlag("can-download", true)
-        self.setFlag("can-schedule", true)
-        self.setFlag("can-unschedule", true)
-        self.setFlag("has-history", true)
+        self.setText(fn(&s updateState, v String) void { s.description = text.Copy(v) }, description)
+        self.setText(fn(&s updateState, v String) void { s.current = text.Copy(v) }, system.OsName())
+        self.setFlag(fn(&s updateState, v bool) void { s.canDownload = v }, true)
+        self.setFlag(fn(&s updateState, v bool) void { s.canSchedule = v }, true)
+        self.setFlag(fn(&s updateState, v bool) void { s.canUnschedule = v }, true)
+        self.setFlag(fn(&s updateState, v bool) void { s.hasHistory = v }, true)
         const provider = self.handle()
         self.packageKitReadOffline(fn() void capture(provider, $done) {
             provider.packageKitReadLastCheck(fn() void capture($done) {
@@ -493,13 +625,9 @@ methods UpdateProvider {
                             index += 1
                         }
                         provider.setPackages(packages)
-                        sinty.SetObjectVariant(
-                            provider.pointer,
-                            "ids",
-                            sinty.VariantStrings(ids)
-                        )
+                        provider.setIds(ids)
                     }
-                    None: glib.Debug("", "Updates: GetPrepared failed: " +
+                    None: sit.Debug("", "Updates: GetPrepared failed: " +
                         failure)
                 }
                 var state = UpdateState.Ready
@@ -531,7 +659,7 @@ methods UpdateProvider {
                             provider.setLastCheck(unixNow() - i64.From(seconds))
                         }
                     }
-                    None: glib.Debug(
+                    None: sit.Debug(
                         "",
                         "Updates: GetTimeSinceAction failed: " + failure
                     )
@@ -542,13 +670,20 @@ methods UpdateProvider {
     }
 
     fn packageKitIds(self) texts.List {
-        match sinty.ObjectVariant(self.pointer, "ids") {
-            Some(stored): stored.Strings()
-            None: texts.NewList()
-        }
+        updateRead<texts.List>(fn(&state updateState) texts.List { state.ids.Copy() })
     }
 
-    fn packageKitStart(self, $ready fn(*void, String) void) void {
+    fn setIds(self, ids texts.List) void {
+        const kept = ids.Copy()
+        var pending Option<texts.List> = .Some(kept)
+        updateChange(fn(&state updateState) void capture(&pending) {
+            const taken = replace pending with .None
+            const found = taken else { return }
+            state.ids = found
+        })
+    }
+
+    fn packageKitStart(self, $ready fn(pkTransaction, String) void) void {
         const provider = self.handle()
         self.packageKitBusCall(
             "org.freedesktop.PackageKit",
@@ -572,26 +707,15 @@ methods UpdateProvider {
                             })
                     }
                     None: {
-                        // SAFETY: callers check the error before using it.
-                        unsafe {
-                            ready(null<*void>(), StripRemoteError(failure))
-                        }
+                        ready(pkTransaction { id = 0 }, StripRemoteError(failure))
                     }
                 }
             }
         )
     }
 
-    fn packageKitOpen(self, path String) *void {
-        const count = self.number("transactions", 0.0) + 1.0
-        self.setNumber("transactions", count)
-        const key = "pk-transaction-${reals.Whole(count)}"
-        const state = sinty.NewStateObject()
-        const transaction = state.Pointer()
-        sinty.SetObjectReference(self.pointer, key, transaction)
-        sinty.SetObjectText(transaction, "key", key)
-        sinty.SetObjectText(transaction, "path", path)
-        sinty.SetObjectPointer(transaction, "owner", self.pointer)
+    fn packageKitOpen(self, path String) pkTransaction {
+        const transaction = pkOpen(path)
         match sinty.SystemBus() {
             Some(bus): pkWatch(bus, transaction)
             None: {}
@@ -599,7 +723,7 @@ methods UpdateProvider {
         transaction
     }
 
-    fn packageKitHints(self, transaction *void, $done fn() void) void {
+    fn packageKitHints(self, transaction pkTransaction, $done fn() void) void {
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: {
@@ -611,7 +735,7 @@ methods UpdateProvider {
         hints.Append("interactive=true")
         bus.Call(
             packageKitName(),
-            sinty.ObjectText(transaction, "path"),
+            pkPath(transaction),
             packageKitTransaction(),
             "SetHints",
             sinty.VariantTuple1(sinty.VariantStrings(hints)),
@@ -622,16 +746,16 @@ methods UpdateProvider {
                     Some(value): {
                         discard value
                     }
-                    None: glib.Debug("", "Updates: SetHints failed: " + failure)
+                    None: sit.Debug("", "Updates: SetHints failed: " + failure)
                 }
                 done()
             }
         )
     }
 
-    fn packageKitFollowPercentage(self, transaction *void) void {
+    fn packageKitFollowPercentage(self, transaction pkTransaction) void {
         const provider = self.handle()
-        sinty.OnObjectNumber(transaction, "percentage", fn(value f64) void
+        pkOnPercentage(transaction, fn(value f64) void
             capture(
                 provider
             ) {
@@ -647,10 +771,10 @@ methods UpdateProvider {
     fn packageKitCheck(self, $done fn(String) void) void {
         self.setState(.Checking)
         self.setProgress(-1.0)
-        self.setText("error", "")
+        self.setText(fn(&s updateState, v String) void { s.error = text.Copy(v) }, "")
         self.changed()
         const provider = self.handle()
-        self.packageKitStart(fn(transaction *void, problem String) void capture(
+        self.packageKitStart(fn(transaction pkTransaction, problem String) void capture(
                 provider,
                 $done
             ) {
@@ -683,7 +807,7 @@ methods UpdateProvider {
 
     fn packageKitGetUpdates(self, $done fn(String) void) void {
         const provider = self.handle()
-        self.packageKitStart(fn(transaction *void, problem String) void capture(
+        self.packageKitStart(fn(transaction pkTransaction, problem String) void capture(
                 provider,
                 $done
             ) {
@@ -692,12 +816,11 @@ methods UpdateProvider {
                     done(problem)
                     return
                 }
-                sinty.OnObjectPointer(transaction, "package", fn(raw *void) void
+                pkOnPackage(transaction, fn(item sinty.Variant) void
                     capture(
                         transaction
                     ) {
-                        appendFound(transaction,
-                            sinty.VariantBorrowed(raw).Copy())
+                        appendFound(transaction, item)
                     })
                 pkRun(
                     transaction,
@@ -717,30 +840,22 @@ methods UpdateProvider {
             })
     }
 
-    fn packageKitFound(self, transaction *void) void {
+    fn packageKitFound(self, transaction pkTransaction) void {
         var ids = texts.NewList()
         var packages = col.NewVec<UpdatePackage>()
-        match sinty.ObjectVariant(transaction, "found") {
-            Some(found): {
-                var index = 0
-                while index < found.Len() {
-                    const item = found.At(index)
-                    index += 1
-                    const id = item.At(1).Text()
-                    ids.Append(id + "")
-                    packages.Push(
-                        PackageFromId(id, item.At(2).Text(),
-                            item.At(0).Uint32() == 8)
-                    )
-                }
-            }
-            None: {}
-        }
-        sinty.SetObjectVariant(self.pointer, "ids", sinty.VariantStrings(ids))
+        pkChange(transaction, fn(&state pkTransactionState) void capture(&ids, &packages) {
+            state.found.Each(fn(index i32, item sinty.Variant) void capture(&ids, &packages) {
+                discard index
+                const id = item.At(1).Text()
+                ids.Append(id + "")
+                packages.Push(PackageFromId(id, item.At(2).Text(), item.At(0).Uint32() == 8))
+            })
+        })
+        self.setIds(ids)
         self.setPackages(packages)
         self.setLastCheck(unixNow())
         self.setProgress(-1.0)
-        self.setText("available", "")
+        self.setText(fn(&s updateState, v String) void { s.available = text.Copy(v) }, "")
         var state = UpdateState.UpToDate
         if packages.Len() > 0 {
             state = .Available
@@ -757,10 +872,10 @@ methods UpdateProvider {
         }
         self.setState(.Downloading)
         self.setProgress(0.0)
-        self.setText("error", "")
+        self.setText(fn(&s updateState, v String) void { s.error = text.Copy(v) }, "")
         self.changed()
         const provider = self.handle()
-        self.packageKitStart(fn(transaction *void, problem String) void capture(
+        self.packageKitStart(fn(transaction pkTransaction, problem String) void capture(
                 provider,
                 $ids,
                 $done
@@ -849,18 +964,17 @@ methods UpdateProvider {
         self,
         $done fn(col.Vec<UpdateHistoryEntry>, String) void
     ) void {
-        self.packageKitStart(fn(transaction *void, problem String) void capture(
+        self.packageKitStart(fn(transaction pkTransaction, problem String) void capture(
                 $done
             ) {
                 if problem != "" {
                     done(col.NewVec<UpdateHistoryEntry>(), problem)
                     return
                 }
-                sinty.OnObjectPointer(transaction, "transaction",
-                    fn(raw *void) void capture(
+                pkOnTransaction(transaction,
+                    fn(parameters sinty.Variant) void capture(
                         transaction
                     ) {
-                        const parameters = sinty.VariantBorrowed(raw)
                         const role = parameters.At(3).Uint32()
                         if role != roleUpdatePackages() &&
                             role != roleUpgradeSystem() {
@@ -886,24 +1000,17 @@ methods UpdateProvider {
                             done(list, failure)
                             return
                         }
-                        match sinty.ObjectVariant(transaction, "entries") {
-                            Some(stored): {
-                                var index = 0
-                                while index < stored.Len() {
-                                    const item = stored.At(index)
-                                    index += 1
-                                    list.Push(
-                                        UpdateHistoryEntry {
-                                        Title = item.At(0).Text()
-                                        Detail = item.At(1).Text()
-                                        Time = item.At(2).Int64()
-                                        Success = item.At(3).Bool()
-                                    }
-                                    )
-                                }
-                            }
-                            None: {}
-                        }
+                        pkChange(transaction, fn(&state pkTransactionState) void capture(&list) {
+                            state.entries.Each(fn(index i32, item UpdateHistoryEntry) void capture(&list) {
+                                discard index
+                                list.Push(UpdateHistoryEntry {
+                                    Title = text.Copy(item.Title)
+                                    Detail = text.Copy(item.Detail)
+                                    Time = item.Time
+                                    Success = item.Success
+                                })
+                            })
+                        })
                         SortHistoryNewestFirst(&list)
                         done(list, "")
                     }

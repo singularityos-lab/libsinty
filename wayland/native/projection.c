@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include <wayland-client.h>
 
@@ -10,8 +11,8 @@ static struct wl_display *bound_display;
 static struct wl_event_queue *projection_queue;
 
 struct reply {
-	gboolean done;
-	gboolean ok;
+	int done;
+	int ok;
 	char *name;
 	int width;
 	int height;
@@ -76,12 +77,12 @@ handle_ready(void *data, struct zsingularity_projection_output_v1 *output,
 	struct reply *reply = data;
 	if (!reply)
 		return;
-	g_free(reply->name);
-	reply->name = g_strdup(name);
+	free(reply->name);
+	reply->name = sinty_wayland_strdup(name);
 	reply->width = width;
 	reply->height = height;
-	reply->ok = TRUE;
-	reply->done = TRUE;
+	reply->ok = 1;
+	reply->done = 1;
 }
 
 static void
@@ -92,8 +93,8 @@ handle_failed(void *data, struct zsingularity_projection_output_v1 *output, uint
 	struct reply *reply = data;
 	if (!reply)
 		return;
-	reply->ok = FALSE;
-	reply->done = TRUE;
+	reply->ok = 0;
+	reply->done = 1;
 }
 
 static const struct zsingularity_projection_output_v1_listener output_listener = {
@@ -101,13 +102,13 @@ static const struct zsingularity_projection_output_v1_listener output_listener =
 	.failed = handle_failed,
 };
 
-gboolean
+int
 singularity_projection_available(void)
 {
 	return get_manager() != NULL;
 }
 
-static gboolean
+static int
 wait_reply(struct zsingularity_projection_output_v1 *output, struct reply *reply)
 {
 	wl_proxy_set_user_data((struct wl_proxy *)output, reply);
@@ -131,7 +132,7 @@ singularity_projection_create(const char *name, int width, int height,
 	struct reply reply = { 0 };
 	zsingularity_projection_output_v1_add_listener(output, &output_listener, NULL);
 	if (!wait_reply(output, &reply)) {
-		g_free(reply.name);
+		free(reply.name);
 		zsingularity_projection_output_v1_destroy(output);
 		wl_display_flush(bound_display);
 		return NULL;
@@ -152,7 +153,7 @@ singularity_projection_map_touch(void *projection, const char *device_name)
 }
 
 void
-singularity_projection_touch(void *projection, guint action, int id, int x, int y)
+singularity_projection_touch(void *projection, unsigned int action, int id, int x, int y)
 {
 	if (!projection || !bound_display)
 		return;
@@ -169,7 +170,7 @@ singularity_projection_touch_frame(void *projection)
 }
 
 void
-singularity_projection_key(void *projection, guint key, gboolean pressed)
+singularity_projection_key(void *projection, unsigned int key, int pressed)
 {
 	if (!projection || !bound_display)
 		return;
@@ -177,15 +178,15 @@ singularity_projection_key(void *projection, guint key, gboolean pressed)
 	wl_display_flush(bound_display);
 }
 
-gboolean
+int
 singularity_projection_set_mode(void *projection, int width, int height, int refresh)
 {
 	if (!projection || !bound_display)
-		return FALSE;
+		return 0;
 	struct reply reply = { 0 };
 	zsingularity_projection_output_v1_set_mode(projection, width, height, refresh);
-	gboolean ok = wait_reply(projection, &reply);
-	g_free(reply.name);
+	int ok = wait_reply(projection, &reply);
+	free(reply.name);
 	return ok;
 }
 

@@ -1,9 +1,8 @@
 #define _GNU_SOURCE
 
-#include <glib.h>
-
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -17,13 +16,13 @@
 #define MAX_DEPTH 8
 
 typedef struct {
-	gint refs;
-	GMutex lock;
+	int refs;
+	pthread_mutex_t lock;
 	int id;
-	gboolean thread;
+	int thread;
 	int normal_nice;
-	gboolean finished;
-	gboolean foreground;
+	int finished;
+	int foreground;
 } SintyBackground;
 
 static int
@@ -40,14 +39,14 @@ nice_of(int tid)
 	return errno != 0 ? 0 : value;
 }
 
-static gboolean
-set_io(int tid, gboolean background)
+static int
+set_io(int tid, int background)
 {
 #ifdef SYS_ioprio_set
 	int value = background ? IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT : 0;
 	return syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, tid, value) == 0;
 #else
-	return FALSE;
+	return 0;
 #endif
 }
 
@@ -65,37 +64,37 @@ allow_raise(int nice_value)
 	setrlimit(RLIMIT_NICE, &limit);
 }
 
-static gboolean
+static int
 set_cpu(int tid, int nice_value)
 {
 	if (setpriority(PRIO_PROCESS, (id_t) tid, nice_value) == 0)
-		return TRUE;
+		return 1;
 	if (errno != EPERM && errno != EACCES)
-		return FALSE;
+		return 0;
 	allow_raise(nice_value);
 	return setpriority(PRIO_PROCESS, (id_t) tid, nice_value) == 0;
 }
 
-static gboolean
-apply_task(int tid, gboolean background, int normal_nice)
+static int
+apply_task(int tid, int background, int normal_nice)
 {
-	gboolean cpu = set_cpu(tid, background ? BACKGROUND_NICE : normal_nice);
-	gboolean io = set_io(tid, background);
+	int cpu = set_cpu(tid, background ? BACKGROUND_NICE : normal_nice);
+	int io = set_io(tid, background);
 	return cpu && io;
 }
 
-static gboolean apply_tree(int pid, gboolean background, int normal_nice, int depth);
+static int apply_tree(int pid, int background, int normal_nice, int depth);
 
-static gboolean
-apply_children(const char *task_dir, gboolean background, int normal_nice, int depth)
+static int
+apply_children(const char *task_dir, int background, int normal_nice, int depth)
 {
 	char path[256];
-	gboolean ok = TRUE;
+	int ok = 1;
 
 	snprintf(path, sizeof path, "%s/children", task_dir);
 	FILE *file = fopen(path, "r");
 	if (file == NULL)
-		return TRUE;
+		return 1;
 	int child;
 	while (fscanf(file, "%d", &child) == 1) {
 		ok = apply_tree(child, background, normal_nice, depth + 1) && ok;
@@ -104,15 +103,15 @@ apply_children(const char *task_dir, gboolean background, int normal_nice, int d
 	return ok;
 }
 
-static gboolean
-apply_tree(int pid, gboolean background, int normal_nice, int depth)
+static int
+apply_tree(int pid, int background, int normal_nice, int depth)
 {
 	char dir_path[64];
-	gboolean ok = TRUE;
-	gboolean any = FALSE;
+	int ok = 1;
+	int any = 0;
 
 	if (depth > MAX_DEPTH)
-		return TRUE;
+		return 1;
 	snprintf(dir_path, sizeof dir_path, "/proc/%d/task", pid);
 	DIR *dir = opendir(dir_path);
 	if (dir == NULL)
@@ -126,17 +125,17 @@ apply_tree(int pid, gboolean background, int normal_nice, int depth)
 		snprintf(task_dir, sizeof task_dir, "%s/%d", dir_path, tid);
 		ok = apply_task(tid, background, normal_nice) && ok;
 		ok = apply_children(task_dir, background, normal_nice, depth) && ok;
-		any = TRUE;
+		any = 1;
 	}
 	closedir(dir);
 	return any && ok;
 }
 
-static gboolean
-apply(SintyBackground *work, gboolean background)
+static int
+apply(SintyBackground *work, int background)
 {
 	if (work->id <= 0)
-		return FALSE;
+		return 0;
 	if (work->thread)
 		return apply_task(work->id, background, work->normal_nice);
 	return apply_tree(work->id, background, work->normal_nice, 0);
@@ -145,15 +144,17 @@ apply(SintyBackground *work, gboolean background)
 void *
 sinty_background_new(int id, int thread)
 {
-	SintyBackground *work = g_new0(SintyBackground, 1);
+	SintyBackground *work = calloc(1, sizeof(*work));
 
+	if (work == NULL)
+		abort();
 	work->refs = 1;
-	g_mutex_init(&work->lock);
+	pthread_mutex_init(&work->lock, NULL);
 	work->id = id;
 	work->thread = thread != 0;
 	work->normal_nice = work->thread && id > 0 ? nice_of(id) : 0;
 	if (id > 0)
-		apply(work, TRUE);
+		apply(work, 1);
 	return work;
 }
 
@@ -162,7 +163,7 @@ sinty_background_ref(void *handle)
 {
 	SintyBackground *work = handle;
 
-	g_atomic_int_inc(&work->refs);
+	__atomic_add_fetch(&work->refs, 1, __ATOMIC_ACQ_REL);
 	return work;
 }
 
@@ -171,10 +172,10 @@ sinty_background_unref(void *handle)
 {
 	SintyBackground *work = handle;
 
-	if (work == NULL || !g_atomic_int_dec_and_test(&work->refs))
+	if (work == NULL || __atomic_sub_fetch(&work->refs, 1, __ATOMIC_ACQ_REL) != 0)
 		return;
-	g_mutex_clear(&work->lock);
-	g_free(work);
+	pthread_mutex_destroy(&work->lock);
+	free(work);
 }
 
 int
@@ -197,14 +198,14 @@ sinty_background_enter(void *handle)
 {
 	SintyBackground *work = handle;
 
-	g_mutex_lock(&work->lock);
+	pthread_mutex_lock(&work->lock);
 	if (!work->finished && work->id <= 0) {
 		work->id = current_tid();
-		work->thread = TRUE;
+		work->thread = 1;
 		work->normal_nice = nice_of(work->id);
 		apply(work, !work->foreground);
 	}
-	g_mutex_unlock(&work->lock);
+	pthread_mutex_unlock(&work->lock);
 }
 
 void
@@ -212,26 +213,26 @@ sinty_background_finish(void *handle)
 {
 	SintyBackground *work = handle;
 
-	g_mutex_lock(&work->lock);
+	pthread_mutex_lock(&work->lock);
 	if (!work->finished) {
-		work->finished = TRUE;
-		apply(work, FALSE);
+		work->finished = 1;
+		apply(work, 0);
 	}
-	g_mutex_unlock(&work->lock);
+	pthread_mutex_unlock(&work->lock);
 }
 
 void
 sinty_background_set_foreground(void *handle, int value)
 {
 	SintyBackground *work = handle;
-	gboolean wanted = value != 0;
+	int wanted = value != 0;
 
-	g_mutex_lock(&work->lock);
+	pthread_mutex_lock(&work->lock);
 	if (!work->finished && wanted != work->foreground) {
 		apply(work, !wanted);
 		work->foreground = wanted;
 	}
-	g_mutex_unlock(&work->lock);
+	pthread_mutex_unlock(&work->lock);
 }
 
 int
@@ -239,9 +240,9 @@ sinty_background_foreground(void *handle)
 {
 	SintyBackground *work = handle;
 
-	g_mutex_lock(&work->lock);
+	pthread_mutex_lock(&work->lock);
 	int value = work->foreground;
-	g_mutex_unlock(&work->lock);
+	pthread_mutex_unlock(&work->lock);
 	return value;
 }
 
@@ -250,14 +251,8 @@ sinty_background_finished(void *handle)
 {
 	SintyBackground *work = handle;
 
-	g_mutex_lock(&work->lock);
+	pthread_mutex_lock(&work->lock);
 	int value = work->finished;
-	g_mutex_unlock(&work->lock);
+	pthread_mutex_unlock(&work->lock);
 	return value;
-}
-
-int
-sinty_background_on_main(void)
-{
-	return g_main_context_is_owner(g_main_context_default());
 }

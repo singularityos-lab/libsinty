@@ -3,8 +3,8 @@ package sinty.led
 import sinty
 import sinty.collections as col
 import sinty.json as sjson
-import sit.glib
-import sit.gobject
+import sit.gio as gio
+import std.format
 import std.bytes
 import std.fs
 import std.json as json
@@ -217,9 +217,9 @@ struct LedScene {
 
     // Writes the scene file, creating its folder.
     fn Save(self, file String) Result<void, String> {
-        discard glib.MkdirWithParents(paths.Parent(file), 493)
+        discard gio.MkdirWithParents(paths.Parent(file), 493)
         const content = bytes.FromText(self.ToJson())
-        match glib.FileSetContents(file, content, glib.FileSetContentsFlagsConsistent(), 420) {
+        match gio.FileSetContents(file, content) {
             Ok: { return .Ok }
             Err(_): { return .Err("cannot write " + file) }
         }
@@ -488,7 +488,7 @@ fn LedSceneLoad(file String) Result<LedScene, String> {
 
 // The folder holding the user's own scenes.
 fn LedSceneUserDir() String {
-    paths.Join(paths.Join(glib.GetUserDataDir(), "sinty"), "led-scenes")
+    paths.Join(paths.Join(gio.XdgUserDataDir(), "sinty"), "led-scenes")
 }
 
 fn bitmapLayer(x i32, y i32, width i32, height i32, rows texts.List, level i32) LedLayer {
@@ -602,41 +602,79 @@ fn LedSceneBuiltin(id String, width i32, height i32) LedScene {
     scene
 }
 
-// Named values that scene templates refer to as {name}.
+struct ledContextState {
+    keys texts.List
+    values col.Map<String>
+    changed sinty.HandlersOf<String>
+}
+
+@threadlocal
+var ledContexts col.Map<ledContextState> = col.NewMap<ledContextState>()
+
+fn ledContextKey(id u64) String { format.U64(id) }
+
+fn ledContextRead<T>(id u64, read fn(&ledContextState) T) Option<T> {
+    const key = ledContextKey(id)
+    var result Option<T> = .None
+    ledContexts.Edit(fn(&table col.Map<ledContextState>) void capture(key, read, &result) {
+        discard table.Edit(key, fn(&context ledContextState) void capture(read, &result) {
+            result = .Some(read(&context))
+        })
+    })
+    result
+}
+
+// Named values that scene templates refer to as {name}. Copies share the values.
 struct LedContext {
-    object gobject.Object
-
-    fn state(self) *void { self.object.Pointer() }
-
-    // Returns the state object, for LedContextFrom.
-    fn Pointer(self) *void { self.object.Pointer() }
+    id u64
 
     // Sets a value and tells listeners when it changed.
     fn SetValue(self, key String, value String) void {
-        const slot = "value\t" + key
-        if sinty.ObjectHas(self.state(), slot) && sinty.ObjectText(self.state(), slot) == value return
-        if !sinty.ObjectHas(self.state(), slot) {
-            const known = sinty.ObjectText(self.state(), "keys")
-            sinty.SetObjectText(self.state(), "keys", if known == "" { text.Copy(key) } else { known + "\n" + key })
-        }
-        sinty.SetObjectText(self.state(), slot, value)
-        sinty.EmitObjectText(self.state(), "changed", key)
+        const changed = ledContextRead<bool>(self.id, fn(&context ledContextState) bool capture(key, value) {
+            var same = false
+            const known = context.values.Visit(key, fn(found String) void capture(value, &same) { same = found == text.Copy(value) })
+            if known && same return false
+            if !known {
+                context.keys.Append(text.Copy(key))
+            }
+            context.values.Set(text.Copy(key), text.Copy(value))
+            true
+        }) else { false }
+        if !changed return
+        const handlers = ledContextRead<sinty.HandlerBatchOf<String>>(self.id, fn(&context ledContextState) sinty.HandlerBatchOf<String> {
+            context.changed.Take()
+        }) else { return }
+        handlers.Call(key)
+        var restored Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+        discard ledContextRead<bool>(self.id, fn(&context ledContextState) bool capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return false }
+            context.changed.Restore($found)
+            true
+        })
     }
 
     // Returns a value, or "" when it was never set.
-    fn Value(self, key String) String { sinty.ObjectText(self.state(), "value\t" + key) }
+    fn Value(self, key String) String {
+        const value = ledContextRead<String>(self.id, fn(&context ledContextState) String capture(key) {
+            var found = ""
+            discard context.values.Visit(key, fn(value String) void capture(&found) { found = text.Copy(value) })
+            found
+        }) else { "" }
+        value
+    }
 
     // Returns the names of the values set so far.
     fn Keys(self) texts.List {
-        var keys = texts.NewList()
-        const known = sinty.ObjectText(self.state(), "keys")
-        if known == "" return keys
-        const lines = texts.Lines(known)
-        var index = 0
-        while index < lines.Len() {
-            keys.Append(lines.At(index))
-            index += 1
-        }
+        const keys = ledContextRead<texts.List>(self.id, fn(&context ledContextState) texts.List {
+            var copied = texts.NewList()
+            var index = 0
+            while index < context.keys.Len() {
+                copied.Append(context.keys.At(index))
+                index += 1
+            }
+            copied
+        }) else { texts.NewList() }
         keys
     }
 
@@ -672,20 +710,39 @@ struct LedContext {
 
     // Calls handler with the name of every value that changes.
     fn ConnectChanged(self, $handler fn(String) void) i32 {
-        sinty.ConnectObjectText(self.state(), "changed", $handler)
+        var pending Option<fn(String) void> = .Some(handler)
+        const added = ledContextRead<i32>(self.id, fn(&context ledContextState) i32 capture(&pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return 0 }
+            context.changed.Add($callback)
+        }) else { 0 }
+        added
     }
 
     // Removes a handler added with ConnectChanged.
-    fn DisconnectChanged(self, id i32) void { sinty.DisconnectObjectText(self.state(), "changed", id) }
+    fn DisconnectChanged(self, id i32) void {
+        discard ledContextRead<bool>(self.id, fn(&context ledContextState) bool capture(id) {
+            context.changed.Remove(id)
+            true
+        })
+    }
+
+    // Drops the values and handlers of every copy.
+    fn Release(self) void {
+        const key = ledContextKey(self.id)
+        ledContexts.Edit(fn(&table col.Map<ledContextState>) void capture(key) { discard table.Remove(key) })
+    }
 }
 
 // Returns an empty context.
-fn NewLedContext() LedContext { LedContext { object = sinty.NewStateObject() } }
-
-// Wraps the context whose state object is pointer, adding a reference.
-//
-// SAFETY: pointer must be the state of a live context.
-fn LedContextFrom(pointer *void) LedContext { LedContext { object = gobject.ObjectFrom(pointer, false) } }
+fn NewLedContext() LedContext {
+    const id = sinty.NewStateId()
+    const key = ledContextKey(id)
+    ledContexts.Edit(fn(&table col.Map<ledContextState>) void capture(key) {
+        table.Set(key, ledContextState { keys = texts.NewList() values = col.NewMap<String>() changed = sinty.NewHandlersOf<String>() })
+    })
+    LedContext { id = id }
+}
 
 fn layerVisible(layer LedLayer, context LedContext) bool {
     layer.Visible && context.Truthy(layer.When)

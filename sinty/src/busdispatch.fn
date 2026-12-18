@@ -15,7 +15,19 @@ struct busSignal {
     path String
     first String
     namespace bool
-    callback Option<fn(String, $Variant) void>
+    callback Option<fn($BusSignal, $Variant) void>
+}
+
+/// The origin of a received D-Bus signal, as GDBus passes it to a subscriber.
+struct BusSignal {
+    /// The unique name of the sender.
+    Sender String
+    /// The object path the signal was emitted on.
+    Path String
+    /// The interface of the signal.
+    Interface String
+    /// The signal name.
+    Member String
 }
 
 struct busExport {
@@ -62,7 +74,7 @@ fn busServiceCall(connection BusConnection, method String, body Variant, $done f
 
 fn busSubscribe(
     connection BusConnection, sender String, iface String, member String, path String,
-    first String, flags u32, $handler fn(String, Variant) void
+    first String, flags u32, $handler fn(BusSignal, Variant) void
 ) u32 {
     const namespace = (flags & BusMatchArgumentNamespace()) != 0
     var rule = "type='signal'"
@@ -81,7 +93,7 @@ fn busSubscribe(
         path = text.Copy(path)
         first = text.Copy(first)
         namespace = namespace
-        callback = .Some(fn(origin String, $parameters Variant) void capture($handler) {
+        callback = .Some(fn($origin BusSignal, $parameters Variant) void capture($handler) {
             handler(origin, parameters)
         })
     })
@@ -166,7 +178,7 @@ fn dispatchBusSignal(connection BusConnection, message dbus.Message, body Varian
     while index < matches.Len() {
         const key = matches.At(index)
         index += 1
-        var pending Option<fn(String, $Variant) void> = .None
+        var pending Option<fn($BusSignal, $Variant) void> = .None
         withBus(connection, fn(&state busState) void capture(key, &pending) {
             discard state.signals.Edit(key, fn(&signal busSignal) void capture(&pending) {
                 pending = replace signal.callback with .None
@@ -174,7 +186,13 @@ fn dispatchBusSignal(connection BusConnection, message dbus.Message, body Varian
         })
         const callback = replace pending with .None else { continue }
         const payload = body.Copy()
-        callback(message.Sender, $payload)
+        const origin = BusSignal {
+            Sender = text.Copy(message.Sender)
+            Path = text.Copy(message.Path)
+            Interface = text.Copy(message.Interface)
+            Member = text.Copy(message.Member)
+        }
+        callback($origin, $payload)
         pending = .Some($callback)
         withBus(connection, fn(&state busState) void capture(key, &pending) {
             discard state.signals.Edit(key, fn(&signal busSignal) void capture(&pending) {
@@ -372,8 +390,8 @@ fn busOwnName(connection BusConnection, name String, flags u32, $lost fn() void)
     const key = busResourceKey(id)
     const watch = busSubscribe(connection, "org.freedesktop.DBus", "org.freedesktop.DBus",
         "NameLost", "/org/freedesktop/DBus", name, 0,
-        fn(sender String, body Variant) void capture(id) {
-            discard sender
+        fn(origin BusSignal, body Variant) void capture(id) {
+            discard origin
             discard body
             finishBusName(id, false)
         })
@@ -418,7 +436,56 @@ fn finishBusName(id u32, releaseName bool) void {
     lost()
 }
 
+struct busClosedWatch {
+    connection u64
+    handler fn() void
+}
+
+@threadlocal
+var busClosedWatches col.Map<busClosedWatch> = col.NewMap<busClosedWatch>()
+
+@threadlocal
+var nextBusClosedWatch u32 = 0
+
+/// Calls handler once when the connection closes, as GDBusConnection::closed.
+fn busWatchClosed(connection BusConnection, $handler fn() void) u32 {
+    const id = nextBusClosedWatch.Edit(fn(&next u32) u32 {
+        const incremented = next + 1
+        next = incremented
+        incremented
+    })
+    var pending Option<fn() void> = .Some($handler)
+    busClosedWatches.Edit(fn(&watches col.Map<busClosedWatch>) void capture(connection, id, &pending) {
+        const callback = replace pending with .None else { return }
+        watches.Set(format.U64(u64.From(id)), busClosedWatch { connection = connection.id handler = $callback })
+    })
+    id
+}
+
+fn busUnwatchClosed(id u32) void {
+    busClosedWatches.Edit(fn(&watches col.Map<busClosedWatch>) void capture(id) {
+        discard watches.Remove(format.U64(u64.From(id)))
+    })
+}
+
 fn busNotifyClosed(connection BusConnection) void {
+    var keys = texts.NewList()
+    busClosedWatches.Edit(fn(&watches col.Map<busClosedWatch>) void capture(connection, &keys) {
+        watches.Each(fn(key String, watch busClosedWatch) void capture(connection, &keys) {
+            if watch.connection == connection.id { keys.Append(text.Copy(key)) }
+        })
+    })
+    var at = 0
+    while at < keys.Len() {
+        const key = keys.At(at)
+        at += 1
+        const taken = busClosedWatches.Edit(fn(&watches col.Map<busClosedWatch>) Option<busClosedWatch> capture(key) {
+            watches.Remove(key)
+        }) else { continue }
+        const busClosedWatch { connection handler } = taken
+        discard connection
+        handler()
+    }
     var names = texts.NewList()
     busNames.Edit(fn(&leases col.Map<busNameLease>) void capture(connection, &names) {
         leases.Each(fn(key String, lease busNameLease) void capture(connection, &names) {

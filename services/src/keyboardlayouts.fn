@@ -1,35 +1,83 @@
 package sinty.services
 
 import sinty
+import sinty.collections as col
 import sinty.system as system
 import sit.gio
-import sit.gobject
 import std.text
 import texts
 
 fn keyboardLayoutsSourcesSchema() String { "org.gnome.desktop.input-sources" }
 
+struct keyboardLayoutsState {
+    desktop Option<gio.Settings>
+    sources Option<gio.Settings>
+    changed sinty.Handlers
+}
+
+@threadlocal
+var keyboardLayouts keyboardLayoutsState = keyboardLayoutsState {
+    desktop = .None sources = .None changed = sinty.NewHandlers()
+}
+
+fn keyboardLayoutsRead<T>(read fn(&keyboardLayoutsState) T) T {
+    keyboardLayouts.Edit(fn(&state keyboardLayoutsState) T capture(read) { read(&state) })
+}
+
+fn keyboardLayoutsChange(change fn(&keyboardLayoutsState) void) void {
+    keyboardLayouts.Edit(fn(&state keyboardLayoutsState) void capture(change) { change(&state) })
+}
+
+fn emitKeyboardLayoutsChanged() void {
+    const handlers = keyboardLayoutsRead<sinty.HandlerBatch>(fn(&state keyboardLayoutsState) sinty.HandlerBatch {
+        state.changed.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    keyboardLayoutsChange(fn(&state keyboardLayoutsState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.changed.Restore($found)
+    })
+}
+
+struct keyboardLayoutNamesState {
+    loaded bool
+    names col.Map<String>
+}
+
+@threadlocal
+var keyboardLayoutNames keyboardLayoutNamesState = keyboardLayoutNamesState { loaded = false names = col.NewMap<String>() }
+
 // Lists the keyboard layouts the user set up and switches between them.
 struct KeyboardLayouts {
-    // Holds the state object.
-    State *void
-
-    fn desktop(self) gio.Settings { gio.SettingsFrom(sinty.ObjectPointer(self.State, "desktop"), false) }
+    fn desktop(self) gio.Settings {
+        const stored = keyboardLayoutsRead<Option<gio.Settings>>(fn(&state keyboardLayoutsState) Option<gio.Settings> {
+            state.desktop
+        })
+        const found = stored else { return gio.NewSettings("dev.sinty.desktop") }
+        found
+    }
 
     fn sources(self) Option<gio.Settings> {
-        const pointer = sinty.ObjectPointer(self.State, "sources")
-        if isNull(pointer) return .None
-        .Some(gio.SettingsFrom(pointer, false))
+        keyboardLayoutsRead<Option<gio.Settings>>(fn(&state keyboardLayoutsState) Option<gio.Settings> { state.sources })
     }
 
     // Calls handler when the layouts or the active one change.
     fn ConnectChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.State, "changed", $handler)
+        var id = 0
+        var pending Option<fn() void> = .Some(handler)
+        keyboardLayoutsChange(fn(&state keyboardLayoutsState) void capture(&id, &pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            id = state.changed.Add($callback)
+        })
+        id
     }
 
     // Disconnects a handler ConnectChanged returned.
     fn DisconnectChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.State, "changed", id)
+        keyboardLayoutsChange(fn(&state keyboardLayoutsState) void capture(id) { state.changed.Remove(id) })
     }
 
     // Returns the active layout id, such as us or de+nodeadkeys.
@@ -44,7 +92,7 @@ struct KeyboardLayouts {
             Some(found): found
             None: { return .None }
         }
-        sinty.VariantFromFull(gio.SettingsValue(settings, "sources"))
+        sinty.SettingsValue(settings, "sources")
     }
 
     // Lists the configured layout ids, the active one first when missing.
@@ -98,7 +146,7 @@ struct KeyboardLayouts {
                     None: {}
                 }
                 const value = builder.End()
-                discard gio.SetSettingsValue(settings, "sources", value.Pointer())
+                discard sinty.SetSettingsVariant(settings, "sources", value)
             }
             None: {}
         }
@@ -113,42 +161,52 @@ struct KeyboardLayouts {
 
 // Returns the upper-case short label of a layout id such as us+intl.
 fn KeyboardLayoutsShortLabel(id String) String {
-    const state = sinty.MainService("keyboard-layout-names")
-    if !sinty.ObjectHas(state, "loaded") {
-        sinty.SetObjectText(state, "loaded", "1")
+    keyboardLayoutNames.Edit(fn(&state keyboardLayoutNamesState) void {
+        if state.loaded return
+        state.loaded = true
         const names = system.LayoutShortNames()
         var index = 0
         while index < names.Len() {
-            sinty.SetObjectText(state, "name:" + names.KeyAt(index), names.ValueAt(index))
+            state.names.Set(text.Copy(names.KeyAt(index)), text.Copy(names.ValueAt(index)))
             index = index + 1
         }
-    }
+    })
     const split = system.SplitLayoutId(id)
     const layout = text.Copy(split.Before)
+    const name = keyboardLayoutNames.Edit(fn(&state keyboardLayoutNamesState) String capture(layout) {
+        var found = ""
+        discard state.names.Visit(layout, fn(value String) void capture(&found) { found = text.Copy(value) })
+        found
+    })
     var known = system.NewTextMap()
-    known.Set(layout, sinty.ObjectText(state, "name:" + layout))
+    known.Set(layout, name)
     system.ShortLayoutLabel(id, known)
 }
 
 // Returns the shared keyboard layouts.
 fn KeyboardLayoutsDefault() KeyboardLayouts {
-    const state = sinty.MainService("keyboard-layouts")
-    const layouts = KeyboardLayouts { State = state }
-    if sinty.ObjectHas(state, "ready") return layouts
-    sinty.SetObjectText(state, "ready", "1")
+    const layouts = KeyboardLayouts {}
+    const ready = keyboardLayoutsRead<bool>(fn(&state keyboardLayoutsState) bool { state.desktop.IsSome() })
+    if ready return layouts
     const desktop = gio.NewSettings("dev.sinty.desktop")
-    sinty.SetObjectReference(state, "desktop", desktop.Pointer())
-    for key in ["changed::xkb-layout", "changed::xkb-variant"] {
-        discard gobject.ConnectNotice(desktop.Pointer(), key, fn() void capture(state) {
-            sinty.EmitObjectEvent(state, "changed")
+    for key in ["xkb-layout", "xkb-variant"] {
+        discard desktop.OnChanged(key, fn(changed String) void {
+            discard changed
+            emitKeyboardLayoutsChanged()
         })
     }
+    var sources Option<gio.Settings> = .None
     if gio.SchemaHasKey(keyboardLayoutsSourcesSchema(), "sources") {
-        const sources = gio.NewSettings(keyboardLayoutsSourcesSchema())
-        sinty.SetObjectReference(state, "sources", sources.Pointer())
-        discard gobject.ConnectNotice(sources.Pointer(), "changed::sources", fn() void capture(state) {
-            sinty.EmitObjectEvent(state, "changed")
+        const opened = gio.NewSettings(keyboardLayoutsSourcesSchema())
+        discard opened.OnChanged("sources", fn(changed String) void {
+            discard changed
+            emitKeyboardLayoutsChanged()
         })
+        sources = .Some(opened)
     }
+    keyboardLayoutsChange(fn(&state keyboardLayoutsState) void capture(desktop, sources) {
+        state.desktop = .Some(desktop)
+        state.sources = sources
+    })
     layouts
 }

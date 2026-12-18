@@ -2,12 +2,9 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef SIT_WINDOWING_WAYLAND
-#include <sit/display/wayland/sitwayland.h>
-#endif
+#include "connection.h"
 
 #include "ext-idle-notify-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
@@ -156,23 +153,18 @@ static const struct wl_registry_listener registry_listener = {
 int
 singularity_idle_init(void)
 {
-#ifdef SIT_WINDOWING_WAYLAND
 	if (idle.registry) {
 		return idle.notifier != NULL && idle.seat != NULL;
 	}
-	SitDisplay *sit_display = sit_display_get_default();
-	if (!sit_display || !SIT_IS_WAYLAND_DISPLAY(sit_display)) {
+	idle.display = sinty_wayland_display();
+	if (!idle.display) {
 		return 0;
 	}
-	idle.display = sit_wayland_display_get_wl_display(SIT_WAYLAND_DISPLAY(sit_display));
 	idle.want_on = 1;
 	idle.registry = wl_display_get_registry(idle.display);
 	wl_registry_add_listener(idle.registry, &registry_listener, NULL);
 	wl_display_roundtrip(idle.display);
 	return idle.notifier != NULL && idle.seat != NULL;
-#else
-	return 0;
-#endif
 }
 
 int

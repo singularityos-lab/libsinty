@@ -2,8 +2,7 @@ package sinty.services
 
 import sinty
 import sinty.collections as col
-import sit.glib
-import sit.gobject
+import sit
 import std.format
 import std.text
 import texts
@@ -358,45 +357,74 @@ fn udisksSignals() texts.List {
         "org.freedesktop.DBus.Properties PropertiesChanged", 10)
 }
 
-fn udisksQueueChanged(state *void) void {
-    if sinty.ObjectNumber(state, "udisks-settle", 0.0) > 0.0 return
-    const held = gobject.ObjectFrom(state, false)
-    const settle = glib.TimeoutAddFull(0, udisksSettleMilliseconds(),
-        fn() bool capture($held) {
-            const pointer = held.Pointer()
-            sinty.SetObjectNumber(pointer, "udisks-settle", 0.0)
-            sinty.EmitObjectEvent(pointer, "udisks-changed")
-            false
+struct udisksWatchState {
+    bus sinty.Bus
+    settle u32
+    subscriptions col.Vec<u32>
+    changed Option<fn() void>
+}
+
+@threadlocal
+var udisksWatches col.Map<udisksWatchState> = col.NewMap<udisksWatchState>()
+
+fn udisksQueueChanged(id u64) void {
+    const key = format.U64(id)
+    const queue = udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) bool capture(key) {
+        var idle = false
+        discard watches.Visit(key, fn(state udisksWatchState) void capture(&idle) { idle = state.settle == 0 })
+        idle
+    })
+    if !queue return
+    const settle = sit.AddTimeout(sit.PriorityDefault(), udisksSettleMilliseconds(), $fn() bool capture(id) {
+        udisksSettled(id)
+        false
+    })
+    udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) void capture(key, settle) {
+        discard watches.Edit(key, fn(&state udisksWatchState) void capture(settle) { state.settle = settle })
+    })
+}
+
+fn udisksSettled(id u64) void {
+    const key = format.U64(id)
+    const taken = udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) Option<fn() void> capture(key) {
+        var handler Option<fn() void> = .None
+        discard watches.Edit(key, fn(&state udisksWatchState) void capture(&handler) {
+            state.settle = 0
+            handler = replace state.changed with .None
         })
-    sinty.SetObjectNumber(state, "udisks-settle",
-        sinty.FloatOfUnsigned(settle))
+        handler
+    })
+    const changed = taken else { return }
+    changed()
+    var restored Option<fn() void> = .Some(changed)
+    udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) void capture(key, &restored) {
+        discard watches.Edit(key, fn(&state udisksWatchState) void capture(&restored) {
+            if state.changed.IsNone() {
+                state.changed = replace restored with .None
+            }
+        })
+    })
 }
 
 // Follows UDisks2 objects coming, going and changing.
 struct UDisksWatch {
-    // Holds the state of the watch.
-    State gobject.Object
+    id u64
 
     // Stops the watch.
     fn Stop(self) void {
-        const state = self.State.Pointer()
-        const settle = sinty.ObjectNumber(state, "udisks-settle", 0.0)
-        if settle > 0.0 {
-            discard glib.SourceRemove(sinty.RoundToUnsigned(settle))
+        const key = format.U64(self.id)
+        const removed = udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) Option<udisksWatchState> capture(key) {
+            watches.Remove(key)
+        })
+        const state = removed else { return }
+        if state.settle > 0 {
+            discard sit.RemoveSource(state.settle)
         }
-        sinty.SetObjectNumber(state, "udisks-settle", 0.0)
-        const connection = sinty.ObjectPointer(state, "udisks-bus")
-        if isNull(connection) return
-        const bus = sinty.BorrowBus(connection)
-        var index = 0
-        while index < udisksSignals().Len() {
-            const key = "udisks-subscription-" + format.I32(index)
-            index += 1
-            bus.Unsubscribe(sinty.RoundToUnsigned(sinty.ObjectNumber(state,
-                key, 0.0)))
-            sinty.SetObjectNumber(state, key, 0.0)
-        }
-        sinty.ForgetObjectData(state, "udisks-bus")
+        const bus = state.bus
+        state.subscriptions.Each(fn(index i32, subscription u32) void capture(bus) {
+            discard index
+            bus.Unsubscribe(subscription)
+        })
     }
 }
 
@@ -404,25 +432,30 @@ struct UDisksWatch {
 // interfaces added or removed, or properties changed. The watch lives
 // until Stop.
 fn WatchUDisks(bus sinty.Bus, $changed fn() void) UDisksWatch {
-    const state = sinty.NewStateObject()
-    const pointer = state.Pointer()
-    discard sinty.ConnectObjectEvent(pointer, "udisks-changed", $changed)
-    sinty.SetObjectReference(pointer, "udisks-bus", bus.Pointer())
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    var pending Option<fn() void> = .Some(changed)
+    udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) void capture(key, bus, &pending) {
+        watches.Set(key, udisksWatchState {
+            bus = bus settle = 0 subscriptions = col.NewVec<u32>() changed = replace pending with .None
+        })
+    })
     const signals = udisksSignals()
     var index = 0
     while index < signals.Len() {
         const parts = texts.Split(signals.At(index), 32)
         index += 1
-        const held = gobject.ObjectFrom(pointer, false)
-        const id = bus.Subscribe(UDisksService(), parts.At(0), parts.At(1), "",
-            "", fn(sender String, parameters sinty.Variant) void
-            capture($held) {
+        const subscription = bus.Subscribe(UDisksService(), parts.At(0), parts.At(1), "",
+            "", fn(sender String, parameters sinty.Variant) void capture(id) {
             discard sender
             discard parameters
-            udisksQueueChanged(held.Pointer())
+            udisksQueueChanged(id)
         })
-        sinty.SetObjectNumber(pointer, "udisks-subscription-" +
-            format.I32(index - 1), sinty.FloatOfUnsigned(id))
+        udisksWatches.Edit(fn(&watches col.Map<udisksWatchState>) void capture(key, subscription) {
+            discard watches.Edit(key, fn(&state udisksWatchState) void capture(subscription) {
+                state.subscriptions.Push(subscription)
+            })
+        })
     }
-    UDisksWatch { State = state }
+    UDisksWatch { id = id }
 }

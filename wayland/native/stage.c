@@ -15,7 +15,7 @@ struct group_reply {
 	void *toplevel;
 	uint32_t group;
 	uint32_t hidden;
-	gboolean received;
+	int received;
 };
 
 static struct group_reply pending_reply;
@@ -43,7 +43,7 @@ handle_group(void *data, struct zsingularity_stage_manager_v1 *mgr,
 		return;
 	pending_reply.group = group;
 	pending_reply.hidden = hidden;
-	pending_reply.received = TRUE;
+	pending_reply.received = 1;
 }
 
 static const struct zsingularity_stage_manager_v1_listener manager_listener = {
@@ -92,14 +92,14 @@ get_manager(void)
 	return manager;
 }
 
-gboolean
+int
 singularity_stage_available(void)
 {
 	return get_manager() != NULL;
 }
 
 void
-singularity_stage_set_hidden(void *toplevel, gboolean hidden,
+singularity_stage_set_hidden(void *toplevel, int hidden,
 		int x, int y, int width, int height)
 {
 	struct zsingularity_stage_manager_v1 *mgr = get_manager();
@@ -117,14 +117,14 @@ singularity_stage_set_hidden(void *toplevel, gboolean hidden,
 	wl_display_flush(bound_display ? bound_display : singularity_wayland_display());
 }
 
-gboolean
+int
 singularity_stage_groups_supported(void)
 {
 	return get_manager() != NULL && bound_version >= 2;
 }
 
 void
-singularity_stage_set_group(void *toplevel, guint group)
+singularity_stage_set_group(void *toplevel, unsigned int group)
 {
 	struct zsingularity_stage_manager_v1 *mgr = get_manager();
 	if (!mgr || bound_version < 2 || !singularity_wayland_handle_is_valid(toplevel))
@@ -133,21 +133,21 @@ singularity_stage_set_group(void *toplevel, guint group)
 	wl_display_flush(bound_display);
 }
 
-gboolean
-singularity_stage_get_group(void *toplevel, guint *group, gboolean *hidden)
+int
+singularity_stage_get_group(void *toplevel, unsigned int *group, int *hidden)
 {
 	*group = 0;
-	*hidden = FALSE;
+	*hidden = 0;
 	struct zsingularity_stage_manager_v1 *mgr = get_manager();
 	if (!mgr || bound_version < 2 || !stage_queue
 			|| !singularity_wayland_handle_is_valid(toplevel))
-		return FALSE;
+		return 0;
 	pending_reply = (struct group_reply){ .toplevel = toplevel };
 	zsingularity_stage_manager_v1_get_group(mgr, toplevel);
 	if (wl_display_roundtrip_queue(bound_display, stage_queue) < 0
 			|| !pending_reply.received)
-		return FALSE;
+		return 0;
 	*group = pending_reply.group;
 	*hidden = pending_reply.hidden != 0;
-	return TRUE;
+	return 1;
 }

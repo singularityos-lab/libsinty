@@ -3,9 +3,8 @@
 #include <linux/input-event-codes.h>
 
 #include <wayland-client.h>
-#include <glib.h>
-#include <sit/sit.h>
-#include <sit/display/wayland/sitwayland.h>
+#include <stdio.h>
+#include "connection.h"
 
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "vpointer.h"
@@ -28,27 +27,26 @@ static void registry_remove(void *data, struct wl_registry *registry, uint32_t n
 
 static const struct wl_registry_listener registry_listener = { registry_global, registry_remove };
 
-static gboolean ensure_pointer(void) {
-    if (pointer != NULL) return TRUE;
-    SitDisplay *gdk = sit_display_get_default();
-    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    display = sit_wayland_display_get_wl_display(gdk);
+static int ensure_pointer(void) {
+    if (pointer != NULL) return 1;
+    display = sinty_wayland_display();
+    if (display == NULL) return 0;
     if (manager == NULL) {
         struct wl_registry *registry = wl_display_get_registry(display);
         wl_registry_add_listener(registry, &registry_listener, NULL);
         wl_display_roundtrip(display);
     }
-    if (manager == NULL) return FALSE;
-    struct wl_seat *seat = sit_wayland_seat_get_wl_seat(sit_display_get_default_seat(gdk));
+    if (manager == NULL) return 0;
+    struct wl_seat *seat = sinty_wayland_seat();
     pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(manager, seat);
     return pointer != NULL;
 }
 
 static uint32_t now_ms(void) {
-    return (uint32_t) (g_get_monotonic_time() / 1000);
+    return sinty_wayland_now_ms();
 }
 
-gboolean singularity_vpointer_available(void) {
+int singularity_vpointer_available(void) {
     return ensure_pointer();
 }
 
@@ -59,7 +57,7 @@ void singularity_vpointer_move(double dx, double dy) {
     wl_display_flush(display);
 }
 
-void singularity_vpointer_button(guint button, gboolean pressed) {
+void singularity_vpointer_button(unsigned int button, int pressed) {
     if (!ensure_pointer()) return;
     zwlr_virtual_pointer_v1_button(pointer, now_ms(), button,
         pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
@@ -67,9 +65,9 @@ void singularity_vpointer_button(guint button, gboolean pressed) {
     wl_display_flush(display);
 }
 
-void singularity_vpointer_click(guint button) {
-    singularity_vpointer_button(button, TRUE);
-    singularity_vpointer_button(button, FALSE);
+void singularity_vpointer_click(unsigned int button) {
+    singularity_vpointer_button(button, 1);
+    singularity_vpointer_button(button, 0);
 }
 
 void singularity_vpointer_scroll(double dx, double dy) {

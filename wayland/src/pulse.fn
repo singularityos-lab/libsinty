@@ -1,8 +1,6 @@
 package sinty.wayland
 
-import sinty
-import sit.display
-import sit.gio
+import sit
 
 extern c fn pulseInitialize(
     begin extern c fn(u32, *void) void,
@@ -13,83 +11,100 @@ extern c fn pulseInitialize(
 extern c fn pulseConfigure(active i32, trigger u32, sources u32) void
 as singularity_pulse_stroke_configure
 
-extern c fn pulseInputBegin(
-    source u32,
-    screen *void
-) void as sinty_wayland_pulse_begin {
-    const session = match seatListener(screen, "seat-pulse") {
-        Some(itemValue): $itemValue
-        None: { return }
-    }
-    sinty.SetObjectNumber(session.Pointer(), "stroke-source", f64.From(source))
-    sinty.EmitObjectEvent(session.Pointer(), "stroke-begin")
+struct pulseHandlers {
+    begin fn(u32) void
+    motion fn(f64, f64) void
+    end fn(u32) void
 }
 
-extern c fn pulseInputMotion(
-    x f64,
-    y f64,
-    screen *void
-) void as sinty_wayland_pulse_motion {
-    const session = match seatListener(screen, "seat-pulse") {
-        Some(itemValue): $itemValue
-        None: { return }
-    }
-    sinty.SetObjectNumber(session.Pointer(), "stroke-x", x)
-    sinty.SetObjectNumber(session.Pointer(), "stroke-y", y)
-    sinty.EmitObjectEvent(session.Pointer(), "stroke-motion")
+struct pulseState {
+    owner u32
+    handlers Option<pulseHandlers>
 }
 
-extern c fn pulseInputEnd(
-    reason u32,
-    screen *void
-) void as sinty_wayland_pulse_end {
-    const session = match seatListener(screen, "seat-pulse") {
-        Some(itemValue): $itemValue
-        None: { return }
+@threadlocal
+var pulse pulseState = pulseState { owner = 0 handlers = .None }
+
+struct pulseMotion {
+    x f64
+    y f64
+}
+
+enum pulseEvent {
+    Begin(u32)
+    Motion(pulseMotion)
+    End(u32)
+}
+
+fn dispatchPulse($event pulseEvent) void {
+    const taken = pulse.Edit(fn(&state pulseState) Option<pulseHandlers> {
+        replace state.handlers with .None
+    })
+    const handlers = taken else { return }
+    const pulseHandlers { begin as begin motion as motion end as end } = handlers
+    match event {
+        Begin(source): begin(source)
+        Motion(point): motion(point.x, point.y)
+        End(reason): end(reason)
     }
-    sinty.SetObjectNumber(session.Pointer(), "stroke-reason", f64.From(reason))
-    sinty.EmitObjectEvent(session.Pointer(), "stroke-end")
+    restorePulse(pulseHandlers { begin = begin motion = motion end = end })
+}
+
+fn restorePulse($handlers pulseHandlers) void {
+    var pending Option<pulseHandlers> = .Some(handlers)
+    pulse.Edit(fn(&state pulseState) void capture(&pending) {
+        if state.owner == 0 return
+        if state.handlers.IsNone() { state.handlers = replace pending with .None }
+    })
+}
+
+extern c fn pulseInputBegin(source u32, data *void) void as sinty_wayland_pulse_begin {
+    discard data
+    dispatchPulse(.Begin(source))
+}
+
+extern c fn pulseInputMotion(x f64, y f64, data *void) void as sinty_wayland_pulse_motion {
+    discard data
+    dispatchPulse(.Motion(pulseMotion { x = x y = y }))
+}
+
+extern c fn pulseInputEnd(reason u32, data *void) void as sinty_wayland_pulse_end {
+    discard data
+    dispatchPulse(.End(reason))
 }
 
 // Registers the default seat's gesture callbacks.
 fn WatchPulse(
-    session gio.Cancellable,
+    session Session,
     $begin fn(u32) void,
     $motion fn(f64, f64) void,
     $end fn(u32) void
 ) bool {
-    const screen = match display.DisplayGetDefault() {
-        Some(itemValue): $itemValue
+    match sit.DisplayGetDefault() {
+        Some(_): {}
         None: { return false }
     }
-    const listener = newSeatListener(session)
-    const owner = listener.Pointer()
-    sinty.OnObjectEvent(owner, "stroke-begin", fn() void capture(owner,
-        $begin) {
-        const source = u32.From(sinty.ObjectNumber(owner, "stroke-source", 0.0))
-        else { return }
-        begin(source)
+    const owner = session.id
+    var pending Option<pulseHandlers> = .Some(pulseHandlers { begin = begin motion = motion end = end })
+    pulse.Edit(fn(&state pulseState) void capture(owner, &pending) {
+        state.owner = owner
+        state.handlers = replace pending with .None
     })
-    sinty.OnObjectEvent(owner, "stroke-motion", fn() void capture(owner,
-        $motion) {
-        motion(sinty.ObjectNumber(owner, "stroke-x", 0.0),
-            sinty.ObjectNumber(owner, "stroke-y", 0.0))
-    })
-    sinty.OnObjectEvent(owner, "stroke-end", fn() void capture(owner, $end) {
-        const reason = u32.From(sinty.ObjectNumber(owner, "stroke-reason", 0.0))
-        else { return }
-        end(reason)
-    })
-    sinty.SetObjectReference(screen.Pointer(), "seat-pulse", owner)
-    // SAFETY: the display owns the connection and the registered session.
+    // SAFETY: the callbacks read only the thread-local pulse state.
     unsafe {
-        if pulseInitialize(pulseInputBegin, pulseInputMotion,
-            pulseInputEnd, screen.Pointer()) != 0 { return true }
+        if pulseInitialize(pulseInputBegin, pulseInputMotion, pulseInputEnd, noSeatData()) != 0 { return true }
     }
-    if sinty.ObjectPointer(screen.Pointer(), "seat-pulse") == owner {
-        sinty.ForgetObjectData(screen.Pointer(), "seat-pulse")
-    }
+    discard releasePulse(owner)
     false
+}
+
+fn releasePulse(owner u32) bool {
+    pulse.Edit(fn(&state pulseState) bool capture(owner) {
+        if state.owner != owner return false
+        state.owner = 0
+        state.handlers = .None
+        true
+    })
 }
 
 // Sets the trigger and the input sources for gesture recognition.
@@ -99,6 +114,6 @@ fn ConfigurePulse(enabled bool, trigger u32, sources u32) void {
 }
 
 // Removes this session's callbacks and disables gesture reporting.
-fn StopPulse(session gio.Cancellable) void {
-    if clearSeatListener(session, "seat-pulse") { ConfigurePulse(false, 0, 0) }
+fn StopPulse(session Session) void {
+    if releasePulse(session.id) { ConfigurePulse(false, 0, 0) }
 }

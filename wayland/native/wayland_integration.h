@@ -2,7 +2,7 @@
 #define WAYLAND_INTEGRATION_H
 
 #include <stdint.h>
-#include <glib.h>
+#include "connection.h"
 
 typedef void (*AppOpenedCallback)(void* handle, const char* app_id, void* data);
 typedef void (*AppClosedCallback)(void* handle, void* data);
@@ -61,9 +61,9 @@ void singularity_wayland_create_workspace(const char* name);
 void singularity_wayland_remove_workspace(void* handle);
 
 typedef void (*PreviewCallback)(int width, int height, int stride, void *data, void *user_data);
-void singularity_wayland_capture_preview(void *toplevel_handle, PreviewCallback callback, void *user_data, GDestroyNotify destroy);
+void singularity_wayland_capture_preview(void *toplevel_handle, PreviewCallback callback, void *user_data, SintyDestroyFunc destroy);
 /* Returns an opaque token; pass to singularity_wayland_cancel_capture() to abort. */
-void* singularity_wayland_capture_preview_cancellable(void *toplevel_handle, PreviewCallback callback, void *user_data, GDestroyNotify destroy);
+void* singularity_wayland_capture_preview_cancellable(void *toplevel_handle, PreviewCallback callback, void *user_data, SintyDestroyFunc destroy);
 void  singularity_wayland_cancel_capture(void *token);
 /* Free idle recycled preview SHM buffers (call when the overview closes). */
 void  singularity_wayland_preview_pool_trim(void);
@@ -115,5 +115,13 @@ char* singularity_wayland_list_globals(void);
 
 struct wl_display *singularity_wayland_display(void);
 int singularity_wayland_handle_is_valid(void *handle);
+
+#define SINGULARITY_WAYLAND_HUP 16u
+#define SINGULARITY_WAYLAND_ERR 8u
+
+int singularity_wayland_event_fd(void);
+void singularity_wayland_handle_events(uint32_t condition);
+void singularity_wayland_run_idle(void);
+void sinty_wayland_schedule_idle(void);
 
 #endif

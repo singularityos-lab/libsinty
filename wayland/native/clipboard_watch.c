@@ -1,6 +1,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -11,11 +13,9 @@
 
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
-#include <gio/gio.h>
-#include <gio/gunixinputstream.h>
-#include <gio/gunixoutputstream.h>
-#include <sit/sit.h>
-#include <sit/display/wayland/sitwayland.h>
+
+#include "connection.h"
+#include "ptrmap.h"
 
 #include "ext-data-control-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
@@ -27,30 +27,65 @@ static struct ext_data_control_device_v1 *device = NULL;
 static struct zwp_virtual_keyboard_manager_v1 *vk_manager = NULL;
 static struct zwp_virtual_keyboard_v1 *vkbd = NULL;
 static SingularityClipboardFunc callback = NULL;
-static gpointer callback_data = NULL;
+static void *callback_data = NULL;
 static struct ext_data_control_source_v1 *own_source = NULL;
-static GBytes *own_data = NULL;
 static SingularityOfferFunc inspect_offer = NULL;
-static GObject *observer = NULL;
-static guint64 generation = 0;
+static void *observer = NULL;
+static uint64_t generation = 0;
 static uint32_t vk_time = 0;
 
 typedef struct {
-    GPtrArray *mimes;
-} OfferInfo;
+    size_t refs;
+    size_t len;
+    uint8_t data[];
+} Payload;
+
+static Payload *own_data = NULL;
 
 typedef struct {
+    SintyPtrList mimes;
+} OfferInfo;
+
+enum { JOB_READ, JOB_WRITE };
+
+typedef struct {
+    int fd;
+    int kind;
     char *mime;
-    GByteArray *buf;
-    gsize limit;
-    guint64 generation;
-    GInputStream *stream;
-} ReadJob;
+    uint8_t *buf;
+    size_t len;
+    size_t capacity;
+    size_t limit;
+    uint64_t generation;
+    Payload *payload;
+    size_t offset;
+} IoJob;
+
+static SintyPtrList jobs;
+
+static Payload *payload_new(const uint8_t *data, size_t len) {
+    Payload *payload = malloc(sizeof *payload + len);
+    if (payload == NULL) return NULL;
+    payload->refs = 1;
+    payload->len = len;
+    if (len > 0) memcpy(payload->data, data, len);
+    return payload;
+}
+
+static Payload *payload_ref(Payload *payload) {
+    payload->refs++;
+    return payload;
+}
+
+static void payload_unref(Payload *payload) {
+    if (payload != NULL && --payload->refs == 0) free(payload);
+}
 
 static void offer_mime(void *data, struct ext_data_control_offer_v1 *offer, const char *mime) {
     (void) offer;
     OfferInfo *info = data;
-    g_ptr_array_add(info->mimes, g_strdup(mime));
+    char *copy = sinty_wayland_strdup(mime);
+    if (copy != NULL && !sinty_ptrlist_add(&info->mimes, copy)) free(copy);
 }
 
 static const struct ext_data_control_offer_v1_listener offer_listener = { offer_mime };
@@ -58,8 +93,9 @@ static const struct ext_data_control_offer_v1_listener offer_listener = { offer_
 static void free_offer(struct ext_data_control_offer_v1 *offer) {
     OfferInfo *info = ext_data_control_offer_v1_get_user_data(offer);
     if (info != NULL) {
-        g_ptr_array_unref(info->mimes);
-        g_free(info);
+        for (size_t i = 0; i < info->mimes.len; i++) free(info->mimes.items[i]);
+        free(info->mimes.items);
+        free(info);
     }
     ext_data_control_offer_v1_destroy(offer);
 }
@@ -67,66 +103,117 @@ static void free_offer(struct ext_data_control_offer_v1 *offer) {
 static void device_data_offer(void *data, struct ext_data_control_device_v1 *dev,
                               struct ext_data_control_offer_v1 *offer) {
     (void) data; (void) dev;
-    OfferInfo *info = g_new0(OfferInfo, 1);
-    info->mimes = g_ptr_array_new_with_free_func(g_free);
+    OfferInfo *info = calloc(1, sizeof *info);
     ext_data_control_offer_v1_add_listener(offer, &offer_listener, info);
 }
 
-gboolean singularity_clipboard_has_mime(gpointer handle, const char *mime) {
+int singularity_clipboard_has_mime(void *handle, const char *mime) {
     OfferInfo *info = ext_data_control_offer_v1_get_user_data(handle);
-    if (!info) return FALSE;
-    for (guint i = 0; i < info->mimes->len; i++) {
-        if (g_strcmp0(g_ptr_array_index(info->mimes, i), mime) == 0) return TRUE;
+    if (!info || !mime) return 0;
+    for (size_t i = 0; i < info->mimes.len; i++) {
+        if (strcmp(info->mimes.items[i], mime) == 0) return 1;
     }
-    return FALSE;
+    return 0;
 }
 
-static void read_job_free(ReadJob *job) {
-    g_free(job->mime);
-    if (job->buf) g_byte_array_unref(job->buf);
-    g_clear_object(&job->stream);
-    g_free(job);
+static void job_free(IoJob *job) {
+    sinty_ptrlist_remove(&jobs, job);
+    close(job->fd);
+    free(job->mime);
+    free(job->buf);
+    payload_unref(job->payload);
+    free(job);
 }
 
-static void on_read(GObject *src, GAsyncResult *res, gpointer user_data) {
-    ReadJob *job = user_data;
-    GError *error = NULL;
-    GBytes *chunk = g_input_stream_read_bytes_finish(G_INPUT_STREAM(src), res, &error);
+static IoJob *job_for(int fd) {
+    for (size_t i = 0; i < jobs.len; i++) {
+        IoJob *job = jobs.items[i];
+        if (job->fd == fd) return job;
+    }
+    return NULL;
+}
+
+static int job_start(IoJob *job, uint32_t events) {
+    if (!sinty_ptrlist_add(&jobs, job)) {
+        close(job->fd);
+        free(job->mime);
+        free(job->buf);
+        payload_unref(job->payload);
+        free(job);
+        return 0;
+    }
+    sinty_wayland_watch_fd(job->fd, events);
+    return 1;
+}
+
+static int read_ready(IoJob *job, uint32_t condition) {
     if (job->generation != generation) {
-        g_clear_pointer(&chunk, g_bytes_unref);
-        g_clear_error(&error);
-        read_job_free(job);
-        return;
+        job_free(job);
+        return 0;
     }
-    if (chunk == NULL) {
-        g_debug("clipboard: read failed: %s", error ? error->message : "unknown");
-        g_clear_error(&error);
-        read_job_free(job);
-        return;
-    }
-    gsize size = g_bytes_get_size(chunk);
-    if (size > 0) {
-        if (job->buf->len + size > job->limit) {
-            g_debug("clipboard: %s is larger than the limit, skipped", job->mime);
-            g_bytes_unref(chunk);
-            read_job_free(job);
-            return;
+    uint8_t chunk[65536];
+    ssize_t size = read(job->fd, chunk, sizeof chunk);
+    if (size < 0 && (errno == EAGAIN || errno == EINTR)) {
+        if (condition & (SINGULARITY_CLIPBOARD_HUP | SINGULARITY_CLIPBOARD_ERR)) {
+            job_free(job);
+            return 0;
         }
-        g_byte_array_append(job->buf, g_bytes_get_data(chunk, NULL), size);
-        g_bytes_unref(chunk);
-        g_input_stream_read_bytes_async(job->stream, 65536, G_PRIORITY_DEFAULT, NULL, on_read, job);
-        return;
+        return 1;
     }
-    g_bytes_unref(chunk);
-    if (job->buf->len > 0 && callback != NULL) {
-        GBytes *bytes = g_byte_array_free_to_bytes(job->buf);
-        job->buf = NULL;
-        GObject *held = g_object_ref(observer);
-        callback(job->mime, bytes, callback_data);
-        g_object_unref(held);
-        g_bytes_unref(bytes);
+    if (size < 0) {
+        job_free(job);
+        return 0;
     }
-    read_job_free(job);
+    if (size > 0) {
+        size_t count = (size_t) size;
+        if (job->len + count > job->limit) {
+            job_free(job);
+            return 0;
+        }
+        if (job->len + count > job->capacity) {
+            size_t capacity = job->capacity == 0 ? 65536 : job->capacity;
+            while (job->len + count > capacity) capacity *= 2;
+            uint8_t *grown = realloc(job->buf, capacity);
+            if (grown == NULL) {
+                job_free(job);
+                return 0;
+            }
+            job->buf = grown;
+            job->capacity = capacity;
+        }
+        memcpy(job->buf + job->len, chunk, count);
+        job->len += count;
+        return 1;
+    }
+    if (job->len > 0 && callback != NULL)
+        callback(job->mime, job->buf, job->len, callback_data);
+    job_free(job);
+    return 0;
+}
+
+static int write_ready(IoJob *job, uint32_t condition) {
+    if (condition & (SINGULARITY_CLIPBOARD_HUP | SINGULARITY_CLIPBOARD_ERR)) {
+        job_free(job);
+        return 0;
+    }
+    while (job->offset < job->payload->len) {
+        ssize_t written = write(job->fd, job->payload->data + job->offset, job->payload->len - job->offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0 && errno == EAGAIN) return 1;
+        if (written <= 0) {
+            job_free(job);
+            return 0;
+        }
+        job->offset += (size_t) written;
+    }
+    job_free(job);
+    return 0;
+}
+
+int singularity_clipboard_fd_ready(int fd, uint32_t condition) {
+    IoJob *job = job_for(fd);
+    if (job == NULL) return 0;
+    return job->kind == JOB_READ ? read_ready(job, condition) : write_ready(job, condition);
 }
 
 static void device_selection(void *data, struct ext_data_control_device_v1 *dev,
@@ -142,20 +229,25 @@ static void device_selection(void *data, struct ext_data_control_device_v1 *dev,
     free_offer(offer);
 }
 
-void singularity_clipboard_receive(gpointer handle, const char *mime, guint limit) {
+void singularity_clipboard_receive(void *handle, const char *mime, unsigned int limit) {
     struct ext_data_control_offer_v1 *offer = handle;
     int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0) return;
-    ReadJob *job = g_new0(ReadJob, 1);
-    job->mime = g_strdup(mime);
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return;
+    IoJob *job = calloc(1, sizeof *job);
+    if (job == NULL) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    job->fd = fds[0];
+    job->kind = JOB_READ;
+    job->mime = sinty_wayland_strdup(mime);
     job->limit = limit;
     job->generation = generation;
-    job->buf = g_byte_array_new();
     ext_data_control_offer_v1_receive(offer, mime, fds[1]);
     close(fds[1]);
     wl_display_flush(display);
-    job->stream = g_unix_input_stream_new(fds[0], TRUE);
-    g_input_stream_read_bytes_async(job->stream, 65536, G_PRIORITY_DEFAULT, NULL, on_read, job);
+    job_start(job, SINGULARITY_CLIPBOARD_IN);
 }
 
 static void device_finished(void *data, struct ext_data_control_device_v1 *dev) {
@@ -189,58 +281,49 @@ static void reg_remove(void *data, struct wl_registry *r, uint32_t name) {
 
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
 
-static struct wl_seat *sit_seat(void) {
-    SitDisplay *gdk = sit_display_get_default();
-    if (gdk == NULL) return NULL;
-    SitSeat *seat = sit_display_get_default_seat(gdk);
-    return seat != NULL ? sit_wayland_seat_get_wl_seat(seat) : NULL;
-}
-
-static gboolean ensure_globals(void) {
+static int ensure_globals(void) {
     if (display != NULL) return manager != NULL;
-    SitDisplay *gdk = sit_display_get_default();
-    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    display = sit_wayland_display_get_wl_display(gdk);
-    if (display == NULL) return FALSE;
+    display = sinty_wayland_display();
+    if (display == NULL) return 0;
     struct wl_registry *reg = wl_display_get_registry(display);
     wl_registry_add_listener(reg, &reg_listener, NULL);
     wl_display_roundtrip(display);
     return manager != NULL;
 }
 
-gboolean singularity_clipboard_watch_available(void) {
+int singularity_clipboard_watch_available(void) {
     return ensure_globals();
 }
 
-void singularity_clipboard_watch_stop(gpointer session) {
+void singularity_clipboard_watch_stop(void *session) {
     if (session != observer) return;
     generation++;
     inspect_offer = NULL;
     callback = NULL;
     callback_data = NULL;
-    g_clear_object(&observer);
+    observer = NULL;
 }
 
-gboolean singularity_clipboard_watch_start(gpointer session, SingularityOfferFunc inspect,
-                                            SingularityClipboardFunc func, gpointer user_data) {
+int singularity_clipboard_watch_start(void *session, SingularityOfferFunc inspect,
+                                            SingularityClipboardFunc func, void *user_data) {
     if (!ensure_globals()) {
-        g_message("clipboard: the compositor has no ext-data-control-v1, clipboard history is limited");
-        return FALSE;
+        fprintf(stderr, "clipboard: the compositor has no ext-data-control-v1, clipboard history is limited\n");
+        return 0;
     }
     if (device == NULL) {
-        struct wl_seat *seat = sit_seat();
-        if (seat == NULL) return FALSE;
+        struct wl_seat *seat = sinty_wayland_seat();
+        if (seat == NULL) return 0;
         device = ext_data_control_manager_v1_get_data_device(manager, seat);
-        if (device == NULL) return FALSE;
+        if (device == NULL) return 0;
         ext_data_control_device_v1_add_listener(device, &device_listener, NULL);
         wl_display_flush(display);
     }
     generation++;
-    g_set_object(&observer, G_OBJECT(session));
+    observer = session;
     inspect_offer = inspect;
     callback = func;
     callback_data = user_data;
-    return TRUE;
+    return 1;
 }
 
 static void source_send(void *data, struct ext_data_control_source_v1 *src, const char *mime, int32_t fd) {
@@ -249,43 +332,56 @@ static void source_send(void *data, struct ext_data_control_source_v1 *src, cons
         close(fd);
         return;
     }
-    GOutputStream *out = g_unix_output_stream_new(fd, TRUE);
-    gsize len = 0;
-    const guint8 *bytes = g_bytes_get_data(own_data, &len);
-    g_output_stream_write_all_async(out, bytes, len, G_PRIORITY_DEFAULT, NULL, NULL, NULL);
-    g_object_set_data_full(G_OBJECT(out), "payload", g_bytes_ref(own_data), (GDestroyNotify) g_bytes_unref);
-    g_output_stream_close_async(out, G_PRIORITY_DEFAULT, NULL, NULL, NULL);
-    g_object_unref(out);
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return;
+    }
+    IoJob *job = calloc(1, sizeof *job);
+    if (job == NULL) {
+        close(fd);
+        return;
+    }
+    job->fd = fd;
+    job->kind = JOB_WRITE;
+    job->payload = payload_ref(own_data);
+    job_start(job, SINGULARITY_CLIPBOARD_OUT);
 }
 
 static void source_cancelled(void *data, struct ext_data_control_source_v1 *src) {
     (void) data;
     if (src == own_source) {
         own_source = NULL;
-        g_clear_pointer(&own_data, g_bytes_unref);
+        payload_unref(own_data);
+        own_data = NULL;
     }
     ext_data_control_source_v1_destroy(src);
 }
 
 static const struct ext_data_control_source_v1_listener source_listener = { source_send, source_cancelled };
 
-void singularity_clipboard_offer(gpointer source, const char *mime) {
+void singularity_clipboard_offer(void *source, const char *mime) {
     ext_data_control_source_v1_offer(source, mime);
 }
 
-gboolean singularity_clipboard_set(const char *mime, GBytes *data, SingularityAdvertiseFunc advertise) {
-    if (!ensure_globals() || device == NULL || mime == NULL || data == NULL) return FALSE;
+int singularity_clipboard_set(const char *mime, const uint8_t *data, size_t len, SingularityAdvertiseFunc advertise) {
+    if (!ensure_globals() || device == NULL || mime == NULL || data == NULL) return 0;
+    Payload *payload = payload_new(data, len);
+    if (payload == NULL) return 0;
     struct ext_data_control_source_v1 *src = ext_data_control_manager_v1_create_data_source(manager);
-    if (src == NULL) return FALSE;
+    if (src == NULL) {
+        payload_unref(payload);
+        return 0;
+    }
     ext_data_control_source_v1_add_listener(src, &source_listener, NULL);
     advertise(src, mime);
     if (own_source != NULL) ext_data_control_source_v1_destroy(own_source);
-    g_clear_pointer(&own_data, g_bytes_unref);
+    payload_unref(own_data);
     own_source = src;
-    own_data = g_bytes_ref(data);
+    own_data = payload;
     ext_data_control_device_v1_set_selection(device, src);
     wl_display_flush(display);
-    return TRUE;
+    return 1;
 }
 
 static int keymap_fd(size_t *size_out) {
@@ -321,17 +417,17 @@ static int keymap_fd(size_t *size_out) {
     return fd;
 }
 
-gboolean singularity_clipboard_send_paste(void) {
+int singularity_clipboard_send_paste(void) {
     ensure_globals();
-    if (display == NULL || vk_manager == NULL) return FALSE;
+    if (display == NULL || vk_manager == NULL) return 0;
     if (vkbd == NULL) {
-        struct wl_seat *seat = sit_seat();
-        if (seat == NULL) return FALSE;
+        struct wl_seat *seat = sinty_wayland_seat();
+        if (seat == NULL) return 0;
         vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vk_manager, seat);
     }
     size_t size = 0;
     int fd = keymap_fd(&size);
-    if (fd < 0) return FALSE;
+    if (fd < 0) return 0;
     zwp_virtual_keyboard_v1_keymap(vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t) size);
     close(fd);
     const uint32_t ctrl_mask = 1u << 2;
@@ -342,5 +438,5 @@ gboolean singularity_clipboard_send_paste(void) {
     zwp_virtual_keyboard_v1_key(vkbd, vk_time++, KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_RELEASED);
     zwp_virtual_keyboard_v1_modifiers(vkbd, 0, 0, 0, 0);
     wl_display_flush(display);
-    return TRUE;
+    return 1;
 }

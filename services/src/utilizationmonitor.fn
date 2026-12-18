@@ -1,144 +1,204 @@
 package sinty.services
 
 import sinty
+import sinty.collections as col
 import sinty.system as system
-import sit.gio
-import sit.glib
-import sit.gobject
+import sit
+import sit.gio as gio
 import std.collections
 import std.format
 import std.parse
 import std.text
 import texts
 
-fn utilizationNumber(value u64) f64 {
-    const number = match f64.From(value) {
-        Ok(found): found
-        Err(_): 0.0
+struct utilizationState {
+    procRoot String
+    interval u32
+    fsInterval u32
+    memory String
+    cpuFraction f64
+    memoryFraction f64
+    memoryUsed u64
+    memoryTotal u64
+    swapFraction f64
+    perCpu col.Vec<system.UtilizationReading>
+    disks col.Vec<system.UtilizationReading>
+    fsOrder texts.List
+    fsKnown col.Map<String>
+    fsInFlight col.Map<bool>
+    fsFailed col.Map<i64>
+    timer u32
+    fsTimer u32
+    generation i64
+    updated sinty.Handlers
+}
+
+@threadlocal
+var utilizationMonitors col.Map<utilizationState> = col.NewMap<utilizationState>()
+
+fn utilizationRead<T>(id u64, $fallback T, read fn(&utilizationState) T) T {
+    const key = format.U64(id)
+    var found Option<T> = .None
+    utilizationMonitors.Edit(fn(&monitors col.Map<utilizationState>) void capture(key, read, &found) {
+        discard monitors.Edit(key, fn(&state utilizationState) void capture(&found, read) { found = .Some(read(&state)) })
+    })
+    match found {
+        Some(value): value
+        None: fallback
     }
-    number
+}
+
+fn utilizationChange(id u64, change fn(&utilizationState) void) void {
+    const key = format.U64(id)
+    utilizationMonitors.Edit(fn(&monitors col.Map<utilizationState>) void capture(key, change) {
+        discard monitors.Edit(key, change)
+    })
+}
+
+fn copyReading(reading system.UtilizationReading) system.UtilizationReading {
+    system.UtilizationReading { Label = text.Copy(reading.Label) Kind = reading.Kind Fraction = reading.Fraction }
+}
+
+fn readingsOf($rows own collections.Queue<system.UtilizationReading>) col.Vec<system.UtilizationReading> {
+    var queue = $rows
+    var kept = col.NewVec<system.UtilizationReading>()
+    while true {
+        const row = queue.Dequeue() else { break }
+        kept.Push(copyReading(row))
+    }
+    kept
+}
+
+fn copyReadings(readings col.Vec<system.UtilizationReading>) col.Vec<system.UtilizationReading> {
+    var kept = col.NewVec<system.UtilizationReading>()
+    readings.Each(fn(index i32, reading system.UtilizationReading) void capture(&kept) {
+        discard index
+        kept.Push(copyReading(reading))
+    })
+    kept
+}
+
+fn queueOf(readings col.Vec<system.UtilizationReading>) own collections.Queue<system.UtilizationReading> {
+    var found = collections.NewQueue<system.UtilizationReading>()
+    readings.Each(fn(index i32, reading system.UtilizationReading) void capture(&found) {
+        discard index
+        found.Enqueue(copyReading(reading))
+    })
+    $found
 }
 
 // Measures processor, memory, swap, disk and file system use every few
 // seconds and reports each pass.
 struct UtilizationMonitor {
-    State *void
+    id u64
 
     // Returns the root /proc is read from; empty means the real one.
-    fn ProcRoot(self) String { sinty.ObjectText(self.State, "proc-root") }
+    fn ProcRoot(self) String {
+        utilizationRead<String>(self.id, "", fn(&state utilizationState) String { text.Copy(state.procRoot) })
+    }
 
     // Reads /proc from another root, for tests.
-    fn SetProcRoot(self, root String) void { sinty.SetObjectText(self.State, "proc-root", root) }
+    fn SetProcRoot(self, root String) void {
+        utilizationChange(self.id, fn(&state utilizationState) void capture(root) { state.procRoot = text.Copy(root) })
+    }
 
     // Returns the poll period in seconds.
-    fn IntervalSeconds(self) u32 { self.count("interval-seconds", 2) }
+    fn IntervalSeconds(self) u32 { utilizationRead<u32>(self.id, 2, fn(&state utilizationState) u32 { state.interval }) }
 
     // Sets the poll period in seconds.
-    fn SetIntervalSeconds(self, seconds u32) void { sinty.SetObjectInt64(self.State, "interval-seconds", i64.From(seconds)) }
+    fn SetIntervalSeconds(self, seconds u32) void {
+        utilizationChange(self.id, fn(&state utilizationState) void capture(seconds) { state.interval = seconds })
+    }
 
     // Returns the file system capacity poll period in seconds.
-    fn FsIntervalSeconds(self) u32 { self.count("fs-interval-seconds", 60) }
+    fn FsIntervalSeconds(self) u32 { utilizationRead<u32>(self.id, 60, fn(&state utilizationState) u32 { state.fsInterval }) }
 
     // Sets the file system capacity poll period in seconds.
-    fn SetFsIntervalSeconds(self, seconds u32) void { sinty.SetObjectInt64(self.State, "fs-interval-seconds", i64.From(seconds)) }
-
-    fn count(self, key String, fallback u32) u32 {
-        const value = sinty.ObjectInt64(self.State, key, i64.From(fallback))
-        const narrow = match u32.From(value) {
-            Ok(found): found
-            Err(_): fallback
-        }
-        narrow
+    fn SetFsIntervalSeconds(self, seconds u32) void {
+        utilizationChange(self.id, fn(&state utilizationState) void capture(seconds) { state.fsInterval = seconds })
     }
 
     // Calls handler after every pass.
-    fn ConnectUpdated(self, $handler fn() void) i32 { sinty.ConnectObjectEvent(self.State, "updated", $handler) }
+    fn ConnectUpdated(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        utilizationRead<i32>(self.id, -1, fn(&state utilizationState) i32 capture(&pending) {
+            const added = replace pending with .None
+            const found = added else { return -1 }
+            state.updated.Add($found)
+        })
+    }
 
     // Removes a handler added with ConnectUpdated.
-    fn DisconnectUpdated(self, id i32) void { sinty.DisconnectObjectEvent(self.State, "updated", id) }
+    fn DisconnectUpdated(self, id i32) void {
+        utilizationChange(self.id, fn(&state utilizationState) void capture(id) { state.updated.Remove(id) })
+    }
 
-    fn updated(self) void { sinty.EmitObjectEvent(self.State, "updated") }
+    fn updated(self) void {
+        const key = format.U64(self.id)
+        const taken = utilizationMonitors.Edit(fn(&monitors col.Map<utilizationState>) Option<sinty.HandlerBatch> capture(key) {
+            var batch Option<sinty.HandlerBatch> = .None
+            discard monitors.Edit(key, fn(&state utilizationState) void capture(&batch) { batch = .Some(state.updated.Take()) })
+            batch
+        })
+        const handlers = taken else { return }
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        utilizationChange(self.id, fn(&state utilizationState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.updated.Restore($found)
+        })
+    }
 
     // Returns the busy share of all cores, or -1 until two samples exist.
-    fn CpuFraction(self) f64 { sinty.ObjectNumber(self.State, "cpu-fraction", -1.0) }
+    fn CpuFraction(self) f64 { utilizationRead<f64>(self.id, -1.0, fn(&state utilizationState) f64 { state.cpuFraction }) }
 
     // Returns the share of memory in use, or -1 before it was read.
-    fn MemoryFraction(self) f64 { sinty.ObjectNumber(self.State, "memory-fraction", -1.0) }
+    fn MemoryFraction(self) f64 { utilizationRead<f64>(self.id, -1.0, fn(&state utilizationState) f64 { state.memoryFraction }) }
 
     // Returns the memory in use in bytes.
-    fn MemoryUsedBytes(self) u64 {
-        const value = match u64.From(sinty.ObjectInt64(self.State, "memory-used", 0)) {
-            Ok(found): found
-            Err(_): 0
-        }
-        value
-    }
+    fn MemoryUsedBytes(self) u64 { utilizationRead<u64>(self.id, 0, fn(&state utilizationState) u64 { state.memoryUsed }) }
 
     // Returns the memory size in bytes.
-    fn MemoryTotalBytes(self) u64 {
-        const value = match u64.From(sinty.ObjectInt64(self.State, "memory-total", 0)) {
-            Ok(found): found
-            Err(_): 0
-        }
-        value
-    }
+    fn MemoryTotalBytes(self) u64 { utilizationRead<u64>(self.id, 0, fn(&state utilizationState) u64 { state.memoryTotal }) }
 
     // Returns the share of swap in use, or -1 without swap.
-    fn SwapFraction(self) f64 { sinty.ObjectNumber(self.State, "swap-fraction", -1.0) }
+    fn SwapFraction(self) f64 { utilizationRead<f64>(self.id, -1.0, fn(&state utilizationState) f64 { state.swapFraction }) }
 
     // Returns the cores of the last pass.
-    fn PerCpu(self) own collections.Queue<system.UtilizationReading> { self.readings("per-cpu", .Cpu) }
-
-    // Returns the disks of the last pass.
-    fn Disks(self) own collections.Queue<system.UtilizationReading> { self.readings("disks", .Storage) }
-
-    fn readings(self, key String, kind system.SensorKind) own collections.Queue<system.UtilizationReading> {
-        var found = collections.NewQueue<system.UtilizationReading>()
-        const total = sinty.ObjectInt64(self.State, key + ".count", 0)
-        var index i64 = 0
-        while index < total {
-            const slot = key + "." + format.I64(index)
-            found.Enqueue(system.UtilizationReading {
-                Label = sinty.ObjectText(self.State, slot + ".label")
-                Kind = kind
-                Fraction = sinty.ObjectNumber(self.State, slot + ".fraction", -1.0)
-            })
-            index += 1
-        }
-        $found
+    fn PerCpu(self) own collections.Queue<system.UtilizationReading> {
+        const kept = utilizationRead<col.Vec<system.UtilizationReading>>(self.id, col.NewVec<system.UtilizationReading>(),
+            fn(&state utilizationState) col.Vec<system.UtilizationReading> { copyReadings(state.perCpu) })
+        queueOf(kept)
     }
 
-    fn storeReadings(self, key String, $rows own collections.Queue<system.UtilizationReading>) void {
-        var queue = $rows
-        var index i64 = 0
-        while true {
-            const row = match queue.Dequeue() {
-                Some(found): found
-                None: { break }
-            }
-            const slot = key + "." + format.I64(index)
-            sinty.SetObjectText(self.State, slot + ".label", row.Label)
-            sinty.SetObjectNumber(self.State, slot + ".fraction", row.Fraction)
-            index += 1
-        }
-        sinty.SetObjectInt64(self.State, key + ".count", index)
+    // Returns the disks of the last pass.
+    fn Disks(self) own collections.Queue<system.UtilizationReading> {
+        const kept = utilizationRead<col.Vec<system.UtilizationReading>>(self.id, col.NewVec<system.UtilizationReading>(),
+            fn(&state utilizationState) col.Vec<system.UtilizationReading> { copyReadings(state.disks) })
+        queueOf(kept)
     }
 
     // Returns the file systems known so far.
     fn Filesystems(self) own collections.Queue<system.CapacityReading> {
         var found = collections.NewQueue<system.CapacityReading>()
-        const order = texts.Lines(sinty.ObjectText(self.State, "fs-order"))
+        const order = utilizationRead<texts.List>(self.id, texts.NewList(), fn(&state utilizationState) texts.List { state.fsOrder.Copy() })
         var index = 0
         while index < order.Len() {
             const mount = order.At(index)
             index += 1
-            const usage = texts.Cut(sinty.ObjectText(self.State, "fs-known\t" + mount), " ")
+            const answer = utilizationRead<String>(self.id, "", fn(&state utilizationState) String capture(mount) {
+                var known = ""
+                discard state.fsKnown.Visit(mount, fn(value String) void capture(&known) { known = text.Copy(value) })
+                known
+            })
+            const usage = texts.Cut(answer, " ")
             const used = match parse.U64(usage.Before) {
-                Ok(found): found
+                Ok(value): value
                 Err(_): { continue }
             }
             const size = match parse.U64(usage.After) {
-                Ok(found): found
+                Ok(value): value
                 Err(_): { continue }
             }
             found.Enqueue(system.CapacityReading { Label = text.Copy(mount) UsedBytes = used TotalBytes = size })
@@ -147,19 +207,21 @@ struct UtilizationMonitor {
     }
 
     // Tells whether the monitor polls.
-    fn Running(self) bool { sinty.ObjectNumber(self.State, "timer", 0.0) > 0.0 }
+    fn Running(self) bool { utilizationRead<bool>(self.id, false, fn(&state utilizationState) bool { state.timer > 0 }) }
 
     // Starts polling; the first pass runs at once.
     fn Start(self) void {
         if self.Running() return
-        sinty.SetObjectText(self.State, "memory", "")
-        sinty.SetObjectNumber(self.State, "cpu-fraction", -1.0)
-        const state = self.State
-        const timer = glib.TimeoutAddSecondsFull(0, self.IntervalSeconds(), fn() bool capture(state) {
-            UtilizationMonitor { State = state }.Poll()
+        utilizationChange(self.id, fn(&state utilizationState) void {
+            state.memory = ""
+            state.cpuFraction = -1.0
+        })
+        const monitor = UtilizationMonitor { id = self.id }
+        const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), self.IntervalSeconds(), $fn() bool capture(monitor) {
+            monitor.Poll()
             true
         })
-        sinty.SetObjectNumber(self.State, "timer", utilizationNumber(u64.From(timer)))
+        utilizationChange(self.id, fn(&state utilizationState) void capture(timer) { state.timer = timer })
         self.scheduleFilesystemsTimer()
         self.Poll()
         self.kickFilesystems()
@@ -167,37 +229,59 @@ struct UtilizationMonitor {
 
     // Stops polling and drops the file system probes in flight.
     fn Stop(self) void {
-        sinty.RemoveObjectSource(self.State, "timer")
-        sinty.RemoveObjectSource(self.State, "fs-timer")
-        sinty.SetObjectInt64(self.State, "fs-generation", sinty.ObjectInt64(self.State, "fs-generation", 0) + 1)
+        const timers = utilizationRead<[2]u32>(self.id, [0, 0], fn(&state utilizationState) [2]u32 {
+            const found = [state.timer, state.fsTimer]
+            state.timer = 0
+            state.fsTimer = 0
+            state.generation += 1
+            found
+        })
+        if timers[0] != 0 { discard sit.RemoveSource(timers[0]) }
+        if timers[1] != 0 { discard sit.RemoveSource(timers[1]) }
+    }
+
+    // Stops polling and drops the state of the monitor.
+    fn Release(self) void {
+        self.Stop()
+        const key = format.U64(self.id)
+        utilizationMonitors.Edit(fn(&monitors col.Map<utilizationState>) void capture(key) {
+            discard monitors.Remove(key)
+        })
     }
 
     // Runs one pass now.
     fn Poll(self) void {
-        var sampler = system.ResumeUtilizationMonitor(self.ProcRoot(), sinty.ObjectText(self.State, "memory"))
+        const memory = utilizationRead<String>(self.id, "", fn(&state utilizationState) String { text.Copy(state.memory) })
+        var sampler = system.ResumeUtilizationMonitor(self.ProcRoot(), memory)
         var rows = sampler.Poll()
-        sinty.SetObjectText(self.State, "memory", sampler.Memory())
-        sinty.SetObjectNumber(self.State, "cpu-fraction", sampler.CpuFraction)
-        if sampler.MemoryFraction >= 0.0 {
-            sinty.SetObjectNumber(self.State, "memory-fraction", sampler.MemoryFraction)
-            const used = match i64.From(sampler.MemoryUsedBytes) {
-                Ok(found): found
-                Err(_): 0
-            }
-            const total = match i64.From(sampler.MemoryTotalBytes) {
-                Ok(found): found
-                Err(_): 0
-            }
-            sinty.SetObjectInt64(self.State, "memory-used", used)
-            sinty.SetObjectInt64(self.State, "memory-total", total)
-        }
-        sinty.SetObjectNumber(self.State, "swap-fraction", sampler.SwapFraction)
+        const remembered = sampler.Memory()
+        const cpu = sampler.CpuFraction
+        const memoryFraction = sampler.MemoryFraction
+        const used = sampler.MemoryUsedBytes
+        const total = sampler.MemoryTotalBytes
+        const swap = sampler.SwapFraction
         const system.UtilizationRows {
             PerCpu as cores
             Disks as disks
         } = $rows
-        self.storeReadings("per-cpu", $cores)
-        self.storeReadings("disks", $disks)
+        var pendingCores Option<col.Vec<system.UtilizationReading>> = .Some(readingsOf($cores))
+        var pendingDisks Option<col.Vec<system.UtilizationReading>> = .Some(readingsOf($disks))
+        utilizationChange(self.id, fn(&state utilizationState) void capture(remembered, cpu, memoryFraction, used, total, swap, &pendingCores, &pendingDisks) {
+            state.memory = text.Copy(remembered)
+            state.cpuFraction = cpu
+            if memoryFraction >= 0.0 {
+                state.memoryFraction = memoryFraction
+                state.memoryUsed = utilizationClamp(used)
+                state.memoryTotal = utilizationClamp(total)
+            }
+            state.swapFraction = swap
+            const takenCores = replace pendingCores with .None
+            const perCpu = takenCores else { return }
+            state.perCpu = perCpu
+            const takenDisks = replace pendingDisks with .None
+            const perDisk = takenDisks else { return }
+            state.disks = perDisk
+        })
         self.updated()
     }
 
@@ -205,13 +289,18 @@ struct UtilizationMonitor {
     fn RefreshFilesystems(self) void { self.kickFilesystems() }
 
     fn scheduleFilesystemsTimer(self) void {
-        sinty.RemoveObjectSource(self.State, "fs-timer")
-        const state = self.State
-        const timer = glib.TimeoutAddSecondsFull(0, self.FsIntervalSeconds(), fn() bool capture(state) {
-            UtilizationMonitor { State = state }.kickFilesystems()
+        const previous = utilizationRead<u32>(self.id, 0, fn(&state utilizationState) u32 {
+            const found = state.fsTimer
+            state.fsTimer = 0
+            found
+        })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const monitor = UtilizationMonitor { id = self.id }
+        const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), self.FsIntervalSeconds(), $fn() bool capture(monitor) {
+            monitor.kickFilesystems()
             true
         })
-        sinty.SetObjectNumber(self.State, "fs-timer", utilizationNumber(u64.From(timer)))
+        utilizationChange(self.id, fn(&state utilizationState) void capture(timer) { state.fsTimer = timer })
     }
 
     fn kickFilesystems(self) void {
@@ -219,7 +308,8 @@ struct UtilizationMonitor {
         const table = if root == "" { "/proc/mounts" } else { root + "/proc/mounts" }
         const lines = texts.Lines(system.WholeFile(table))
         const filter = system.NewUtilizationMonitor(root)
-        const generation = sinty.ObjectInt64(self.State, "fs-generation", 0)
+        const generation = utilizationRead<i64>(self.id, 0, fn(&state utilizationState) i64 { state.generation })
+        const backoff = i64.From(self.FsIntervalSeconds()) * 5 * 1000000
         var seen = texts.NewList()
         var index = 0
         while index < lines.Len() {
@@ -231,36 +321,43 @@ struct UtilizationMonitor {
             if !filter.RealFilesystem(fields.At(2), device, mount) continue
             if seen.Contains(device) continue
             seen.Append(text.Copy(device))
-            if sinty.ObjectHas(self.State, "fs-in-flight\t" + mount) continue
-            const failedAt = sinty.ObjectInt64(self.State, "fs-failed\t" + mount, 0)
-            if failedAt != 0 {
-                const backoff = i64.From(self.FsIntervalSeconds()) * 5 * 1000000
-                if glib.GetMonotonicTime() - failedAt < backoff continue
-            }
-            sinty.SetObjectText(self.State, "fs-in-flight\t" + mount, "1")
+            const now = gio.GetMonotonicTime()
+            const start = utilizationRead<bool>(self.id, false, fn(&state utilizationState) bool capture(mount, now, backoff) {
+                if state.fsInFlight.Has(mount) return false
+                var failedAt i64 = 0
+                discard state.fsFailed.Visit(mount, fn(value i64) void capture(&failedAt) { failedAt = value })
+                if failedAt != 0 && now - failedAt < backoff return false
+                state.fsInFlight.Set(text.Copy(mount), true)
+                true
+            })
+            if !start continue
             self.probe(mount, generation)
         }
     }
 
     fn probe(self, mount String, generation i64) void {
-        const state = self.State
+        const monitor = UtilizationMonitor { id = self.id }
         const path = text.Copy(mount)
         const target = text.Copy(mount)
         discard sinty.RunWithResult<String>(fn() String capture($path) {
-            match gio.ReadFilesystemUsage(path) {
+            match gio.QueryFilesystemInfo(path) {
                 Some(usage): format.U64(usage.Used) + " " + format.U64(usage.Size)
                 None: "!"
             }
-        }, fn(answer String) void capture(state, $target, generation) {
-            UtilizationMonitor { State = state }.probed(target, generation, answer)
+        }, fn(answer String) void capture(monitor, $target, generation) {
+            monitor.probed(target, generation, answer)
         })
     }
 
     fn probed(self, mount String, generation i64, answer String) void {
-        sinty.ForgetObjectData(self.State, "fs-in-flight\t" + mount)
-        if generation != sinty.ObjectInt64(self.State, "fs-generation", 0) return
+        const current = utilizationRead<bool>(self.id, false, fn(&state utilizationState) bool capture(mount, generation) {
+            discard state.fsInFlight.Remove(mount)
+            state.generation == generation
+        })
+        if !current return
         if answer == "!" {
-            sinty.SetObjectInt64(self.State, "fs-failed\t" + mount, glib.GetMonotonicTime())
+            const now = gio.GetMonotonicTime()
+            utilizationChange(self.id, fn(&state utilizationState) void capture(mount, now) { state.fsFailed.Set(text.Copy(mount), now) })
             self.publishFilesystems()
             return
         }
@@ -269,34 +366,51 @@ struct UtilizationMonitor {
             Ok(found): found
             Err(_): 0
         }
-        sinty.ForgetObjectData(self.State, "fs-failed\t" + mount)
+        utilizationChange(self.id, fn(&state utilizationState) void capture(mount) { discard state.fsFailed.Remove(mount) })
         if size == 0 {
             self.forgetFilesystem(mount)
             self.publishFilesystems()
             return
         }
-        if !sinty.ObjectHas(self.State, "fs-known\t" + mount) {
-            const order = sinty.ObjectText(self.State, "fs-order")
-            sinty.SetObjectText(self.State, "fs-order", if order == "" { text.Copy(mount) } else { order + "\n" + mount })
-        }
-        sinty.SetObjectText(self.State, "fs-known\t" + mount, answer)
+        utilizationChange(self.id, fn(&state utilizationState) void capture(mount, answer) {
+            if !state.fsKnown.Has(mount) {
+                state.fsOrder.Append(text.Copy(mount))
+            }
+            state.fsKnown.Set(text.Copy(mount), text.Copy(answer))
+        })
         self.publishFilesystems()
     }
 
     fn forgetFilesystem(self, mount String) void {
-        if !sinty.ObjectHas(self.State, "fs-known\t" + mount) return
-        sinty.ForgetObjectData(self.State, "fs-known\t" + mount)
-        const order = texts.Lines(sinty.ObjectText(self.State, "fs-order")).Without(mount)
-        sinty.SetObjectText(self.State, "fs-order", texts.Join(order, "\n"))
+        utilizationChange(self.id, fn(&state utilizationState) void capture(mount) {
+            if !state.fsKnown.Has(mount) return
+            discard state.fsKnown.Remove(mount)
+            state.fsOrder = state.fsOrder.Without(mount)
+        })
     }
 
     fn publishFilesystems(self) void { self.updated() }
 }
 
-// Returns a stopped monitor of the machine.
-// The caller owns one reference to State and releases it with
-// gobject.Unref once the monitor is stopped.
+fn utilizationClamp(value u64) u64 {
+    const signed = i64.From(value) else { return 0 }
+    const back = u64.From(signed) else { return 0 }
+    back
+}
+
+// Returns a stopped monitor of the machine; Release drops it once it is
+// no longer used.
 fn NewUtilizationMonitor() UtilizationMonitor {
-    const created = sinty.NewStateObject()
-    UtilizationMonitor { State = gobject.Ref(created.Pointer()) }
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    utilizationMonitors.Edit(fn(&monitors col.Map<utilizationState>) void capture(key) {
+        monitors.Set(key, utilizationState {
+            procRoot = "" interval = 2 fsInterval = 60 memory = "" cpuFraction = -1.0 memoryFraction = -1.0
+            memoryUsed = 0 memoryTotal = 0 swapFraction = -1.0
+            perCpu = col.NewVec<system.UtilizationReading>() disks = col.NewVec<system.UtilizationReading>()
+            fsOrder = texts.NewList() fsKnown = col.NewMap<String>() fsInFlight = col.NewMap<bool>()
+            fsFailed = col.NewMap<i64>() timer = 0 fsTimer = 0 generation = 0 updated = sinty.NewHandlers()
+        })
+    })
+    UtilizationMonitor { id = id }
 }

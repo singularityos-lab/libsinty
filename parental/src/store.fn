@@ -3,11 +3,12 @@ package sinty.parental
 import keyfile
 import sinty
 import sinty.system as system
-import sit.glib
-import sit.gobject
+import sit
+import sit.gio as gio
 import std.fs
 import std.parse
 import std.path as paths
+import std.shared
 import std.text
 import texts
 
@@ -17,10 +18,39 @@ fn buildPolicyDir() String { "/var/lib/singularity/parental" }
 
 fn configFileName() String { "singularity/parental-controls.conf" }
 
-fn configState() *void { sinty.MainService("parental-config") }
+struct parentalState {
+    configLoaded bool
+    configData String
+    configSource String
+    storeChosen bool
+    mirror bool
+    webStarted bool
+    webPolicy String
+    webWatch Option<sinty.FileWatch>
+}
+
+@threadlocal
+var parental parentalState = parentalState {
+    configLoaded = false
+    configData = ""
+    configSource = ""
+    storeChosen = false
+    mirror = false
+    webStarted = false
+    webPolicy = ""
+    webWatch = .None
+}
+
+fn parentalRead<T>(read fn(&parentalState) T) T {
+    parental.Edit(fn(&state parentalState) T capture(read) { read(&state) })
+}
+
+fn parentalChange(change fn(&parentalState) void) void {
+    parental.Edit(fn(&state parentalState) void capture(change) { change(&state) })
+}
 
 fn systemConfigDirs() texts.List {
-    var dirs = texts.Split(glib.Getenv("XDG_CONFIG_DIRS"), 58).Without("")
+    var dirs = texts.Split(gio.Getenv("XDG_CONFIG_DIRS"), 58).Without("")
     if dirs.Len() == 0 { dirs.Append("/etc/xdg") }
     dirs
 }
@@ -64,18 +94,18 @@ struct Config {
 }
 
 fn readConfigText(file String) Option<String> {
-    if !glib.FileTest(file, glib.FileTestIsRegular()) return .None
+    if !gio.FileTest(file, gio.FileTestIsRegular()) return .None
     const data = match fs.ReadTextSync(file, 1048576) {
         Ok(found): found
         Err(_): {
-            glib.Warning("", "Parental: cannot read " + file)
+            sit.Warning("", "Parental: cannot read " + file)
             return .None
         }
     }
     match keyfile.Parse(data, keyfile.NoFlags()) {
         Ok(_): .Some(data)
         Err(problem): {
-            glib.Warning("", "Parental: cannot read " + file + ": " + problem.Message)
+            sit.Warning("", "Parental: cannot read " + file + ": " + problem.Message)
             .None
         }
     }
@@ -91,10 +121,11 @@ fn ConfigFromFile(file String) Config {
 
 // Reads the settings again from the first system folder that has them.
 fn ReloadConfig() void {
-    const state = configState()
-    sinty.SetObjectText(state, "loaded", "1")
-    sinty.SetObjectText(state, "data", "")
-    sinty.SetObjectText(state, "source", "")
+    parentalChange(fn(&state parentalState) void {
+        state.configLoaded = true
+        state.configData = ""
+        state.configSource = ""
+    })
     var dirs = systemConfigDirs()
     dirs.Append(buildSysconfdir())
     var index = 0
@@ -105,17 +136,20 @@ fn ReloadConfig() void {
             Some(found): found
             None: { continue }
         }
-        sinty.SetObjectText(state, "data", data)
-        sinty.SetObjectText(state, "source", file)
+        parentalChange(fn(&state parentalState) void capture(data, file) {
+            state.configData = text.Copy(data)
+            state.configSource = text.Copy(file)
+        })
         return
     }
 }
 
 // Returns the system settings, read once.
 fn ConfigDefault() Config {
-    const state = configState()
-    if !sinty.ObjectHas(state, "loaded") { ReloadConfig() }
-    Config { data = sinty.ObjectText(state, "data") SourcePath = sinty.ObjectText(state, "source") }
+    if !parentalRead<bool>(fn(&state parentalState) bool { state.configLoaded }) { ReloadConfig() }
+    parentalRead<Config>(fn(&state parentalState) Config {
+        Config { data = text.Copy(state.configData) SourcePath = text.Copy(state.configSource) }
+    })
 }
 
 fn parentalService() String { "dev.sinty.Parental1" }
@@ -208,18 +242,18 @@ struct FilePolicyStore {
     // Reads the policy of an account; no limits when there is none.
     fn Load(self, userName String) Policy {
         const file = self.PathFor(userName)
-        if file == "" || !glib.FileTest(file, glib.FileTestIsRegular()) return NewPolicy(userName)
+        if file == "" || !gio.FileTest(file, gio.FileTestIsRegular()) return NewPolicy(userName)
         const data = match fs.ReadTextSync(file, 1048576) {
             Ok(found): found
             Err(_): {
-                glib.Warning("", "Parental: cannot read " + file)
+                sit.Warning("", "Parental: cannot read " + file)
                 return NewPolicy(userName)
             }
         }
         match PolicyFromData(userName, data) {
             Ok(policy): policy
             Err(problem): {
-                glib.Warning("", "Parental: cannot read " + file + ": " + problem)
+                sit.Warning("", "Parental: cannot read " + file + ": " + problem)
                 NewPolicy(userName)
             }
         }
@@ -235,36 +269,39 @@ struct FilePolicyStore {
         const userName = text.Copy(policy.UserName)
         const data = policy.ToData()
         const active = policy.IsActive()
-        const relay = sinty.NewStateObject()
-        discard sinty.ConnectObjectText(relay.Pointer(), "done", $done)
-        ServiceAvailable(fn(available bool) void capture($userName, $data, active, $relay) {
+        const callback = shared.New($done)
+        ServiceAvailable(fn(available bool) void capture($userName, $data, active, $callback) {
             if !available {
-                sinty.EmitObjectText(relay.Pointer(), "done", "No parental controls service is available")
+                parentalReport(callback, "No parental controls service is available")
                 return
             }
-            saveThroughService(userName, data, active, relay.Pointer())
+            saveThroughService(userName, data, active, callback)
         })
     }
 }
 
-fn saveThroughService(userName String, data String, active bool, relay *void) void {
+fn parentalReport(done shared.Shared<fn(String) void>, message String) void {
+    done.With(fn(callback fn(String) void) void capture(message) { callback(message) })
+}
+
+fn saveThroughService(userName String, data String, active bool, done shared.Shared<fn(String) void>) void {
     const bus = match sinty.SystemBus() {
         Some(found): found
         None: {
-            sinty.EmitObjectText(relay, "done", "The system bus is not available")
+            parentalReport(done, "The system bus is not available")
             return
         }
     }
-    const keep = gobject.ObjectFrom(relay, false)
-    const finish = fn(reply Option<sinty.Variant>, failure String) void capture($keep) {
+    const reporter = done.Clone()
+    const finish = fn(reply Option<sinty.Variant>, failure String) void capture($reporter) {
         match reply {
             Some(_): {
-                sinty.EmitObjectText(keep.Pointer(), "done", "")
+                parentalReport(reporter, "")
                 return
             }
             None: {}
         }
-        sinty.EmitObjectText(keep.Pointer(), "done", sinty.StripRemoteError(failure))
+        parentalReport(reporter, sinty.StripRemoteError(failure))
     }
     if active {
         bus.CallWith(parentalService(), parentalServicePath(), parentalService(), "SetPolicy",
@@ -290,8 +327,8 @@ fn machineArch() String {
 
 fn findDesktopFile(id String) Option<keyfile.KeyFile> {
     var dirs = texts.NewList()
-    dirs.Append(glib.GetUserDataDir())
-    var systemDirs = texts.Split(glib.Getenv("XDG_DATA_DIRS"), 58).Without("")
+    dirs.Append(gio.XdgUserDataDir())
+    var systemDirs = texts.Split(gio.Getenv("XDG_DATA_DIRS"), 58).Without("")
     if systemDirs.Len() == 0 {
         systemDirs.Append("/usr/local/share")
         systemDirs.Append("/usr/share")
@@ -305,7 +342,7 @@ fn findDesktopFile(id String) Option<keyfile.KeyFile> {
     while at < dirs.Len() {
         const file = paths.Join(paths.Join(dirs.At(at), "applications"), id + ".desktop")
         at += 1
-        if !glib.FileTest(file, glib.FileTestIsRegular()) continue
+        if !gio.FileTest(file, gio.FileTestIsRegular()) continue
         match keyfile.Open(file, keyfile.NoFlags()) {
             Ok(found): { return .Some(found) }
             Err(_): {}
@@ -337,7 +374,7 @@ fn AppFilterEntries(policy Policy) texts.List {
             None: { continue }
         }
         if argv.Len() == 0 continue
-        const program = glib.FindProgramInPath(argv.At(0))
+        const program = gio.FindProgramInPath(argv.At(0))
         if program != "" { entries.Append($program) }
     }
     entries
@@ -377,7 +414,7 @@ struct MalcontentMirrorStore {
 }
 
 fn mirrorFailed(failure String) void {
-    glib.Warning("", "Parental: could not mirror the policy to malcontent: " + sinty.StripRemoteError(failure))
+    sit.Warning("", "Parental: could not mirror the policy to malcontent: " + sinty.StripRemoteError(failure))
 }
 
 fn setAccountProperty(
@@ -432,7 +469,7 @@ fn mirrorToMalcontent(userName String, entries texts.List, bedtime bool, start i
             const daily = schedule.End()
             const schedulePath = text.Copy(path)
             setAccountProperty(bus, path, "com.endlessm.ParentalControls.AppFilter", "AppFilter", filter.End(),
-                fn() void capture(bus, $schedulePath, daily, limitType) {
+                fn() void capture(bus, $schedulePath, $daily, limitType) {
                     const typePath = text.Copy(schedulePath)
                     setAccountProperty(bus, schedulePath, "com.endlessm.ParentalControls.SessionLimits",
                         "DailySchedule", daily, fn() void capture(bus, $typePath, limitType) {
@@ -451,7 +488,7 @@ fn MalcontentAvailable() bool {
     }
     if text.Contains(introspect(bus, accountsPath()), "com.endlessm.ParentalControls") return true
     const user = match bus.CallSyncWith(accountsName(), accountsPath(), accountsName(), "FindUserByName",
-        sinty.VariantTuple1(sinty.VariantText(glib.GetUserName())), callNone(), 2000) {
+        sinty.VariantTuple1(sinty.VariantText(gio.GetUserName())), callNone(), 2000) {
         Ok(found): found
         Err(_): { return false }
     }
@@ -489,15 +526,17 @@ struct PolicyStore {
 
 // Returns the store policies are kept in, chosen once from the settings.
 fn PolicyStoreDefault() PolicyStore {
-    const state = sinty.MainService("parental-stores")
     const config = ConfigDefault()
     const files = FilePolicyStore { Directory = config.PolicyDirectory() Command = "" }
-    if !sinty.ObjectHas(state, "policy-store") {
+    if !parentalRead<bool>(fn(&state parentalState) bool { state.storeChosen }) {
         const backend = config.Backend()
         const mirror = backend == "malcontent" || (backend == "auto" && MalcontentAvailable())
-        sinty.SetObjectText(state, "policy-store", if mirror { "malcontent" } else { "file" })
+        parentalChange(fn(&state parentalState) void capture(mirror) {
+            state.storeChosen = true
+            state.mirror = mirror
+        })
     }
-    PolicyStore { Files = files Mirror = sinty.ObjectText(state, "policy-store") == "malcontent" }
+    PolicyStore { Files = files Mirror = parentalRead<bool>(fn(&state parentalState) bool { state.mirror }) }
 }
 
 // Opens the usage of an account.
@@ -506,22 +545,20 @@ fn UsageStoreFor(userName String, home String) JsonUsageStore {
     NewJsonUsageStore(paths.Join(config.UsageDirectoryFor(userName, home), "usage.json"), config.UsageRetentionDays())
 }
 
-fn webFilterState() *void { sinty.MainService("parental-web-filter") }
-
-fn webFilterLoad(state *void) void {
+fn webFilterLoad() void {
     const store = FilePolicyStore { Directory = ConfigDefault().PolicyDirectory() Command = "" }
-    sinty.SetObjectText(state, "policy", store.Load(glib.GetUserName()).ToData())
+    const data = store.Load(gio.GetUserName()).ToData()
+    parentalChange(fn(&state parentalState) void capture(data) { state.webPolicy = text.Copy(data) })
 }
 
 // Applies the web limits of the signed-in account, following changes to
 // its policy file.
 struct WebFilter {
-    State *void
-
     fn policy(self) Policy {
-        match PolicyFromData(glib.GetUserName(), sinty.ObjectText(self.State, "policy")) {
+        const data = parentalRead<String>(fn(&state parentalState) String { text.Copy(state.webPolicy) })
+        match PolicyFromData(gio.GetUserName(), data) {
             Ok(policy): policy
-            Err(_): NewPolicy(glib.GetUserName())
+            Err(_): NewPolicy(gio.GetUserName())
         }
     }
 
@@ -534,20 +571,30 @@ struct WebFilter {
 
 // Returns the web filter of the signed-in account.
 fn WebFilterDefault() WebFilter {
-    const state = webFilterState()
-    if sinty.ObjectHas(state, "started") return WebFilter { State = state }
-    sinty.SetObjectText(state, "started", "1")
-    webFilterLoad(state)
+    var first = false
+    parentalChange(fn(&state parentalState) void capture(&first) {
+        if state.webStarted return
+        state.webStarted = true
+        first = true
+    })
+    if !first return WebFilter {}
+    webFilterLoad()
     const store = FilePolicyStore { Directory = ConfigDefault().PolicyDirectory() Command = "" }
-    const file = store.PathFor(glib.GetUserName())
+    const file = store.PathFor(gio.GetUserName())
     if file != "" {
-        discard sinty.WatchPathOn(state, "monitor", paths.Parent(file), true,
-            fn(name String, other String, event sinty.FileEvent) void capture(state) {
+        const watch = sinty.WatchPath(paths.Parent(file), true,
+            fn(name String, other String, event sinty.FileEvent) void {
                 discard name
                 discard other
                 discard event
-                webFilterLoad(state)
+                webFilterLoad()
             })
+        var pending Option<Option<sinty.FileWatch>> = .Some(watch)
+        parentalChange(fn(&state parentalState) void capture(&pending) {
+            const taken = replace pending with .None
+            const found = taken else { return }
+            state.webWatch = found
+        })
     }
-    WebFilter { State = state }
+    WebFilter {}
 }

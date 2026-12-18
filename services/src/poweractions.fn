@@ -1,42 +1,101 @@
 package sinty.services
 
 import sinty
+import sinty.collections as col
 import sinty.i18n
-import sit.glib
+import sit
 import std.format
 import std.text
 import texts
 
+struct powerActionsState {
+    made bool
+    canSuspend bool
+    backend String
+    resolved bool
+    serial u64
+    suspends col.Map<fn(String) void>
+    aboutToSuspend sinty.Handlers
+    canSuspendChanged sinty.Handlers
+}
+
+@threadlocal
+var powerActions powerActionsState = powerActionsState {
+    made = false canSuspend = false backend = "" resolved = false serial = 0
+    suspends = col.NewMap<fn(String) void>() aboutToSuspend = sinty.NewHandlers()
+    canSuspendChanged = sinty.NewHandlers()
+}
+
+fn powerActionsRead<T>(read fn(&powerActionsState) T) T {
+    powerActions.Edit(fn(&state powerActionsState) T capture(read) { read(&state) })
+}
+
+fn powerActionsChange(change fn(&powerActionsState) void) void {
+    powerActions.Edit(fn(&state powerActionsState) void capture(change) { change(&state) })
+}
+
+fn powerActionsAdd(aboutToSuspend bool, $handler fn() void) i32 {
+    var pending Option<fn() void> = .Some(handler)
+    powerActionsRead<i32>(fn(&state powerActionsState) i32 capture(aboutToSuspend, &pending) {
+        const added = replace pending with .None
+        const found = added else { return -1 }
+        if aboutToSuspend return state.aboutToSuspend.Add($found)
+        state.canSuspendChanged.Add($found)
+    })
+}
+
+fn powerActionsRemove(aboutToSuspend bool, id i32) void {
+    powerActionsChange(fn(&state powerActionsState) void capture(aboutToSuspend, id) {
+        if aboutToSuspend {
+            state.aboutToSuspend.Remove(id)
+            return
+        }
+        state.canSuspendChanged.Remove(id)
+    })
+}
+
+fn powerActionsEmit(aboutToSuspend bool) void {
+    const handlers = powerActionsRead<sinty.HandlerBatch>(fn(&state powerActionsState) sinty.HandlerBatch capture(aboutToSuspend) {
+        if aboutToSuspend return state.aboutToSuspend.Take()
+        state.canSuspendChanged.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    powerActionsChange(fn(&state powerActionsState) void capture(aboutToSuspend, &restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        if aboutToSuspend {
+            state.aboutToSuspend.Restore($found)
+            return
+        }
+        state.canSuspendChanged.Restore($found)
+    })
+}
+
 // Suspends the machine and locks the screen, through the suspend backend
 // power.conf chooses.
 struct PowerActions {
-    // Holds the state object.
-    State *void
-
     // Tells whether the machine can suspend.
-    fn CanSuspend(self) bool { sinty.ObjectHas(self.State, "can-suspend") }
+    fn CanSuspend(self) bool { powerActionsRead<bool>(fn(&state powerActionsState) bool { state.canSuspend }) }
 
     // Names the suspend backend in use, or an empty text when none is.
-    fn SuspendBackendName(self) String { sinty.ObjectText(self.State, "backend") }
+    fn SuspendBackendName(self) String {
+        powerActionsRead<String>(fn(&state powerActionsState) String { text.Copy(state.backend) })
+    }
 
     // Calls handler just before the machine suspends.
-    fn ConnectAboutToSuspend(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.State, "about-to-suspend", $handler)
-    }
+    fn ConnectAboutToSuspend(self, $handler fn() void) i32 { powerActionsAdd(true, $handler) }
 
     // Disconnects a handler ConnectAboutToSuspend returned.
-    fn DisconnectAboutToSuspend(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.State, "about-to-suspend", id)
-    }
+    fn DisconnectAboutToSuspend(self, id i32) void { powerActionsRemove(true, id) }
 
     // Finds the suspend backend, then calls done.
     fn Resolve(self, $done fn() void) void {
-        const state = self.State
         const choice = texts.Lower(PowerConfigValue("Suspend", "Backend", "auto"))
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: {
-                PowerActions { State = state }.resolved(false)
+                self.resolved(false)
                 done()
                 return
             }
@@ -46,49 +105,48 @@ struct PowerActions {
             done()
             return
         }
-        CanSuspend(bus, fn(available bool) void capture(state, $done) {
-            PowerActions { State = state }.resolved(available)
+        CanSuspend(bus, fn(available bool) void capture($done) {
+            PowerActions {}.resolved(available)
             done()
         })
     }
 
     // Calls handler when CanSuspend changes.
-    fn ConnectCanSuspendChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.State, "can-suspend-changed", $handler)
-    }
+    fn ConnectCanSuspendChanged(self, $handler fn() void) i32 { powerActionsAdd(false, $handler) }
 
     // Disconnects a handler ConnectCanSuspendChanged returned.
-    fn DisconnectCanSuspendChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.State, "can-suspend-changed", id)
-    }
+    fn DisconnectCanSuspendChanged(self, id i32) void { powerActionsRemove(false, id) }
 
     fn resolved(self, available bool) void {
         const was = self.CanSuspend()
-        if available {
-            sinty.SetObjectText(self.State, "can-suspend", "1")
-            sinty.SetObjectText(self.State, "backend", LoginManagerName())
-        } else {
-            sinty.ForgetObjectData(self.State, "can-suspend")
-            sinty.SetObjectText(self.State, "backend", "")
-        }
-        sinty.SetObjectText(self.State, "resolved", "1")
+        var backend = ""
+        if available { backend = LoginManagerName() }
+        powerActionsChange(fn(&state powerActionsState) void capture(available, backend) {
+            state.canSuspend = available
+            state.backend = text.Copy(backend)
+            state.resolved = true
+        })
         var name = "none"
         if available { name = LoginManagerName() }
-        glib.Log("", glib.LogLevelFlagsLevelDebug(), "PowerActions: suspend backend " + name)
-        if was != available { sinty.EmitObjectEvent(self.State, "can-suspend-changed") }
+        sit.Debug("", "PowerActions: suspend backend " + name)
+        if was != available { powerActionsEmit(false) }
     }
 
     // Locks the screen when power.conf asks, then suspends; done gets an
     // empty text or the error.
     fn Suspend(self, $done fn(String) void) void {
-        const state = self.State
-        const serial = sinty.ObjectNumber(state, "suspend-serial", 0.0) + 1.0
-        sinty.SetObjectNumber(state, "suspend-serial", serial)
-        const key = "suspend-done-" + format.F64(serial)
-        const id = sinty.ConnectObjectText(state, key, $done)
-        sinty.SetObjectNumber(state, key, f64.From(id))
-        if !sinty.ObjectHas(state, "resolved") {
-            self.Resolve(fn() void capture(state, $key) { PowerActions { State = state }.suspendResolved(key) })
+        var pending Option<fn(String) void> = .Some(done)
+        const key = powerActionsRead<String>(fn(&state powerActionsState) String capture(&pending) {
+            state.serial += 1
+            const name = format.U64(state.serial)
+            const added = replace pending with .None
+            const found = added else { return name }
+            state.suspends.Set(text.Copy(name), $found)
+            name
+        })
+        const ready = powerActionsRead<bool>(fn(&state powerActionsState) bool { state.resolved })
+        if !ready {
+            self.Resolve(fn() void capture($key) { PowerActions {}.suspendResolved(key) })
             return
         }
         self.suspendResolved(key)
@@ -96,19 +154,18 @@ struct PowerActions {
 
     fn suspendResolved(self, key String) void {
         if !self.CanSuspend() {
-            powerActionsFinish(self.State, key, i18n.Tr("Suspend is not available on this system"))
+            powerActionsFinish(key, i18n.Tr("Suspend is not available on this system"))
             return
         }
-        sinty.EmitObjectEvent(self.State, "about-to-suspend")
+        powerActionsEmit(true)
         if !PowerActionsLockOnSuspend() {
-            powerActionsSuspendNow(self.State, key)
+            powerActionsSuspendNow(key)
             return
         }
         self.LockScreen()
-        const state = self.State
         const parked = text.Copy(key)
-        discard glib.TimeoutAddFull(0, 700, fn() bool capture(state, $parked) {
-            powerActionsSuspendNow(state, parked)
+        discard sit.AddTimeout(sit.PriorityDefault(), 700, $fn() bool capture($parked) {
+            powerActionsSuspendNow(parked)
             false
         })
     }
@@ -117,20 +174,21 @@ struct PowerActions {
     fn LockScreen(self) void { SessionManagerDefault().LockScreen() }
 }
 
-fn powerActionsFinish(state *void, key String, message String) void {
-    sinty.EmitObjectText(state, key, message)
-    const id = sinty.RoundToInt(sinty.ObjectNumber(state, key, 0.0))
-    sinty.DisconnectObjectEvent(state, key, id)
-    sinty.ForgetObjectData(state, key)
+fn powerActionsFinish(key String, message String) void {
+    const taken = powerActionsRead<Option<fn(String) void>>(fn(&state powerActionsState) Option<fn(String) void> capture(key) {
+        state.suspends.Remove(key)
+    })
+    const done = taken else { return }
+    done(message)
 }
 
-fn powerActionsSuspendNow(state *void, key String) void {
+fn powerActionsSuspendNow(key String) void {
     const parked = text.Copy(key)
     match sinty.SystemBus() {
-        Some(bus): Suspend(bus, fn(problem String) void capture(state, $parked) {
-            powerActionsFinish(state, parked, problem)
+        Some(bus): Suspend(bus, fn(problem String) void capture($parked) {
+            powerActionsFinish(parked, problem)
         })
-        None: powerActionsFinish(state, key, i18n.Tr("Suspend is not available on this system"))
+        None: powerActionsFinish(key, i18n.Tr("Suspend is not available on this system"))
     }
 }
 
@@ -139,10 +197,14 @@ fn PowerActionsLockOnSuspend() bool { LockOnSuspend() }
 
 // Returns the shared power actions, resolving the backend on first use.
 fn PowerActionsDefault() PowerActions {
-    const state = sinty.MainService("power-actions")
-    const actions = PowerActions { State = state }
-    if sinty.ObjectHas(state, "made") return actions
-    sinty.SetObjectText(state, "made", "1")
-    actions.Resolve(fn() void {})
+    const actions = PowerActions {}
+    const first = powerActionsRead<bool>(fn(&state powerActionsState) bool {
+        if state.made return false
+        state.made = true
+        true
+    })
+    if first {
+        actions.Resolve(fn() void {})
+    }
     actions
 }

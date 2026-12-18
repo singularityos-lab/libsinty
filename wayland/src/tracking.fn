@@ -1,23 +1,8 @@
 package sinty.wayland
 
-import sinty
-import sit.gio as gio
-import sit.glib
-import std.format
-
-// Address of the current tracker on the desktop thread.
-export c var appWindowsAddress usize as shell_app_windows_address = 0
-
-// Checks callback identity before accessing the event receiver.
-//
-// SAFETY: compare callback data on the desktop thread. This check
-// neither reads the pointed-to memory nor retains the receiver.
-fn ActiveReceiver(data *void) bool {
-    // SAFETY: all callbacks and the tracker run on the desktop thread.
-    unsafe {
-        return !isNull(data) && pointerAddress(data) == appWindowsAddress
-    }
-}
+import sinty.collections as col
+import std.text
+import texts
 
 extern c fn trackWaylandWindows(
     opened extern c fn(*void, *const u8, *void) void,
@@ -55,11 +40,229 @@ extern c fn waylandApplicationWorkspaceConnector(
 
 extern c fn watchDesktopGestures(
     callback extern c fn(u32, u32, u32, f64, f64, i32, i32, *void) void,
-    owner *void
+    data *void
 ) void as singularity_wayland_set_desktop_gesture_callback
 
 extern c fn desktopWindowCloseProgress(window *void, progress f64) void
 as singularity_wayland_set_close_gesture_progress
+
+extern c fn trackTilingInteractions(
+    callback extern c fn(*void, u32, u32, i32, i32, i32, i32, i32, i32, u32, i32, *void) void,
+    data *void
+) void as singularity_wayland_set_tiling_interaction_callback
+
+/// The window and workspace events of the compositor, each keyed by the window or workspace key.
+struct WindowEvents {
+    Opened fn(String, String) void
+    Closed fn(String) void
+    Focused fn(String) void
+    Titled fn(String, String) void
+    StateChanged fn(String, bool, bool, bool) void
+    WorkspaceOpened fn(String, String) void
+    WorkspaceClosed fn(String) void
+    WorkspaceChanged fn(String, u32) void
+    OutputChanged fn(String) void
+    GeometryChanged fn(String) void
+}
+
+/// One step of a desktop swipe gesture reported by the compositor.
+struct DesktopGesture {
+    Phase u32
+    Fingers u32
+    Direction u32
+    Dx f64
+    Dy f64
+    Cancelled bool
+    Committed bool
+}
+
+/// One step of a compositor tiling interaction on a window.
+struct TilingInteraction {
+    Window String
+    Phase u32
+    Kind u32
+    X i32
+    Y i32
+    Width i32
+    Height i32
+    CursorX i32
+    CursorY i32
+    Edges u32
+    Floats bool
+}
+
+struct trackingState {
+    owner u32
+    events Option<WindowEvents>
+    gestures Option<fn(DesktopGesture) void>
+    tiling Option<fn(TilingInteraction) void>
+    workspaces col.Vec<String>
+}
+
+@threadlocal
+var tracking trackingState = trackingState {
+    owner = 0 events = .None gestures = .None tiling = .None workspaces = col.NewVec<String>()
+}
+
+fn noTrackingData() *void {
+    // SAFETY: the callbacks ignore their data pointer; the state is thread local.
+    unsafe { return null<*void>() }
+}
+
+fn liveWorkspace(key String) bool {
+    tracking.Edit(fn(&state trackingState) bool capture(key) {
+        var index = 0
+        while index < state.workspaces.Len() {
+            if col.TextAt(state.workspaces, index) == text.Copy(key) return true
+            index += 1
+        }
+        false
+    })
+}
+
+fn rememberWorkspace(key String, live bool) void {
+    tracking.Edit(fn(&state trackingState) void capture(key, live) {
+        var index = state.workspaces.Len() - 1
+        while index >= 0 {
+            const at = col.TextAt(state.workspaces, index)
+            if at == text.Copy(key) { discard state.workspaces.RemoveAt(index) }
+            index -= 1
+        }
+        if live { state.workspaces.Push(text.Copy(key)) }
+    })
+}
+
+struct windowPair {
+    key String
+    value String
+}
+
+struct windowStates {
+    key String
+    maximized bool
+    fullscreen bool
+    minimized bool
+}
+
+struct workspaceStep {
+    key String
+    state u32
+}
+
+enum windowEvent {
+    Opened(windowPair)
+    Closed(String)
+    Focused(String)
+    Titled(windowPair)
+    StateChanged(windowStates)
+    WorkspaceOpened(windowPair)
+    WorkspaceClosed(String)
+    WorkspaceChanged(workspaceStep)
+    OutputChanged(String)
+    GeometryChanged(String)
+}
+
+fn deliverWindowEvent($event windowEvent) void {
+    const taken = tracking.Edit(fn(&state trackingState) Option<WindowEvents> {
+        replace state.events with .None
+    })
+    const events = taken else { return }
+    const WindowEvents {
+        Opened as opened Closed as closed Focused as focused Titled as titled StateChanged as stateChanged
+        WorkspaceOpened as workspaceOpened WorkspaceClosed as workspaceClosed WorkspaceChanged as workspaceChanged
+        OutputChanged as outputChanged GeometryChanged as geometryChanged
+    } = events
+    match event {
+        Opened(pair): opened(pair.key, pair.value)
+        Closed(key): closed(key)
+        Focused(key): focused(key)
+        Titled(pair): titled(pair.key, pair.value)
+        StateChanged(states): stateChanged(states.key, states.maximized, states.fullscreen, states.minimized)
+        WorkspaceOpened(pair): workspaceOpened(pair.key, pair.value)
+        WorkspaceClosed(key): workspaceClosed(key)
+        WorkspaceChanged(step): workspaceChanged(step.key, step.state)
+        OutputChanged(key): outputChanged(key)
+        GeometryChanged(key): geometryChanged(key)
+    }
+    restoreWindows(WindowEvents {
+        Opened = opened Closed = closed Focused = focused Titled = titled StateChanged = stateChanged
+        WorkspaceOpened = workspaceOpened WorkspaceClosed = workspaceClosed WorkspaceChanged = workspaceChanged
+        OutputChanged = outputChanged GeometryChanged = geometryChanged
+    })
+}
+
+fn restoreWindows($events WindowEvents) void {
+    var pending Option<WindowEvents> = .Some(events)
+    tracking.Edit(fn(&state trackingState) void capture(&pending) {
+        if state.owner == 0 return
+        if state.events.IsNone() { state.events = replace pending with .None }
+    })
+}
+
+fn liveText(value *const u8) String {
+    var copied = ""
+    // SAFETY: the compositor passes a live string for the duration of the call.
+    unsafe { copied = texts.TextFromPointer(value) }
+    copied
+}
+
+extern c fn windowOpened(handle *void, appId *const u8, data *void) void
+as sinty_wayland_window_opened {
+    discard data
+    deliverWindowEvent(.Opened(windowPair { key = windowKey(handle) value = liveText(appId) }))
+}
+
+extern c fn windowClosed(handle *void, data *void) void as sinty_wayland_window_closed {
+    discard data
+    deliverWindowEvent(.Closed(windowKey(handle)))
+}
+
+extern c fn windowFocused(handle *void, data *void) void as sinty_wayland_window_focused {
+    discard data
+    deliverWindowEvent(.Focused(windowKey(handle)))
+}
+
+extern c fn windowTitled(handle *void, title *const u8, data *void) void as sinty_wayland_window_titled {
+    discard data
+    deliverWindowEvent(.Titled(windowPair { key = windowKey(handle) value = liveText(title) }))
+}
+
+extern c fn windowStateChanged(handle *void, maximized i32, fullscreen i32, minimized i32, data *void) void
+as sinty_wayland_window_state_changed {
+    discard data
+    deliverWindowEvent(.StateChanged(windowStates {
+        key = windowKey(handle) maximized = maximized != 0 fullscreen = fullscreen != 0 minimized = minimized != 0
+    }))
+}
+
+extern c fn workspaceOpened(handle *void, name *const u8, data *void) void as sinty_wayland_workspace_opened {
+    discard data
+    const key = windowKey(handle)
+    rememberWorkspace(key, true)
+    deliverWindowEvent(.WorkspaceOpened(windowPair { key = key value = liveText(name) }))
+}
+
+extern c fn workspaceClosed(handle *void, data *void) void as sinty_wayland_workspace_closed {
+    discard data
+    const key = windowKey(handle)
+    rememberWorkspace(key, false)
+    deliverWindowEvent(.WorkspaceClosed(key))
+}
+
+extern c fn workspaceChanged(handle *void, state u32, data *void) void as sinty_wayland_workspace_changed {
+    discard data
+    deliverWindowEvent(.WorkspaceChanged(workspaceStep { key = windowKey(handle) state = state }))
+}
+
+extern c fn windowOutputChanged(handle *void, data *void) void as sinty_wayland_window_output_changed {
+    discard data
+    deliverWindowEvent(.OutputChanged(windowKey(handle)))
+}
+
+extern c fn windowGeometryChanged(handle *void, data *void) void as sinty_wayland_window_geometry_changed {
+    discard data
+    deliverWindowEvent(.GeometryChanged(windowKey(handle)))
+}
 
 extern c fn desktopGesture(
     phase u32,
@@ -69,21 +272,31 @@ extern c fn desktopGesture(
     dy f64,
     cancelled i32,
     committed i32,
-    owner *void
+    data *void
 ) void as shell_desktop_gesture {
-    if !ActiveReceiver(owner) return
-    const payload = format.U32(phase) + " " + format.U32(fingers) + " " +
-        format.U32(direction) + " " + format.F64(dx) +
-        " " + format.F64(dy) + " " + format.I32(cancelled) +
-        " " + format.I32(committed)
-    sinty.EmitObjectText(owner, "shell-desktop-gesture", payload)
+    discard data
+    const taken = tracking.Edit(fn(&state trackingState) Option<fn(DesktopGesture) void> {
+        replace state.gestures with .None
+    })
+    match taken {
+        Some(handler): {
+            handler(DesktopGesture {
+                Phase = phase Fingers = fingers Direction = direction Dx = dx Dy = dy
+                Cancelled = cancelled != 0 Committed = committed != 0
+            })
+            restoreGestures($handler)
+        }
+        None: {}
+    }
 }
 
-extern c fn trackTilingInteractions(
-    callback extern c fn(*void, u32, u32, i32, i32, i32, i32,
-        i32, i32, u32, i32, *void) void,
-    data *void
-) void as singularity_wayland_set_tiling_interaction_callback
+fn restoreGestures($handler fn(DesktopGesture) void) void {
+    var pending Option<fn(DesktopGesture) void> = .Some(handler)
+    tracking.Edit(fn(&state trackingState) void capture(&pending) {
+        if state.owner == 0 return
+        if state.gestures.IsNone() { state.gestures = replace pending with .None }
+    })
+}
 
 extern c fn desktopTilingInteraction(
     handle *void,
@@ -99,82 +312,89 @@ extern c fn desktopTilingInteraction(
     floats i32,
     data *void
 ) void as shell_tiling_interaction {
-    if !ActiveReceiver(data) return
-    discard y
-    discard height
-    discard edges
-    const event = windowKey(handle) + " " + format.U32(phase) + " " +
-        format.U32(kind) + " " + format.I32(x) + " " + format.I32(width) + " " +
-        format.I32(cursorX) + " " + format.I32(cursorY) + " " +
-            format.I32(floats)
-    sinty.EmitObjectText(data, "tiling-interaction", event)
+    discard data
+    const taken = tracking.Edit(fn(&state trackingState) Option<fn(TilingInteraction) void> {
+        replace state.tiling with .None
+    })
+    match taken {
+        Some(handler): {
+            handler(TilingInteraction {
+                Window = windowKey(handle) Phase = phase Kind = kind X = x Y = y Width = width Height = height
+                CursorX = cursorX CursorY = cursorY Edges = edges Floats = floats != 0
+            })
+            restoreTiling($handler)
+        }
+        None: {}
+    }
 }
 
-// Sets the window event receiver until StopTracking on the same thread.
-fn AttachTracking(receiver gio.Cancellable) void {
-    const owner = receiver.Pointer()
-    // SAFETY: the receiver is retained by the caller until StopTracking.
-    unsafe { appWindowsAddress = pointerAddress(owner) }
+fn restoreTiling($handler fn(TilingInteraction) void) void {
+    var pending Option<fn(TilingInteraction) void> = .Some(handler)
+    tracking.Edit(fn(&state trackingState) void capture(&pending) {
+        if state.owner == 0 return
+        if state.tiling.IsNone() { state.tiling = replace pending with .None }
+    })
 }
 
-// Reports whether this receiver still owns the active callbacks.
-fn Tracking(receiver gio.Cancellable) bool {
-    ActiveReceiver(receiver.Pointer())
+// Reports whether this session still owns the window events.
+fn Tracking(session Session) bool {
+    const owner = session.id
+    tracking.Edit(fn(&state trackingState) bool capture(owner) { owner != 0 && state.owner == owner })
 }
 
-// Registers window and workspace listeners before the initial roundtrip.
-//
-// SAFETY: keep the receiver alive until StopTracking on the desktop
-// thread. Use static callbacks that check ActiveReceiver before accessing
-// the receiver. Window and workspace handles are borrowed. Copy any text
-// needed after the callback returns.
-fn TrackWindows(
-    receiver gio.Cancellable,
-    opened extern c fn(*void, *const u8, *void) void,
-    closed extern c fn(*void, *void) void,
-    focused extern c fn(*void, *void) void,
-    titled extern c fn(*void, *const u8, *void) void,
-    changed extern c fn(*void, i32, i32, i32, *void) void,
-    workspaceOpened extern c fn(*void, *const u8, *void) void,
-    workspaceClosed extern c fn(*void, *void) void,
-    workspaceChanged extern c fn(*void, u32, *void) void,
-    outputChanged extern c fn(*void, *void) void,
-    geometryChanged extern c fn(*void, *void) void
-) void {
-    const owner = receiver.Pointer()
-    AttachTracking(receiver)
-    // SAFETY: the owner guards each callback until StopTracking.
+// Opens the compositor connection and reports window and workspace events to this session until
+// StopTracking; the initial windows arrive during the call.
+fn TrackWindows(session Session, $events WindowEvents) void {
+    const owner = session.id
+    var pending Option<WindowEvents> = .Some(events)
+    tracking.Edit(fn(&state trackingState) void capture(owner, &pending) {
+        state.owner = owner
+        state.events = replace pending with .None
+    })
+    // SAFETY: the callbacks read only the thread-local tracking state.
     unsafe {
         trackWaylandWindows(
-            opened, closed, focused, titled, changed, workspaceOpened,
-            workspaceClosed, workspaceChanged, owner
+            windowOpened, windowClosed, windowFocused, windowTitled, windowStateChanged,
+            workspaceOpened, workspaceClosed, workspaceChanged, noTrackingData()
         )
-        trackWaylandOutput(outputChanged, owner)
-        trackWaylandGeometry(geometryChanged, owner)
+        trackWaylandOutput(windowOutputChanged, noTrackingData())
+        trackWaylandGeometry(windowGeometryChanged, noTrackingData())
     }
+    watchIntegration()
 }
 
-// Ends dispatch to the owner before it is released.
-fn StopTracking(receiver gio.Cancellable) void {
-    if !Tracking(receiver) return
-    // SAFETY: only the desktop thread replaces the active receiver.
-    unsafe { appWindowsAddress = 0 }
+// Ends event dispatch to the session.
+fn StopTracking(session Session) void {
+    const owner = session.id
+    tracking.Edit(fn(&state trackingState) void capture(owner) {
+        if state.owner != owner return
+        state.owner = 0
+        state.events = .None
+        state.gestures = .None
+        state.tiling = .None
+    })
 }
 
-// Enables desktop gestures on the active receiver.
-fn TrackGestures(receiver gio.Cancellable) void {
-    if !Tracking(receiver) return
-    // SAFETY: the callback rejects events after shutdown.
-    unsafe { watchDesktopGestures(desktopGesture, receiver.Pointer()) }
+// Reports desktop gestures to the tracking session.
+fn TrackGestures(session Session, $handler fn(DesktopGesture) void) void {
+    if !Tracking(session) return
+    var pending Option<fn(DesktopGesture) void> = .Some(handler)
+    tracking.Edit(fn(&state trackingState) void capture(&pending) {
+        state.gestures = replace pending with .None
+    })
+    // SAFETY: the callback reads only the thread-local tracking state.
+    unsafe { watchDesktopGestures(desktopGesture, noTrackingData()) }
 }
 
-// Enables tiling interaction events on the active receiver.
-fn TrackTiling(receiver gio.Cancellable) void {
-    if !Tracking(receiver) return
-    // SAFETY: the callback rejects events after shutdown.
-    unsafe {
-        trackTilingInteractions(desktopTilingInteraction, receiver.Pointer())
-    }
+// Reports tiling interactions to the tracking session.
+fn TrackTiling(session Session, $handler fn(TilingInteraction) void) void {
+    if !Tracking(session) return
+    var pending Option<fn(TilingInteraction) void> = .Some(handler)
+    tracking.Edit(fn(&state trackingState) void capture(&pending) {
+        state.tiling = replace pending with .None
+    })
+    // SAFETY: the callback reads only the thread-local tracking state.
+    unsafe { trackTilingInteractions(desktopTilingInteraction, noTrackingData()) }
 }
 
 // Sets the compositor close gesture progress of a live window.
@@ -190,23 +410,23 @@ fn WorkspaceConnector(key String) String {
     const handle = nativeWindowHandle(key)
     // SAFETY: the lookup uses the key without dereferencing it.
     unsafe {
-        return glib.TextFromPointer(waylandApplicationWorkspaceConnector(
+        return texts.TextFromPointer(waylandApplicationWorkspaceConnector(
             handle))
     }
 }
 
 // Requests a workspace on the active connection.
-fn CreateWorkspace(receiver gio.Cancellable, name String) void {
-    if !Tracking(receiver) return
-    const title = glib.NewCText(name)
+fn CreateWorkspace(session Session, name String) void {
+    if !Tracking(session) return
+    const title = texts.NewCText(name)
     // SAFETY: the request copies the name before returning.
     unsafe { createWaylandAppWorkspace(title.Pointer()) }
 }
 
 // Activates a workspace that is still in the live workspace map.
-fn ActivateWorkspace(receiver gio.Cancellable, key String) void {
-    if !Tracking(receiver) return
-    if !appTrackList(receiver.Pointer(), "app-workspaces").Contains(key) return
+fn ActivateWorkspace(session Session, key String) void {
+    if !Tracking(session) return
+    if !liveWorkspace(key) return
     const handle = nativeWindowHandle(key)
     if isNull(handle) return
     // SAFETY: the workspace has not been removed from the live set.

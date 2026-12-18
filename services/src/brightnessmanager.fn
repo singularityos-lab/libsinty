@@ -5,15 +5,12 @@ import sinty
 import sinty.collections as col
 import sinty.i18n as i18n
 import sinty.system as system
-import sit.gio
-import sit.glib
-import sit.gobject
+import sit
+import sit.gio as gio
 import std.fs
 import std.parse
 import std.text
 import texts
-
-export c var brightnessManagerState usize as sinty_brightness_manager = 0
 
 // Tells how the brightness of a display is set.
 enum BrightnessMethod {
@@ -74,53 +71,237 @@ fn limitsKey() String {
     "display-brightness-limits"
 }
 
+struct displayState {
+    generation u64
+    connector String
+    internal bool
+    percent f64
+    min f64
+    max f64
+    method BrightnessMethod
+    edidId String
+    emissive bool
+    backlightName String
+    hasBacklight bool
+    ddcPath String
+    hasDdc bool
+    ddcMax f64
+    backlightMax f64
+    primaryHandler bool
+    changed sinty.Handlers
+}
+
+struct brightnessState {
+    started bool
+    brightness f64
+    displays col.Map<displayState>
+    order texts.List
+    panel String
+    softwareSet bool
+    softwareDim sinty.HandlersOf<String>
+    pendingDim texts.List
+    pendingFractions col.Map<f64>
+    rememberedKeys texts.List
+    remembered col.Map<f64>
+    saveLines String
+    saveSource u32
+    udev Option<system.UeventWatch>
+    primaryBound Option<String>
+    settings Option<gio.Settings>
+    changed sinty.Handlers
+    displaysChanged sinty.Handlers
+}
+
+@threadlocal
+var brightness brightnessState = brightnessState {
+    started = false
+    brightness = 50.0
+    displays = col.NewMap<displayState>()
+    order = texts.NewList()
+    panel = ""
+    softwareSet = false
+    softwareDim = sinty.NewHandlersOf<String>()
+    pendingDim = texts.NewList()
+    pendingFractions = col.NewMap<f64>()
+    rememberedKeys = texts.NewList()
+    remembered = col.NewMap<f64>()
+    saveLines = ""
+    saveSource = 0
+    udev = .None
+    primaryBound = .None
+    settings = .None
+    changed = sinty.NewHandlers()
+    displaysChanged = sinty.NewHandlers()
+}
+
+fn brightnessRead<T>(read fn(&brightnessState) T) T {
+    brightness.Edit(fn(&state brightnessState) T capture(read) { read(&state) })
+}
+
+fn brightnessChange(change fn(&brightnessState) void) void {
+    brightness.Edit(fn(&state brightnessState) void capture(change) { change(&state) })
+}
+
+fn brightnessBoundIs(bound Option<String>, connector String) bool {
+    match bound {
+        Some(value): value == connector
+        None: false
+    }
+}
+
+fn brightnessEmit(displays bool) void {
+    const handlers = brightnessRead<sinty.HandlerBatch>(fn(&state brightnessState) sinty.HandlerBatch capture(displays) {
+        if displays return state.displaysChanged.Take()
+        state.changed.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    brightnessChange(fn(&state brightnessState) void capture(&restored, displays) {
+        const back = replace restored with .None
+        const found = back else { return }
+        if displays {
+            state.displaysChanged.Restore($found)
+            return
+        }
+        state.changed.Restore($found)
+    })
+}
+
+fn brightnessConnect(displays bool, $handler fn() void) i32 {
+    var id = 0
+    var pending Option<fn() void> = .Some(handler)
+    brightnessChange(fn(&state brightnessState) void capture(&id, &pending, displays) {
+        const taken = replace pending with .None
+        const callback = taken else { return }
+        if displays {
+            id = state.displaysChanged.Add($callback)
+            return
+        }
+        id = state.changed.Add($callback)
+    })
+    id
+}
+
+fn brightnessEmitSoftwareDim(payload String) void {
+    const handlers = brightnessRead<sinty.HandlerBatchOf<String>>(fn(&state brightnessState) sinty.HandlerBatchOf<String> {
+        state.softwareDim.Take()
+    })
+    handlers.Call(payload)
+    var restored Option<sinty.HandlerBatchOf<String>> = .Some(handlers)
+    brightnessChange(fn(&state brightnessState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.softwareDim.Restore($found)
+    })
+}
+
+fn displayDefaults(connector String, internal bool) displayState {
+    displayState {
+        generation = sinty.NewStateId()
+        connector = text.Copy(connector)
+        internal = internal
+        percent = 50.0
+        min = 0.0
+        max = 100.0
+        method = .Software
+        edidId = ""
+        emissive = false
+        backlightName = ""
+        hasBacklight = false
+        ddcPath = ""
+        hasDdc = false
+        ddcMax = 100.0
+        backlightMax = 100.0
+        primaryHandler = false
+        changed = sinty.NewHandlers()
+    }
+}
+
+fn displayRead<T>(display DisplayBrightness, read fn(&displayState) T) Option<T> {
+    const connector = text.Copy(display.connector)
+    const generation = display.generation
+    var found Option<T> = .None
+    brightnessChange(fn(&state brightnessState) void capture(connector, generation, read, &found) {
+        discard state.displays.Edit(connector, fn(&entry displayState) void capture(generation, read, &found) {
+            if entry.generation != generation return
+            found = .Some(read(&entry))
+        })
+    })
+    found
+}
+
+fn displayChange(display DisplayBrightness, change fn(&displayState) void) void {
+    brightnessChange(fn(&state brightnessState) void capture(display, change) {
+        discard state.displays.Edit(display.connector, fn(&entry displayState) void capture(display, change) {
+            if entry.generation != display.generation return
+            change(&entry)
+        })
+    })
+}
+
+fn displayEmitChanged(display DisplayBrightness) void {
+    var batch Option<sinty.HandlerBatch> = .None
+    displayChange(display, fn(&entry displayState) void capture(&batch) {
+        batch = .Some(entry.changed.Take())
+    })
+    const taken = replace batch with .None
+    const handlers = taken else { return }
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    displayChange(display, fn(&entry displayState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        entry.changed.Restore($found)
+    })
+}
+
 // Holds the brightness of one connected display: the internal panel
 // through its backlight, or an external monitor through DDC/CI.
 //
 // The level runs 0-100 and is mapped into the display's minimum and
 // maximum brightness limits before it reaches the hardware.
 struct DisplayBrightness {
-    pointer *void
-    manager *void
+    connector String
+    generation u64
 
     // Returns the connector name, such as eDP-1.
     fn Connector(self) String {
-        sinty.ObjectText(self.pointer, "connector")
+        text.Copy(self.connector)
     }
 
     // Tells whether this is the internal panel.
     fn InternalPanel(self) bool {
-        sinty.ObjectNumber(self.pointer, "internal", 0.0) != 0.0
+        match displayRead<bool>(self, fn(&entry displayState) bool { entry.internal }) { Some(value): value None: false }
     }
 
     // Returns the 0-100 level.
     fn Percent(self) f64 {
-        sinty.ObjectNumber(self.pointer, "percent", 50.0)
+        match displayRead<f64>(self, fn(&entry displayState) f64 { entry.percent }) { Some(value): value None: 50.0 }
     }
 
     // Returns the lowest hardware percentage the level maps to.
     fn MinPercent(self) f64 {
-        sinty.ObjectNumber(self.pointer, "min", 0.0)
+        match displayRead<f64>(self, fn(&entry displayState) f64 { entry.min }) { Some(value): value None: 0.0 }
     }
 
     // Returns the highest hardware percentage the level maps to.
     fn MaxPercent(self) f64 {
-        sinty.ObjectNumber(self.pointer, "max", 100.0)
+        match displayRead<f64>(self, fn(&entry displayState) f64 { entry.max }) { Some(value): value None: 100.0 }
     }
 
     // Returns how the brightness is set.
     fn Method(self) BrightnessMethod {
-        methodOf(sinty.ObjectNumber(self.pointer, "method", 2.0))
+        match displayRead<BrightnessMethod>(self, fn(&entry displayState) BrightnessMethod { entry.method }) { Some(value): value None: .Software }
     }
 
     // Returns the stable id of the panel, or an empty text.
     fn EdidId(self) String {
-        sinty.ObjectText(self.pointer, "edid-id")
+        match displayRead<String>(self, fn(&entry displayState) String { text.Copy(entry.edidId) }) { Some(value): value None: "" }
     }
 
     // Tells whether the panel makes its own light.
     fn Emissive(self) bool {
-        sinty.ObjectNumber(self.pointer, "emissive", 0.0) != 0.0
+        match displayRead<bool>(self, fn(&entry displayState) bool { entry.emissive }) { Some(value): value None: false }
     }
 
     // Tells whether lowering the level saves energy.
@@ -133,22 +314,29 @@ struct DisplayBrightness {
 
     // Calls a handler whenever the level changes.
     fn OnChanged(self, $handler fn() void) void {
-        sinty.OnObjectEvent(self.pointer, "changed", $handler)
+        discard self.ConnectChanged($handler)
     }
 
     // Calls handler whenever the level changes; returns an id for DisconnectChanged.
     fn ConnectChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.pointer, "changed", $handler)
+        var id = 0
+        var pending Option<fn() void> = .Some(handler)
+        displayChange(self, fn(&entry displayState) void capture(&id, &pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            id = entry.changed.Add($callback)
+        })
+        id
     }
 
     // Removes a handler added with ConnectChanged.
     fn DisconnectChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.pointer, "changed", id)
+        displayChange(self, fn(&entry displayState) void capture(id) { entry.changed.Remove(id) })
     }
 
     // Returns a copy of the handle.
     fn Clone(self) DisplayBrightness {
-        DisplayBrightness { pointer = self.pointer manager = self.manager }
+        DisplayBrightness { connector = text.Copy(self.connector) generation = self.generation }
     }
 
     fn key(self) String {
@@ -158,25 +346,24 @@ struct DisplayBrightness {
     }
 
     fn backlightName(self) String {
-        sinty.ObjectText(self.pointer, "backlight-name")
+        match displayRead<String>(self, fn(&entry displayState) String { text.Copy(entry.backlightName) }) { Some(value): value None: "" }
     }
 
     fn hasBacklight(self) bool {
-        sinty.ObjectHas(self.pointer, "backlight-name")
+        match displayRead<bool>(self, fn(&entry displayState) bool { entry.hasBacklight }) { Some(value): value None: false }
     }
 
     fn hasDdc(self) bool {
-        sinty.ObjectHas(self.pointer, "ddc-path")
+        match displayRead<bool>(self, fn(&entry displayState) bool { entry.hasDdc }) { Some(value): value None: false }
     }
 
     fn applyLimits(self, min f64, max f64) void {
         const low = reals.Clamped(min, 0.0, 99.0)
-        sinty.SetObjectNumber(self.pointer, "min", low)
-        sinty.SetObjectNumber(
-            self.pointer,
-            "max",
-            reals.Clamped(max, low + 1.0, 100.0)
-        )
+        const high = reals.Clamped(max, low + 1.0, 100.0)
+        displayChange(self, fn(&entry displayState) void capture(low, high) {
+            entry.min = low
+            entry.max = high
+        })
     }
 
     fn updateFromHardware(self, hardware f64) void {
@@ -186,9 +373,9 @@ struct DisplayBrightness {
             self.MinPercent(),
             self.MaxPercent()
         )
-        sinty.SetObjectNumber(self.pointer, "percent", level)
+        displayChange(self, fn(&entry displayState) void capture(level) { entry.percent = level })
         if level != previous {
-            sinty.EmitObjectEvent(self.pointer, "changed")
+            displayEmitChanged(self)
         }
     }
 
@@ -199,13 +386,10 @@ struct DisplayBrightness {
             self.MinPercent(),
             self.MaxPercent()
         )
-        sinty.SetObjectNumber(
-            self.pointer,
-            "percent",
-            reals.Clamped(percent, 0.0, 100.0)
-        )
-        sinty.EmitObjectEvent(self.pointer, "changed")
-        const manager = BrightnessManager { pointer = self.manager }
+        const level = reals.Clamped(percent, 0.0, 100.0)
+        displayChange(self, fn(&entry displayState) void capture(level) { entry.percent = level })
+        displayEmitChanged(self)
+        const manager = BrightnessManager {}
         if self.hasBacklight() {
             self.writeBacklight(hardware)
             manager.remember(self.Clone(), hardware)
@@ -221,13 +405,13 @@ struct DisplayBrightness {
     }
 
     fn writeDdc(self, hardware f64) void {
-        const maximum = sinty.ObjectNumber(self.pointer, "ddc-max", 100.0)
+        const maximum = match displayRead<f64>(self, fn(&entry displayState) f64 { entry.ddcMax }) { Some(value): value None: 100.0 }
         const raw = u16.From(reals.Whole(hardware * maximum / 100.0 + 0.5))
         const value = raw else {
             return
         }
         const device = system.Ddc {
-            DevicePath = sinty.ObjectText(self.pointer, "ddc-path")
+            DevicePath = match displayRead<String>(self, fn(&entry displayState) String { text.Copy(entry.ddcPath) }) { Some(value): value None: "" }
         }
         discard sinty.RunInThread(
             fn() void capture($device, value) {
@@ -239,12 +423,12 @@ struct DisplayBrightness {
 
     // Stores new minimum and maximum brightness percentages.
     fn SetLimits(self, min f64, max f64) void {
-        const manager = BrightnessManager { pointer = self.manager }
+        const manager = BrightnessManager {}
         manager.storeLimits(self.Connector(), min, max)
     }
 
     fn writeBacklight(self, hardware f64) void {
-        const maximum = sinty.ObjectNumber(self.pointer, "backlight-max", 100.0)
+        const maximum = match displayRead<f64>(self, fn(&entry displayState) f64 { entry.backlightMax }) { Some(value): value None: 100.0 }
         const scaled = reals.Clamped(hardware / 100.0 * maximum, 1.0, maximum)
         const raw = u32.From(reals.Whole(scaled)) else {
             return
@@ -252,7 +436,7 @@ struct DisplayBrightness {
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: {
-                glib.Warning(
+                sit.Warning(
                     "",
                     "BrightnessManager: SetBrightness failed: no system bus"
                 )
@@ -276,7 +460,7 @@ struct DisplayBrightness {
                 discard value
             }
             Err(problem): {
-                glib.Warning(
+                sit.Warning(
                     "",
                     "BrightnessManager: SetBrightness failed: " + problem
                 )
@@ -285,66 +469,70 @@ struct DisplayBrightness {
     }
 }
 
-fn newDisplay(
-    manager *void,
-    connector String,
-    internal bool
-) DisplayBrightness {
-    const object = sinty.NewStateObject()
-    const pointer = object.Pointer()
-    sinty.SetObjectReference(manager, "display." + connector, pointer)
-    sinty.SetObjectText(pointer, "connector", connector)
-    var flag = 0.0
-    if internal {
-        flag = 1.0
-    }
-    sinty.SetObjectNumber(pointer, "internal", flag)
-    DisplayBrightness { pointer = pointer manager = manager }
+fn newDisplay(connector String, internal bool) DisplayBrightness {
+    const made = displayDefaults(connector, internal)
+    const display = DisplayBrightness { connector = text.Copy(connector) generation = made.generation }
+    var pending Option<displayState> = .Some(made)
+    brightnessChange(fn(&state brightnessState) void capture(connector, &pending) {
+        const taken = replace pending with .None
+        const entry = taken else { return }
+        state.displays.Set(text.Copy(connector), $entry)
+    })
+    display
+}
+
+fn displayFor(connector String) Option<DisplayBrightness> {
+    brightnessRead<Option<DisplayBrightness>>(fn(&state brightnessState) Option<DisplayBrightness> capture(connector) {
+        var found Option<DisplayBrightness> = .None
+        discard state.displays.Visit(connector, fn(entry displayState) void capture(connector, &found) {
+            found = .Some(DisplayBrightness { connector = text.Copy(connector) generation = entry.generation })
+        })
+        found
+    })
 }
 
 // Follows the brightness of every display whose brightness can be set.
 struct BrightnessManager {
-    pointer *void
-
     // Returns the 0-100 level of the primary display.
     fn Brightness(self) f64 {
-        sinty.ObjectNumber(self.pointer, "brightness", 50.0)
+        brightnessRead<f64>(fn(&state brightnessState) f64 { state.brightness })
+    }
+
+    fn setBrightness(self, level f64) void {
+        brightnessChange(fn(&state brightnessState) void capture(level) { state.brightness = level })
     }
 
     // Calls a handler whenever the primary level changes.
     fn OnChanged(self, $handler fn() void) void {
-        sinty.OnObjectEvent(self.pointer, "changed", $handler)
+        discard brightnessConnect(false, $handler)
     }
 
     // Calls handler whenever the primary level changes; returns an id for DisconnectChanged.
     fn ConnectChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.pointer, "changed", $handler)
+        brightnessConnect(false, $handler)
     }
 
     // Removes a handler added with ConnectChanged.
     fn DisconnectChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.pointer, "changed", id)
+        brightnessChange(fn(&state brightnessState) void capture(id) { state.changed.Remove(id) })
     }
 
     // Calls a handler whenever displays come or go.
     fn OnDisplaysChanged(self, $handler fn() void) void {
-        sinty.OnObjectEvent(self.pointer, "displays-changed", $handler)
-    }
-
-    fn handle(self) BrightnessManager {
-        BrightnessManager { pointer = self.pointer }
+        discard brightnessConnect(true, $handler)
     }
 
     fn order(self) texts.List {
-        texts.Split(sinty.ObjectText(self.pointer, "display-order"), 10)
+        brightnessRead<texts.List>(fn(&state brightnessState) texts.List { copyTextList(state.order) })
     }
 
     fn setOrder(self, connectors texts.List) void {
-        sinty.SetObjectText(
-            self.pointer,
-            "display-order",
-            texts.Join(connectors, "\n")
-        )
+        var pending Option<texts.List> = .Some(copyTextList(connectors))
+        brightnessChange(fn(&state brightnessState) void capture(&pending) {
+            const taken = replace pending with .None
+            const list = taken else { return }
+            state.order = list
+        })
     }
 
     // Returns every display whose brightness can be set, internal panel
@@ -357,15 +545,10 @@ struct BrightnessManager {
             const connector = connectors.At(index)
             index += 1
             if connector == "" continue
-            const pointer = sinty.ObjectPointer(
-                self.pointer,
-                "display." + connector
-            )
-            if isNull(pointer) continue
-            result.Push(DisplayBrightness {
-                pointer = pointer
-                manager = self.pointer
-            })
+            match displayFor(connector) {
+                Some(found): result.Push($found)
+                None: {}
+            }
         }
         result
     }
@@ -373,14 +556,11 @@ struct BrightnessManager {
     // Returns the display on a connector, if it is known.
     fn ForConnector(self, connector String) Option<DisplayBrightness> {
         if !self.order().Contains(connector) return .None
-        const key = "display." + connector
-        const pointer = sinty.ObjectPointer(self.pointer, key)
-        if isNull(pointer) return .None
-        .Some(DisplayBrightness { pointer = pointer manager = self.pointer })
+        displayFor(connector)
     }
 
     fn panel(self) Option<DisplayBrightness> {
-        const connector = sinty.ObjectText(self.pointer, "panel")
+        const connector = brightnessRead<String>(fn(&state brightnessState) String { text.Copy(state.panel) })
         if connector == "" return .None
         self.ForConnector(connector)
     }
@@ -405,24 +585,16 @@ struct BrightnessManager {
     }
 
     fn dim(self, connector String, fraction f64) void {
-        if sinty.ObjectHas(self.pointer, "software-set") {
-            sinty.EmitObjectText(
-                self.pointer,
-                "software-dim",
-                connector + "\n" + reals.Shortest(fraction)
-            )
+        if brightnessRead<bool>(fn(&state brightnessState) bool { state.softwareSet }) {
+            brightnessEmitSoftwareDim(connector + "\n" + reals.Shortest(fraction))
             return
         }
-        var pending = texts.Split(
-            sinty.ObjectText(self.pointer, "pending-dim"),
-            10
-        )
-        if !pending.Contains(connector) {
-            pending.Append(text.Copy(connector))
-        }
-        const joined = texts.Join(pending, "\n")
-        sinty.SetObjectText(self.pointer, "pending-dim", joined)
-        sinty.SetObjectNumber(self.pointer, "pending." + connector, fraction)
+        brightnessChange(fn(&state brightnessState) void capture(connector, fraction) {
+            if !state.pendingDim.Contains(connector) {
+                state.pendingDim.Append(text.Copy(connector))
+            }
+            state.pendingFractions.Set(text.Copy(connector), fraction)
+        })
     }
 
     // Puts every software-dimmed display back to full brightness.
@@ -438,32 +610,32 @@ struct BrightnessManager {
                 _: {}
             }
         }
-        sinty.EmitObjectEvent(self.pointer, "changed")
+        brightnessEmit(false)
     }
 
     fn rememberedKeys(self) texts.List {
-        texts.Split(sinty.ObjectText(self.pointer, "remembered-keys"), 10)
+        brightnessRead<texts.List>(fn(&state brightnessState) texts.List { copyTextList(state.rememberedKeys) })
     }
 
     fn hasRemembered(self, key String) bool {
-        self.rememberedKeys().Contains(key)
+        brightnessRead<bool>(fn(&state brightnessState) bool capture(key) { state.rememberedKeys.Contains(key) })
     }
 
     fn rememberedLevel(self, key String) f64 {
-        sinty.ObjectNumber(self.pointer, "remembered." + key, 0.0)
+        brightnessRead<f64>(fn(&state brightnessState) f64 capture(key) {
+            var level = 0.0
+            discard state.remembered.Visit(key, fn(value f64) void capture(&level) { level = value })
+            level
+        })
     }
 
     fn setRemembered(self, key String, hardware f64) void {
-        var keys = self.rememberedKeys()
-        if !keys.Contains(key) {
-            keys.Append(text.Copy(key))
-            sinty.SetObjectText(
-                self.pointer,
-                "remembered-keys",
-                texts.Join(keys, "\n")
-            )
-        }
-        sinty.SetObjectNumber(self.pointer, "remembered." + key, hardware)
+        brightnessChange(fn(&state brightnessState) void capture(key, hardware) {
+            if !state.rememberedKeys.Contains(key) {
+                state.rememberedKeys.Append(text.Copy(key))
+            }
+            state.remembered.Set(text.Copy(key), hardware)
+        })
     }
 
     fn loadRemembered(self) void {
@@ -506,25 +678,27 @@ struct BrightnessManager {
             }
             lines += key + " " + wholeText(value) + " " + name + "\n"
         }
-        sinty.SetObjectText(self.pointer, "save-lines", lines)
-        const pending = sinty.ObjectNumber(self.pointer, "save-source", 0.0)
-        const source = u32.From(reals.Whole(pending)) else {
-            return
-        }
+        var source u32 = 0
+        brightnessChange(fn(&state brightnessState) void capture(lines, &source) {
+            state.saveLines = text.Copy(lines)
+            source = state.saveSource
+        })
         if source != 0 {
-            discard glib.SourceRemove(source)
+            discard sit.RemoveSource(source)
         }
-        const manager = self.handle()
-        const timer = glib.TimeoutAddFull(
-            0,
+        const timer = sit.AddTimeout(
+            sit.PriorityDefault(),
             600,
-            fn() bool capture(manager) {
-                sinty.SetObjectNumber(manager.pointer, "save-source", 0.0)
-                manager.save(sinty.ObjectText(manager.pointer, "save-lines"))
+            $fn() bool {
+                const saved = brightnessRead<String>(fn(&state brightnessState) String {
+                    state.saveSource = 0
+                    text.Copy(state.saveLines)
+                })
+                BrightnessManager {}.save(saved)
                 false
             }
         )
-        sinty.SetObjectNumber(self.pointer, "save-source", f64.From(timer))
+        brightnessChange(fn(&state brightnessState) void capture(timer) { state.saveSource = timer })
     }
 
     fn save(self, systemLines String) void {
@@ -539,12 +713,12 @@ struct BrightnessManager {
             local += key + " " + wholeText(value) + "\n"
         }
         const path = brightnessStorePath()
-        discard glib.MkdirWithParents(glib.PathGetDirname(path), 448)
+        discard gio.MkdirWithParents(gio.PathDirname(path), 448)
         match fs.WriteTextAtomic(path, local, 1048576) {
             Ok: {}
             Err(problem): {
                 discard problem
-                glib.Debug("", "BrightnessManager: cannot save levels")
+                sit.Debug("", "BrightnessManager: cannot save levels")
             }
         }
         const bus = match sinty.SystemBus() {
@@ -591,18 +765,23 @@ struct BrightnessManager {
         var subsystems = texts.NewList()
         subsystems.Append("backlight")
         subsystems.Append("drm")
-        const manager = self.handle()
         const client = system.WatchUevents(
             subsystems,
-            fn(happened String, subsystem String, name String) void capture(
-                manager
-            ) {
-                manager.uevent(happened, subsystem, name)
+            fn(happened String, subsystem String, name String) void {
+                BrightnessManager {}.uevent(happened, subsystem, name)
             }
         )
-        if isNull(client) return
-        sinty.SetObjectReference(self.pointer, "udev", client)
-        gobject.Unref(client)
+        var previous Option<system.UeventWatch> = .None
+        var pending Option<Option<system.UeventWatch>> = .Some(client)
+        brightnessChange(fn(&state brightnessState) void capture(&previous, &pending) {
+            const taken = replace pending with .None
+            const watch = taken else { return }
+            previous = replace state.udev with watch
+        })
+        match previous {
+            Some(old): old.Stop()
+            None: {}
+        }
     }
 
     fn uevent(self, happened String, subsystem String, name String) void {
@@ -621,7 +800,7 @@ struct BrightnessManager {
             const previous = self.Brightness()
             self.readCurrent()
             if self.Brightness() != previous {
-                sinty.EmitObjectEvent(self.pointer, "changed")
+                brightnessEmit(false)
             }
         }
     }
@@ -629,7 +808,7 @@ struct BrightnessManager {
     fn detectBacklight(self) void {
         const candidates = listDirectory("/sys/class/backlight")
         if candidates.Len() == 0 {
-            glib.Debug("", "BrightnessManager: no /sys/class/backlight")
+            sit.Debug("", "BrightnessManager: no /sys/class/backlight")
             return
         }
         var chosen = ""
@@ -652,12 +831,12 @@ struct BrightnessManager {
 
     fn addPanel(self, backlight String) void {
         var connector = "panel"
-        const target = glib.FileReadLink(
+        const target = gio.FileReadLink(
             "/sys/class/backlight/" + backlight + "/device"
         )
         match target {
             Ok(link): {
-                const base = glib.PathGetBasename(link)
+                const base = gio.PathBasename(link)
                 match text.Find(base, "-") {
                     Some(dash): {
                         if text.StartsWith(base, "card") && dash > 0 {
@@ -673,19 +852,22 @@ struct BrightnessManager {
             }
             Err(problem): {
                 discard problem
-                glib.Debug(
+                sit.Debug(
                     "",
                     "BrightnessManager: backlight " + backlight +
                     " has no connector link"
                 )
             }
         }
-        const panel = newDisplay(self.pointer, connector, true)
-        sinty.SetObjectText(panel.pointer, "backlight-name", backlight)
-        sinty.SetObjectNumber(panel.pointer, "method", 0.0)
+        const panel = newDisplay(connector, true)
         const facts = system.EdidFactsForConnector(drmNameFor(connector))
-        sinty.SetObjectText(panel.pointer, "edid-id", facts.Id)
-        setFlag(panel.pointer, "emissive", facts.Emissive)
+        displayChange(panel, fn(&entry displayState) void capture(backlight, facts) {
+            entry.backlightName = text.Copy(backlight)
+            entry.hasBacklight = true
+            entry.method = .Backlight
+            entry.edidId = text.Copy(facts.Id)
+            entry.emissive = facts.Emissive
+        })
         var maximum = 100.0
         const contents = fs.ReadTextSync(
             "/sys/class/backlight/" + backlight + "/max_brightness",
@@ -697,16 +879,16 @@ struct BrightnessManager {
             }
             Err(problem): {
                 discard problem
-                glib.Warning(
+                sit.Warning(
                     "",
                     "BrightnessManager: cannot read max_brightness for " +
                     backlight
                 )
             }
         }
-        sinty.SetObjectNumber(panel.pointer, "backlight-max", maximum)
+        displayChange(panel, fn(&entry displayState) void capture(maximum) { entry.backlightMax = maximum })
         self.applyStoredLimits(panel)
-        sinty.SetObjectText(self.pointer, "panel", connector)
+        brightnessChange(fn(&state brightnessState) void capture(connector) { state.panel = text.Copy(connector) })
         var order = self.order()
         order.Append(text.Copy(connector))
         self.setOrder(order)
@@ -724,7 +906,7 @@ struct BrightnessManager {
             "/sys/class/backlight/" + panel.backlightName() + "/brightness",
             4096
         ) else {
-            glib.Warning(
+            sit.Warning(
                 "",
                 "BrightnessManager: cannot read brightness for " +
                 panel.backlightName()
@@ -734,57 +916,54 @@ struct BrightnessManager {
         const current = parse.I64(texts.Trim(contents)) else {
             return
         }
-        const maximum = sinty.ObjectNumber(
-            panel.pointer,
-            "backlight-max",
-            100.0
-        )
+        const maximum = match displayRead<f64>(panel, fn(&entry displayState) f64 { entry.backlightMax }) { Some(value): value None: 100.0 }
         panel.updateFromHardware(reals.Of(current) * 100.0 / maximum)
-        sinty.SetObjectNumber(self.pointer, "brightness", panel.Percent())
+        self.setBrightness(panel.Percent())
     }
 
     fn connectPrimary(self) void {
-        const primary = self.Primary()
-        const bound = sinty.ObjectText(self.pointer, "primary-bound")
-        const connector = match primary {
-            Some(found): found.Connector()
-            None: ""
-        }
-        const known = sinty.ObjectHas(self.pointer, "primary-bound")
-        if known && bound == connector {
+        const found = self.Primary() else {
+            brightnessChange(fn(&state brightnessState) void {
+                state.primaryBound = .Some("")
+            })
             return
         }
-        sinty.SetObjectText(self.pointer, "primary-bound", connector)
-        const display = match primary {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        if !sinty.ObjectHas(display.pointer, "primary-handler") {
-            sinty.SetObjectText(display.pointer, "primary-handler", "1")
-            const manager = self.handle()
+        const display = found
+        const connector = display.Connector()
+        var same = false
+        brightnessChange(fn(&state brightnessState) void capture(connector, &same) {
+            same = brightnessBoundIs(state.primaryBound, connector)
+            if same return
+            state.primaryBound = .Some(text.Copy(connector))
+        })
+        if same return
+        var handled = false
+        displayChange(display, fn(&entry displayState) void capture(&handled) {
+            handled = entry.primaryHandler
+            entry.primaryHandler = true
+        })
+        if !handled {
             const watched = display.Clone()
-            display.OnChanged(fn() void capture(manager, watched) {
-                const bound = sinty.ObjectText(manager.pointer, "primary-bound")
-                if bound != watched.Connector() return
-                sinty.SetObjectNumber(
-                    manager.pointer,
-                    "brightness",
-                    watched.Percent()
-                )
-                sinty.EmitObjectEvent(manager.pointer, "changed")
+            display.OnChanged(fn() void capture($watched) {
+                const current = watched.Connector()
+                const bound = brightnessRead<bool>(fn(&state brightnessState) bool capture(current) {
+                    brightnessBoundIs(state.primaryBound, current)
+                })
+                if !bound return
+                const manager = BrightnessManager {}
+                manager.setBrightness(watched.Percent())
+                brightnessEmit(false)
             })
         }
-        sinty.SetObjectNumber(self.pointer, "brightness", display.Percent())
-        sinty.EmitObjectEvent(self.pointer, "changed")
+        self.setBrightness(display.Percent())
+        brightnessEmit(false)
     }
 
     fn probeExternalDisplays(self) void {
         var connected = ""
         var candidates = ""
         const names = listDirectory("/sys/class/drm")
-        const panel = sinty.ObjectText(self.pointer, "panel")
+        const panel = brightnessRead<String>(fn(&state brightnessState) String { text.Copy(state.panel) })
         var index = 0
         while index < names.Len() {
             const name = names.At(index)
@@ -806,11 +985,11 @@ struct BrightnessManager {
             }
             if texts.Trim(status) != "connected" continue
             connected += connector + " " + name + "\n"
-            const link = glib.FileReadLink("/sys/class/drm/" + name + "/ddc")
+            const link = gio.FileReadLink("/sys/class/drm/" + name + "/ddc")
             match link {
                 Ok(target): {
                     candidates += connector + " /dev/" +
-                        glib.PathGetBasename(target) + "\n"
+                        gio.PathBasename(target) + "\n"
                 }
                 Err(problem): {
                     discard problem
@@ -818,12 +997,11 @@ struct BrightnessManager {
             }
         }
         const list = text.Copy(candidates)
-        const manager = self.handle()
         const plugged = text.Copy(connected)
         discard sinty.RunWithResult<String>(
             fn() String capture($list) { probeDdc(list) },
-            fn(found String) void capture(manager, $plugged) {
-                manager.updateExternalDisplays(plugged, found)
+            fn(found String) void capture($plugged) {
+                BrightnessManager {}.updateExternalDisplays(plugged, found)
             }
         )
     }
@@ -855,7 +1033,9 @@ struct BrightnessManager {
                 _: false
             }
             if gone || isDdc != devices.Has(connector) {
-                sinty.ForgetObjectData(self.pointer, "display." + connector)
+                brightnessChange(fn(&state brightnessState) void capture(connector) {
+                    discard state.displays.Remove(connector)
+                })
                 changedAny = true
                 continue
             }
@@ -871,7 +1051,7 @@ struct BrightnessManager {
         }
         if changedAny {
             self.connectPrimary()
-            sinty.EmitObjectEvent(self.pointer, "displays-changed")
+            brightnessEmit(true)
         }
     }
 
@@ -893,7 +1073,7 @@ struct BrightnessManager {
                 const maximum = parse.F64(values.At(2)) else {
                     return fresh
                 }
-                sinty.SetObjectNumber(display.pointer, "ddc-max", maximum)
+                displayChange(display, fn(&entry displayState) void capture(maximum) { entry.ddcMax = maximum })
                 display.updateFromHardware(current * 100.0 / maximum)
             }
             _: {}
@@ -910,18 +1090,20 @@ struct BrightnessManager {
         drmName String,
         devices pairs
     ) DisplayBrightness {
-        const display = newDisplay(self.pointer, connector, false)
+        const display = newDisplay(connector, false)
         const facts = system.EdidFactsForConnector(drmName)
-        sinty.SetObjectText(display.pointer, "edid-id", facts.Id)
-        setFlag(display.pointer, "emissive", facts.Emissive)
-        if devices.Has(connector) {
-            const values = texts.Split(devices.Value(connector), 32)
-            sinty.SetObjectText(display.pointer, "ddc-path", values.At(0))
-            sinty.SetObjectNumber(display.pointer, "method", 1.0)
+        var ddcPath = ""
+        const hasDdc = devices.Has(connector)
+        if hasDdc {
+            ddcPath = texts.Split(devices.Value(connector), 32).At(0)
         }
-        if !devices.Has(connector) {
-            sinty.SetObjectNumber(display.pointer, "method", 2.0)
-        }
+        displayChange(display, fn(&entry displayState) void capture(facts, ddcPath, hasDdc) {
+            entry.edidId = text.Copy(facts.Id)
+            entry.emissive = facts.Emissive
+            entry.hasDdc = hasDdc
+            entry.ddcPath = text.Copy(ddcPath)
+            entry.method = if hasDdc { .Ddc } else { .Software }
+        })
         self.applyStoredLimits(display)
         var order = self.order()
         order.Append(text.Copy(connector))
@@ -930,6 +1112,15 @@ struct BrightnessManager {
     }
 
     fn settings(self) Option<gio.Settings> {
+        const kept = brightnessRead<Option<gio.Settings>>(fn(&state brightnessState) Option<gio.Settings> {
+            state.settings
+        })
+        match kept {
+            Some(found): {
+                return .Some(found)
+            }
+            None: {}
+        }
         if !gio.SchemaHasKey("dev.sinty.desktop", limitsKey()) return .None
         .Some(gio.NewSettings("dev.sinty.desktop"))
     }
@@ -1036,37 +1227,40 @@ struct BrightnessManager {
 // connector and the fraction of full brightness. Dimming asked for before
 // is passed on at once.
 fn SetBrightnessSoftwareBackend($backend fn(String, f64) void) void {
-    const manager = BrightnessManagerDefault()
-    const pointer = manager.pointer
-    sinty.SetObjectText(pointer, "software-set", "1")
-    sinty.OnObjectText(
-        pointer,
-        "software-dim",
-        fn(payload String) void capture($backend) {
-            const parts = texts.Split(payload, 10)
-            if parts.Len() < 2 return
-            const fraction = parse.F64(parts.At(1)) else {
-                return
-            }
-            backend(parts.At(0), fraction)
+    discard BrightnessManagerDefault()
+    var handler Option<fn(String) void> = .Some(fn(payload String) void capture($backend) {
+        const parts = texts.Split(payload, 10)
+        if parts.Len() < 2 return
+        const fraction = parse.F64(parts.At(1)) else {
+            return
         }
-    )
-    const pending = texts.Split(sinty.ObjectText(pointer, "pending-dim"), 10)
+        backend(parts.At(0), fraction)
+    })
+    brightnessChange(fn(&state brightnessState) void capture(&handler) {
+        state.softwareSet = true
+        const taken = replace handler with .None
+        const callback = taken else { return }
+        discard state.softwareDim.Add($callback)
+    })
+    var payloads = texts.NewList()
+    brightnessChange(fn(&state brightnessState) void capture(&payloads) {
+        var index = 0
+        while index < state.pendingDim.Len() {
+            const connector = state.pendingDim.At(index)
+            index += 1
+            if connector == "" continue
+            var fraction = 1.0
+            discard state.pendingFractions.Visit(connector, fn(value f64) void capture(&fraction) { fraction = value })
+            discard state.pendingFractions.Remove(connector)
+            payloads.Append(connector + "\n" + reals.Shortest(fraction))
+        }
+        state.pendingDim = texts.NewList()
+    })
     var index = 0
-    while index < pending.Len() {
-        const connector = pending.At(index)
+    while index < payloads.Len() {
+        brightnessEmitSoftwareDim(payloads.At(index))
         index += 1
-        if connector == "" continue
-        const key = "pending." + connector
-        const fraction = sinty.ObjectNumber(pointer, key, 1.0)
-        sinty.EmitObjectText(
-            pointer,
-            "software-dim",
-            connector + "\n" + reals.Shortest(fraction)
-        )
-        sinty.ForgetObjectData(pointer, "pending." + connector)
     }
-    sinty.SetObjectText(pointer, "pending-dim", "")
 }
 
 fn backlightMaximum(contents String) f64 {
@@ -1101,16 +1295,8 @@ fn wholeText(value f64) String {
     texts.FormatUnsigned(whole, 10)
 }
 
-fn setFlag(pointer *void, key String, value bool) void {
-    var number = 0.0
-    if value {
-        number = 1.0
-    }
-    sinty.SetObjectNumber(pointer, key, number)
-}
-
 fn brightnessStorePath() String {
-    glib.GetUserStateDir() + "/singularity/brightness"
+    gio.XdgUserStateDir() + "/singularity/brightness"
 }
 
 fn listDirectory(path String) texts.List {
@@ -1219,29 +1405,29 @@ fn pairsOf(lines String) pairs {
     pairs { keys = keys values = values }
 }
 
-fn brightnessManagerObject() *void {
-    // SAFETY: a process-wide variable on the main thread.
-    unsafe {
-        return sinty.SharedStateObject(addressOf(brightnessManagerState))
-    }
-}
-
 // Returns the brightness manager of the process, created on first use.
 fn BrightnessManagerDefault() BrightnessManager {
-    const pointer = brightnessManagerObject()
-    const manager = BrightnessManager { pointer = pointer }
-    if sinty.ObjectHas(pointer, "started") return manager
-    sinty.SetObjectText(pointer, "started", "1")
+    const manager = BrightnessManager {}
+    var first = false
+    brightnessChange(fn(&state brightnessState) void capture(&first) {
+        if state.started return
+        state.started = true
+        first = true
+    })
+    if !first return manager
     match manager.settings() {
         Some(settings): {
             discard sinty.WatchSetting(
                 settings,
                 limitsKey(),
-                fn() void capture(manager) {
-                    manager.reloadLimits()
+                fn() void {
+                    BrightnessManager {}.reloadLimits()
                 }
             )
-            sinty.SetObjectReference(pointer, "settings", settings.Pointer())
+            var pending Option<gio.Settings> = .Some(settings)
+            brightnessChange(fn(&state brightnessState) void capture(&pending) {
+                state.settings = replace pending with .None
+            })
         }
         None: {}
     }

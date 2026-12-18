@@ -9,9 +9,8 @@
 
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
-#include <glib.h>
-#include <sit/sit.h>
-#include <sit/display/wayland/sitwayland.h>
+#include <stdio.h>
+#include "connection.h"
 
 #include "input-method-unstable-v2-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
@@ -20,7 +19,7 @@
 #define KEY_COUNT 1024
 
 struct ime_state {
-    gboolean active;
+    int active;
     char *surrounding;
     uint32_t cursor;
     uint32_t purpose;
@@ -45,32 +44,32 @@ static struct wl_pointer *pointer = NULL;
 static struct xkb_context *xkb = NULL;
 static struct xkb_keymap *keymap = NULL;
 static struct xkb_state *xkb_state = NULL;
-static gboolean forward_keymap_set = FALSE;
-static gboolean forwarded[KEY_COUNT];
+static int forward_keymap_set = 0;
+static int forwarded[KEY_COUNT];
 
 static struct ime_state pending = { 0 };
 static struct ime_state current = { 0 };
 static uint32_t serial = 0;
-static gboolean want_grab = FALSE;
-static guint key_depth = 0;
-static guint callback_depth = 0;
-static gboolean stop_pending = FALSE;
+static int want_grab = 0;
+static unsigned int key_depth = 0;
+static unsigned int callback_depth = 0;
+static int stop_pending = 0;
 
-static gboolean pointer_inside = FALSE;
-static gboolean pointer_listening = FALSE;
+static int pointer_inside = 0;
+static int pointer_listening = 0;
 static double pointer_x = 0;
 static double pointer_y = 0;
 
 static SingularityImeKeyFunc key_func = NULL;
-static gpointer key_data = NULL;
+static void *key_data = NULL;
 static SingularityImeStateFunc state_func = NULL;
-static gpointer state_data = NULL;
+static void *state_data = NULL;
 static SingularityImePointerFunc pointer_func = NULL;
-static gpointer pointer_data = NULL;
-static gpointer input_owner = NULL;
-static GDestroyNotify key_destroy = NULL;
-static GDestroyNotify state_destroy = NULL;
-static GDestroyNotify pointer_destroy = NULL;
+static void *pointer_data = NULL;
+static void *input_owner = NULL;
+static SintyDestroyFunc key_destroy = NULL;
+static SintyDestroyFunc state_destroy = NULL;
+static SintyDestroyFunc pointer_destroy = NULL;
 
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
                             const char *iface, uint32_t version) {
@@ -80,11 +79,11 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     } else if (strcmp(iface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
         vk_manager = wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0) {
-        compositor = wl_registry_bind(registry, name, &wl_compositor_interface, MIN(version, 4));
+        compositor = wl_registry_bind(registry, name, &wl_compositor_interface, (version < 4 ? version : 4));
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && pointer_seat == NULL) {
-        pointer_seat = wl_registry_bind(registry, name, &wl_seat_interface, MIN(version, 5));
+        pointer_seat = wl_registry_bind(registry, name, &wl_seat_interface, (version < 5 ? version : 5));
     }
 }
 
@@ -94,9 +93,9 @@ static void registry_remove(void *data, struct wl_registry *registry, uint32_t n
 
 static const struct wl_registry_listener registry_listener = { registry_global, registry_remove };
 
-static guint current_modifiers(void) {
+static unsigned int current_modifiers(void) {
     if (xkb_state == NULL) return 0;
-    guint mods = 0;
+    unsigned int mods = 0;
     if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
         mods |= SINGULARITY_IME_SHIFT;
     if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
@@ -108,17 +107,17 @@ static guint current_modifiers(void) {
     return mods;
 }
 
-static void send_forward(guint key, gboolean pressed) {
+static void send_forward(unsigned int key, int pressed) {
     if (forward_keyboard == NULL || !forward_keymap_set) return;
-    zwp_virtual_keyboard_v1_key(forward_keyboard, (uint32_t) (g_get_monotonic_time() / 1000), key,
+    zwp_virtual_keyboard_v1_key(forward_keyboard, sinty_wayland_now_ms(), key,
                                 pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
 }
 
 static void release_forwarded_keys(void) {
-    for (guint key = 0; key < KEY_COUNT; key++) {
+    for (unsigned int key = 0; key < KEY_COUNT; key++) {
         if (forwarded[key]) {
-            send_forward(key, FALSE);
-            forwarded[key] = FALSE;
+            send_forward(key, 0);
+            forwarded[key] = 0;
         }
     }
     if (forward_keyboard != NULL && forward_keymap_set) {
@@ -130,7 +129,7 @@ static void update_grab(void);
 
 static void finish_callback(void) {
     if (--callback_depth == 0 && stop_pending) {
-        stop_pending = FALSE;
+        stop_pending = 0;
         singularity_ime_stop(input_owner);
     }
 }
@@ -159,7 +158,7 @@ static void grab_keymap(void *data, struct zwp_input_method_keyboard_grab_v2 *gr
     }
     if (forward_keyboard != NULL) {
         zwp_virtual_keyboard_v1_keymap(forward_keyboard, format, fd, size);
-        forward_keymap_set = TRUE;
+        forward_keymap_set = 1;
     }
     close(fd);
 }
@@ -170,8 +169,8 @@ static void grab_key(void *data, struct zwp_input_method_keyboard_grab_v2 *grab,
     if (grab != keyboard_grab || stop_pending) return;
     callback_depth++;
     key_depth++;
-    gboolean pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
-    guint sym = 0;
+    int pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    unsigned int sym = 0;
     char text[16] = { 0 };
     if (xkb_state != NULL) {
         sym = xkb_state_key_get_one_sym(xkb_state, key + 8);
@@ -208,7 +207,7 @@ static const struct zwp_input_method_keyboard_grab_v2_listener grab_listener = {
 
 static void update_grab(void) {
     if (key_depth != 0) return;
-    gboolean grab = want_grab && current.active && input_method != NULL;
+    int grab = want_grab && current.active && input_method != NULL;
     if (grab && keyboard_grab == NULL) {
         keyboard_grab = zwp_input_method_v2_grab_keyboard(input_method);
         zwp_input_method_keyboard_grab_v2_add_listener(keyboard_grab, &grab_listener, NULL);
@@ -222,20 +221,20 @@ static void update_grab(void) {
 
 static void im_activate(void *data, struct zwp_input_method_v2 *im) {
     (void) data; (void) im;
-    g_free(pending.surrounding);
-    pending = (struct ime_state) { .active = TRUE };
+    free(pending.surrounding);
+    pending = (struct ime_state) { .active = 1 };
 }
 
 static void im_deactivate(void *data, struct zwp_input_method_v2 *im) {
     (void) data; (void) im;
-    pending.active = FALSE;
+    pending.active = 0;
 }
 
 static void im_surrounding_text(void *data, struct zwp_input_method_v2 *im, const char *text,
                                 uint32_t cursor, uint32_t anchor) {
     (void) data; (void) im; (void) anchor;
-    g_free(pending.surrounding);
-    pending.surrounding = g_strdup(text);
+    free(pending.surrounding);
+    pending.surrounding = sinty_wayland_strdup(text);
     pending.cursor = cursor;
 }
 
@@ -253,9 +252,9 @@ static void im_content_type(void *data, struct zwp_input_method_v2 *im, uint32_t
 static void im_done(void *data, struct zwp_input_method_v2 *im) {
     (void) data; (void) im;
     serial++;
-    g_free(current.surrounding);
+    free(current.surrounding);
     current = pending;
-    current.surrounding = g_strdup(pending.surrounding);
+    current.surrounding = sinty_wayland_strdup(pending.surrounding);
     update_grab();
     if (state_func != NULL && !stop_pending) {
         callback_depth++;
@@ -267,7 +266,7 @@ static void im_done(void *data, struct zwp_input_method_v2 *im) {
 
 static void im_unavailable(void *data, struct zwp_input_method_v2 *im) {
     (void) data;
-    g_warning("Input method: another input method is already running");
+    fprintf(stderr, "Input method: another input method is already running\n");
     if (im == input_method) singularity_ime_stop(input_owner);
 }
 
@@ -293,7 +292,7 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t s, struct w
 
 static void pointer_leave(void *data, struct wl_pointer *p, uint32_t s, struct wl_surface *surface) {
     (void) data; (void) p; (void) s; (void) surface;
-    pointer_inside = FALSE;
+    pointer_inside = 0;
 }
 
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
@@ -350,7 +349,7 @@ static const struct wl_pointer_listener pointer_listener = {
 
 static void seat_capabilities(void *data, struct wl_seat *s, uint32_t caps) {
     (void) data;
-    gboolean has_pointer = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
+    int has_pointer = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
     if (has_pointer && pointer == NULL) {
         pointer = wl_seat_get_pointer(s);
         wl_pointer_add_listener(pointer, &pointer_listener, NULL);
@@ -358,7 +357,7 @@ static void seat_capabilities(void *data, struct wl_seat *s, uint32_t caps) {
         if (wl_pointer_get_version(pointer) >= WL_POINTER_RELEASE_SINCE_VERSION) wl_pointer_release(pointer);
         else wl_pointer_destroy(pointer);
         pointer = NULL;
-        pointer_inside = FALSE;
+        pointer_inside = 0;
     }
 }
 
@@ -368,62 +367,59 @@ static void seat_name(void *data, struct wl_seat *s, const char *name) {
 
 static const struct wl_seat_listener seat_listener = { seat_capabilities, seat_name };
 
-gboolean singularity_ime_owns(gpointer owner) {
+int singularity_ime_owns(void *owner) {
     return !stop_pending && owner != NULL && input_owner == owner;
 }
 
-void singularity_ime_stop(gpointer owner) {
+void singularity_ime_stop(void *owner) {
     if (!singularity_ime_owns(owner)) return;
     if (callback_depth != 0) {
-        stop_pending = TRUE;
+        stop_pending = 1;
         return;
     }
-    want_grab = FALSE;
+    want_grab = 0;
     update_grab();
     if (popup != NULL) zwp_input_popup_surface_v2_destroy(popup);
     popup = NULL;
     if (popup_surface != NULL) wl_surface_destroy(popup_surface);
     popup_surface = NULL;
-    pointer_inside = FALSE;
+    pointer_inside = 0;
     if (input_method != NULL) zwp_input_method_v2_destroy(input_method);
     input_method = NULL;
     if (forward_keyboard != NULL) zwp_virtual_keyboard_v1_destroy(forward_keyboard);
     forward_keyboard = NULL;
-    forward_keymap_set = FALSE;
+    forward_keymap_set = 0;
     if (xkb_state != NULL) xkb_state_unref(xkb_state);
     if (keymap != NULL) xkb_keymap_unref(keymap);
     xkb_state = NULL;
     keymap = NULL;
     serial = 0;
-    g_free(current.surrounding);
-    g_free(pending.surrounding);
+    free(current.surrounding);
+    free(pending.surrounding);
     current = (struct ime_state) { 0 };
     pending = (struct ime_state) { 0 };
     key_func = NULL;
     state_func = NULL;
     pointer_func = NULL;
-    stop_pending = TRUE;
+    stop_pending = 1;
     key_destroy(key_data);
     state_destroy(state_data);
     pointer_destroy(pointer_data);
     key_data = state_data = pointer_data = NULL;
     input_owner = NULL;
-    stop_pending = FALSE;
+    stop_pending = 0;
     wl_display_flush(display);
 }
 
-gboolean singularity_ime_start(gpointer owner,
-                               SingularityImeKeyFunc kf, gpointer kd, GDestroyNotify free_key,
-                               SingularityImeStateFunc sf, gpointer sd, GDestroyNotify free_state,
-                               SingularityImePointerFunc pf, gpointer pd, GDestroyNotify free_click) {
-    if (input_owner != NULL || owner == NULL) return FALSE;
-    SitDisplay *gdk = sit_display_get_default();
-    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    display = sit_wayland_display_get_wl_display(gdk);
-    SitSeat *default_seat = sit_display_get_default_seat(gdk);
-    if (default_seat == NULL || display == NULL) return FALSE;
-    seat = sit_wayland_seat_get_wl_seat(default_seat);
-    if (seat == NULL) return FALSE;
+int singularity_ime_start(void *owner,
+                               SingularityImeKeyFunc kf, void *kd, SintyDestroyFunc free_key,
+                               SingularityImeStateFunc sf, void *sd, SintyDestroyFunc free_state,
+                               SingularityImePointerFunc pf, void *pd, SintyDestroyFunc free_click) {
+    if (input_owner != NULL || owner == NULL) return 0;
+    display = sinty_wayland_display();
+    if (display == NULL) return 0;
+    seat = sinty_wayland_seat();
+    if (seat == NULL) return 0;
     if (im_manager == NULL || vk_manager == NULL || compositor == NULL || shm == NULL) {
         struct wl_registry *registry = wl_display_get_registry(display);
         wl_registry_add_listener(registry, &registry_listener, NULL);
@@ -431,8 +427,8 @@ gboolean singularity_ime_start(gpointer owner,
         wl_registry_destroy(registry);
     }
     if (im_manager == NULL || vk_manager == NULL || compositor == NULL || shm == NULL) {
-        g_warning("Input method: compositor lacks input method support");
-        return FALSE;
+        fprintf(stderr, "Input method: compositor lacks input method support\n");
+        return 0;
     }
 
     input_owner = owner;
@@ -453,25 +449,25 @@ gboolean singularity_ime_start(gpointer owner,
     if (pointer_seat != NULL && !pointer_listening)
         pointer_listening = wl_seat_add_listener(pointer_seat, &seat_listener, NULL) == 0;
     wl_display_flush(display);
-    return TRUE;
+    return 1;
 }
 
-void singularity_ime_set_grab(gboolean grab) {
+void singularity_ime_set_grab(int grab) {
     want_grab = grab;
     if (display != NULL) update_grab();
 }
 
-void singularity_ime_forward_key(guint key, gboolean pressed) {
+void singularity_ime_forward_key(unsigned int key, int pressed) {
     send_forward(key, pressed);
     if (key < KEY_COUNT) forwarded[key] = pressed;
     if (display != NULL) wl_display_flush(display);
 }
 
-guint32 singularity_keysym_to_unicode(guint keysym) {
+uint32_t singularity_keysym_to_unicode(unsigned int keysym) {
     return xkb_keysym_to_utf32(keysym);
 }
 
-gboolean singularity_ime_key_forwarded(guint key) {
+int singularity_ime_key_forwarded(unsigned int key) {
     return key < KEY_COUNT && forwarded[key];
 }
 
@@ -483,7 +479,7 @@ void singularity_ime_preedit(const char *text, int cursor_begin, int cursor_end)
     wl_display_flush(display);
 }
 
-void singularity_ime_replace(guint delete_before, guint delete_after, const char *text) {
+void singularity_ime_replace(unsigned int delete_before, unsigned int delete_after, const char *text) {
     if (input_method == NULL || !current.active) return;
     if (delete_before > 0 || delete_after > 0) {
         zwp_input_method_v2_delete_surrounding_text(input_method, delete_before, delete_after);
@@ -500,7 +496,7 @@ static void buffer_release(void *data, struct wl_buffer *buffer) {
 
 static const struct wl_buffer_listener buffer_listener = { buffer_release };
 
-void singularity_ime_popup_show(const guint8 *pixels, int width, int height, int stride, int scale) {
+void singularity_ime_popup_show(const uint8_t *pixels, int width, int height, int stride, int scale) {
     if (input_method == NULL || pixels == NULL || width <= 0 || height <= 0 ||
         stride <= 0 || width > stride / 4 || height > INT32_MAX / stride) return;
     if (popup_surface == NULL) {

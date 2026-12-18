@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
-#define _POSIX_C_SOURCE 200809L
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -9,10 +9,9 @@
 #include <errno.h>
 #include <math.h>
 #include <wayland-client.h>
-#include <glib.h>
+#include <stdbool.h>
 #include "wayland_integration.h"
-#include <sit/sit.h>
-#include <sit/display/wayland/sitwayland.h>
+#include "ptrmap.h"
 
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "ext-workspace-v1-client-protocol.h"
@@ -46,7 +45,7 @@ struct SingularityWaylandContext {
     /* Set of zwlr_foreign_toplevel_handle_v1* that are currently alive.
      * Handles are added on toplevel creation and removed before the closed
      * callback fires so that snap_view is never called on a dead resource. */
-    GHashTable *valid_handles;
+    SintyPtrMap *valid_handles;
     AppOpenedCallback opened_cb;
     AppClosedCallback closed_cb;
     AppFocusedCallback focused_cb;
@@ -58,8 +57,8 @@ struct SingularityWaylandContext {
     void *user_data;
 };
 static struct SingularityWaylandContext ctx;
-static GHashTable *toplevel_output_map = NULL;
-static GHashTable *geometry_map = NULL;
+static SintyPtrMap *toplevel_output_map = NULL;
+static SintyPtrMap *geometry_map = NULL;
 static struct {
     int x, y, w, h;
     int got;
@@ -71,16 +70,16 @@ static struct {
 static int layout_output_workarea_count;
 static void invalidate_toplevel_tileable(void *handle);
 /* Maps wl_output* (our binding), connector name (heap string, owned) */
-static GHashTable *output_connector_map = NULL;
-static GHashTable *workspace_group_map = NULL;
-static GHashTable *group_outputs_map = NULL;
+static SintyPtrMap *output_connector_map = NULL;
+static SintyPtrMap *workspace_group_map = NULL;
+static SintyPtrMap *group_outputs_map = NULL;
 /* Optional callback fired when a toplevel changes its output */
 static WindowOutputChangedCallback window_output_changed_cb = NULL;
 static void *window_output_changed_user_data = NULL;
 static WindowGeometryChangedCallback window_geometry_changed_cb = NULL;
 static void *window_geometry_changed_user_data = NULL;
-static GHashTable *geometry_dirty = NULL;
-static guint geometry_notify_id = 0;
+static SintyPtrMap *geometry_dirty = NULL;
+static int geometry_notify_pending = 0;
 static DesktopGestureCallback desktop_gesture_cb = NULL;
 static void *desktop_gesture_user_data = NULL;
 static TilingInteractionCallback tiling_interaction_cb = NULL;
@@ -92,7 +91,10 @@ static uint32_t desktop_gesture_direction = 0;
 static int wayland_debug_enabled = -1;
 static bool wl_debug(void) {
     if (wayland_debug_enabled < 0)
-        wayland_debug_enabled = g_strcmp0(g_getenv("SINGULARITY_WAYLAND_DEBUG"), "1") == 0;
+        {
+        const char *debug = getenv("SINGULARITY_WAYLAND_DEBUG");
+        wayland_debug_enabled = debug != NULL && strcmp(debug, "1") == 0;
+    }
     return wayland_debug_enabled != 0;
 }
 struct ModeEntry {
@@ -510,7 +512,7 @@ struct PreviewRequest {
     int width, height, stride;
     PreviewCallback callback;
     void *user_data;
-    GDestroyNotify destroy;
+    SintyDestroyFunc destroy;
     bool cancelled;
     bool external; /* true when token returned to Vala - req freed by cancel_capture only */
     bool done;     /* true when frame_handle_ready/failed ran (only for external requests) */
@@ -575,20 +577,20 @@ static void frame_handle_buffer(void *data, struct zsingularity_preview_frame_v1
      * one-shot buffer, freed on the terminal event. */
     int fd = allocate_shm_file(req->size);
     if (fd < 0) {
-        g_warning("Failed to create SHM file for preview");
+        fprintf(stderr, "Failed to create SHM file for preview\n");
         finish_preview(req, false);
         return;
     }
     req->data = mmap(NULL, req->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (req->data == MAP_FAILED) {
-        g_warning("Failed to mmap SHM file");
+        fprintf(stderr, "Failed to mmap SHM file\n");
         close(fd);
         finish_preview(req, false);
         return;
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(ctx.shm, fd, req->size);
     if (!pool) {
-        g_warning("Failed to create SHM pool");
+        fprintf(stderr, "Failed to create SHM pool\n");
         close(fd);
         finish_preview(req, false);
         return;
@@ -597,7 +599,7 @@ static void frame_handle_buffer(void *data, struct zsingularity_preview_frame_v1
     wl_shm_pool_destroy(pool);
     close(fd);
     if (!req->buffer) {
-        g_warning("Failed to create SHM buffer");
+        fprintf(stderr, "Failed to create SHM buffer\n");
         finish_preview(req, false);
         return;
     }
@@ -624,7 +626,7 @@ static const struct zsingularity_preview_frame_v1_listener frame_listener = {
     .failed = frame_handle_failed,
 };
 static void *begin_preview(void *handle, PreviewCallback callback,
-        void *data, GDestroyNotify destroy, bool external) {
+        void *data, SintyDestroyFunc destroy, bool external) {
     if (ctx.preview_manager && ctx.shm && singularity_wayland_handle_is_valid(handle)) {
         struct PreviewRequest *req = calloc(1, sizeof(*req));
         if (req) {
@@ -647,12 +649,12 @@ static void *begin_preview(void *handle, PreviewCallback callback,
 }
 
 void singularity_wayland_capture_preview(void *handle, PreviewCallback callback,
-        void *data, GDestroyNotify destroy) {
+        void *data, SintyDestroyFunc destroy) {
     begin_preview(handle, callback, data, destroy, false);
 }
 
 void *singularity_wayland_capture_preview_cancellable(void *handle, PreviewCallback callback,
-        void *data, GDestroyNotify destroy) {
+        void *data, SintyDestroyFunc destroy) {
     return begin_preview(handle, callback, data, destroy, true);
 }
 
@@ -687,7 +689,7 @@ static void toplevel_handle_title(void *data, struct zwlr_foreign_toplevel_handl
 }
 static void toplevel_handle_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *app_id) {
     (void)data;
-    if (wl_debug()) g_message("[Wayland] Toplevel App ID: %s (handle: %p)", app_id, (void *)handle);
+    if (wl_debug()) fprintf(stderr, "[Wayland] Toplevel App ID: %s (handle: %p)\n", app_id, (void *)handle);
     if (ctx.opened_cb) {
         ctx.opened_cb(handle, app_id, ctx.user_data);
     }
@@ -695,15 +697,15 @@ static void toplevel_handle_app_id(void *data, struct zwlr_foreign_toplevel_hand
 static void toplevel_handle_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output) {
     (void)data;
     if (!toplevel_output_map)
-        toplevel_output_map = g_hash_table_new(NULL, NULL);
-    g_hash_table_insert(toplevel_output_map, handle, output);
+        toplevel_output_map = sinty_ptrmap_new(NULL);
+    sinty_ptrmap_put(toplevel_output_map, handle, output);
     if (window_output_changed_cb)
         window_output_changed_cb(handle, window_output_changed_user_data);
 }
 static void toplevel_handle_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output) {
     (void)data;
-    if (toplevel_output_map && g_hash_table_lookup(toplevel_output_map, handle) == output)
-        g_hash_table_remove(toplevel_output_map, handle);
+    if (toplevel_output_map && sinty_ptrmap_get(toplevel_output_map, handle) == output)
+        sinty_ptrmap_remove(toplevel_output_map, handle);
     if (window_output_changed_cb)
         window_output_changed_cb(handle, window_output_changed_user_data);
 }
@@ -740,15 +742,15 @@ static void toplevel_handle_done(void *data, struct zwlr_foreign_toplevel_handle
 static void toplevel_handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle) {
     (void)data;
     if (toplevel_output_map)
-        g_hash_table_remove(toplevel_output_map, handle);
+        sinty_ptrmap_remove(toplevel_output_map, handle);
     if (geometry_map)
-        g_hash_table_remove(geometry_map, handle);
+        sinty_ptrmap_remove(geometry_map, handle);
     if (geometry_dirty)
-        g_hash_table_remove(geometry_dirty, handle);
+        sinty_ptrmap_remove(geometry_dirty, handle);
     /* Mark handle invalid BEFORE notifying Vala so apply_layout can never
      * race and send snap_view for a handle that labwc already destroyed. */
     if (ctx.valid_handles)
-        g_hash_table_remove(ctx.valid_handles, handle);
+        sinty_ptrmap_remove(ctx.valid_handles, handle);
     if (ctx.closed_cb) {
         ctx.closed_cb(handle, ctx.user_data);
     }
@@ -772,9 +774,9 @@ static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_handle_lis
 static void toplevel_manager_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager, struct zwlr_foreign_toplevel_handle_v1 *toplevel) {
     (void)data;
     (void)manager;
-    if (wl_debug()) g_message("[Wayland] New Toplevel Handle: %p", (void *)toplevel);
+    if (wl_debug()) fprintf(stderr, "[Wayland] New Toplevel Handle: %p\n", (void *)toplevel);
     if (ctx.valid_handles)
-        g_hash_table_add(ctx.valid_handles, toplevel);
+        sinty_ptrmap_put(ctx.valid_handles, toplevel, NULL);
     zwlr_foreign_toplevel_handle_v1_add_listener(toplevel, &toplevel_handle_listener, NULL);
 }
 static void toplevel_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager) {
@@ -819,7 +821,7 @@ static void workspace_handle_removed(void *data, struct ext_workspace_handle_v1 
         ctx.ws_destroyed_cb(handle, ctx.user_data);
     }
     if (workspace_group_map) {
-        g_hash_table_remove(workspace_group_map, handle);
+        sinty_ptrmap_remove(workspace_group_map, handle);
     }
     ext_workspace_handle_v1_destroy(handle);
 }
@@ -836,40 +838,41 @@ static void workspace_group_capabilities(void *data, struct ext_workspace_group_
     (void)group;
     (void)capabilities;
 }
-static GPtrArray *group_outputs(struct ext_workspace_group_handle_v1 *group) {
+static SintyPtrList *group_outputs(struct ext_workspace_group_handle_v1 *group) {
     if (!group_outputs_map) {
-        group_outputs_map = g_hash_table_new_full(NULL, NULL, NULL,
-            (GDestroyNotify)g_ptr_array_unref);
+        group_outputs_map = sinty_ptrmap_new(sinty_ptrlist_free);
     }
-    GPtrArray *outputs = g_hash_table_lookup(group_outputs_map, group);
+    SintyPtrList *outputs = sinty_ptrmap_get(group_outputs_map, group);
     if (!outputs) {
-        outputs = g_ptr_array_new();
-        g_hash_table_insert(group_outputs_map, group, outputs);
+        outputs = calloc(1, sizeof *outputs);
+        if (!outputs) return NULL;
+        sinty_ptrmap_put(group_outputs_map, group, outputs);
     }
     return outputs;
 }
 static void workspace_group_output_enter(void *data, struct ext_workspace_group_handle_v1 *group, struct wl_output *output) {
     (void)data;
-    GPtrArray *outputs = group_outputs(group);
-    if (!g_ptr_array_find(outputs, output, NULL)) {
-        g_ptr_array_add(outputs, output);
+    SintyPtrList *outputs = group_outputs(group);
+    if (outputs && !sinty_ptrlist_contains(outputs, output)) {
+        sinty_ptrlist_add(outputs, output);
     }
 }
 static void workspace_group_output_leave(void *data, struct ext_workspace_group_handle_v1 *group, struct wl_output *output) {
     (void)data;
-    g_ptr_array_remove(group_outputs(group), output);
+    SintyPtrList *outputs = group_outputs(group);
+    if (outputs) sinty_ptrlist_remove(outputs, output);
 }
 static void workspace_group_workspace_enter(void *data, struct ext_workspace_group_handle_v1 *group, struct ext_workspace_handle_v1 *workspace) {
     (void)data;
     if (!workspace_group_map) {
-        workspace_group_map = g_hash_table_new(NULL, NULL);
+        workspace_group_map = sinty_ptrmap_new(NULL);
     }
-    g_hash_table_insert(workspace_group_map, workspace, group);
+    sinty_ptrmap_put(workspace_group_map, workspace, group);
 }
 static void workspace_group_workspace_leave(void *data, struct ext_workspace_group_handle_v1 *group, struct ext_workspace_handle_v1 *workspace) {
     (void)data;
-    if (workspace_group_map && g_hash_table_lookup(workspace_group_map, workspace) == group) {
-        g_hash_table_remove(workspace_group_map, workspace);
+    if (workspace_group_map && sinty_ptrmap_get(workspace_group_map, workspace) == group) {
+        sinty_ptrmap_remove(workspace_group_map, workspace);
     }
 }
 static void workspace_group_removed(void *data, struct ext_workspace_group_handle_v1 *group) {
@@ -878,7 +881,7 @@ static void workspace_group_removed(void *data, struct ext_workspace_group_handl
         ctx.workspace_group = NULL;
     }
     if (group_outputs_map) {
-        g_hash_table_remove(group_outputs_map, group);
+        sinty_ptrmap_remove(group_outputs_map, group);
     }
     ext_workspace_group_handle_v1_destroy(group);
 }
@@ -954,8 +957,8 @@ static void wl_output_handle_scale(void *data, struct wl_output *output, int32_t
 static void wl_output_handle_name(void *data, struct wl_output *output, const char *name) {
     (void)data;
     if (!output_connector_map)
-        output_connector_map = g_hash_table_new_full(NULL, NULL, NULL, g_free);
-    g_hash_table_insert(output_connector_map, output, g_strdup(name));
+        output_connector_map = sinty_ptrmap_new(free);
+    sinty_ptrmap_put(output_connector_map, output, sinty_wayland_strdup(name));
 }
 static void wl_output_handle_description(void *data, struct wl_output *output, const char *desc) {
     (void)data;
@@ -1077,33 +1080,32 @@ struct GeomEntry {
 
 static void invalidate_toplevel_tileable(void *handle) {
     struct GeomEntry *e = geometry_map
-        ? g_hash_table_lookup(geometry_map, handle) : NULL;
+        ? sinty_ptrmap_get(geometry_map, handle) : NULL;
     if (e) e->tileable_got = 0;
 }
-static gboolean notify_geometry_changed(gpointer unused) {
-    (void)unused;
-    geometry_notify_id = 0;
-    if (!geometry_dirty) return G_SOURCE_REMOVE;
-    GHashTable *dirty = geometry_dirty;
+void singularity_wayland_run_idle(void) {
+    geometry_notify_pending = 0;
+    if (!geometry_dirty) return;
+    SintyPtrMap *dirty = geometry_dirty;
     geometry_dirty = NULL;
-    GHashTableIter iter;
-    gpointer handle;
-    g_hash_table_iter_init(&iter, dirty);
-    while (g_hash_table_iter_next(&iter, &handle, NULL)) {
+    size_t cursor = 0;
+    void *handle;
+    while (sinty_ptrmap_next(dirty, &cursor, &handle, NULL)) {
         if (window_geometry_changed_cb && ctx.valid_handles
-                && g_hash_table_contains(ctx.valid_handles, handle))
+                && sinty_ptrmap_has(ctx.valid_handles, handle))
             window_geometry_changed_cb(handle, window_geometry_changed_user_data);
     }
-    g_hash_table_unref(dirty);
-    return G_SOURCE_REMOVE;
+    sinty_ptrmap_free(dirty);
 }
 
 static void queue_geometry_changed(void *handle) {
     if (!window_geometry_changed_cb) return;
-    if (!geometry_dirty) geometry_dirty = g_hash_table_new(NULL, NULL);
-    g_hash_table_add(geometry_dirty, handle);
-    if (geometry_notify_id == 0)
-        geometry_notify_id = g_idle_add(notify_geometry_changed, NULL);
+    if (!geometry_dirty) geometry_dirty = sinty_ptrmap_new(NULL);
+    sinty_ptrmap_put(geometry_dirty, handle, NULL);
+    if (!geometry_notify_pending) {
+        geometry_notify_pending = 1;
+        sinty_wayland_schedule_idle();
+    }
 }
 
 static void tiling_handle_geometry(void *data,
@@ -1113,16 +1115,16 @@ static void tiling_handle_geometry(void *data,
         uint32_t maximized, uint32_t fullscreen, const char *output) {
     (void)data;
     (void)mgr;
-    if (!geometry_map) geometry_map = g_hash_table_new_full(NULL, NULL, NULL, free);
-    struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
-    if (!e) { e = calloc(1, sizeof(*e)); g_hash_table_insert(geometry_map, toplevel, e); }
+    if (!geometry_map) geometry_map = sinty_ptrmap_new(free);
+    struct GeomEntry *e = sinty_ptrmap_get(geometry_map, toplevel);
+    if (!e) { e = calloc(1, sizeof(*e)); sinty_ptrmap_put(geometry_map, toplevel, e); }
     const char *connector = output ? output : "";
     int changed = !e->got || e->x != x || e->y != y || e->w != width || e->h != height
         || e->maximized != (int) maximized || e->fullscreen != (int) fullscreen
         || strcmp(e->connector, connector) != 0;
     e->x = x; e->y = y; e->w = width; e->h = height;
     e->maximized = (int) maximized; e->fullscreen = (int) fullscreen;
-    g_strlcpy(e->connector, connector, sizeof(e->connector));
+    snprintf(e->connector, sizeof(e->connector), "%s", connector);
     e->got = 1;
     if (changed) queue_geometry_changed(toplevel);
 }
@@ -1134,10 +1136,10 @@ static void tiling_handle_workarea(void *data,
     (void)data;
     (void)mgr;
     if (!geometry_map) return;
-    struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
+    struct GeomEntry *e = sinty_ptrmap_get(geometry_map, toplevel);
     if (!e) {
         e = calloc(1, sizeof(*e));
-        g_hash_table_insert(geometry_map, toplevel, e);
+        sinty_ptrmap_put(geometry_map, toplevel, e);
     }
     e->work_x = x;
     e->work_y = y;
@@ -1153,10 +1155,10 @@ static void tiling_handle_tileable(void *data,
     (void)data;
     (void)mgr;
     if (!geometry_map) return;
-    struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
+    struct GeomEntry *e = sinty_ptrmap_get(geometry_map, toplevel);
     if (!e) {
         e = calloc(1, sizeof(*e));
-        g_hash_table_insert(geometry_map, toplevel, e);
+        sinty_ptrmap_put(geometry_map, toplevel, e);
     }
     e->tileable = tileable != 0;
     e->tileable_got = 1;
@@ -1275,7 +1277,7 @@ static void pip_handle_shown(void *data,
         struct zsingularity_pip_manager_v1 *manager) {
     (void)data;
     (void)manager;
-    if (wl_debug()) g_message("[PiP] compositor view ready");
+    if (wl_debug()) fprintf(stderr, "[PiP] compositor view ready\n");
 }
 
 static void pip_handle_failed(void *data,
@@ -1294,7 +1296,7 @@ static void pip_handle_failed(void *data,
             message = "no window in the selected region";
             break;
     }
-    g_warning("[PiP] %s", message);
+    fprintf(stderr, "[PiP] %s\n", message);
 }
 
 static const struct zsingularity_pip_manager_v1_listener pip_listener = {
@@ -1305,7 +1307,7 @@ static const struct zsingularity_pip_manager_v1_listener pip_listener = {
 static void registry_handle_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
     (void)data;
     if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
-        if (wl_debug()) g_message("[Wayland] Found Toplevel Manager");
+        if (wl_debug()) fprintf(stderr, "[Wayland] Found Toplevel Manager\n");
         ctx.toplevel_manager = wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 3);
         zwlr_foreign_toplevel_manager_v1_add_listener(ctx.toplevel_manager, &toplevel_manager_listener, NULL);
     } else if (strcmp(interface, ext_workspace_manager_v1_interface.name) == 0) {
@@ -1395,18 +1397,22 @@ static void log_wayland_dispatch_error(struct wl_display *display,
         uint32_t object_id = 0;
         uint32_t code = wl_display_get_protocol_error(display, &interface,
             &object_id);
-        g_critical("%s: protocol error %u on %s@%u", context, code,
+        fprintf(stderr, "%s: protocol error %u on %s@%u\n", context, code,
             interface ? interface->name : "unknown", object_id);
         return;
     }
-    g_critical("%s: %s", context,
-        error ? g_strerror(error) : "Wayland socket closed");
+    fprintf(stderr, "%s: %s\n", context,
+        error ? strerror(error) : "Wayland socket closed");
 }
 
-static gboolean wayland_event_source_cb(GIOChannel *source, GIOCondition condition, gpointer data) {
-    (void)source;
-    struct wl_display *display = (struct wl_display *)data;
-    if (condition & (G_IO_HUP | G_IO_ERR)) {
+int singularity_wayland_event_fd(void) {
+    return ctx.display ? wl_display_get_fd(ctx.display) : -1;
+}
+
+void singularity_wayland_handle_events(uint32_t condition) {
+    struct wl_display *display = ctx.display;
+    if (!display) return;
+    if (condition & (SINGULARITY_WAYLAND_HUP | SINGULARITY_WAYLAND_ERR)) {
         log_wayland_dispatch_error(display, "Wayland connection lost");
         exit(1);
     }
@@ -1414,7 +1420,6 @@ static gboolean wayland_event_source_cb(GIOChannel *source, GIOCondition conditi
         log_wayland_dispatch_error(display, "Wayland dispatch failed");
         exit(1);
     }
-    return TRUE;
 }
 void singularity_wayland_init(
     AppOpenedCallback opened_cb,
@@ -1436,7 +1441,7 @@ void singularity_wayland_init(
     ctx.ws_destroyed_cb = ws_destroyed_cb;
     ctx.ws_state_cb = ws_state_cb;
     ctx.user_data = user_data;
-    ctx.valid_handles = g_hash_table_new(NULL, NULL);
+    ctx.valid_handles = sinty_ptrmap_new(NULL);
     if (wl_debug()) fprintf(stderr, "[Wayland] Initializing Wayland Integration...\n");
     ctx.display = wl_display_connect(NULL);
     if (!ctx.display) {
@@ -1462,15 +1467,11 @@ void singularity_wayland_init(
         fprintf(stderr, "[Wayland] Fatal: roundtrip 2 failed, restarting\n");
         exit(1);
     }
-    int fd = wl_display_get_fd(ctx.display);
-    GIOChannel *channel = g_io_channel_unix_new(fd);
-    g_io_add_watch(channel, G_IO_IN | G_IO_HUP | G_IO_ERR, wayland_event_source_cb, ctx.display);
-    g_io_channel_unref(channel);
 }
 void singularity_wayland_activate_window(void *handle) {
     if (!ctx.seat) return;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, handle)) {
-        if (wl_debug()) g_message("[Wayland] activate_window skipped: handle %p is no longer valid", handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] activate_window skipped: handle %p is no longer valid\n", handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)handle;
@@ -1479,7 +1480,7 @@ void singularity_wayland_activate_window(void *handle) {
 }
 
 void singularity_wayland_set_maximized(void *handle, int maximized) {
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, handle)) return;
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, handle)) return;
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)handle;
     if (maximized) zwlr_foreign_toplevel_handle_v1_maximize(toplevel);
     else zwlr_foreign_toplevel_handle_v1_unset_maximize(toplevel);
@@ -1488,7 +1489,7 @@ void singularity_wayland_set_maximized(void *handle, int maximized) {
 
 int singularity_wayland_show_window_pip(void *handle) {
     if (!ctx.pip_manager || !ctx.valid_handles ||
-            !g_hash_table_contains(ctx.valid_handles, handle)) {
+            !sinty_ptrmap_has(ctx.valid_handles, handle)) {
         return 0;
     }
     zsingularity_pip_manager_v1_show_toplevel(ctx.pip_manager,
@@ -1514,15 +1515,15 @@ void singularity_wayland_close_pip(void) {
 }
 const char *singularity_wayland_get_workspace_connector(void *handle) {
     if (!workspace_group_map || !output_connector_map) return NULL;
-    struct ext_workspace_group_handle_v1 *group = g_hash_table_lookup(workspace_group_map, handle);
+    struct ext_workspace_group_handle_v1 *group = sinty_ptrmap_get(workspace_group_map, handle);
     if (!group || !group_outputs_map) return NULL;
-    GPtrArray *outputs = g_hash_table_lookup(group_outputs_map, group);
+    SintyPtrList *outputs = sinty_ptrmap_get(group_outputs_map, group);
     if (!outputs || outputs->len != 1) return NULL;
-    return g_hash_table_lookup(output_connector_map, g_ptr_array_index(outputs, 0));
+    return sinty_ptrmap_get(output_connector_map, outputs->items[0]);
 }
 
 void *singularity_wayland_get_workspace_group(void *handle) {
-    return workspace_group_map ? g_hash_table_lookup(workspace_group_map, handle) : NULL;
+    return workspace_group_map ? sinty_ptrmap_get(workspace_group_map, handle) : NULL;
 }
 
 void singularity_wayland_activate_workspace(void *handle) {
@@ -1561,11 +1562,11 @@ void singularity_wayland_assign_toplevel(void *workspace_handle, void *toplevel_
     // path, do nothing here rather than crash.
     (void) workspace_handle;
     (void) toplevel_handle;
-    if (wl_debug()) g_message("[Wayland] assign_toplevel is unsupported by the current compositor; skipping");
+    if (wl_debug()) fprintf(stderr, "[Wayland] assign_toplevel is unsupported by the current compositor; skipping\n");
 }
 void singularity_wayland_minimize_window(void* handle) {
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, handle)) {
-        if (wl_debug()) g_message("[Wayland] minimize skipped: handle %p is no longer valid", handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] minimize skipped: handle %p is no longer valid\n", handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)handle;
@@ -1573,8 +1574,8 @@ void singularity_wayland_minimize_window(void* handle) {
     wl_display_flush(ctx.display);
 }
 void singularity_wayland_unminimize_window(void* handle) {
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, handle)) {
-        if (wl_debug()) g_message("[Wayland] unminimize skipped: handle %p is no longer valid", handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] unminimize skipped: handle %p is no longer valid\n", handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)handle;
@@ -1582,8 +1583,8 @@ void singularity_wayland_unminimize_window(void* handle) {
     wl_display_flush(ctx.display);
 }
 void singularity_wayland_close_window(void* handle) {
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, handle)) {
-        if (wl_debug()) g_message("[Wayland] close skipped: handle %p is no longer valid", handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] close skipped: handle %p is no longer valid\n", handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)handle;
@@ -1593,19 +1594,19 @@ void singularity_wayland_close_window(void* handle) {
 static struct zwlr_output_configuration_v1 *current_config = NULL;
 static void config_handle_succeeded(void *data, struct zwlr_output_configuration_v1 *config) {
     (void)data;
-    if (wl_debug()) g_message("Output config: SUCCEEDED");
+    if (wl_debug()) fprintf(stderr, "Output config: SUCCEEDED\n");
     zwlr_output_configuration_v1_destroy(config);
     if (current_config == config) current_config = NULL;
 }
 static void config_handle_failed(void *data, struct zwlr_output_configuration_v1 *config) {
     (void)data;
-    g_warning("Output config: FAILED");
+    fprintf(stderr, "Output config: FAILED\n");
     zwlr_output_configuration_v1_destroy(config);
     if (current_config == config) current_config = NULL;
 }
 static void config_handle_cancelled(void *data, struct zwlr_output_configuration_v1 *config) {
     (void)data;
-    g_warning("Output config: CANCELLED");
+    fprintf(stderr, "Output config: CANCELLED\n");
     zwlr_output_configuration_v1_destroy(config);
     if (current_config == config) current_config = NULL;
 }
@@ -1622,7 +1623,7 @@ void singularity_wayland_begin_output_config(uint32_t serial) {
 void singularity_wayland_config_head(void *head_handle, int enabled, int x, int y, double scale, int transform, int mode_width, int mode_height, int mode_refresh) {
     if (!current_config) return;
     struct zwlr_output_head_v1 *head = head_handle;
-    if (wl_debug()) g_message("config_head: enabled=%d x=%d y=%d scale=%.2f mode=%dx%d@%d", enabled, x, y, scale, mode_width, mode_height, mode_refresh);
+    if (wl_debug()) fprintf(stderr, "config_head: enabled=%d x=%d y=%d scale=%.2f mode=%dx%d@%d\n", enabled, x, y, scale, mode_width, mode_height, mode_refresh);
     if (enabled) {
         struct zwlr_output_configuration_head_v1 *config_head = zwlr_output_configuration_v1_enable_head(current_config, head);
         zwlr_output_configuration_head_v1_set_position(config_head, x, y);
@@ -1671,7 +1672,7 @@ void singularity_wayland_config_head(void *head_handle, int enabled, int x, int 
 void singularity_wayland_config_head_v2(void *head_handle, int enabled, int x, int y, double scale, int transform, int mode_width, int mode_height, int mode_refresh, int adaptive_sync) {
     if (!current_config) return;
     struct zwlr_output_head_v1 *head = head_handle;
-    if (wl_debug()) g_message("config_head_v2: enabled=%d x=%d y=%d scale=%.2f mode=%dx%d@%d adaptive_sync=%d", enabled, x, y, scale, mode_width, mode_height, mode_refresh, adaptive_sync);
+    if (wl_debug()) fprintf(stderr, "config_head_v2: enabled=%d x=%d y=%d scale=%.2f mode=%dx%d@%d adaptive_sync=%d\n", enabled, x, y, scale, mode_width, mode_height, mode_refresh, adaptive_sync);
     if (enabled) {
         struct zwlr_output_configuration_head_v1 *config_head = zwlr_output_configuration_v1_enable_head(current_config, head);
         zwlr_output_configuration_head_v1_set_position(config_head, x, y);
@@ -1730,21 +1731,21 @@ int singularity_wayland_get_window_geometry(void* toplevel_handle,
     if (maximized) *maximized = 0; if (fullscreen) *fullscreen = 0;
     if (connector) *connector = NULL;
     if (!ctx.tiling_manager || !ctx.display) return 0;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) return 0;
-    if (!geometry_map) geometry_map = g_hash_table_new_full(NULL, NULL, NULL, free);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) return 0;
+    if (!geometry_map) geometry_map = sinty_ptrmap_new(free);
 
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = toplevel_handle;
-    struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
+    struct GeomEntry *e = sinty_ptrmap_get(geometry_map, toplevel);
     if (e) e->got = 0;
     zsingularity_tiling_manager_v1_get_geometry(ctx.tiling_manager, toplevel);
     wl_display_roundtrip(ctx.display); /* process the geometry event */
 
-    e = g_hash_table_lookup(geometry_map, toplevel);
+    e = sinty_ptrmap_get(geometry_map, toplevel);
     if (!e || !e->got) return 0;
     if (x) *x = e->x; if (y) *y = e->y; if (w) *w = e->w; if (h) *h = e->h;
     if (maximized) *maximized = e->maximized;
     if (fullscreen) *fullscreen = e->fullscreen;
-    if (connector) *connector = g_strdup(e->connector);
+    if (connector) *connector = sinty_wayland_strdup(e->connector);
     return 1;
 }
 
@@ -1756,16 +1757,16 @@ int singularity_wayland_get_window_workarea(void *toplevel_handle,
     if (h) *h = 0;
     if (!ctx.tiling_manager || !ctx.display) return 0;
     if (wl_proxy_get_version((struct wl_proxy *)ctx.tiling_manager) < 4) return 0;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) return 0;
-    if (!geometry_map) geometry_map = g_hash_table_new_full(NULL, NULL, NULL, free);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) return 0;
+    if (!geometry_map) geometry_map = sinty_ptrmap_new(free);
 
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = toplevel_handle;
-    struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
+    struct GeomEntry *e = sinty_ptrmap_get(geometry_map, toplevel);
     if (e) e->workarea_got = 0;
     zsingularity_tiling_manager_v1_get_workarea(ctx.tiling_manager, toplevel);
     wl_display_roundtrip(ctx.display);
 
-    e = g_hash_table_lookup(geometry_map, toplevel);
+    e = sinty_ptrmap_get(geometry_map, toplevel);
     if (!e || !e->workarea_got) return 0;
     if (x) *x = e->work_x;
     if (y) *y = e->work_y;
@@ -1826,26 +1827,26 @@ int singularity_wayland_window_is_tileable(void *toplevel_handle) {
     if (!ctx.tiling_manager || !ctx.display) return 1;
     if (wl_proxy_get_version((struct wl_proxy *)ctx.tiling_manager) < 7)
         return 1;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles,
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles,
             toplevel_handle)) return 0;
     if (!geometry_map)
-        geometry_map = g_hash_table_new_full(NULL, NULL, NULL, free);
+        geometry_map = sinty_ptrmap_new(free);
 
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = toplevel_handle;
-    struct GeomEntry *e = g_hash_table_lookup(geometry_map, toplevel);
+    struct GeomEntry *e = sinty_ptrmap_get(geometry_map, toplevel);
     if (!e || !e->tileable_got) {
         zsingularity_tiling_manager_v1_get_tileable(ctx.tiling_manager,
             toplevel);
         wl_display_roundtrip(ctx.display);
-        e = g_hash_table_lookup(geometry_map, toplevel);
+        e = sinty_ptrmap_get(geometry_map, toplevel);
     }
     return e && e->tileable_got ? e->tileable : 1;
 }
 
 void singularity_wayland_set_geometry(void* toplevel_handle, int x, int y, int width, int height) {
     if (!ctx.tiling_manager) return;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) {
-        if (wl_debug()) g_message("[Wayland] set_geometry skipped: handle %p is no longer valid", toplevel_handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] set_geometry skipped: handle %p is no longer valid\n", toplevel_handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
@@ -1861,7 +1862,7 @@ void singularity_wayland_set_geometry_animated(void* toplevel_handle, int x, int
         singularity_wayland_set_geometry(toplevel_handle, x, y, width, height);
         return;
     }
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) return;
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) return;
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
     zsingularity_tiling_manager_v1_set_geometry_animated(ctx.tiling_manager, toplevel, x, y, width, height);
     wl_display_flush(ctx.display);
@@ -1870,7 +1871,7 @@ void singularity_wayland_set_close_gesture_progress(void* toplevel_handle,
         double progress) {
     if (!ctx.tiling_manager) return;
     if (wl_proxy_get_version((struct wl_proxy *)ctx.tiling_manager) < 8) return;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles,
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles,
             toplevel_handle)) return;
     struct zwlr_foreign_toplevel_handle_v1 *toplevel =
         (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
@@ -1880,8 +1881,8 @@ void singularity_wayland_set_close_gesture_progress(void* toplevel_handle,
 }
 void singularity_wayland_set_tiled(void* toplevel_handle, uint32_t tiled) {
     if (!ctx.tiling_manager) return;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) {
-        if (wl_debug()) g_message("[Wayland] set_tiled skipped: handle %p is no longer valid", toplevel_handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] set_tiled skipped: handle %p is no longer valid\n", toplevel_handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
@@ -1898,7 +1899,7 @@ void singularity_wayland_set_scrolling_mode(uint32_t enabled) {
 void singularity_wayland_detach_tiled(void* toplevel_handle) {
     if (!ctx.tiling_manager) return;
     if (wl_proxy_get_version((struct wl_proxy *)ctx.tiling_manager) < 5) return;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles,
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles,
             toplevel_handle)) return;
     struct zwlr_foreign_toplevel_handle_v1 *toplevel =
         (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
@@ -1915,8 +1916,8 @@ void singularity_wayland_set_tiling_drop_preview(int x, int y, int width,
 }
 void singularity_wayland_snap_view(void* toplevel_handle, uint32_t direction) {
     if (!ctx.tiling_manager) return;
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) {
-        if (wl_debug()) g_message("[Wayland] snap_view skipped: handle %p is no longer valid", toplevel_handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] snap_view skipped: handle %p is no longer valid\n", toplevel_handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
@@ -1926,11 +1927,11 @@ void singularity_wayland_snap_view(void* toplevel_handle, uint32_t direction) {
 void singularity_wayland_move_to_workspace(void* toplevel_handle, uint32_t workspace_index) {
     if (!ctx.tiling_manager) return;
     if (wl_proxy_get_version((struct wl_proxy *)ctx.tiling_manager) < 3) {
-        if (wl_debug()) g_message("[Wayland] move_to_workspace unsupported by compositor (tiling < v3); skipping");
+        if (wl_debug()) fprintf(stderr, "[Wayland] move_to_workspace unsupported by compositor (tiling < v3); skipping\n");
         return;
     }
-    if (!ctx.valid_handles || !g_hash_table_contains(ctx.valid_handles, toplevel_handle)) {
-        if (wl_debug()) g_message("[Wayland] move_to_workspace skipped: handle %p is no longer valid", toplevel_handle);
+    if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) {
+        if (wl_debug()) fprintf(stderr, "[Wayland] move_to_workspace skipped: handle %p is no longer valid\n", toplevel_handle);
         return;
     }
     struct zwlr_foreign_toplevel_handle_v1 *toplevel = (struct zwlr_foreign_toplevel_handle_v1 *)toplevel_handle;
@@ -1957,18 +1958,37 @@ int singularity_wayland_set_geometry_updates(int enabled) {
 }
 
 void *singularity_wayland_window_output(void *handle) {
-    return toplevel_output_map ? g_hash_table_lookup(toplevel_output_map, handle) : NULL;
+    return toplevel_output_map ? sinty_ptrmap_get(toplevel_output_map, handle) : NULL;
 }
 
 const char *singularity_wayland_output_connector(void *output) {
-    return output_connector_map ? g_hash_table_lookup(output_connector_map, output) : NULL;
+    return output_connector_map ? sinty_ptrmap_get(output_connector_map, output) : NULL;
 }
+
+struct probe_text {
+    char *data;
+    size_t len;
+    size_t capacity;
+    int failed;
+};
 
 static void probe_handle_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
     (void)registry; (void)name; (void)version;
-    GString *s = (GString *)data;
-    g_string_append(s, interface);
-    g_string_append_c(s, '\n');
+    struct probe_text *text = data;
+    size_t length = strlen(interface);
+    if (text->failed) return;
+    if (text->len + length + 2 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        while (text->len + length + 2 > capacity) capacity *= 2;
+        char *grown = realloc(text->data, capacity);
+        if (!grown) { text->failed = 1; return; }
+        text->data = grown;
+        text->capacity = capacity;
+    }
+    memcpy(text->data + text->len, interface, length);
+    text->len += length;
+    text->data[text->len++] = '\n';
+    text->data[text->len] = '\0';
 }
 static void probe_handle_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
     (void)data; (void)registry; (void)name;
@@ -1980,18 +2000,22 @@ static const struct wl_registry_listener probe_registry_listener = {
 
 /* Returns a newline-separated list of the Wayland global interfaces the running
  * compositor advertises. Opens its own short-lived connection so it is safe to
- * call independently of the main integration. Caller frees with g_free(). */
+ * call independently of the main integration. Caller frees with free(). */
 char* singularity_wayland_list_globals(void) {
     struct wl_display *display = wl_display_connect(NULL);
-    if (!display) return g_strdup("");
+    if (!display) return sinty_wayland_strdup("");
     struct wl_registry *registry = wl_display_get_registry(display);
-    if (!registry) { wl_display_disconnect(display); return g_strdup(""); }
-    GString *s = g_string_new(NULL);
-    wl_registry_add_listener(registry, &probe_registry_listener, s);
+    if (!registry) { wl_display_disconnect(display); return sinty_wayland_strdup(""); }
+    struct probe_text text = {0};
+    wl_registry_add_listener(registry, &probe_registry_listener, &text);
     wl_display_roundtrip(display);
     wl_registry_destroy(registry);
     wl_display_disconnect(display);
-    return g_string_free(s, FALSE);
+    if (text.failed || !text.data) {
+        free(text.data);
+        return sinty_wayland_strdup("");
+    }
+    return text.data;
 }
 
 struct wl_display *singularity_wayland_display(void) {
@@ -2000,5 +2024,5 @@ struct wl_display *singularity_wayland_display(void) {
 
 int singularity_wayland_handle_is_valid(void *handle) {
     return handle && ctx.valid_handles
-        && g_hash_table_contains(ctx.valid_handles, handle);
+        && sinty_ptrmap_has(ctx.valid_handles, handle);
 }

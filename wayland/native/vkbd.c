@@ -9,9 +9,8 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include <wayland-client.h>
-#include <glib.h>
-#include <sit/sit.h>
-#include <sit/display/wayland/sitwayland.h>
+#include <stdio.h>
+#include "connection.h"
 
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "vkbd.h"
@@ -35,13 +34,43 @@ static void reg_remove(void *data, struct wl_registry *r, uint32_t name) {
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
 
 typedef struct {
-    guint code;
+    uint32_t cp;
+    unsigned int code;
     uint32_t mask;
 } LayoutKey;
 
 static struct xkb_context *xkb_ctx = NULL;
 static char *layout_text = NULL;
-static GHashTable *layout_keys = NULL;
+static LayoutKey *layout_keys = NULL;
+static size_t layout_key_count = 0;
+static size_t layout_key_capacity = 0;
+
+static size_t layout_key_slot(uint32_t cp) {
+    size_t low = 0;
+    size_t high = layout_key_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (layout_keys[middle].cp < cp) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
+static int layout_key_insert(uint32_t cp, uint32_t code, xkb_mod_mask_t mask) {
+    size_t slot = layout_key_slot(cp);
+    if (slot < layout_key_count && layout_keys[slot].cp == cp) return 1;
+    if (layout_key_count == layout_key_capacity) {
+        size_t capacity = layout_key_capacity == 0 ? 256 : layout_key_capacity * 2;
+        LayoutKey *grown = realloc(layout_keys, capacity * sizeof *grown);
+        if (grown == NULL) return 0;
+        layout_keys = grown;
+        layout_key_capacity = capacity;
+    }
+    memmove(&layout_keys[slot + 1], &layout_keys[slot], (layout_key_count - slot) * sizeof *layout_keys);
+    layout_keys[slot] = (LayoutKey) { .cp = cp, .code = code, .mask = mask };
+    layout_key_count++;
+    return 1;
+}
 
 static int memfd_with(const char *text, size_t *size_out) {
     size_t size = strlen(text) + 1;
@@ -56,57 +85,61 @@ static int memfd_with(const char *text, size_t *size_out) {
     return fd;
 }
 
-gboolean singularity_typing_set_layout(const char *layout, const char *variant) {
+int singularity_typing_set_layout(const char *layout, const char *variant) {
     if (xkb_ctx == NULL) xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (xkb_ctx == NULL) return FALSE;
+    if (xkb_ctx == NULL) return 0;
     struct xkb_rule_names names = {
         .layout = layout,
         .variant = variant,
     };
     struct xkb_keymap *keymap = xkb_keymap_new_from_names(xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (keymap == NULL) return FALSE;
+    if (keymap == NULL) return 0;
     char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
     if (text == NULL) {
         xkb_keymap_unref(keymap);
-        return FALSE;
+        return 0;
     }
-    if (layout_keys != NULL) g_hash_table_unref(layout_keys);
-    layout_keys = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
-    xkb_keycode_t min = MAX(xkb_keymap_min_keycode(keymap), 8);
-    xkb_keycode_t max = MIN(xkb_keymap_max_keycode(keymap), 255);
+    layout_key_count = 0;
+    xkb_keycode_t min = xkb_keymap_min_keycode(keymap);
+    if (min < 8) min = 8;
+    xkb_keycode_t max = xkb_keymap_max_keycode(keymap);
+    if (max > 255) max = 255;
     for (xkb_keycode_t code = min; code <= max; code++) {
         xkb_level_index_t levels = xkb_keymap_num_levels_for_key(keymap, code, 0);
         for (xkb_level_index_t level = 0; level < levels; level++) {
             const xkb_keysym_t *syms = NULL;
             if (xkb_keymap_key_get_syms_by_level(keymap, code, 0, level, &syms) != 1) continue;
-            gunichar cp = syms[0] == XKB_KEY_Return ? '\n' : syms[0] == XKB_KEY_Tab ? '\t' : xkb_keysym_to_utf32(syms[0]);
-            if (cp == 0 || g_hash_table_contains(layout_keys, GUINT_TO_POINTER(cp))) continue;
+            uint32_t cp = syms[0] == XKB_KEY_Return ? '\n' : syms[0] == XKB_KEY_Tab ? '\t' : xkb_keysym_to_utf32(syms[0]);
+            if (cp == 0) continue;
+            size_t known = layout_key_slot(cp);
+            if (known < layout_key_count && layout_keys[known].cp == cp) continue;
             xkb_mod_mask_t masks[4];
             size_t count = xkb_keymap_key_get_mods_for_level(keymap, code, 0, level, masks, 4);
             if (count == 0) continue;
-            LayoutKey *key = g_new0(LayoutKey, 1);
-            key->code = code - 8;
-            key->mask = masks[0];
-            g_hash_table_insert(layout_keys, GUINT_TO_POINTER(cp), key);
+            if (!layout_key_insert(cp, code - 8, masks[0])) {
+                free(text);
+                xkb_keymap_unref(keymap);
+                return 0;
+            }
         }
     }
     free(layout_text);
     layout_text = text;
     xkb_keymap_unref(keymap);
-    return TRUE;
+    return 1;
 }
 
-static LayoutKey *layout_key(gunichar cp) {
-    if (layout_keys == NULL) return NULL;
-    return g_hash_table_lookup(layout_keys, GUINT_TO_POINTER(cp));
+static LayoutKey *layout_key(uint32_t cp) {
+    size_t slot = layout_key_slot(cp);
+    if (slot >= layout_key_count || layout_keys[slot].cp != cp) return NULL;
+    return &layout_keys[slot];
 }
 
-gboolean singularity_typing_ready(void) {
-    if (vkbd != NULL) return TRUE;
-    SitDisplay *gdk = sit_display_get_default();
-    if (gdk == NULL || !SIT_IS_WAYLAND_DISPLAY(gdk)) return FALSE;
-    wl_disp = sit_wayland_display_get_wl_display(gdk);
-    if (wl_disp == NULL) return FALSE;
+int singularity_typing_ready(void) {
+    if (vkbd != NULL) return 1;
+    wl_disp = sinty_wayland_display();
+    if (wl_disp == NULL) return 0;
+    if (wl_disp == NULL) return 0;
     if (vk_manager == NULL) {
         struct wl_registry *reg = wl_display_get_registry(wl_disp);
         wl_registry_add_listener(reg, &reg_listener, NULL);
@@ -114,47 +147,45 @@ gboolean singularity_typing_ready(void) {
         wl_registry_destroy(reg);
     }
     if (vk_manager == NULL) {
-        g_warning("vkbd: compositor has no virtual keyboard manager");
-        return FALSE;
+        fprintf(stderr, "vkbd: compositor has no virtual keyboard manager\n");
+        return 0;
     }
-    SitSeat *gseat = sit_display_get_default_seat(gdk);
-    if (gseat == NULL) return FALSE;
-    struct wl_seat *seat = sit_wayland_seat_get_wl_seat(gseat);
-    if (seat == NULL) return FALSE;
+    struct wl_seat *seat = sinty_wayland_seat();
+    if (seat == NULL) return 0;
     vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vk_manager, seat);
     return vkbd != NULL;
 }
 
-gboolean singularity_typing_has_key(guint32 cp) {
+int singularity_typing_has_key(uint32_t cp) {
     return layout_key(cp) != NULL;
 }
 
-gboolean singularity_typing_upload(const char *custom) {
+int singularity_typing_upload(const char *custom) {
     const char *text = custom != NULL ? custom : layout_text;
-    if (text == NULL || vkbd == NULL) return FALSE;
+    if (text == NULL || vkbd == NULL) return 0;
     size_t size = 0;
     int fd = memfd_with(text, &size);
-    if (fd < 0) return FALSE;
+    if (fd < 0) return 0;
     zwp_virtual_keyboard_v1_keymap(vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t) size);
     close(fd);
     zwp_virtual_keyboard_v1_modifiers(vkbd, 0, 0, 0, 0);
     wl_display_flush(wl_disp);
-    return TRUE;
+    return 1;
 }
 
-static void press(guint code, uint32_t mask) {
+static void press(unsigned int code, uint32_t mask) {
     zwp_virtual_keyboard_v1_modifiers(vkbd, mask, 0, 0, 0);
     zwp_virtual_keyboard_v1_key(vkbd, key_time++, code, WL_KEYBOARD_KEY_STATE_PRESSED);
     zwp_virtual_keyboard_v1_key(vkbd, key_time++, code, WL_KEYBOARD_KEY_STATE_RELEASED);
     if (mask != 0) zwp_virtual_keyboard_v1_modifiers(vkbd, 0, 0, 0, 0);
 }
 
-void singularity_typing_press_layout(guint32 cp) {
+void singularity_typing_press_layout(uint32_t cp) {
     LayoutKey *key = layout_key(cp);
     if (vkbd != NULL && key != NULL) press(key->code, key->mask);
 }
 
-void singularity_typing_press_code(guint code) {
+void singularity_typing_press_code(unsigned int code) {
     if (vkbd != NULL) press(code, 0);
 }
 

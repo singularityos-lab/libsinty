@@ -1,0 +1,717 @@
+package sinty
+
+import keyfile
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.fs
+import std.json as tree
+import std.path
+import std.text
+import texts
+
+/// LocalProvider.calendar_dir.
+fn CalendarDir() String { path.Join(path.Join(userDataDir(), "singularity"), "calendar") }
+
+fn calendarMetadataPath() String { path.Join(CalendarDir(), "calendars.ini") }
+
+fn calendarLoadKeyFile(file String) keyfile.KeyFile {
+    const opened = keyfile.Open(file, keyfile.NoFlags()) else { return keyfile.New() }
+    opened
+}
+
+fn calendarSaveMetadata(meta keyfile.KeyFile) void {
+    discard gio.MkdirWithParents(CalendarDir(), 493)
+    match gio.FileSetContents(calendarMetadataPath(), bytes.FromText(meta.Text())) {
+        Ok: {}
+        Err(problem): gio.Warning("Singularity", "Failed to save calendar list: " + problem.Message)
+    }
+}
+
+struct localProviderState {
+    provider CalendarProvider
+    events col.Vec<CalendarEvent>
+    filename String
+    watch Option<FileWatch>
+    loaded bool
+    saving bool
+}
+
+@threadlocal
+var localProviders col.Map<localProviderState> = col.NewMap<localProviderState>()
+
+/// Singularity.Calendar.LocalProvider.
+struct LocalProvider {
+    key String
+
+    fn Share(self) LocalProvider { LocalProvider { key = text.Copy(self.key) } }
+
+    fn Provider(self) CalendarProvider {
+        localProviders.Edit(fn(&table col.Map<localProviderState>) CalendarProvider capture(self) {
+            var found = CalendarProvider { key = "" }
+            discard table.Visit(self.key, fn(state localProviderState) void capture(&found) { found = state.provider.Share() })
+            found
+        })
+    }
+
+    fn Name(self) String { self.Provider().Name() }
+
+    fn Id(self) String { self.Provider().Id() }
+
+    fn Color(self) String { self.Provider().Color() }
+
+    fn Filename(self) String {
+        localProviders.Edit(fn(&table col.Map<localProviderState>) String capture(self) {
+            var found = ""
+            discard table.Visit(self.key, fn(state localProviderState) void capture(&found) { found = text.Copy(state.filename) })
+            found
+        })
+    }
+
+    fn storagePath(self) String { path.Join(CalendarDir(), self.Filename()) }
+
+    fn flag(self, which i32) bool {
+        localProviders.Edit(fn(&table col.Map<localProviderState>) bool capture(self, which) {
+            var found = false
+            discard table.Visit(self.key, fn(state localProviderState) void capture(which, &found) {
+                if which == 0 { found = state.loaded }
+                if which == 1 { found = state.saving }
+            })
+            found
+        })
+    }
+
+    fn setFlag(self, which i32, value bool) void {
+        localProviders.Edit(fn(&table col.Map<localProviderState>) void capture(self, which, value) {
+            discard table.Edit(self.key, fn(&state localProviderState) void capture(which, value) {
+                if which == 0 { state.loaded = value }
+                if which == 1 { state.saving = value }
+            })
+        })
+    }
+
+    fn events(self) col.Vec<CalendarEvent> {
+        localProviders.Edit(fn(&table col.Map<localProviderState>) col.Vec<CalendarEvent> capture(self) {
+            var found = col.NewVec<CalendarEvent>()
+            discard table.Visit(self.key, fn(state localProviderState) void capture(&found) { found = CalendarCopyEvents(state.events) })
+            found
+        })
+    }
+
+    fn setEvents(self, $events col.Vec<CalendarEvent>) void {
+        var pending Option<col.Vec<CalendarEvent>> = .Some($events)
+        localProviders.Edit(fn(&table col.Map<localProviderState>) void capture(self, &pending) {
+            discard table.Edit(self.key, fn(&state localProviderState) void capture(&pending) {
+                const taken = replace pending with .None
+                const value = taken else { return }
+                state.events = value
+            })
+        })
+    }
+
+    fn storeMetadata(self) void {
+        var meta = calendarLoadKeyFile(calendarMetadataPath())
+        const provider = self.Provider()
+        const id = provider.Id()
+        discard meta.SetString(id, "name", provider.Name())
+        discard meta.SetString(id, "color", provider.Color())
+        discard meta.SetBoolean(id, "visible", provider.IsVisible())
+        calendarSaveMetadata(meta)
+    }
+
+    /// LocalProvider.set_name.
+    fn SetName(self, value String) void {
+        const trimmed = gio.StrStrip(value)
+        if trimmed == "" || value == self.Name() return
+        self.Provider().StoreName(trimmed)
+        self.storeMetadata()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// LocalProvider.set_color.
+    fn SetColor(self, value String) void {
+        if value == self.Color() return
+        self.Provider().StoreColor(value)
+        self.storeMetadata()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// LocalProvider.remember_visibility.
+    fn RememberVisibility(self) void { self.storeMetadata() }
+
+    fn ensureLoaded(self) void {
+        if self.flag(0) return
+        self.setFlag(0, true)
+        self.loadEvents()
+    }
+
+    fn loadEvents(self) void {
+        var events = col.NewVec<CalendarEvent>()
+        const id = self.Id()
+        const storage = self.storagePath()
+        const exists = fs.Exists(storage) else { false }
+        if !exists {
+            self.setEvents($events)
+            return
+        }
+        const data = match fs.ReadTextSync(storage, 67108864) {
+            Ok(found): found
+            Err(problem): {
+                discard problem
+                gio.Warning("Singularity", "Failed to load events: " + storage)
+                self.setEvents($events)
+                return
+            }
+        }
+        const parsed = tree.Parse(data) else {
+            gio.Warning("Singularity", "Failed to load events: " + storage)
+            self.setEvents($events)
+            return
+        }
+        var entries = match parsed {
+            Array(values): values
+            _: {
+                self.setEvents($events)
+                return
+            }
+        }
+        while true {
+            const item = match entries.PopFront() {
+                Some(found): found
+                None: { break }
+            }
+            var obj = match $item {
+                Object(fields): fields
+                _: { continue }
+            }
+            match localEventFromJson(&obj, id) {
+                Some(evt): events.Push($evt)
+                None: {}
+            }
+        }
+        self.setEvents($events)
+    }
+
+    fn saveEvents(self) void {
+        var writer = sjson.NewWriter(true)
+        writer.BeginArray()
+        self.events().Each(fn(index i32, evt CalendarEvent) void capture(&writer) {
+            discard index
+            localEventToJson(&writer, evt)
+        })
+        writer.EndArray()
+        self.setFlag(1, true)
+        match gio.FileSetContents(self.storagePath(), bytes.FromText(writer.Text())) {
+            Ok: {}
+            Err(problem): gio.Warning("Singularity", "Failed to save events: " + problem.Message)
+        }
+        const held = self.Share()
+        discard sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture($held) {
+            held.setFlag(1, false)
+            false
+        })
+    }
+
+    fn getEvents(self, start gio.DateTime, end gio.DateTime) col.Vec<CalendarEvent> {
+        self.ensureLoaded()
+        CalendarExpand(self.events(), start, end, self.Id(), self.Color())
+    }
+
+    /// LocalProvider.find_event.
+    fn FindEvent(self, eventId String) Option<CalendarEvent> {
+        self.ensureLoaded()
+        const id = self.Id()
+        var found Option<CalendarEvent> = .None
+        self.events().Each(fn(index i32, evt CalendarEvent) void capture(eventId, id, &found) {
+            discard index
+            if found.IsSome() return
+            if text.Equal(evt.Id, eventId) {
+                var copy = evt.Clone()
+                copy.CalendarId = text.Copy(id)
+                found = .Some($copy)
+            }
+        })
+        found
+    }
+
+    fn importFile(self, file String) Result<void, String> {
+        self.ensureLoaded()
+        const contents = match gio.FileGetContents(file) {
+            Ok(found): found
+            Err(problem): { return .Err(text.Copy(problem.Message)) }
+        }
+        const source = contents.Text() else { return .Err("The file is not text") }
+        const doc = IcsParse(source)
+        const id = self.Id()
+        var events = self.events()
+        doc.Events.Each(fn(index i32, parsed CalendarEvent) void capture(id, &events) {
+            discard index
+            var evt = parsed.Clone()
+            evt.Color = ""
+            evt.CalendarId = text.Copy(id)
+            var replaced = false
+            var i = 0
+            while i < events.Len() && !replaced {
+                const at = i
+                discard events.Edit(at, fn(&existing CalendarEvent) void capture(evt, &replaced) {
+                    if text.Equal(existing.Id, evt.Id) {
+                        existing = evt.Clone()
+                        replaced = true
+                    }
+                })
+                i += 1
+            }
+            if !replaced { events.Push($evt) }
+        })
+        self.setEvents($events)
+        if doc.Events.Len() > 0 {
+            self.saveEvents()
+            self.Provider().EmitEventsChanged()
+        }
+        .Ok
+    }
+
+    fn exportFile(self, file String) Result<void, String> {
+        self.ensureLoaded()
+        match gio.FileSetContents(file, bytes.FromText(IcsSerialize(self.events(), "PUBLISH"))) {
+            Ok: .Ok
+            Err(problem): .Err(text.Copy(problem.Message))
+        }
+    }
+
+    /// LocalProvider.add_event.
+    fn AddEvent(self, evt CalendarEvent) void {
+        self.ensureLoaded()
+        var events = self.events()
+        events.Push(localStored(evt))
+        self.setEvents($events)
+        self.saveEvents()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// LocalProvider.delete_event.
+    fn DeleteEvent(self, eventId String) void {
+        self.ensureLoaded()
+        var events = self.events()
+        var index = -1
+        events.Each(fn(i i32, evt CalendarEvent) void capture(eventId, &index) {
+            if index < 0 && text.Equal(evt.Id, eventId) { index = i }
+        })
+        if index < 0 return
+        discard events.RemoveAt(index)
+        self.setEvents($events)
+        self.saveEvents()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// LocalProvider.update_event.
+    fn UpdateEvent(self, evt CalendarEvent) void {
+        self.ensureLoaded()
+        var events = self.events()
+        var index = -1
+        events.Each(fn(i i32, existing CalendarEvent) void capture(evt, &index) {
+            if index < 0 && text.Equal(existing.Id, evt.Id) { index = i }
+        })
+        if index < 0 return
+        discard events.Edit(index, fn(&existing CalendarEvent) void capture(evt) { existing = localStored(evt) })
+        self.setEvents($events)
+        self.saveEvents()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// LocalProvider.delete.
+    fn Delete(self) void {
+        const storage = self.storagePath()
+        const exists = fs.Exists(storage) else { false }
+        if exists {
+            match fs.RemoveFile(storage) {
+                Ok: {}
+                Err(problem): {
+                    discard problem
+                    gio.Warning("Singularity", "Failed to delete calendar storage: " + storage)
+                }
+            }
+        }
+        var meta = calendarLoadKeyFile(calendarMetadataPath())
+        const id = self.Id()
+        if meta.HasGroup(id) { discard meta.RemoveGroup(id) }
+        calendarSaveMetadata(meta)
+    }
+
+    fn startMonitor(self) void {
+        const held = self.Share()
+        const watch = WatchPath(self.storagePath(), false, fn(name String, other String, event FileEvent) void capture($held) {
+            discard name
+            discard other
+            if held.flag(1) return
+            const relevant = match event {
+                ChangesDone: true
+                Created: true
+                Deleted: true
+                _: false
+            }
+            if !relevant || !held.flag(0) return
+            held.loadEvents()
+            held.Provider().EmitEventsChanged()
+        })
+        var pending Option<FileWatch> = watch
+        localProviders.Edit(fn(&table col.Map<localProviderState>) void capture(self, &pending) {
+            discard table.Edit(self.key, fn(&state localProviderState) void capture(&pending) {
+                state.watch = replace pending with .None
+            })
+        })
+    }
+}
+
+/// new LocalProvider(name, id, filename, color).
+fn NewLocalProvider(name String, id String, filename String, color String) LocalProvider {
+    const meta = calendarLoadKeyFile(calendarMetadataPath())
+    var shownName = text.Copy(name)
+    var shownColor = text.Copy(color)
+    var visible = true
+    if meta.HasGroup(id) && meta.HasKey(id, "name") {
+        match meta.String(id, "name") {
+            Ok(found): { shownName = found }
+            Err(_): {}
+        }
+    }
+    if meta.HasGroup(id) && meta.HasKey(id, "color") {
+        match meta.String(id, "color") {
+            Ok(found): { shownColor = found }
+            Err(_): {}
+        }
+    }
+    if meta.HasGroup(id) && meta.HasKey(id, "visible") {
+        match meta.Boolean(id, "visible") {
+            Ok(found): { visible = found }
+            Err(_): {}
+        }
+    }
+    const key = "local-provider-" + format.U64(NewStateId())
+    const ownerKey = text.Copy(key)
+    const local = LocalProvider { key = text.Copy(key) }
+    const forEvents = local.Share()
+    const forImport = local.Share()
+    const forAdd = local.Share()
+    const forDelete = local.Share()
+    const forUpdate = local.Share()
+    const forFind = local.Share()
+    const forExport = local.Share()
+    const ops = CalendarProviderOps {
+        GetEvents = fn($start gio.DateTime, $end gio.DateTime, $done fn($Result<col.Vec<CalendarEvent>, String>) void) void capture($forEvents) {
+            done(.Ok(forEvents.getEvents(start, end)))
+        }
+        ImportFile = fn(file String, $done fn($Result<void, String>) void) void capture($forImport) { done(forImport.importFile(file)) }
+        VisibilityChanged = .None
+        AddEvent = .Some(fn(evt CalendarEvent) void capture($forAdd) { forAdd.AddEvent(evt) })
+        DeleteEvent = .Some(fn(eventId String) void capture($forDelete) { forDelete.DeleteEvent(eventId) })
+        UpdateEvent = .Some(fn(evt CalendarEvent) void capture($forUpdate) { forUpdate.UpdateEvent(evt) })
+        FindEvent = .Some(fn(eventId String) Option<CalendarEvent> capture($forFind) { forFind.FindEvent(eventId) })
+        ExportFile = .Some(fn(file String, $done fn($Result<void, String>) void) void capture($forExport) { done(forExport.exportFile(file)) })
+    }
+    const provider = NewCalendarProvider(id, shownName, shownColor, visible, .Local, $ops)
+    const state = localProviderState {
+        provider = provider events = col.NewVec<CalendarEvent>() filename = text.Copy(filename) watch = .None loaded = false saving = false
+    }
+    var pending Option<localProviderState> = .Some($state)
+    localProviders.Edit(fn(&table col.Map<localProviderState>) void capture(ownerKey, &pending) {
+        const taken = replace pending with .None
+        const value = taken else { return }
+        table.Set(ownerKey, $value)
+    })
+    discard gio.MkdirWithParents(CalendarDir(), 493)
+    local.startMonitor()
+    local
+}
+
+/// provider as LocalProvider.
+fn LocalProviderFrom(provider CalendarProvider) Option<LocalProvider> {
+    localProviders.Edit(fn(&table col.Map<localProviderState>) Option<LocalProvider> capture(provider) {
+        var found Option<LocalProvider> = .None
+        table.Each(fn(key String, state localProviderState) void capture(provider, &found) {
+            if text.Equal(state.provider.key, provider.key) { found = .Some(LocalProvider { key = text.Copy(key) }) }
+        })
+        found
+    })
+}
+
+/// LocalProvider.register_all.
+fn LocalProviderRegisterAll(manager CalendarManager) void {
+    discard gio.MkdirWithParents(CalendarDir(), 493)
+    match manager.GetProvider("local-provider") {
+        Some(found): { discard found }
+        None: manager.RegisterProvider(NewLocalProvider("Local", "local-provider", "local.json", "#3584e4").Provider())
+    }
+    var reader = match fs.OpenDir(CalendarDir()) {
+        Ok(found): found
+        Err(problem): {
+            discard problem
+            gio.Warning("Singularity", "Failed to list local calendars: " + CalendarDir())
+            return
+        }
+    }
+    var names = texts.NewList()
+    while true {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        names.Append($name)
+    }
+    discard reader.Close()
+    var i = 0
+    while i < names.Len() {
+        const file = names.At(i)
+        i += 1
+        if !text.EndsWith(file, ".json") || file == "local.json" continue
+        const baseName = texts.Slice(file, 0, text.ByteLen(file) - 5)
+        const calId = "local-" + baseName
+        match manager.GetProvider(calId) {
+            Some(found): {
+                discard found
+                continue
+            }
+            None: {}
+        }
+        manager.RegisterProvider(NewLocalProvider(baseName, calId, file, CalendarGenerateColor(baseName)).Provider())
+    }
+}
+
+/// LocalProvider.create.
+fn LocalProviderCreate(manager CalendarManager, displayName String, color String) LocalProvider {
+    const slug = texts.Replace(gio.Utf8Strdown(displayName), " ", "-")
+    var cleaned = ""
+    var i u64 = 0
+    const size = text.ByteLen(slug)
+    while i < size {
+        var step = icsCharSize(texts.ByteAt(slug, i))
+        if i + step > size { step = size - i }
+        const piece = texts.Slice(slug, i, i + step)
+        const code = gio.Utf8GetChar(piece, 0)
+        if gio.UnicharIsAlnum(code) || piece == "-" || piece == "_" { cleaned = cleaned + piece }
+        i += step
+    }
+    var baseName = text.Copy(cleaned)
+    if baseName == "" { baseName = "calendar" }
+    var candidate = text.Copy(baseName)
+    var n = 2
+    while true {
+        const taken = match manager.GetProvider("local-" + candidate) {
+            Some(found): {
+                discard found
+                true
+            }
+            None: false
+        }
+        const exists = fs.Exists(path.Join(CalendarDir(), candidate + ".json")) else { false }
+        if !taken && !exists break
+        candidate = baseName + "-" + format.I64(i64.From(n))
+        n += 1
+    }
+    const local = NewLocalProvider(displayName, "local-" + candidate, candidate + ".json", color)
+    local.storeMetadata()
+    local.ensureLoaded()
+    local.saveEvents()
+    manager.RegisterProvider(local.Provider())
+    local
+}
+
+/// LocalProvider.expand.
+fn CalendarExpand(
+    source col.Vec<CalendarEvent>, start gio.DateTime, end gio.DateTime, calendarId String, fallbackColor String
+) col.Vec<CalendarEvent> {
+    var result = col.NewVec<CalendarEvent>()
+    source.Each(fn(index i32, evt CalendarEvent) void capture(start, end, calendarId, fallbackColor, &result) {
+        discard index
+        if !evt.IsRecurring() {
+            if evt.StartTime.Compare(end) < 0 && evt.EndTime.Compare(start) > 0 {
+                var copy = evt.Clone()
+                copy.CalendarId = text.Copy(calendarId)
+                if copy.Color == "" { copy.Color = text.Copy(fallbackColor) }
+                result.Push($copy)
+            }
+            return
+        }
+        const rule = RecurrenceRuleParse(.Some(text.Copy(evt.Recurrence))) else { return }
+        const duration = evt.EndTime.Difference(evt.StartTime)
+        const occurrences = rule.Occurrences(evt.StartTime, start, end, .Some(CalendarCopyTexts(evt.Exdates)), duration, 2147483647)
+        occurrences.Each(fn(i i32, occurrence gio.DateTime) void capture(evt, duration, calendarId, fallbackColor, &result) {
+            discard i
+            var copy = evt.Clone()
+            copy.StartTime = occurrence.Clone()
+            match occurrence.Add(duration) {
+                Some(finish): { copy.EndTime = finish }
+                None: {}
+            }
+            copy.OccurrenceStart = .Some(occurrence.Clone())
+            copy.CalendarId = text.Copy(calendarId)
+            if copy.Color == "" { copy.Color = text.Copy(fallbackColor) }
+            result.Push($copy)
+        })
+    })
+    result
+}
+
+fn localStored(evt CalendarEvent) CalendarEvent {
+    var copy = evt.Clone()
+    copy.OccurrenceStart = .None
+    copy
+}
+
+fn localTakeTexts(&obj tree.Object, key String) texts.List {
+    var list = texts.NewList()
+    const taken = sjson.TakeArray(&obj, key) else { return list }
+    var array = taken
+    while true {
+        const item = match array.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match sjson.TextOf(item) {
+            Some(value): list.Append($value)
+            None: {}
+        }
+    }
+    list
+}
+
+fn localEventFromJson(&obj tree.Object, calendarId String) Option<CalendarEvent> {
+    const startText = sjson.TakeText(&obj, "start_time", "")
+    if startText == "" return .None
+    const parsedStart = gio.NewDateTimeFromIso8601(startText, .Some(gio.NewTimeZoneLocal())) else { return .None }
+    const start = parsedStart.ToLocal() else { return .None }
+    const later = start.AddHours(1) else { return .None }
+    var end = later
+    match gio.NewDateTimeFromIso8601(sjson.TakeText(&obj, "end_time", ""), .Some(gio.NewTimeZoneLocal())) {
+        Some(parsedEnd): {
+            match parsedEnd.ToLocal() {
+                Some(local): { end = local }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    var evt = NewCalendarEvent(start, end)
+    evt.Id = sjson.TakeText(&obj, "id", "")
+    if evt.Id == "" { evt.Id = gio.UuidStringRandom() }
+    evt.Title = sjson.TakeText(&obj, "title", "")
+    evt.Description = sjson.TakeText(&obj, "description", "")
+    evt.Color = sjson.TakeText(&obj, "color", "")
+    evt.Location = sjson.TakeText(&obj, "location", "")
+    evt.Recurrence = sjson.TakeText(&obj, "recurrence", "")
+    evt.Organizer = sjson.TakeText(&obj, "organizer", "")
+    evt.OrganizerName = sjson.TakeText(&obj, "organizer_name", "")
+    evt.CalendarId = text.Copy(calendarId)
+    evt.AllDay = sjson.TakeBool(&obj, "all_day", false)
+    evt.Exdates = localTakeTexts(&obj, "exdates")
+    match sjson.TakeArray(&obj, "alarms") {
+        Some(found): {
+            var alarms = found
+            while true {
+                const item = match alarms.PopFront() {
+                    Some(value): value
+                    None: { break }
+                }
+                const minutes = i32.From(sjson.IntOf(item)) else { 0 }
+                evt.Alarms.Push(minutes)
+            }
+        }
+        None: {}
+    }
+    match sjson.TakeArray(&obj, "attendees") {
+        Some(found): {
+            var people = found
+            while true {
+                const item = match people.PopFront() {
+                    Some(value): value
+                    None: { break }
+                }
+                var person = match $item {
+                    Object(fields): fields
+                    _: { continue }
+                }
+                var status = sjson.TakeText(&person, "status", "")
+                if status == "" { status = "NEEDS-ACTION" }
+                const role = sjson.TakeText(&person, "role", "")
+                var attendee = NewCalendarAttendee(sjson.TakeText(&person, "email", ""), sjson.TakeText(&person, "name", ""), status)
+                if role != "" { attendee.Role = text.Copy(role) }
+                evt.Attendees.Push($attendee)
+            }
+        }
+        None: {}
+    }
+    .Some(evt)
+}
+
+fn localEventToJson(&writer sjson.Writer, evt CalendarEvent) void {
+    writer.BeginObject()
+    writer.SetMemberName("id")
+    writer.AddStringValue(evt.Id)
+    writer.SetMemberName("title")
+    writer.AddStringValue(evt.Title)
+    writer.SetMemberName("description")
+    writer.AddStringValue(evt.Description)
+    writer.SetMemberName("color")
+    writer.AddStringValue(evt.Color)
+    writer.SetMemberName("all_day")
+    writer.AddBooleanValue(evt.AllDay)
+    writer.SetMemberName("start_time")
+    const startStamp = evt.StartTime.FormatIso8601() else { "" }
+    writer.AddStringValue(startStamp)
+    writer.SetMemberName("end_time")
+    const endStamp = evt.EndTime.FormatIso8601() else { "" }
+    writer.AddStringValue(endStamp)
+    if evt.Location != "" {
+        writer.SetMemberName("location")
+        writer.AddStringValue(evt.Location)
+    }
+    if evt.IsRecurring() {
+        writer.SetMemberName("recurrence")
+        writer.AddStringValue(evt.Recurrence)
+    }
+    if evt.Exdates.Len() > 0 {
+        writer.SetMemberName("exdates")
+        writer.BeginArray()
+        var i = 0
+        while i < evt.Exdates.Len() {
+            writer.AddStringValue(evt.Exdates.At(i))
+            i += 1
+        }
+        writer.EndArray()
+    }
+    if evt.Alarms.Len() > 0 {
+        writer.SetMemberName("alarms")
+        writer.BeginArray()
+        evt.Alarms.Each(fn(index i32, minutes i32) void capture(&writer) {
+            discard index
+            writer.AddIntValue(i64.From(minutes))
+        })
+        writer.EndArray()
+    }
+    if evt.Organizer != "" {
+        writer.SetMemberName("organizer")
+        writer.AddStringValue(evt.Organizer)
+        writer.SetMemberName("organizer_name")
+        writer.AddStringValue(evt.OrganizerName)
+    }
+    if evt.Attendees.Len() > 0 {
+        writer.SetMemberName("attendees")
+        writer.BeginArray()
+        evt.Attendees.Each(fn(index i32, attendee CalendarAttendee) void capture(&writer) {
+            discard index
+            writer.BeginObject()
+            writer.SetMemberName("email")
+            writer.AddStringValue(attendee.Email)
+            writer.SetMemberName("name")
+            writer.AddStringValue(attendee.Name)
+            writer.SetMemberName("role")
+            writer.AddStringValue(attendee.Role)
+            writer.SetMemberName("status")
+            writer.AddStringValue(attendee.Status)
+            writer.EndObject()
+        })
+        writer.EndArray()
+    }
+    writer.EndObject()
+}

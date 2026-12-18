@@ -1,0 +1,415 @@
+package sinty
+
+import foundation.httpx
+import sit.gio as gio
+import std.bytes
+import sinty.collections as col
+import std.collections
+import std.concurrent
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn httpEmptyBytes() Result<own bytes.Bytes, String> {
+    const empty = bytes.FromText("")
+    .Ok(empty)
+}
+
+fn httpJoin(first bytes.Bytes, second bytes.Bytes, limit u64) Result<own bytes.Bytes, String> {
+    const made = bytes.NewBuilder(limit) else { return .Err("The answer is too large") }
+    var builder = made
+    builder.Write(first) else { return .Err("The answer is too large") }
+    builder.Write(second) else { return .Err("The answer is too large") }
+    const joined = builder.Finish() else { return .Err("The answer is too large") }
+    .Ok(joined)
+}
+
+fn httpByte(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else { return 0 }
+    value
+}
+
+fn httpFindCrlf(data bytes.Bytes, from u64) Option<u64> {
+    const size = data.Len() else { return .None }
+    var index = from
+    while index + 1 < size {
+        if httpByte(data, index) == 13 && httpByte(data, index + 1) == 10 return .Some(index)
+        index += 1
+    }
+    .None
+}
+
+fn httpCopyHeader(header httpx.Header) httpx.Header {
+    httpx.Header { Name = text.Copy(header.Name) Value = text.Copy(header.Value) }
+}
+
+fn httpHeaderOf(&list collections.List<httpx.Header>, index i32) Option<httpx.Header> {
+    list.At(index, httpCopyHeader)
+}
+
+fn httpHeaderIn(list col.Vec<httpx.Header>, index i32) httpx.Header {
+    var found = httpx.Header { Name = "" Value = "" }
+    list.Visit(index, fn(header httpx.Header) void capture(&found) { found = httpCopyHeader(header) })
+    found
+}
+
+fn httpCopyText(value Option<String>) Option<String> {
+    match value {
+        Some(found): .Some(text.Copy(found))
+        None: .None
+    }
+}
+
+fn httpHeaderIs(name String, wanted String) bool {
+    texts.Lower(name) == texts.Lower(wanted)
+}
+
+fn httpLineLimit() u64 { 1048576 }
+
+/// How much of a body has arrived.
+struct HttpProgress {
+    /// The bytes received so far, this piece included.
+    Received u64
+    /// The length of the whole body when the server gave it.
+    Length Option<u64>
+}
+
+struct httpSent {
+    total u64
+    limit u64
+    length Option<u64>
+
+    fn deliver(&self, piece bytes.Bytes, sink fn(bytes.Bytes, HttpProgress) Result<void, String>) Result<void, String> {
+        const size = piece.Len() else { return .Err("Could not receive") }
+        self.total += size
+        if self.total > self.limit return .Err("The answer is too large")
+        sink(piece, HttpProgress { Received = self.total Length = self.length })
+    }
+}
+
+/// The status line and headers of an answer.
+struct HttpHead {
+    /// The status code.
+    Status i32
+    /// The headers in the order they came.
+    Headers col.Vec<httpx.Header>
+    /// The length of the body when the server gave it.
+    Length Option<u64>
+    chunked bool
+
+    /// The first header with name, any case.
+    fn Header(self, name String) Option<String> {
+        var index = 0
+        while index < self.Headers.Len() {
+            const header = httpHeaderIn(self.Headers, index)
+            index += 1
+            if httpHeaderIs(header.Name, name) return .Some(text.Copy(header.Value))
+        }
+        .None
+    }
+
+    fn HeaderList(self) own collections.List<httpx.Header> {
+        var headers = collections.NewList<httpx.Header>()
+        var back = self.Headers.Len()
+        while back > 0 {
+            back -= 1
+            headers.PushFront(httpHeaderIn(self.Headers, back))
+        }
+        headers
+    }
+}
+
+struct httpTarget {
+    host String
+    port u16
+    secure bool
+    resource String
+    authority String
+}
+
+fn httpTargetOf(url String) Result<httpTarget, String> {
+    const parts = gio.ParseUriEncoded(url) else { return .Err("The address is not valid") }
+    const host = httpCopyText(parts.Host) else { return .Err("The address is not valid") }
+    if host == "" return .Err("The address is not valid")
+    const secure = parts.Scheme == "https"
+    if !secure && parts.Scheme != "http" return .Err("The address is not valid")
+    var port u16 = if secure { 443 } else { 80 }
+    var authority = if text.Contains(host, ":") { "[" + host + "]" } else { text.Copy(host) }
+    if parts.Port != -1 {
+        const given = u16.From(parts.Port) else { return .Err("The address is not valid") }
+        port = given
+        authority = authority + ":" + format.I32(parts.Port)
+    }
+    var resource = if parts.Path == "" { "/" } else { text.Copy(parts.Path) }
+    match httpCopyText(parts.Query) {
+        Some(query): { resource = resource + "?" + query }
+        None: {}
+    }
+    .Ok(httpTarget { host = host port = port secure = secure resource = resource authority = authority })
+}
+
+/// An HTTP/1.1 connection that stays open across requests to one server, as connection-based
+/// authentication such as NTLM needs. Every call blocks, so use it from a worker.
+struct HttpConnection {
+    stream own NetStream
+    pending own bytes.Bytes
+    closed bool
+    authority String
+
+    fn fill(&self) Result<bool, String> {
+        const chunk = self.stream.Read(65536) else problem { return .Err(problem) }
+        const size = chunk.Len() else { return .Err("Could not receive") }
+        if size == 0 return .Ok(false)
+        const joined = httpJoin(self.pending, chunk, httpLineLimit() + 65536) else problem { return .Err(problem) }
+        self.pending = joined
+        .Ok(true)
+    }
+
+    fn take(&self, count u64) Result<own bytes.Bytes, String> {
+        const size = self.pending.Len() else { return .Err("Could not receive") }
+        const head = self.pending.Slice(0, count) else { return .Err("Could not receive") }
+        const rest = self.pending.Slice(count, size) else { return .Err("Could not receive") }
+        self.pending = rest
+        .Ok(head)
+    }
+
+    fn line(&self) Result<String, String> {
+        while true {
+            match httpFindCrlf(self.pending, 0) {
+                Some(end): {
+                    const raw = self.take(end + 2) else problem { return .Err(problem) }
+                    const kept = raw.Slice(0, end) else { return .Err("Could not receive") }
+                    const value = kept.Text() else { return .Err("The server sent an invalid answer") }
+                    return .Ok(value)
+                }
+                None: {}
+            }
+            const size = self.pending.Len() else { return .Err("Could not receive") }
+            if size > httpLineLimit() return .Err("The server sent an invalid answer")
+            const more = self.fill() else problem { return .Err(problem) }
+            if !more return .Err("The connection was closed")
+        }
+        .Err("The connection was closed")
+    }
+
+    fn forward(&self, count u64, &sent httpSent, sink fn(bytes.Bytes, HttpProgress) Result<void, String>) Result<void, String> {
+        var left = count
+        while left > 0 {
+            const size = self.pending.Len() else { return .Err("Could not receive") }
+            if size == 0 {
+                const more = self.fill() else problem { return .Err(problem) }
+                if !more return .Err("The connection was closed")
+                continue
+            }
+            const step = if size < left { size } else { left }
+            const piece = self.take(step) else problem { return .Err(problem) }
+            sent.deliver(piece, sink) else problem { return .Err(problem) }
+            left -= step
+        }
+        .Ok
+    }
+
+    fn rest(&self, &sent httpSent, sink fn(bytes.Bytes, HttpProgress) Result<void, String>) Result<void, String> {
+        while true {
+            const size = self.pending.Len() else { return .Err("Could not receive") }
+            if size > 0 {
+                const piece = self.take(size) else problem { return .Err(problem) }
+                sent.deliver(piece, sink) else problem { return .Err(problem) }
+            }
+            const more = self.fill() else problem { return .Err(problem) }
+            if !more break
+        }
+        self.closed = true
+        .Ok
+    }
+
+    fn chunked(&self, &sent httpSent, sink fn(bytes.Bytes, HttpProgress) Result<void, String>) Result<void, String> {
+        while true {
+            const sizeLine = self.line() else problem { return .Err(problem) }
+            const cut = texts.Cut(texts.Trim(sizeLine), ";")
+            const digits = text.Copy(cut.Before)
+            const size = texts.ParseUnsigned(texts.Trim(digits), 16, 64) else { return .Err("The server sent an invalid answer") }
+            if size == 0 {
+                while true {
+                    const trailer = self.line() else problem { return .Err(problem) }
+                    if trailer == "" break
+                }
+                break
+            }
+            self.forward(size, &sent, sink) else problem { return .Err(problem) }
+            const end = self.line() else problem { return .Err(problem) }
+            if end != "" return .Err("The server sent an invalid answer")
+        }
+        .Ok
+    }
+
+    fn send(&self, &request httpx.Request) Result<void, String> {
+        if self.closed return .Err("The connection was closed")
+        const target = httpTargetOf(request.URL) else problem { return .Err(problem) }
+        if target.authority != self.authority return .Err("The address is outside this connection")
+        const length = request.Body.Len() else { return .Err("The request is not valid") }
+        var head = request.Method + " " + target.resource + " HTTP/1.1\r\nHost: " + target.authority + "\r\n"
+        var index = 0
+        while index < request.Headers.Len() {
+            const header = httpHeaderOf(&request.Headers, index) else { break }
+            index += 1
+            if httpHeaderIs(header.Name, "Host") || httpHeaderIs(header.Name, "Content-Length") continue
+            head = head + header.Name + ": " + header.Value + "\r\n"
+        }
+        if length > 0 || request.Method == "POST" || request.Method == "PUT" {
+            head = head + "Content-Length: " + format.U64(length) + "\r\n"
+        }
+        head = head + "\r\n"
+        self.stream.Write(bytes.FromText(head)) else problem { return .Err(problem) }
+        self.stream.Write(request.Body)
+    }
+
+    fn head(&self) Result<HttpHead, String> {
+        const statusLine = self.line() else problem { return .Err(problem) }
+        const fields = texts.Split(statusLine, 32)
+        if fields.Len() < 2 || !text.StartsWith(statusLine, "HTTP/1.") {
+            return .Err("The server sent an invalid answer")
+        }
+        const status = parse.I32(fields.At(1)) else { return .Err("The server sent an invalid answer") }
+        var found = col.NewVec<httpx.Header>()
+        var contentLength Option<u64> = .None
+        var chunkedBody = false
+        while true {
+            const raw = self.line() else problem { return .Err(problem) }
+            if raw == "" break
+            const at = text.Find(raw, ":") else { continue }
+            if at == 0 continue
+            const name = texts.Slice(raw, 0, at)
+            const value = texts.Trim(texts.Slice(raw, at + 1, text.ByteLen(raw)))
+            if httpHeaderIs(name, "Content-Length") {
+                const parsed = parse.U64(value) else { return .Err("The server sent an invalid answer") }
+                contentLength = .Some(parsed)
+            }
+            if httpHeaderIs(name, "Transfer-Encoding") && text.Contains(texts.Lower(value), "chunked") {
+                chunkedBody = true
+            }
+            if httpHeaderIs(name, "Connection") && text.Contains(texts.Lower(value), "close") {
+                self.closed = true
+            }
+            found.Push(httpx.Header { Name = name Value = value })
+        }
+        if status >= 100 && status < 200 return self.head()
+        .Ok(HttpHead { Status = status Headers = found Length = contentLength chunked = chunkedBody })
+    }
+
+    fn body(
+        &self,
+        method String,
+        head HttpHead,
+        limit u64,
+        sink fn(bytes.Bytes, HttpProgress) Result<void, String>
+    ) Result<void, String> {
+        if method == "HEAD" || head.Status == 204 || head.Status == 304 return .Ok
+        var sent = httpSent { total = 0 limit = limit length = head.Length }
+        if head.chunked return self.chunked(&sent, sink)
+        match head.Length {
+            Some(size): {
+                if size > limit return .Err("The answer is too large")
+                return self.forward(size, &sent, sink)
+            }
+            None: {}
+        }
+        self.rest(&sent, sink)
+    }
+
+    /// Sends request on this connection and reads the whole answer, without following redirects.
+    fn Exchange(&self, &request httpx.Request) Result<httpx.Response, String> {
+        self.send(&request) else problem { return .Err(problem) }
+        const head = self.head() else problem { return .Err(problem) }
+        const opened = bytes.NewBuilder(request.MaximumResponseSize) else { return .Err("The answer is too large") }
+        var collected = opened
+        self.body(request.Method, head, request.MaximumResponseSize, fn(piece bytes.Bytes, progress HttpProgress) Result<void, String> capture(&collected) {
+            discard progress
+            collected.Write(piece) else { return .Err("The answer is too large") }
+            .Ok
+        }) else problem { return .Err(problem) }
+        const body = collected.Finish() else { return .Err("The answer is too large") }
+        .Ok(httpx.Response { Status = head.Status Headers = head.HeaderList() Body = body })
+    }
+
+    /// Sends request on this connection and hands the answer's body to sink a piece at a time once
+    /// accept, told the status line and headers, lets it through.
+    fn ExchangeStreaming(
+        &self,
+        &request httpx.Request,
+        accept fn(HttpHead) Result<bool, String>,
+        sink fn(bytes.Bytes, HttpProgress) Result<void, String>
+    ) Result<HttpHead, String> {
+        self.send(&request) else problem { return .Err(problem) }
+        const head = self.head() else problem { return .Err(problem) }
+        const wanted = accept(head) else problem { return .Err(problem) }
+        if !wanted {
+            self.closed = true
+            return .Ok(head)
+        }
+        self.body(request.Method, head, request.MaximumResponseSize, sink) else problem { return .Err(problem) }
+        .Ok(head)
+    }
+
+    /// Tells whether the server kept the connection open for another request.
+    fn Open(self) bool {
+        !self.closed
+    }
+}
+
+/// Opens a connection to the server of url, over verified TLS for https.
+fn OpenHttpConnection(url String, timeoutSeconds u32) Result<own HttpConnection, String> {
+    const target = httpTargetOf(url) else problem { return .Err(problem) }
+    const stream = OpenNetStream(target.host, target.port, target.secure, false, timeoutSeconds) else problem {
+        return .Err(problem)
+    }
+    const pending = httpEmptyBytes() else problem { return .Err(problem) }
+    .Ok(own HttpConnection { stream = stream pending = pending closed = false authority = text.Copy(target.authority) })
+}
+
+fn httpRedirect(status i32) bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Sends request and hands the body of the final answer to sink a piece at a time, following
+/// redirects as the request allows. accept sees the head of the final answer first and may refuse
+/// its body. Gives up between pieces once stop is requested. Blocks: call it from a worker.
+fn HttpStream(
+    $request httpx.Request,
+    stop concurrent.Cancellation,
+    accept fn(HttpHead) Result<bool, String>,
+    sink fn(bytes.Bytes, HttpProgress) Result<void, String>
+) Result<HttpHead, String> {
+    var outgoing = request
+    const seconds = u32.From(outgoing.Timeout.Seconds()) else { 60 }
+    var hops u64 = 0
+    while true {
+        if stop.IsRequested() return .Err("Cancelled")
+        const opened = OpenHttpConnection(outgoing.URL, seconds) else problem { return .Err(problem) }
+        var connection = opened
+        const follow = outgoing.FollowRedirects
+        const head = connection.ExchangeStreaming(
+            &outgoing,
+            fn(found HttpHead) Result<bool, String> capture(follow, accept) {
+                if follow && httpRedirect(found.Status) && found.Header("Location").IsSome() return .Ok(false)
+                accept(found)
+            },
+            fn(piece bytes.Bytes, progress HttpProgress) Result<void, String> capture(stop, sink) {
+                if stop.IsRequested() return .Err("Cancelled")
+                sink(piece, progress)
+            }
+        ) else problem { return .Err(problem) }
+        if !follow || !httpRedirect(head.Status) return .Ok(head)
+        const location = head.Header("Location") else { return .Ok(head) }
+        hops += 1
+        if hops > outgoing.MaximumRedirects return .Err("The server redirected too many times")
+        const next = gio.UriResolveRelativeEncoded(outgoing.URL, location) else { return .Err("The server sent an invalid address") }
+        outgoing.URL = next
+        if head.Status == 303 || ((head.Status == 301 || head.Status == 302) && outgoing.Method == "POST") {
+            outgoing.Method = "GET"
+            outgoing.Body = bytes.FromText("")
+        }
+    }
+    .Err("The server redirected too many times")
+}

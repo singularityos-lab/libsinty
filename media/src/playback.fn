@@ -2,10 +2,7 @@ package sinty.media
 
 import sinty
 import sinty.i18n
-import sit.display
-import sit.glib
-import sit.gobject
-import sit.gst
+import sit
 import std.format
 
 fn readyOffset() u64 {
@@ -41,21 +38,9 @@ fn PlaybackCodeCount() u64 {
     7
 }
 
-fn errorKey() String {
-    "media-error"
-}
 
-fn titleKey() String {
-    "media-title"
-}
 
-fn artistKey() String {
-    "media-artist"
-}
 
-fn albumKey() String {
-    "media-album"
-}
 
 fn second() i64 {
     1000000000
@@ -111,7 +96,7 @@ struct MediaPlayback {
     // The position in nanoseconds.
     Position i64
     // The cover art embedded in the tags, if any.
-    Cover Option<display.Texture>
+    Cover Option<sit.Texture>
     // The title from the tags, or empty.
     Title String
     // The artist from the tags, or empty.
@@ -124,14 +109,15 @@ struct MediaPlayback {
     Muted bool
     // The linear volume between 0 and 1.
     Volume f64
-    playbin gst.Element
+    player u64
     emitter sinty.Emitter
     base u64
     ticker u32
+    watch u32
 
     // Tells whether the pipeline could be created.
     fn Available(self) bool {
-        !self.playbin.IsNull()
+        self.player != 0
     }
 
     // Opens a file or stream; without autoplay the first frame is shown and
@@ -143,28 +129,25 @@ struct MediaPlayback {
         }
         self.Stop()
         self.Uri = uri + ""
-        const pointer = self.playbin.Pointer()
-        gobject.SetStringProperty(pointer, "uri", uri)
-        gobject.SetBoolProperty(pointer, "mute", self.Muted)
-        gobject.SetDoubleProperty(pointer, "volume", self.Volume)
+        playerSetUri(self.player, uri)
+        self.applyMuted()
+        self.applyVolume()
         if autoplay {
-            discard self.playbin.SetState(.Playing)
+            self.setState(statePlaying())
             self.Playing = true
             self.startTicking()
             return
         }
-        discard self.playbin.SetState(.Paused)
+        self.setState(statePaused())
     }
 
     // Stops playback and releases the stream.
     fn Stop(&self) void {
         self.stopTicking()
         if self.Available() {
-            discard self.playbin.SetState(.Null)
-            const pointer = self.playbin.Pointer()
-            sinty.SetObjectText(pointer, titleKey(), "")
-            sinty.SetObjectText(pointer, artistKey(), "")
-            sinty.SetObjectText(pointer, albumKey(), "")
+            self.setState(stateNull())
+            // SAFETY: player is a live handle owned by this playback.
+            unsafe { mediaPlayerClearTags(self.player) }
         }
         self.Video.Clear()
         self.Playing = false
@@ -185,7 +168,7 @@ struct MediaPlayback {
         if self.Duration > 0 && self.Position >= self.Duration {
             self.Seek(0, true)
         }
-        discard self.playbin.SetState(.Playing)
+        self.setState(statePlaying())
         self.Playing = true
         self.startTicking()
     }
@@ -193,7 +176,7 @@ struct MediaPlayback {
     // Pauses playback.
     fn Pause(&self) void {
         if !self.Available() || self.Uri == "" return
-        discard self.playbin.SetState(.Paused)
+        self.setState(statePaused())
         self.Playing = false
         self.stopTicking()
         self.updatePosition()
@@ -211,8 +194,28 @@ struct MediaPlayback {
     // Mutes or unmutes the audio.
     fn SetMuted(&self, muted bool) void {
         self.Muted = muted
+        self.applyMuted()
+    }
+
+    fn applyMuted(self) void {
         if !self.Available() return
-        gobject.SetBoolProperty(self.playbin.Pointer(), "mute", muted)
+        var muted = 0
+        if self.Muted {
+            muted = 1
+        }
+        // SAFETY: player is a live handle owned by this playback.
+        unsafe { mediaPlayerSetMute(self.player, muted) }
+    }
+
+    fn applyVolume(self) void {
+        if !self.Available() return
+        // SAFETY: player is a live handle owned by this playback.
+        unsafe { mediaPlayerSetVolume(self.player, self.Volume) }
+    }
+
+    fn setState(self, state i32) void {
+        // SAFETY: player is a live handle owned by this playback.
+        unsafe { discard mediaPlayerSetState(self.player, state) }
     }
 
     // Sets the linear volume, kept between 0 and 1.
@@ -225,21 +228,13 @@ struct MediaPlayback {
             level = 1.0
         }
         self.Volume = level
-        if !self.Available() return
-        gobject.SetDoubleProperty(self.playbin.Pointer(), "volume", level)
+        self.applyVolume()
     }
 
     // Seeks to a position in nanoseconds; accurate lands on the exact frame
     // instead of the nearest key frame.
     fn Seek(&self, target i64, accurate bool) void {
         if !self.Available() return
-        var flags = gst.SeekFlagsFlush()
-        if accurate {
-            flags = flags | gst.SeekFlagsAccurate()
-        }
-        if !accurate {
-            flags = flags | gst.SeekFlagsKeyUnit() | gst.SeekFlagsSnapNearest()
-        }
         var clamped = target
         if self.Duration > 0 && clamped > self.Duration {
             clamped = self.Duration
@@ -247,7 +242,14 @@ struct MediaPlayback {
         if clamped < 0 {
             clamped = 0
         }
-        if self.playbin.SeekSimple(.Time, flags, clamped) {
+        var exact = 0
+        if accurate {
+            exact = 1
+        }
+        var sought = false
+        // SAFETY: player is a live handle owned by this playback.
+        unsafe { sought = mediaPlayerSeek(self.player, clamped, exact) != 0 }
+        if sought {
             self.Position = clamped
         }
         if !self.Playing {
@@ -324,12 +326,14 @@ struct MediaPlayback {
 
     fn drop(&self) void {
         self.stopTicking()
-        if !self.Available() return
-        discard self.playbin.SetState(.Null)
-        match self.playbin.GetBus() {
-            Some(bus): bus.RemoveSignalWatch()
-            None: {}
+        if self.watch != 0 {
+            discard sit.RemoveSource(self.watch)
+            self.watch = 0
         }
+        if !self.Available() return
+        // SAFETY: player came from mediaPlayerNew and is released by this drop alone.
+        unsafe { mediaPlayerFree(self.player) }
+        self.player = 0
     }
 
     fn startTicking(&self) void {
@@ -337,26 +341,22 @@ struct MediaPlayback {
         if self.ticker != 0 return
         const emitter = self.emitter
         const code = self.base + tickOffset()
-        self.ticker = glib.TimeoutAddFull(
-            0,
-            250,
-            fn() bool capture(emitter, code) {
-                emitter.Emit(code)
-                true
-            }
-        )
+        self.ticker = sit.AddTimeout(sit.PriorityDefault(), 250, $fn() bool capture(emitter, code) {
+            emitter.Emit(code)
+            true
+        })
     }
 
     fn stopTicking(&self) void {
         self.Video.Stop()
         if self.ticker == 0 return
-        discard glib.SourceRemove(self.ticker)
+        discard sit.RemoveSource(self.ticker)
         self.ticker = 0
     }
 
     fn updatePosition(&self) void {
         if !self.Available() return
-        match self.playbin.QueryPosition(.Time) {
+        match playerQuery(self.player, false) {
             Some(found): { self.Position = found }
             None: {}
         }
@@ -367,7 +367,7 @@ struct MediaPlayback {
 
     fn updateDuration(&self) void {
         if !self.Available() return
-        match self.playbin.QueryDuration(.Time) {
+        match playerQuery(self.player, true) {
             Some(found): {
                 if found > 0 {
                     self.Duration = found
@@ -379,7 +379,9 @@ struct MediaPlayback {
 
     fn becameReady(&self) void {
         if !self.Available() return
-        const tracks = gobject.GetIntProperty(self.playbin.Pointer(), "n-video")
+        var tracks i32 = 0
+        // SAFETY: player is a live handle owned by this playback.
+        unsafe { tracks = mediaPlayerVideoTracks(self.player) }
         self.HasVideo = tracks > 0
         self.updateDuration()
         self.updatePosition()
@@ -399,22 +401,21 @@ struct MediaPlayback {
     }
 
     fn readTags(&self) void {
-        const pointer = self.playbin.Pointer()
         if self.Title == "" {
-            self.Title = sinty.ObjectText(pointer, titleKey())
+            self.Title = playerText(self.player, textTitle())
         }
         if self.Artist == "" {
-            self.Artist = sinty.ObjectText(pointer, artistKey())
+            self.Artist = playerText(self.player, textArtist())
         }
         if self.Album == "" {
-            self.Album = sinty.ObjectText(pointer, albumKey())
+            self.Album = playerText(self.player, textAlbum())
         }
     }
 
     fn takeCover(&self, event sinty.Event) void {
         if hasCover(self.Cover) return
-        if !event.HasItem() return
-        self.Cover = .Some(display.TextureFrom(event.ItemPointer(), false))
+        const texture = event.Texture() else { return }
+        self.Cover = .Some(texture)
     }
 
     fn failure(self) String {
@@ -424,7 +425,7 @@ struct MediaPlayback {
                 "element is missing."
             )
         }
-        sinty.ObjectText(self.playbin.Pointer(), errorKey())
+        playerText(self.player, textError())
     }
 }
 
@@ -461,80 +462,47 @@ fn twoDigits(value i64) String {
     format.I64(value)
 }
 
-fn watchBus(playbin gst.Element, emitter sinty.Emitter, base u64) void {
-    const bus = match playbin.GetBus() {
-        Some(found): found
-        None: { return }
-    }
-    bus.AddSignalWatch()
-    const pointer = playbin.Pointer()
-    discard gst.ConnectMessageOf(
-        bus,
-        "async-done",
-        fn(message gst.Message) void capture(emitter, base) {
-            discard message
-            emitter.Emit(base + readyOffset())
-        }
-    )
-    discard gst.ConnectMessageOf(
-        bus,
-        "duration-changed",
-        fn(message gst.Message) void capture(emitter, base) {
-            discard message
-            emitter.Emit(base + durationOffset())
-        }
-    )
-    discard gst.ConnectMessageOf(
-        bus,
-        "eos",
-        fn(message gst.Message) void capture(emitter, base) {
-            discard message
-            emitter.Emit(base + endOffset())
-        }
-    )
-    discard gst.ConnectMessageOf(
-        bus,
-        "error",
-        fn(message gst.Message) void capture(emitter, base, pointer) {
-            const problem = gst.MessageError(message)
-            sinty.SetObjectText(pointer, errorKey(), problem.Message)
-            emitter.Emit(base + failOffset())
-        }
-    )
-    discard gst.ConnectMessageOf(
-        bus,
-        "tag",
-        fn(message gst.Message) void capture(emitter, base, pointer) {
-            readMessageTags(message, emitter, base, pointer)
-        }
-    )
+fn watchBus(player u64, emitter sinty.Emitter, base u64) u32 {
+    var descriptor i32 = -1
+    // SAFETY: player is a live handle; the descriptor belongs to its bus.
+    unsafe { descriptor = mediaPlayerBusFd(player) }
+    if descriptor < 0 return 0
+    sit.AddFd(sit.PriorityDefault(), descriptor, 1, $fn(ready u32) bool capture(player, emitter, base) {
+        discard ready
+        drainBus(player, emitter, base)
+        true
+    })
 }
 
-fn readMessageTags(
-    message gst.Message,
-    emitter sinty.Emitter,
-    base u64,
-    pointer *void
-) void {
-    const tags = gst.MessageTags(message)
-    keepTag(pointer, titleKey(), tags, "title")
-    keepTag(pointer, artistKey(), tags, "artist")
-    keepTag(pointer, albumKey(), tags, "album")
-    emitter.Emit(base + tagOffset())
-    match gst.TagSample(tags, "image") {
-        Some(sample): {
-            emitCover(sample, emitter, base + coverOffset())
-            return
-        }
-        None: {}
-    }
-    match gst.TagSample(tags, "preview-image") {
-        Some(sample): emitCover(sample, emitter, base + coverOffset())
-        None: {}
+fn drainBus(player u64, emitter sinty.Emitter, base u64) void {
+    var kind = messageReady()
+    while kind != messageNone() {
+        // SAFETY: the watch is removed before the player is released.
+        unsafe { kind = mediaPlayerNextMessage(player) }
+        postMessage(player, emitter, base, kind)
     }
 }
 
-fn hasCover(cover Option<display.Texture>) bool {
+fn postMessage(player u64, emitter sinty.Emitter, base u64, kind i32) void {
+    if kind == messageReady() {
+        emitter.Emit(base + readyOffset())
+    }
+    if kind == messageDuration() {
+        emitter.Emit(base + durationOffset())
+    }
+    if kind == messageEnd() {
+        emitter.Emit(base + endOffset())
+    }
+    if kind == messageError() {
+        emitter.Emit(base + failOffset())
+    }
+    if kind == messageTags() {
+        emitter.Emit(base + tagOffset())
+        emitCover(player, emitter, base + coverOffset())
+    }
+}
+
+fn hasCover(cover Option<sit.Texture>) bool {
     match cover {
         Some(found): {
             discard found
@@ -544,25 +512,10 @@ fn hasCover(cover Option<display.Texture>) bool {
     }
 }
 
-fn keepTag(pointer *void, key String, tags gst.TagList, tag String) void {
-    if sinty.ObjectText(pointer, key) != "" return
-    match gst.TagText(tags, tag) {
-        Some(found): sinty.SetObjectText(pointer, key, found)
-        None: {}
-    }
-}
-
-fn emitCover(sample gst.Sample, emitter sinty.Emitter, code u64) void {
-    const buffer = match sample.GetBuffer() {
-        Some(found): found
-        None: { return }
-    }
-    const block = match gst.BufferNativeBytes(buffer) {
-        Some(found): found
-        None: { return }
-    }
-    match display.NewTextureFromNativeBytes(block) {
-        Ok(texture): emitter.EmitWith(code, texture)
+fn emitCover(player u64, emitter sinty.Emitter, code u64) void {
+    const block = playerCover(player) else { return }
+    match sit.NewTextureFromBytes(block) {
+        Ok(texture): emitter.EmitWith(code, .Texture(texture))
         Err(_): {}
     }
 }
@@ -570,22 +523,15 @@ fn emitCover(sample gst.Sample, emitter sinty.Emitter, code u64) void {
 // Creates a playback; its messages are posted from base through base plus
 // PlaybackCodeCount.
 fn NewMediaPlayback(emitter sinty.Emitter, base u64) MediaPlayback {
-    // Without GStreamer the playbin is missing and Available reports it.
-    discard gst.Init()
     var video = NewVideoFrames()
-    const playbin = match gst.ElementFactoryMake("playbin", "") {
-        Some(found): found
-        None: noElement()
+    var player u64 = 0
+    var watch u32 = 0
+    if nativeAvailable() {
+        // SAFETY: the video handle is live or zero; the player keeps its own reference to the sink.
+        unsafe { player = mediaPlayerNew(video.video) }
     }
-    if !playbin.IsNull() {
-        if !video.Sink.IsNull() {
-            gobject.SetObjectProperty(
-                playbin.Pointer(),
-                "video-sink",
-                video.Sink.Pointer()
-            )
-        }
-        watchBus(playbin, emitter, base)
+    if player != 0 {
+        watch = watchBus(player, emitter, base)
     }
     MediaPlayback {
         Video = video
@@ -602,9 +548,10 @@ fn NewMediaPlayback(emitter sinty.Emitter, base u64) MediaPlayback {
         Loop = false
         Muted = false
         Volume = 1.0
-        playbin = playbin
+        player = player
         emitter = emitter
         base = base
         ticker = 0
+        watch = watch
     }
 }

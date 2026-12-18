@@ -1,73 +1,108 @@
 package sinty.services
 
-import reals
 import sinty
-import sit.glib
+import sit
 import std.text
 
-export c var powerProfilesManagerState usize as sinty_power_profiles_manager = 0
+struct powerProfilesState {
+    started bool
+    available bool
+    hasProfile bool
+    profile String
+    busName String
+    probing bool
+    watch u32
+    changed sinty.Handlers
+}
+
+@threadlocal
+var powerProfiles powerProfilesState = powerProfilesState {
+    started = false available = false hasProfile = false profile = "" busName = "" probing = false watch = 0
+    changed = sinty.NewHandlers()
+}
+
+fn powerProfilesRead<T>(read fn(&powerProfilesState) T) T {
+    powerProfiles.Edit(fn(&state powerProfilesState) T capture(read) { read(&state) })
+}
+
+fn powerProfilesChange(change fn(&powerProfilesState) void) void {
+    powerProfiles.Edit(fn(&state powerProfilesState) void capture(change) { change(&state) })
+}
+
+fn powerProfilesSetProfile(profile String) void {
+    powerProfilesChange(fn(&state powerProfilesState) void capture(profile) {
+        state.hasProfile = true
+        state.profile = text.Copy(profile)
+    })
+}
 
 // Follows the active power profile of whichever power profiles daemon
 // runs, and sets it.
 struct PowerProfilesManager {
-    pointer *void
-
-    fn handle(self) PowerProfilesManager {
-        PowerProfilesManager { pointer = self.pointer }
-    }
-
     // Tells whether a power profiles daemon answers.
     fn Available(self) bool {
-        sinty.ObjectNumber(self.pointer, "available", 0.0) != 0.0
+        powerProfilesRead<bool>(fn(&state powerProfilesState) bool { state.available })
     }
 
     // Returns the active profile: power-saver, balanced or performance.
     fn ActiveProfile(self) String {
-        if !sinty.ObjectHas(self.pointer, "profile") return "balanced"
-        sinty.ObjectText(self.pointer, "profile")
+        powerProfilesRead<String>(fn(&state powerProfilesState) String {
+            if !state.hasProfile return "balanced"
+            text.Copy(state.profile)
+        })
     }
 
     // Returns the bus name of the daemon in use, or an empty text.
     fn ServiceName(self) String {
-        sinty.ObjectText(self.pointer, "service")
+        powerProfilesRead<String>(fn(&state powerProfilesState) String { text.Copy(state.busName) })
     }
 
     // Calls a handler whenever the profile or the availability changes.
     fn OnProfileChanged(self, $handler fn() void) void {
-        sinty.OnObjectEvent(self.pointer, "profile-changed", $handler)
+        discard self.ConnectProfileChanged($handler)
     }
 
     // Calls handler whenever the active profile changes; returns an id for DisconnectProfileChanged.
     fn ConnectProfileChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.pointer, "profile-changed", $handler)
+        var pending Option<fn() void> = .Some(handler)
+        powerProfilesRead<i32>(fn(&state powerProfilesState) i32 capture(&pending) {
+            const added = replace pending with .None
+            const found = added else { return -1 }
+            state.changed.Add($found)
+        })
     }
 
     // Removes a handler added with ConnectProfileChanged.
     fn DisconnectProfileChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.pointer, "profile-changed", id)
+        powerProfilesChange(fn(&state powerProfilesState) void capture(id) { state.changed.Remove(id) })
     }
 
     fn changed(self) void {
-        sinty.EmitObjectEvent(self.pointer, "profile-changed")
+        const handlers = powerProfilesRead<sinty.HandlerBatch>(fn(&state powerProfilesState) sinty.HandlerBatch {
+            state.changed.Take()
+        })
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        powerProfilesChange(fn(&state powerProfilesState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.changed.Restore($found)
+        })
     }
 
     fn setAvailable(self, value bool) void {
-        var number = 0.0
-        if value {
-            number = 1.0
-        }
-        sinty.SetObjectNumber(self.pointer, "available", number)
+        powerProfilesChange(fn(&state powerProfilesState) void capture(value) { state.available = value })
     }
 
     fn start(self) void {
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: {
-                glib.Warning("", "PowerProfilesManager: no system bus")
+                sit.Warning("", "PowerProfilesManager: no system bus")
                 return
             }
         }
-        const manager = self.handle()
+        const manager = PowerProfilesManager {}
         var index usize = 0
         while index < 2 {
             const candidate = PowerProfilesBackend(index)
@@ -90,21 +125,15 @@ struct PowerProfilesManager {
     }
 
     fn probe(self) void {
-        if sinty.ObjectHas(self.pointer, "probing") return
-        const bus = match sinty.SystemBus() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        sinty.SetObjectText(self.pointer, "probing", "1")
-        const manager = self.handle()
-        ReadPowerProfile(bus, fn(state PowerProfileState) void capture(
-                manager
-            ) {
-                sinty.ForgetObjectData(manager.pointer, "probing")
-                manager.probed(state)
-            })
+        const busy = powerProfilesRead<bool>(fn(&state powerProfilesState) bool { state.probing })
+        if busy return
+        const bus = sinty.SystemBus() else { return }
+        powerProfilesChange(fn(&state powerProfilesState) void { state.probing = true })
+        const manager = PowerProfilesManager {}
+        ReadPowerProfile(bus, fn(state PowerProfileState) void capture(manager) {
+            powerProfilesChange(fn(&current powerProfilesState) void { current.probing = false })
+            manager.probed(state)
+        })
     }
 
     fn probed(self, state PowerProfileState) void {
@@ -112,16 +141,12 @@ struct PowerProfilesManager {
             self.setUnavailable()
             return
         }
-        const bus = match sinty.SystemBus() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
+        const bus = sinty.SystemBus() else { return }
         if self.ServiceName() != state.ServiceName {
             self.unwatchProperties(bus)
-            sinty.SetObjectText(self.pointer, "service", state.ServiceName)
-            const manager = self.handle()
+            const busName = text.Copy(state.ServiceName)
+            powerProfilesChange(fn(&current powerProfilesState) void capture(busName) { current.busName = text.Copy(busName) })
+            const manager = PowerProfilesManager {}
             const id = WatchPowerProfile(
                 bus,
                 state.ServiceName,
@@ -130,24 +155,24 @@ struct PowerProfilesManager {
                         manager.probe()
                         return
                     }
-                    sinty.SetObjectText(manager.pointer, "profile", profile)
+                    powerProfilesSetProfile(profile)
                     manager.changed()
                 }
             )
-            sinty.SetObjectNumber(self.pointer, "watch", f64.From(id))
+            powerProfilesChange(fn(&current powerProfilesState) void capture(id) { current.watch = id })
         }
-        sinty.SetObjectText(self.pointer, "profile", state.ActiveProfile)
+        powerProfilesSetProfile(state.ActiveProfile)
         self.setAvailable(true)
         self.changed()
     }
 
     fn unwatchProperties(self, bus sinty.Bus) void {
-        const value = sinty.ObjectNumber(self.pointer, "watch", 0.0)
-        sinty.SetObjectNumber(self.pointer, "watch", 0.0)
-        if value == 0.0 return
-        const id = u32.From(reals.Whole(value)) else {
-            return
-        }
+        const id = powerProfilesRead<u32>(fn(&state powerProfilesState) u32 {
+            const found = state.watch
+            state.watch = 0
+            found
+        })
+        if id == 0 return
         bus.Unsubscribe(id)
     }
 
@@ -157,7 +182,7 @@ struct PowerProfilesManager {
             Some(bus): self.unwatchProperties(bus)
             None: {}
         }
-        sinty.SetObjectText(self.pointer, "service", "")
+        powerProfilesChange(fn(&state powerProfilesState) void { state.busName = "" })
         self.setAvailable(false)
         if was {
             self.changed()
@@ -168,46 +193,38 @@ struct PowerProfilesManager {
     fn SetProfile(self, profile String) void {
         if !self.Available() || self.ServiceName() == "" return
         const previous = self.ActiveProfile()
-        sinty.SetObjectText(self.pointer, "profile", profile)
+        powerProfilesSetProfile(profile)
         self.changed()
-        const bus = match sinty.SystemBus() {
-            Some(found): found
-            None: {
-                return
-            }
-        }
-        const manager = self.handle()
+        const bus = sinty.SystemBus() else { return }
+        const manager = PowerProfilesManager {}
         SetPowerProfile(
             bus,
             self.ServiceName(),
             profile,
             fn(problem String) void capture(manager, $previous) {
                 if problem == "" return
-                glib.Warning(
+                sit.Warning(
                     "",
                     "PowerProfilesManager: set_profile failed: " + problem
                 )
-                sinty.SetObjectText(manager.pointer, "profile", previous)
+                powerProfilesSetProfile(previous)
                 manager.probe()
             }
         )
     }
 }
 
-fn powerProfilesManagerObject() *void {
-    // SAFETY: a process-wide variable on the main thread.
-    unsafe {
-        return sinty.SharedStateObject(addressOf(powerProfilesManagerState))
-    }
-}
-
 // Returns the power profiles manager of the process, started on first
 // use.
 fn PowerProfilesManagerDefault() PowerProfilesManager {
-    const pointer = powerProfilesManagerObject()
-    const manager = PowerProfilesManager { pointer = pointer }
-    if sinty.ObjectHas(pointer, "started") return manager
-    sinty.SetObjectText(pointer, "started", "1")
-    manager.start()
+    const manager = PowerProfilesManager {}
+    const first = powerProfilesRead<bool>(fn(&state powerProfilesState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if first {
+        manager.start()
+    }
     manager
 }

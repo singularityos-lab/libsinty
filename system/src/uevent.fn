@@ -1,88 +1,135 @@
 package sinty.system
 
-import sit.glib
-import sit.gobject
+import sit
+import std.text
 import texts
 
-extern c fn udevClientNew(subsystems **u8) *void as g_udev_client_new
+extern c fn udevNewNative() *void as udev_new
 
-extern c fn udevSplit(
-    text *const u8,
-    separator *const u8,
-    limit i32
-) **u8 as g_strsplit
+extern c fn udevUnrefNative(udev *void) *void as udev_unref
 
-extern c fn udevFreeVector(vector **u8) void as g_strfreev
+extern c fn udevMonitorNewNative(udev *void, name *const u8) *void as udev_monitor_new_from_netlink
 
-extern c fn udevDeviceSubsystem(
-    device *void
-) *const u8 as g_udev_device_get_subsystem
+extern c fn udevMonitorUnrefNative(monitor *void) *void as udev_monitor_unref
 
-extern c fn udevDeviceName(device *void) *const u8 as g_udev_device_get_name
+extern c fn udevMonitorMatchNative(
+    monitor *void,
+    subsystem *const u8,
+    devtype *const u8
+) i32 as udev_monitor_filter_add_match_subsystem_devtype
 
-fn udevNull() *void {
-    // SAFETY: a null pointer is only compared.
-    unsafe {
-        return pointerFromAddress<*void>(0)
-    }
-}
+extern c fn udevMonitorEnableNative(monitor *void) i32 as udev_monitor_enable_receiving
+
+extern c fn udevMonitorFdNative(monitor *void) i32 as udev_monitor_get_fd
+
+extern c fn udevMonitorReceiveNative(monitor *void) *void as udev_monitor_receive_device
+
+extern c fn udevDeviceUnrefNative(device *void) *void as udev_device_unref
+
+extern c fn udevDeviceActionNative(device *void) *const u8 as udev_device_get_action
+
+extern c fn udevDeviceSubsystemNative(device *void) *const u8 as udev_device_get_subsystem
+
+extern c fn udevDeviceSysnameNative(device *void) *const u8 as udev_device_get_sysname
 
 fn udevText(pointer *const u8) String {
     // SAFETY: the text is only compared with null before being copied.
     unsafe {
         if isNull(pointerCast<*void>(pointer)) return ""
     }
-    glib.TextFromPointer(pointer)
+    texts.TextFromPointer(pointer)
 }
 
-// Watches kernel device events of some subsystems, such as backlight and
-// drm. The handler gets the action, the subsystem and the device name.
-// Returns the watching client with a reference the caller keeps for as
-// long as the watch lasts, or null when udev is not available.
-//
-// SAFETY: the caller owns the returned reference and releases it once.
-fn WatchUevents(
-    subsystems texts.List,
-    $handler fn(String, String, String) void
-) *void {
-    const joined = glib.NewCText(texts.Join(subsystems, "\n"))
-    const separator = glib.NewCText("\n")
-    var client = udevNull()
-    // SAFETY: the vector is copied by the client and freed here.
+fn udevNull() *void {
+    // SAFETY: a null pointer is only compared and replaced.
     unsafe {
-        const vector = udevSplit(joined.Pointer(), separator.Pointer(), -1)
-        client = udevClientNew(vector)
-        udevFreeVector(vector)
+        return null<*void>()
     }
-    if isNull(client) return client
-    const callback = cCallback<
-    extern c fn(*void, *const u8, *void, *void) void
-    >(
-        fn(source *void, happened *const u8, device *void) void capture(
-            $handler
-        ) {
-            discard source
-            // SAFETY: the device is alive for the signal.
+}
+
+/// A watch on kernel device events; it lasts until Stop.
+struct UeventWatch {
+    udev *void
+    monitor *void
+    source u32
+
+    /// Removes the watch and releases the udev monitor.
+    fn Stop(self) void {
+        discard sit.RemoveSource(self.source)
+        // SAFETY: the monitor and the udev context were created by WatchUevents and are released once.
+        unsafe {
+            discard udevMonitorUnrefNative(self.monitor)
+            discard udevUnrefNative(self.udev)
+        }
+    }
+}
+
+fn udevMatch(monitor *void, subsystem String) void {
+    const slash = text.Find(subsystem, "/")
+    match slash {
+        Some(at): {
+            const head = text.Slice(subsystem, 0, at) else { "" }
+            const tail = text.Slice(subsystem, at + 1, text.ByteLen(subsystem)) else { "" }
+            const name = texts.NewCText(head)
+            const devtype = texts.NewCText(tail)
+            // SAFETY: the monitor is live and the texts are NUL terminated for the call.
             unsafe {
-                handler(
-                    udevText(happened),
-                    udevText(udevDeviceSubsystem(device)),
-                    udevText(udevDeviceName(device))
-                )
+                discard udevMonitorMatchNative(monitor, name.Pointer(), devtype.Pointer())
             }
-        },
-        userData = 4
-    )
-    const trampoline = $callback.IntoNative()
-    // SAFETY: the client frees the closure when it is released.
-    unsafe {
-        discard gobject.Connect(
-            client,
-            "uevent",
-            pointerAddress(trampoline.Function),
-            trampoline.Data,
-            pointerAddress(trampoline.Destroy)
-        )
+        }
+        None: {
+            const name = texts.NewCText(subsystem)
+            // SAFETY: the monitor is live, the text is NUL terminated and a null devtype matches every type.
+            unsafe {
+                discard udevMonitorMatchNative(monitor, name.Pointer(), null<*const u8>())
+            }
+        }
     }
-    client
+}
+
+/// Watches kernel device events of some subsystems, such as backlight and drm, as GUdevClient does: each entry is a
+/// subsystem or subsystem/devtype, and an empty list watches every device. The handler gets the action, the subsystem
+/// and the device name on the main loop. None when udev is not available.
+fn WatchUevents(subsystems texts.List, $handler fn(String, String, String) void) Option<UeventWatch> {
+    const netlink = texts.NewCText("udev")
+    var udev = udevNull()
+    var monitor = udevNull()
+    // SAFETY: udev_new and udev_monitor_new_from_netlink return owned references or null.
+    unsafe {
+        udev = udevNewNative()
+        if isNull(udev) return .None
+        monitor = udevMonitorNewNative(udev, netlink.Pointer())
+        if isNull(monitor) {
+            discard udevUnrefNative(udev)
+            return .None
+        }
+    }
+    var index = 0
+    while index < subsystems.Len() {
+        udevMatch(monitor, subsystems.At(index))
+        index += 1
+    }
+    var fd i32 = -1
+    // SAFETY: the monitor is live; receiving applies the filters added above.
+    unsafe {
+        discard udevMonitorEnableNative(monitor)
+        fd = udevMonitorFdNative(monitor)
+    }
+    const watched = monitor
+    const source = sit.AddFd(0, fd, 1, fn(condition u32) bool capture(watched, $handler) {
+        discard condition
+        // SAFETY: the monitor outlives the source, which Stop removes first; the device is released once.
+        unsafe {
+            const device = udevMonitorReceiveNative(watched)
+            if isNull(device) return true
+            handler(
+                udevText(udevDeviceActionNative(device)),
+                udevText(udevDeviceSubsystemNative(device)),
+                udevText(udevDeviceSysnameNative(device))
+            )
+            discard udevDeviceUnrefNative(device)
+        }
+        true
+    })
+    .Some(UeventWatch { udev = udev monitor = monitor source = source })
 }

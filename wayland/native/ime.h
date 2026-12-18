@@ -1,32 +1,33 @@
 #ifndef SINGULARITY_IME_H
 #define SINGULARITY_IME_H
 
-#include <glib.h>
+#include <stdint.h>
+#include "connection.h"
 
 #define SINGULARITY_IME_SHIFT (1u << 0)
 #define SINGULARITY_IME_CTRL (1u << 1)
 #define SINGULARITY_IME_ALT (1u << 2)
 #define SINGULARITY_IME_SUPER (1u << 3)
 
-typedef void (*SingularityImeKeyFunc)(guint key, guint keysym, const char *text,
-                                          gboolean pressed, guint modifiers, gpointer data);
-typedef void (*SingularityImeStateFunc)(gboolean active, const char *surrounding,
-                                        guint cursor, guint purpose, guint hint, gpointer data);
-typedef void (*SingularityImePointerFunc)(double x, double y, gpointer data);
+typedef void (*SingularityImeKeyFunc)(unsigned int key, unsigned int keysym, const char *text,
+                                          int pressed, unsigned int modifiers, void *data);
+typedef void (*SingularityImeStateFunc)(int active, const char *surrounding,
+                                        unsigned int cursor, unsigned int purpose, unsigned int hint, void *data);
+typedef void (*SingularityImePointerFunc)(double x, double y, void *data);
 
-gboolean singularity_ime_start(gpointer owner,
-                               SingularityImeKeyFunc key, gpointer kd, GDestroyNotify free_key,
-                               SingularityImeStateFunc state, gpointer sd, GDestroyNotify free_state,
-                               SingularityImePointerFunc click, gpointer pd, GDestroyNotify free_click);
-gboolean singularity_ime_owns(gpointer owner);
-void singularity_ime_stop(gpointer owner);
-void singularity_ime_set_grab(gboolean grab);
-void singularity_ime_forward_key(guint key, gboolean pressed);
-guint32 singularity_keysym_to_unicode(guint keysym);
-gboolean singularity_ime_key_forwarded(guint key);
+int singularity_ime_start(void *owner,
+                               SingularityImeKeyFunc key, void *kd, SintyDestroyFunc free_key,
+                               SingularityImeStateFunc state, void *sd, SintyDestroyFunc free_state,
+                               SingularityImePointerFunc click, void *pd, SintyDestroyFunc free_click);
+int singularity_ime_owns(void *owner);
+void singularity_ime_stop(void *owner);
+void singularity_ime_set_grab(int grab);
+void singularity_ime_forward_key(unsigned int key, int pressed);
+uint32_t singularity_keysym_to_unicode(unsigned int keysym);
+int singularity_ime_key_forwarded(unsigned int key);
 void singularity_ime_preedit(const char *text, int cursor_begin, int cursor_end);
-void singularity_ime_replace(guint delete_before, guint delete_after, const char *text);
-void singularity_ime_popup_show(const guint8 *pixels, int width, int height, int stride, int scale);
+void singularity_ime_replace(unsigned int delete_before, unsigned int delete_after, const char *text);
+void singularity_ime_popup_show(const uint8_t *pixels, int width, int height, int stride, int scale);
 void singularity_ime_popup_hide(void);
 
 #endif

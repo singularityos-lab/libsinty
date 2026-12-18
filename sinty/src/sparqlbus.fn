@@ -1,0 +1,360 @@
+package sinty
+
+import linux
+import sinty.collections as col
+import std.bytes
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn sparqlEndpointPath() String { "/org/freedesktop/Tracker3/Endpoint" }
+fn sparqlEndpointIface() String { "org.freedesktop.Tracker3.Endpoint" }
+
+/// TrackerSparqlValueType.
+enum SparqlValueType {
+    Unbound
+    Uri
+    String
+    Integer
+    Double
+    Datetime
+    BlankNode
+    Boolean
+}
+
+fn sparqlValueType(code i64) SparqlValueType {
+    if code == 1 return .Uri
+    if code == 2 return .String
+    if code == 3 return .Integer
+    if code == 4 return .Double
+    if code == 5 return .Datetime
+    if code == 6 return .BlankNode
+    if code == 7 return .Boolean
+    .Unbound
+}
+
+struct sparqlRow {
+    types col.Vec<i64>
+    values texts.List
+}
+
+/// TrackerSparqlCursor of a bus connection: the rows an endpoint wrote for one query.
+struct SparqlCursor {
+    names texts.List
+    rows col.Vec<sparqlRow>
+    position i32
+
+    /// tracker_sparql_cursor_next.
+    fn Next(&self) bool {
+        if self.position + 1 >= self.rows.Len() {
+            self.position = self.rows.Len()
+            return false
+        }
+        self.position += 1
+        true
+    }
+
+    /// tracker_sparql_cursor_get_n_columns.
+    fn NColumns(self) i32 { self.names.Len() }
+
+    /// tracker_sparql_cursor_get_variable_name.
+    fn GetVariableName(self, column i32) String {
+        if column < 0 || column >= self.names.Len() return ""
+        self.names.At(column)
+    }
+
+    /// tracker_sparql_cursor_get_string.
+    fn GetString(self, column i32) String {
+        var found = ""
+        if self.position < 0 return found
+        self.rows.Visit(self.position, fn(row sparqlRow) void capture(column, &found) {
+            if column >= 0 && column < row.values.Len() { found = row.values.At(column) }
+        })
+        found
+    }
+
+    /// tracker_sparql_cursor_get_value_type.
+    fn GetValueType(self, column i32) SparqlValueType {
+        var code i64 = 0
+        if self.position < 0 return .Unbound
+        self.rows.Visit(self.position, fn(row sparqlRow) void capture(column, &code) {
+            if column >= 0 && column < row.types.Len() {
+                row.types.Visit(column, fn(value i64) void capture(&code) { code = value })
+            }
+        })
+        sparqlValueType(code)
+    }
+}
+
+/// TrackerSparqlConnection over D-Bus, as tracker_sparql_connection_bus_new.
+struct SparqlConnection {
+    bus Bus
+    serviceName String
+    objectPath String
+
+    fn share(self) SparqlConnection {
+        SparqlConnection { bus = self.bus.Share() serviceName = text.Copy(self.serviceName) objectPath = text.Copy(self.objectPath) }
+    }
+
+    /// tracker_sparql_connection_query_async: runs a SELECT and reads the rows the endpoint writes to a pipe.
+    fn QueryAsync(self, sparql String, $cancellation Option<concurrent.Cancellation>, $done fn($Result<SparqlCursor, String>) void) void {
+        const pipe = linux.Pipe() else problem {
+            done(.Err(linux.Describe(problem)))
+            return
+        }
+        const reader = pipe.Reader
+        const id = sparqlQueryBegin($done)
+        const dataId = text.Copy(id)
+        discard RunWithResult<Result<col.Vec<sparqlRow>, String>>(fn() Result<col.Vec<sparqlRow>, String> capture(reader) {
+            const data = sparqlDrain(reader) else problem { return .Err(problem) }
+            sparqlRows(data)
+        }, fn(rows Result<col.Vec<sparqlRow>, String>) void capture($dataId) {
+            sparqlQueryData(dataId, rows)
+        })
+        var arguments = NewVariantBuilder("a{sv}")
+        const parameters = VariantTuple3(VariantText(sparql), VariantHandle(0), arguments.End())
+        const token = sparqlCopyCancellation(cancellation)
+        const namesId = text.Copy(id)
+        self.bus.CallPassingDescriptor(self.serviceName, self.objectPath, sparqlEndpointIface(), "Query", parameters, pipe.Writer, 0, -1, $cancellation,
+            fn(reply Option<Variant>, problem String) void capture($namesId, $token) {
+                match reply {
+                    Some(value): sparqlQueryNames(namesId, .Ok(value.At(0).Strings()), token)
+                    None: sparqlQueryNames(namesId, .Err(text.Copy(problem)), token)
+                }
+            })
+        linux.CloseDescriptor(pipe.Writer)
+    }
+}
+
+fn sparqlCopyCancellation(source Option<concurrent.Cancellation>) Option<concurrent.Cancellation> {
+    match source {
+        Some(token): .Some(token.Clone())
+        None: .None
+    }
+}
+
+/// tracker_sparql_connection_bus_new_async: binds an endpoint on the session bus once it answers a ping.
+fn SparqlConnectionBusNewAsync(serviceName String, objectPath Option<String>, $done fn(Result<SparqlConnection, String>) void) void {
+    const bus = SessionBusResult() else problem {
+        done(.Err(problem))
+        return
+    }
+    var path = sparqlEndpointPath()
+    match objectPath {
+        Some(found): { path = text.Copy(found) }
+        None: {}
+    }
+    const caller = bus.Share()
+    const pingPath = text.Copy(path)
+    const connection = SparqlConnection { bus = bus serviceName = text.Copy(serviceName) objectPath = path }
+    caller.CallWith(serviceName, pingPath, "org.freedesktop.DBus.Peer", "Ping", VariantTuple0(), 0, -1,
+        fn(reply Option<Variant>, problem String) void capture($connection, $done) {
+            match reply {
+                Some(answered): {
+                    discard answered
+                    done(.Ok(connection.share()))
+                }
+                None: done(.Err(text.Copy(problem)))
+            }
+        })
+}
+
+fn sparqlDrain(reader i32) Result<own bytes.Bytes, String> {
+    const opened = bytes.NewBuilder(65536) else {
+        linux.CloseDescriptor(reader)
+        return .Err("Out of memory")
+    }
+    var builder = opened
+    while true {
+        const chunk = linux.ReadSome(reader, 65536) else problem {
+            linux.CloseDescriptor(reader)
+            return .Err(linux.Describe(problem))
+        }
+        const size = chunk.Len() else { 0 }
+        if size == 0 break
+        builder.Write(chunk) else {
+            linux.CloseDescriptor(reader)
+            return .Err("Out of memory")
+        }
+    }
+    linux.CloseDescriptor(reader)
+    const finished = builder.Finish() else { return .Err("Out of memory") }
+    .Ok(finished)
+}
+
+fn sparqlInt32(data bytes.Bytes, at u64) Option<i64> {
+    const total = data.Len() else { return .None }
+    if at + 4 > total return .None
+    var value u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        const byte = data.At(at + index) else { return .None }
+        const wide = byte
+        value = value | (wide << (index * 8))
+        index += 1
+    }
+    const signed = i64.From(value) else { return .None }
+    if value >= 2147483648 return .Some(signed - 4294967296)
+    .Some(signed)
+}
+
+fn sparqlRows(data bytes.Bytes) Result<col.Vec<sparqlRow>, String> {
+    var rows = col.NewVec<sparqlRow>()
+    const total = data.Len() else { return .Err("Unexpected end of the result stream") }
+    var at u64 = 0
+    while at < total {
+        const columns = sparqlInt32(data, at) else { return .Err("Unexpected end of the result stream") }
+        at += 4
+        if columns <= 0 return .Err("Invalid column count in the result stream")
+        const count = u64.From(columns) else { return .Err("Invalid column count in the result stream") }
+        var types = col.NewVec<i64>()
+        var offsets = col.NewVec<i64>()
+        var index u64 = 0
+        while index < count {
+            const kind = sparqlInt32(data, at + index * 4) else { return .Err("Unexpected end of the result stream") }
+            types.Push(kind)
+            index += 1
+        }
+        at += count * 4
+        index = 0
+        while index < count {
+            const offset = sparqlInt32(data, at + index * 4) else { return .Err("Unexpected end of the result stream") }
+            offsets.Push(offset)
+            index += 1
+        }
+        at += count * 4
+        var last i64 = 0
+        offsets.Visit(offsets.Len() - 1, fn(value i64) void capture(&last) { last = value })
+        if last < 0 return .Err("Invalid row size in the result stream")
+        const size = u64.From(last + 1) else { return .Err("Invalid row size in the result stream") }
+        if at + size > total return .Err("Unexpected end of the result stream")
+        const block = data.Slice(at, at + size) else { return .Err("Unexpected end of the result stream") }
+        at += size
+        var values = texts.NewList()
+        var start i64 = 0
+        var column = 0
+        while column < offsets.Len() {
+            var end i64 = 0
+            offsets.Visit(column, fn(value i64) void capture(&end) { end = value })
+            if end < start || end > last return .Err("Invalid offset in the result stream")
+            const from = u64.From(start) else { return .Err("Invalid offset in the result stream") }
+            const until = u64.From(end) else { return .Err("Invalid offset in the result stream") }
+            const piece = block.Slice(from, until) else { return .Err("Invalid offset in the result stream") }
+            const shown = piece.Text() else { return .Err("Invalid text in the result stream") }
+            values.Append($shown)
+            start = end + 1
+            column += 1
+        }
+        rows.Push(sparqlRow { types = types values = values })
+    }
+    .Ok(rows)
+}
+
+fn sparqlCopyRows(rows col.Vec<sparqlRow>) col.Vec<sparqlRow> {
+    var copy = col.NewVec<sparqlRow>()
+    rows.Each(fn(index i32, row sparqlRow) void capture(&copy) {
+        discard index
+        var types = col.NewVec<i64>()
+        row.types.Each(fn(at i32, value i64) void capture(&types) {
+            discard at
+            types.Push(value)
+        })
+        copy.Push(sparqlRow { types = types values = CalendarCopyTexts(row.values) })
+    })
+    copy
+}
+
+struct sparqlPending {
+    done Option<fn($Result<SparqlCursor, String>) void>
+    names Option<Result<texts.List, String>>
+    data Option<Result<col.Vec<sparqlRow>, String>>
+    cancellation Option<concurrent.Cancellation>
+}
+
+struct sparqlQueries {
+    next u64
+    pending col.Map<sparqlPending>
+}
+
+@threadlocal
+var sparqlRunning sparqlQueries = sparqlQueries { next = 0 pending = col.NewMap<sparqlPending>() }
+
+fn sparqlQueryBegin($done fn($Result<SparqlCursor, String>) void) String {
+    var callback Option<fn($Result<SparqlCursor, String>) void> = .Some($done)
+    sparqlRunning.Edit(fn(&q sparqlQueries) String capture(&callback) {
+        q.next += 1
+        const id = format.U64(q.next)
+        const held = replace callback with .None
+        q.pending.Set(text.Copy(id), sparqlPending { done = held names = .None data = .None cancellation = .None })
+        id
+    })
+}
+
+fn sparqlQueryNames(id String, $names Result<texts.List, String>, cancellation Option<concurrent.Cancellation>) void {
+    var value Option<Result<texts.List, String>> = .Some($names)
+    sparqlRunning.Edit(fn(&q sparqlQueries) void capture(id, &value, cancellation) {
+        discard q.pending.Edit(id, fn(&p sparqlPending) void capture(&value, cancellation) {
+            p.names = replace value with .None
+            p.cancellation = sparqlCopyCancellation(cancellation)
+        })
+    })
+    sparqlQueryFinish(id)
+}
+
+fn sparqlQueryData(id String, rows Result<col.Vec<sparqlRow>, String>) void {
+    var parsed Option<Result<col.Vec<sparqlRow>, String>> = .None
+    match rows {
+        Ok(found): { parsed = .Some(.Ok(sparqlCopyRows(found))) }
+        Err(problem): { parsed = .Some(.Err(text.Copy(problem))) }
+    }
+    sparqlRunning.Edit(fn(&q sparqlQueries) void capture(id, &parsed) {
+        discard q.pending.Edit(id, fn(&p sparqlPending) void capture(&parsed) { p.data = replace parsed with .None })
+    })
+    sparqlQueryFinish(id)
+}
+
+fn sparqlQueryFinish(id String) void {
+    const finished = sparqlRunning.Edit(fn(&q sparqlQueries) Option<sparqlPending> capture(id) {
+        var ready = false
+        discard q.pending.Visit(id, fn(p sparqlPending) void capture(&ready) {
+            ready = p.names.IsSome() && p.data.IsSome()
+        })
+        if !ready return .None
+        q.pending.Remove(id)
+    })
+    const pending = finished else { return }
+    var entry = pending
+    const done = replace entry.done with .None else { return }
+    const token = replace entry.cancellation with .None
+    match token {
+        Some(cancel): {
+            if cancel.IsRequested() {
+                done(.Err("Operation was cancelled"))
+                return
+            }
+        }
+        None: {}
+    }
+    const names = replace entry.names with .None
+    const data = replace entry.data with .None
+    match names {
+        Some(namesResult): {
+            match namesResult {
+                Ok(found): {
+                    match data {
+                        Some(dataResult): {
+                            match dataResult {
+                                Ok(rows): done(.Ok(SparqlCursor { names = found rows = rows position = -1 }))
+                                Err(problem): done(.Err(problem))
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                Err(problem): done(.Err(problem))
+            }
+        }
+        None: {}
+    }
+}

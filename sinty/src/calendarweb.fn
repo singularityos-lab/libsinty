@@ -1,0 +1,478 @@
+package sinty
+
+import keyfile
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.fs
+import std.path
+import std.text
+import texts
+
+fn webCalendarRefreshSeconds() i32 { 1800 }
+
+fn webCalendarListPath() String { path.Join(CalendarDir(), "subscriptions.ini") }
+
+fn webCalendarSaveList(list keyfile.KeyFile) void {
+    discard gio.MkdirWithParents(CalendarDir(), 493)
+    match gio.FileSetContentsFull(webCalendarListPath(), bytes.FromText(list.Text()), gio.FileSetContentsFlagsConsistent(), 384) {
+        Ok: {}
+        Err(problem): gio.Warning("Singularity", "Failed to save calendar subscriptions: " + problem.Message)
+    }
+}
+
+struct webCalendarState {
+    provider CalendarProvider
+    url String
+    lastError String
+    events col.Vec<CalendarEvent>
+    loaded bool
+    fetching bool
+    fetchedAt i64
+    refreshSource u32
+}
+
+@threadlocal
+var webCalendars col.Map<webCalendarState> = col.NewMap<webCalendarState>()
+
+@threadlocal
+var webCalendarListWatch Option<FileWatch> = .None
+
+/// Singularity.Calendar.WebCalendarProvider.
+struct WebCalendarProvider {
+    key String
+
+    fn Share(self) WebCalendarProvider { WebCalendarProvider { key = text.Copy(self.key) } }
+
+    fn Provider(self) CalendarProvider {
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) CalendarProvider capture(self) {
+            var found = CalendarProvider { key = "" }
+            discard table.Visit(self.key, fn(state webCalendarState) void capture(&found) { found = state.provider.Share() })
+            found
+        })
+    }
+
+    fn Name(self) String { self.Provider().Name() }
+
+    fn Id(self) String { self.Provider().Id() }
+
+    fn Color(self) String { self.Provider().Color() }
+
+    fn read(self, field i32) String {
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) String capture(self, field) {
+            var found = ""
+            discard table.Visit(self.key, fn(state webCalendarState) void capture(field, &found) {
+                if field == 0 { found = text.Copy(state.url) }
+                if field == 1 { found = text.Copy(state.lastError) }
+            })
+            found
+        })
+    }
+
+    /// WebCalendarProvider.url.
+    fn Url(self) String { self.read(0) }
+
+    /// WebCalendarProvider.last_error.
+    fn LastError(self) String { self.read(1) }
+
+    fn change(self, change fn(&webCalendarState) void) void {
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) void capture(self, change) {
+            discard table.Edit(self.key, change)
+        })
+    }
+
+    fn cachePath(self) String { path.Join(CalendarDir(), self.Id() + ".ics") }
+
+    fn store(self) void {
+        var list = calendarLoadKeyFile(webCalendarListPath())
+        const provider = self.Provider()
+        const id = provider.Id()
+        discard list.SetString(id, "name", provider.Name())
+        discard list.SetString(id, "url", self.Url())
+        discard list.SetString(id, "color", provider.Color())
+        discard list.SetBoolean(id, "visible", provider.IsVisible())
+        webCalendarSaveList(list)
+    }
+
+    /// WebCalendarProvider.set_name.
+    fn SetName(self, value String) void {
+        const trimmed = gio.StrStrip(value)
+        if trimmed == "" || value == self.Name() return
+        self.Provider().StoreName(trimmed)
+        self.store()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// WebCalendarProvider.set_color.
+    fn SetColor(self, value String) void {
+        if value == self.Color() return
+        self.Provider().StoreColor(value)
+        self.store()
+        self.Provider().EmitEventsChanged()
+    }
+
+    /// WebCalendarProvider.remember_visibility.
+    fn RememberVisibility(self) void { self.store() }
+
+    /// WebCalendarProvider.unsubscribe.
+    fn Unsubscribe(self, manager CalendarManager) void {
+        var list = calendarLoadKeyFile(webCalendarListPath())
+        const id = self.Id()
+        if list.HasGroup(id) { discard list.RemoveGroup(id) }
+        webCalendarSaveList(list)
+        discard fs.RemoveFile(self.cachePath())
+        var source u32 = 0
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) void capture(self, &source) {
+            discard table.Edit(self.key, fn(&state webCalendarState) void capture(&source) {
+                source = state.refreshSource
+                state.refreshSource = 0
+            })
+        })
+        if source != 0 { discard sit.RemoveSource(source) }
+        manager.UnregisterProvider(id)
+    }
+
+    fn apply(self, body String) void {
+        const document = IcsParse(body)
+        var events Option<col.Vec<CalendarEvent>> = .Some(CalendarCopyEvents(document.Events))
+        const now = gio.GetRealTime()
+        self.change(fn(&state webCalendarState) void capture(now, &events) {
+            const taken = replace events with .None
+            match taken {
+                Some(list): { state.events = list }
+                None: {}
+            }
+            state.fetchedAt = now
+            state.lastError = ""
+        })
+        discard gio.FileSetContents(self.cachePath(), bytes.FromText(body))
+    }
+
+    fn loadCache(self) void {
+        var already = false
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) void capture(self, &already) {
+            discard table.Edit(self.key, fn(&state webCalendarState) void capture(&already) {
+                already = state.loaded
+                state.loaded = true
+            })
+        })
+        if already return
+        match fs.ReadTextSync(self.cachePath(), 33554432) {
+            Ok(body): {
+                var events Option<col.Vec<CalendarEvent>> = .Some(CalendarCopyEvents(IcsParse(body).Events))
+                self.change(fn(&state webCalendarState) void capture(&events) {
+                    const taken = replace events with .None
+                    match taken {
+                        Some(list): { state.events = list }
+                        None: {}
+                    }
+                })
+            }
+            Err(_): {}
+        }
+        const held = self.Share()
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1800, fn() bool capture($held) {
+            held.Refresh()
+            true
+        })
+        self.change(fn(&state webCalendarState) void capture(source) { state.refreshSource = source })
+    }
+
+    fn busy(self) bool {
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) bool capture(self) {
+            var found = false
+            discard table.Visit(self.key, fn(state webCalendarState) void capture(&found) { found = state.fetching })
+            found
+        })
+    }
+
+    /// WebCalendarProvider.refresh.
+    fn Refresh(self) void {
+        if self.busy() return
+        self.change(fn(&state webCalendarState) void { state.fetching = true })
+        const held = self.Share()
+        WebCalendarDownload(self.Url(), fn($result Result<String, String>) void capture($held) {
+            match result {
+                Ok(body): {
+                    held.apply(body)
+                    held.Provider().EmitEventsChanged()
+                }
+                Err(problem): {
+                    const message = text.Copy(problem)
+                    held.change(fn(&state webCalendarState) void capture(message) { state.lastError = text.Copy(message) })
+                    gio.Warning("Singularity", "Failed to refresh calendar " + held.Name() + ": " + problem)
+                }
+            }
+            held.change(fn(&state webCalendarState) void { state.fetching = false })
+        })
+    }
+
+    fn getEvents(self, start gio.DateTime, end gio.DateTime) col.Vec<CalendarEvent> {
+        self.loadCache()
+        var fetchedAt i64 = 0
+        var events = col.NewVec<CalendarEvent>()
+        webCalendars.Edit(fn(&table col.Map<webCalendarState>) void capture(self, &fetchedAt, &events) {
+            discard table.Visit(self.key, fn(state webCalendarState) void capture(&fetchedAt, &events) {
+                fetchedAt = state.fetchedAt
+                events = CalendarCopyEvents(state.events)
+            })
+        })
+        const now = gio.GetRealTime()
+        if fetchedAt == 0 || now - fetchedAt > i64.From(webCalendarRefreshSeconds()) * 1000000 {
+            if !self.busy() {
+                self.change(fn(&state webCalendarState) void capture(now) { state.fetchedAt = now })
+                self.Refresh()
+            }
+        }
+        CalendarExpand(events, start, end, self.Id(), self.Color())
+    }
+}
+
+/// new WebCalendarProvider(id, name, url, color).
+fn NewWebCalendarProvider(id String, name String, url String, color String, visible bool) WebCalendarProvider {
+    const key = "web-calendar-" + format.U64(NewStateId())
+    const owner = text.Copy(key)
+    const web = WebCalendarProvider { key = text.Copy(key) }
+    const forEvents = web.Share()
+    const ops = CalendarProviderOps {
+        GetEvents = fn($start gio.DateTime, $end gio.DateTime, $done fn($Result<col.Vec<CalendarEvent>, String>) void) void capture($forEvents) {
+            done(.Ok(forEvents.getEvents(start, end)))
+        }
+        ImportFile = fn(file String, $done fn($Result<void, String>) void) void {
+            discard file
+            done(.Err(i18n.Tr("Subscribed calendars are read-only")))
+        }
+        VisibilityChanged = .None
+        AddEvent = .None
+        DeleteEvent = .None
+        UpdateEvent = .None
+        FindEvent = .None
+        ExportFile = .None
+    }
+    const provider = NewCalendarProvider(id, name, color, visible, .Web, $ops)
+    const state = webCalendarState {
+        provider = provider url = text.Copy(url) lastError = "" events = col.NewVec<CalendarEvent>()
+        loaded = false fetching = false fetchedAt = 0 refreshSource = 0
+    }
+    var pending Option<webCalendarState> = .Some($state)
+    webCalendars.Edit(fn(&table col.Map<webCalendarState>) void capture(owner, &pending) {
+        const taken = replace pending with .None
+        const value = taken else { return }
+        table.Set(owner, $value)
+    })
+    web
+}
+
+/// provider as WebCalendarProvider.
+fn WebCalendarProviderFrom(provider CalendarProvider) Option<WebCalendarProvider> {
+    webCalendars.Edit(fn(&table col.Map<webCalendarState>) Option<WebCalendarProvider> capture(provider) {
+        var found Option<WebCalendarProvider> = .None
+        table.Each(fn(key String, state webCalendarState) void capture(provider, &found) {
+            if text.Equal(state.provider.key, provider.key) { found = .Some(WebCalendarProvider { key = text.Copy(key) }) }
+        })
+        found
+    })
+}
+
+/// WebCalendarProvider.normalize_url.
+fn WebCalendarNormalizeUrl(address String) String {
+    const value = gio.StrStrip(address)
+    if text.StartsWith(value, "webcals://") return "https://" + texts.Slice(value, 10, text.ByteLen(value))
+    if text.StartsWith(value, "webcal://") return "https://" + texts.Slice(value, 9, text.ByteLen(value))
+    value
+}
+
+/// WebCalendarProvider.register_all.
+fn WebCalendarRegisterAll(manager CalendarManager) void {
+    const list = calendarLoadKeyFile(webCalendarListPath())
+    const watching = webCalendarListWatch.Edit(fn(&watch Option<FileWatch>) bool {
+        match watch {
+            Some(found): {
+                discard found
+                true
+            }
+            None: false
+        }
+    })
+    if !watching {
+        discard gio.MkdirWithParents(CalendarDir(), 493)
+        const watch = WatchPath(webCalendarListPath(), false, fn(name String, other String, event FileEvent) void {
+            discard name
+            discard other
+            const relevant = match event {
+                ChangesDone: true
+                Created: true
+                Deleted: true
+                _: false
+            }
+            if relevant { webCalendarSyncWithList(CalendarManagerDefault()) }
+        })
+        var pending Option<FileWatch> = watch
+        webCalendarListWatch.Edit(fn(&slot Option<FileWatch>) void capture(&pending) { slot = replace pending with .None })
+    }
+    const groups = list.Groups()
+    var i = 0
+    while i < groups.Len() {
+        const group = groups.At(i)
+        i += 1
+        match manager.GetProvider(group) {
+            Some(found): {
+                discard found
+                continue
+            }
+            None: {}
+        }
+        const name = match list.String(group, "name") {
+            Ok(found): found
+            Err(_): {
+                gio.Warning("Singularity", "Invalid calendar subscription " + group)
+                continue
+            }
+        }
+        const url = match list.String(group, "url") {
+            Ok(found): found
+            Err(_): {
+                gio.Warning("Singularity", "Invalid calendar subscription " + group)
+                continue
+            }
+        }
+        var color = CalendarGenerateColor(group)
+        if list.HasKey(group, "color") {
+            match list.String(group, "color") {
+                Ok(found): { color = found }
+                Err(_): {}
+            }
+        }
+        var visible = true
+        if list.HasKey(group, "visible") {
+            match list.Boolean(group, "visible") {
+                Ok(found): { visible = found }
+                Err(_): {}
+            }
+        }
+        manager.RegisterProvider(NewWebCalendarProvider(group, name, url, color, visible).Provider())
+    }
+}
+
+fn webCalendarSyncWithList(manager CalendarManager) void {
+    const list = calendarLoadKeyFile(webCalendarListPath())
+    var stale = texts.NewList()
+    manager.GetProviders().Each(fn(index i32, provider CalendarProvider) void capture(list, &stale) {
+        discard index
+        const web = match provider.Kind() {
+            Web: true
+            _: false
+        }
+        if web && !list.HasGroup(provider.Id()) { stale.Append(provider.Id()) }
+    })
+    var i = 0
+    while i < stale.Len() {
+        manager.UnregisterProvider(stale.At(i))
+        i += 1
+    }
+    WebCalendarRegisterAll(manager)
+}
+
+/// WebCalendarProvider.download: fetches the calendar text on a worker.
+fn WebCalendarDownload(url String, $done fn($Result<String, String>) void) void {
+    const address = text.Copy(url)
+    const started = RunWithResult<Result<String, String>>(fn() Result<String, String> capture($address) {
+        webCalendarFetch(address)
+    }, fn(reply Result<String, String>) void capture($done) {
+        match reply {
+            Ok(body): done(.Ok(text.Copy(body)))
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    })
+    discard started
+}
+
+fn webCalendarFetch(url String) Result<String, String> {
+    const created = NewHttpRequest("GET", url, bytes.FromText(""), 30, 33554432) else problem {
+        discard problem
+        return .Err(i18n.Tr("The address is not valid"))
+    }
+    var request = created
+    request.SetHeader("Accept", "text/calendar, */*") else { return .Err(i18n.Tr("The address is not valid")) }
+    request.SetHeader("User-Agent", "Singularity-Calendar") else { return .Err(i18n.Tr("The address is not valid")) }
+    const response = HttpExchange($request) else problem { return .Err(problem) }
+    const status = response.Status
+    if status == 401 || status == 403 return .Err(i18n.Tr("The calendar is private or the link has expired"))
+    if status == 404 return .Err(i18n.Tr("The calendar was not found at this address"))
+    if status < 200 || status >= 300 {
+        return .Err(i18n.Fill1(i18n.Tr("The server answered with error %u"), format.I64(i64.From(status))))
+    }
+    const body = response.Body.Text() else { return .Ok("") }
+    .Ok(body)
+}
+
+/// WebCalendarProvider.subscribe.
+fn WebCalendarSubscribe(
+    manager CalendarManager, name String, address String, color Option<String>,
+    $done fn($Result<WebCalendarProvider, String>) void
+) void {
+    const url = WebCalendarNormalizeUrl(address)
+    var parts = match gio.ParseUri(url) {
+        Ok(found): found
+        Err(problem): {
+            done(.Err(text.Copy(problem.Message)))
+            return
+        }
+    }
+    if parts.Scheme != "https" && parts.Scheme != "http" {
+        done(.Err(i18n.Tr("The address must start with https:// or webcal://")))
+        return
+    }
+    const list = calendarLoadKeyFile(webCalendarListPath())
+    const groups = list.Groups()
+    var g = 0
+    while g < groups.Len() {
+        const existing = match list.String(groups.At(g), "url") {
+            Ok(found): found
+            Err(_): ""
+        }
+        g += 1
+        if existing == url {
+            done(.Err(i18n.Tr("You are already subscribed to this calendar")))
+            return
+        }
+    }
+    const id = "web-" + texts.Slice(gio.ComputeChecksumForString(.Sha1, url), 0, 12)
+    var title = gio.StrStrip(name)
+    if title == "" {
+        const hostPart = replace parts.Host with .None
+        match hostPart {
+            Some(host): { title = host }
+            None: {}
+        }
+    }
+    var chosen = CalendarGenerateColor(id)
+    match color {
+        Some(found): { chosen = text.Copy(found) }
+        None: {}
+    }
+    const web = NewWebCalendarProvider(id, title, url, chosen, true)
+    const held = web.Share()
+    WebCalendarDownload(url, fn($result Result<String, String>) void capture($held, $done) {
+        const body = match result {
+            Ok(found): found
+            Err(problem): {
+                done(.Err(problem))
+                return
+            }
+        }
+        const document = IcsParse(body)
+        if document.Events.Len() == 0 && !text.Contains(body, "BEGIN:VCALENDAR") {
+            done(.Err(i18n.Tr("This address does not point to a calendar")))
+            return
+        }
+        held.apply(body)
+        held.store()
+        CalendarManagerDefault().RegisterProvider(held.Provider())
+        done(.Ok(held.Share()))
+    })
+    discard manager
+}

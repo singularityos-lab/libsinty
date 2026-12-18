@@ -3,14 +3,108 @@ package sinty.services
 import sinty
 import sinty.collections as col
 import sinty.json
-import sit.glib
+import sit
+import sit.gio as gio
 import std.format
 import std.json as tree
 import std.parse
 import std.text
 import texts
 
-export c var appAudioState usize as sinty_app_audio = 0
+struct appAudioPlaying {
+    key String
+    name String
+    icon String
+    started i64
+}
+
+struct appAudioState {
+    started bool
+    ducking bool
+    duckForVoice bool
+    callsActive bool
+    policies col.Vec<AppAudioPolicy>
+    events col.Vec<AppAudioEvent>
+    settled texts.List
+    ducked texts.List
+    duckedLevels col.Map<f64>
+    playing col.Map<appAudioPlaying>
+    writtenAt f64
+    saveTimer u32
+    fileWatch Option<sinty.FileWatch>
+    changed sinty.Handlers
+    historyChanged sinty.Handlers
+}
+
+@threadlocal
+var appAudio appAudioState = appAudioState {
+    started = false
+    ducking = false
+    duckForVoice = true
+    callsActive = false
+    policies = col.NewVec<AppAudioPolicy>()
+    events = col.NewVec<AppAudioEvent>()
+    settled = texts.NewList()
+    ducked = texts.NewList()
+    duckedLevels = col.NewMap<f64>()
+    playing = col.NewMap<appAudioPlaying>()
+    writtenAt = 0.0
+    saveTimer = 0
+    fileWatch = .None
+    changed = sinty.NewHandlers()
+    historyChanged = sinty.NewHandlers()
+}
+
+fn appAudioRead<T>(read fn(&appAudioState) T) T {
+    appAudio.Edit(fn(&state appAudioState) T capture(read) { read(&state) })
+}
+
+fn appAudioChange(change fn(&appAudioState) void) void {
+    appAudio.Edit(fn(&state appAudioState) void capture(change) { change(&state) })
+}
+
+fn appAudioEmit(history bool) void {
+    const handlers = appAudioRead<sinty.HandlerBatch>(fn(&state appAudioState) sinty.HandlerBatch capture(history) {
+        if history return state.historyChanged.Take()
+        state.changed.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    appAudioChange(fn(&state appAudioState) void capture(&restored, history) {
+        const back = replace restored with .None
+        const found = back else { return }
+        if history {
+            state.historyChanged.Restore($found)
+            return
+        }
+        state.changed.Restore($found)
+    })
+}
+
+fn appAudioConnect(history bool, $handler fn() void) void {
+    var pending Option<fn() void> = .Some(handler)
+    appAudioChange(fn(&state appAudioState) void capture(&pending, history) {
+        const taken = replace pending with .None
+        const callback = taken else { return }
+        if history {
+            discard state.historyChanged.Add($callback)
+            return
+        }
+        discard state.changed.Add($callback)
+    })
+}
+
+fn appAudioList(which i32) texts.List {
+    appAudioRead<texts.List>(fn(&state appAudioState) texts.List capture(which) {
+        if which == 0 return copyTextList(state.settled)
+        copyTextList(state.ducked)
+    })
+}
+
+fn appAudioListIndex(name String) i32 {
+    if name == "settled" return 0
+    1
+}
 
 // How much other sounds are lowered while someone talks.
 fn AppAudioDuckLevel() f64 {
@@ -80,97 +174,79 @@ struct AppAudioEvent implements col.Cloner<AppAudioEvent> {
 // Remembers per-app volume, limit and output, lowers other sounds while
 // someone talks, and keeps a history of the sounds played.
 struct AppAudio {
-    pointer *void
-
     fn audio(self) AudioManager {
         AudioManagerDefault()
     }
 
-    fn flag(self, key String, fallback bool) bool {
-        const start = if fallback { 1.0 } else { 0.0 }
-        sinty.ObjectNumber(self.pointer, key, start) != 0.0
-    }
-
-    fn setFlag(self, key String, value bool) void {
-        const number = if value { 1.0 } else { 0.0 }
-        sinty.SetObjectNumber(self.pointer, key, number)
-    }
-
     // Tells whether other sounds are lowered right now.
     fn Ducking(self) bool {
-        self.flag("ducking", false)
+        appAudioRead<bool>(fn(&state appAudioState) bool { state.ducking })
     }
 
     // Tells whether other sounds are lowered during calls and voice.
     fn DuckForVoice(self) bool {
-        self.flag("duck-for-voice", true)
+        appAudioRead<bool>(fn(&state appAudioState) bool { state.duckForVoice })
     }
 
     // Lowers other sounds during calls and voice, or stops doing so.
     fn SetDuckForVoice(self, value bool) void {
         if self.DuckForVoice() == value return
-        self.setFlag("duck-for-voice", value)
+        appAudioChange(fn(&state appAudioState) void capture(value) { state.duckForVoice = value })
         self.scheduleSave()
-        sinty.EmitObjectEvent(self.pointer, "changed")
+        appAudioEmit(false)
         self.sync()
     }
 
     // Adds a handler run when a policy or the ducking changes.
     fn OnChanged(self, $handler fn() void) void {
-        sinty.OnObjectEvent(self.pointer, "changed", $handler)
+        appAudioConnect(false, $handler)
     }
 
     // Adds a handler run when the history changes.
     fn OnHistoryChanged(self, $handler fn() void) void {
-        sinty.OnObjectEvent(self.pointer, "history-changed", $handler)
+        appAudioConnect(true, $handler)
     }
 
     // Lowers other sounds while a call is active.
     fn FollowCalls(self, voiceActive bool) void {
-        self.setFlag("calls-active", voiceActive)
+        appAudioChange(fn(&state appAudioState) void capture(voiceActive) { state.callsActive = voiceActive })
         self.sync()
     }
 
     fn policyCount(self) i32 {
-        sinty.TruncateToInt(sinty.ObjectNumber(self.pointer, "policies", 0.0))
-    }
-
-    fn policyKey(self, index i32) String {
-        "policy." + format.I64(i64.From(index))
+        appAudioRead<i32>(fn(&state appAudioState) i32 { state.policies.Len() })
     }
 
     fn findPolicy(self, key String) i32 {
-        var index = 0
-        while index < self.policyCount() {
-            const at = self.policyKey(index) + ".key"
-            if sinty.ObjectText(self.pointer, at) == key return index
-            index += 1
-        }
-        - 1
+        appAudioRead<i32>(fn(&state appAudioState) i32 capture(key) {
+            var found = -1
+            state.policies.Each(fn(index i32, policy AppAudioPolicy) void capture(key, &found) {
+                if found < 0 && policy.Key == text.Copy(key) {
+                    found = index
+                }
+            })
+            found
+        })
     }
 
     fn policyAt(self, index i32) AppAudioPolicy {
-        const at = self.policyKey(index)
-        AppAudioPolicy {
-            Key = sinty.ObjectText(self.pointer, at + ".key")
-            Volume = sinty.ObjectNumber(self.pointer, at + ".volume", -1.0)
-            Max = sinty.ObjectNumber(self.pointer, at + ".max", 100.0)
-            Output = sinty.ObjectText(self.pointer, at + ".output")
-        }
+        appAudioRead<AppAudioPolicy>(fn(&state appAudioState) AppAudioPolicy capture(index) {
+            col.At(state.policies, index)
+        })
     }
 
     fn storePolicy(self, policy AppAudioPolicy) void {
-        var index = self.findPolicy(policy.Key)
-        if index < 0 {
-            index = self.policyCount()
-            const total = f64.From(index + 1)
-            sinty.SetObjectNumber(self.pointer, "policies", total)
-        }
-        const at = self.policyKey(index)
-        sinty.SetObjectText(self.pointer, at + ".key", policy.Key)
-        sinty.SetObjectNumber(self.pointer, at + ".volume", policy.Volume)
-        sinty.SetObjectNumber(self.pointer, at + ".max", policy.Max)
-        sinty.SetObjectText(self.pointer, at + ".output", policy.Output)
+        const index = self.findPolicy(policy.Key)
+        var pending Option<AppAudioPolicy> = .Some(policy.Clone())
+        appAudioChange(fn(&state appAudioState) void capture(index, &pending) {
+            const taken = replace pending with .None
+            const kept = taken else { return }
+            if index < 0 {
+                state.policies.Push($kept)
+                return
+            }
+            state.policies.Put(index, $kept)
+        })
     }
 
     // Returns what is remembered for an app.
@@ -186,43 +262,22 @@ struct AppAudio {
     }
 
     fn eventCount(self) i32 {
-        sinty.TruncateToInt(sinty.ObjectNumber(self.pointer, "events", 0.0))
+        appAudioRead<i32>(fn(&state appAudioState) i32 { state.events.Len() })
     }
 
     fn eventAt(self, index i32) AppAudioEvent {
-        const at = "event." + format.I64(i64.From(index))
-        AppAudioEvent {
-            Key = sinty.ObjectText(self.pointer, at + ".key")
-            Name = sinty.ObjectText(self.pointer, at + ".name")
-            IconName = sinty.ObjectText(self.pointer, at + ".icon")
-            Started = i64.From(sinty.TruncateToInt(
-                    sinty.ObjectNumber(self.pointer, at + ".started", 0.0)
-                ))
-            Seconds = i64.From(sinty.TruncateToInt(
-                    sinty.ObjectNumber(self.pointer, at + ".seconds", 0.0)
-                ))
-        }
-    }
-
-    fn putEvent(self, index i32, event AppAudioEvent) void {
-        const at = "event." + format.I64(i64.From(index))
-        sinty.SetObjectText(self.pointer, at + ".key", event.Key)
-        sinty.SetObjectText(self.pointer, at + ".name", event.Name)
-        sinty.SetObjectText(self.pointer, at + ".icon", event.IconName)
-        const started = appAudioNumber(event.Started)
-        sinty.SetObjectNumber(self.pointer, at + ".started", started)
-        const seconds = appAudioNumber(event.Seconds)
-        sinty.SetObjectNumber(self.pointer, at + ".seconds", seconds)
+        appAudioRead<AppAudioEvent>(fn(&state appAudioState) AppAudioEvent capture(index) {
+            col.At(state.events, index)
+        })
     }
 
     fn setEvents(self, events col.Vec<AppAudioEvent>) void {
-        var index = 0
-        while index < events.Len() {
-            self.putEvent(index, col.At(events, index))
-            index += 1
-        }
-        const total = f64.From(events.Len())
-        sinty.SetObjectNumber(self.pointer, "events", total)
+        var pending Option<col.Vec<AppAudioEvent>> = .Some(col.CloneVec(events))
+        appAudioChange(fn(&state appAudioState) void capture(&pending) {
+            const taken = replace pending with .None
+            const list = taken else { return }
+            state.events = list
+        })
     }
 
     // Returns the sounds played, newest first.
@@ -243,8 +298,8 @@ struct AppAudio {
 
     // Forgets the sounds played.
     fn ClearHistory(self) void {
-        sinty.SetObjectNumber(self.pointer, "events", 0.0)
-        sinty.EmitObjectEvent(self.pointer, "history-changed")
+        appAudioChange(fn(&state appAudioState) void { state.events = col.NewVec<AppAudioEvent>() })
+        appAudioEmit(true)
         self.scheduleSave()
     }
 
@@ -268,7 +323,7 @@ struct AppAudio {
             audio.UpdateAppVolume(index, chosen)
         }
         self.scheduleSave()
-        sinty.EmitObjectEvent(self.pointer, "changed")
+        appAudioEmit(false)
     }
 
     // Sets the highest volume an app may play at.
@@ -280,7 +335,7 @@ struct AppAudio {
         }
         self.storePolicy(policy)
         self.scheduleSave()
-        sinty.EmitObjectEvent(self.pointer, "changed")
+        appAudioEmit(false)
         self.enforce()
     }
 
@@ -296,7 +351,7 @@ struct AppAudio {
             }
             self.storePolicy(policy)
             self.scheduleSave()
-            sinty.EmitObjectEvent(self.pointer, "changed")
+            appAudioEmit(false)
         }
         audio.MoveApp(index, sinkName)
     }
@@ -364,7 +419,7 @@ struct AppAudio {
                     }
                     self.storePolicy(policy)
                     self.scheduleSave()
-                    sinty.EmitObjectEvent(self.pointer, "changed")
+                    appAudioEmit(false)
                     return true
                 }
             }
@@ -383,9 +438,7 @@ struct AppAudio {
     }
 
     fn indexes(self, name String) texts.List {
-        const joined = sinty.ObjectText(self.pointer, name)
-        if joined == "" return texts.NewList()
-        texts.Split(joined, 44)
+        appAudioList(appAudioListIndex(name))
     }
 
     fn hasIndex(self, name String, index u32) bool {
@@ -393,28 +446,43 @@ struct AppAudio {
     }
 
     fn addIndex(self, name String, index u32) void {
-        if self.hasIndex(name, index) return
-        var list = self.indexes(name)
-        list.Append(format.U64(u64.From(index)))
-        sinty.SetObjectText(self.pointer, name, texts.Join(list, ","))
+        const which = appAudioListIndex(name)
+        const entry = format.U64(u64.From(index))
+        appAudioChange(fn(&state appAudioState) void capture(which, entry) {
+            if which == 0 {
+                if !state.settled.Contains(entry) { state.settled.Append(text.Copy(entry)) }
+                return
+            }
+            if !state.ducked.Contains(entry) { state.ducked.Append(text.Copy(entry)) }
+        })
     }
 
     fn removeIndex(self, name String, index u32) void {
-        const list = self.indexes(name).Without(format.U64(u64.From(index)))
-        sinty.SetObjectText(self.pointer, name, texts.Join(list, ","))
+        const which = appAudioListIndex(name)
+        const entry = format.U64(u64.From(index))
+        appAudioChange(fn(&state appAudioState) void capture(which, entry) {
+            if which == 0 {
+                state.settled = state.settled.Without(entry)
+                return
+            }
+            state.ducked = state.ducked.Without(entry)
+            discard state.duckedLevels.Remove(entry)
+        })
     }
 
     fn setDucked(self, index u32, value f64) void {
         self.addIndex("ducked", index)
-        const key = "ducked." + format.U64(u64.From(index))
-        sinty.SetObjectNumber(self.pointer, key, value)
+        const entry = format.U64(u64.From(index))
+        appAudioChange(fn(&state appAudioState) void capture(entry, value) {
+            state.duckedLevels.Set(text.Copy(entry), value)
+        })
     }
 
     fn sync(self) void {
         const audio = self.audio()
         const inputs = audio.SinkInputs()
         var present = texts.NewList()
-        var voice = self.flag("calls-active", false)
+        var voice = appAudioRead<bool>(fn(&state appAudioState) bool { state.callsActive })
         var index = 0
         while index < inputs.Len() {
             const input = col.At(inputs, index)
@@ -456,12 +524,20 @@ struct AppAudio {
         const audio = self.audio()
         const key = audio.StreamKey(input.Index)
         if key == "" return
-        const at = "playing." + format.U64(u64.From(input.Index))
-        sinty.SetObjectText(self.pointer, at + ".key", key)
-        sinty.SetObjectText(self.pointer, at + ".name", input.AppName)
-        sinty.SetObjectText(self.pointer, at + ".icon", input.IconName)
-        const now = appAudioNumber(glib.GetRealTime() / 1000000)
-        sinty.SetObjectNumber(self.pointer, at + ".started", now)
+        const at = format.U64(u64.From(input.Index))
+        const now = gio.GetRealTime() / 1000000
+        const playing = appAudioPlaying {
+            key = text.Copy(key)
+            name = text.Copy(input.AppName)
+            icon = text.Copy(input.IconName)
+            started = now
+        }
+        var pending Option<appAudioPlaying> = .Some(playing)
+        appAudioChange(fn(&state appAudioState) void capture(at, &pending) {
+            const taken = replace pending with .None
+            const entry = taken else { return }
+            state.playing.Set(text.Copy(at), $entry)
+        })
         const found = self.findPolicy(key)
         if found < 0 return
         const policy = self.policyAt(found)
@@ -488,19 +564,19 @@ struct AppAudio {
     }
 
     fn left(self, index u32) void {
-        const at = "playing." + format.U64(u64.From(index))
-        const key = sinty.ObjectText(self.pointer, at + ".key")
-        if key == "" return
-        const started = sinty.ObjectNumber(self.pointer, at + ".started", 0.0)
+        const at = format.U64(u64.From(index))
+        const playing = appAudioRead<Option<appAudioPlaying>>(fn(&state appAudioState) Option<appAudioPlaying> capture(at) {
+            state.playing.Remove(at)
+        })
+        const found = playing else { return }
+        if found.key == "" return
         const event = AppAudioEvent {
-            Key = key
-            Name = sinty.ObjectText(self.pointer, at + ".name")
-            IconName = sinty.ObjectText(self.pointer, at + ".icon")
-            Started = i64.From(sinty.TruncateToInt(started))
-            Seconds = glib.GetRealTime() / 1000000 -
-                i64.From(sinty.TruncateToInt(started))
+            Key = text.Copy(found.key)
+            Name = text.Copy(found.name)
+            IconName = text.Copy(found.icon)
+            Started = found.started
+            Seconds = gio.GetRealTime() / 1000000 - found.started
         }
-        sinty.SetObjectText(self.pointer, at + ".key", "")
         if event.Seconds < appAudioHistoryMinSeconds() return
         var events = col.NewVec<AppAudioEvent>()
         var position = 0
@@ -513,7 +589,7 @@ struct AppAudio {
             discard events.RemoveAt(0)
         }
         self.setEvents(events)
-        sinty.EmitObjectEvent(self.pointer, "history-changed")
+        appAudioEmit(true)
         self.scheduleSave()
     }
 
@@ -537,8 +613,8 @@ struct AppAudio {
             self.restoreDucked(audio)
         }
         if self.Ducking() != voice {
-            self.setFlag("ducking", voice)
-            sinty.EmitObjectEvent(self.pointer, "changed")
+            appAudioChange(fn(&state appAudioState) void capture(voice) { state.ducking = voice })
+            appAudioEmit(false)
         }
     }
 
@@ -550,14 +626,17 @@ struct AppAudio {
             position += 1
             const parsed = parse.U64(name) else { continue }
             const stream = u32.From(parsed) else { continue }
-            const value = sinty.ObjectNumber(
-                self.pointer,
-                "ducked." + name,
-                100.0
-            )
+            const value = appAudioRead<f64>(fn(&state appAudioState) f64 capture(name) {
+                var level = 100.0
+                discard state.duckedLevels.Visit(name, fn(found f64) void capture(&level) { level = found })
+                level
+            })
             audio.UpdateAppVolume(stream, value)
         }
-        sinty.SetObjectText(self.pointer, "ducked", "")
+        appAudioChange(fn(&state appAudioState) void {
+            state.ducked = texts.NewList()
+            state.duckedLevels = col.NewMap<f64>()
+        })
     }
 
     fn enforce(self) void {
@@ -580,9 +659,11 @@ struct AppAudio {
     }
 
     fn load(self) void {
-        sinty.SetObjectNumber(self.pointer, "policies", 0.0)
-        sinty.SetObjectNumber(self.pointer, "events", 0.0)
-        self.setFlag("duck-for-voice", true)
+        appAudioChange(fn(&state appAudioState) void {
+            state.policies = col.NewVec<AppAudioPolicy>()
+            state.events = col.NewVec<AppAudioEvent>()
+            state.duckForVoice = true
+        })
         const path = AppAudioPath()
         if !sinty.FileExists(path) return
         const parsed = tree.Parse(sinty.ReadTextFile(path)) else {
@@ -601,7 +682,8 @@ struct AppAudio {
                 Some(entry): {
                     const tree.ObjectEntry { Key as key Value as value } = entry
                     if key == "duck-for-voice" {
-                        self.setFlag("duck-for-voice", json.BoolOf(value))
+                        const enabled = json.BoolOf(value)
+                        appAudioChange(fn(&state appAudioState) void capture(enabled) { state.duckForVoice = enabled })
                         continue
                     }
                     if key == "apps" {
@@ -680,15 +762,10 @@ struct AppAudio {
     }
 
     fn watch(self) void {
-        const pointer = self.pointer
-        discard sinty.WatchPathOn(
-            pointer,
-            "app-audio-file",
+        const watch = sinty.WatchPath(
             AppAudioPath(),
             false,
-            fn(path String, other String, event sinty.FileEvent) void capture(
-                pointer
-            ) {
+            fn(path String, other String, event sinty.FileEvent) void {
                 discard path
                 discard other
                 const relevant = match event {
@@ -697,26 +774,36 @@ struct AppAudio {
                     _: false
                 }
                 if !relevant return
-                const written = sinty.ObjectNumber(pointer, "written-at", 0.0)
-                const now = appAudioNumber(glib.GetMonotonicTime())
+                const written = appAudioRead<f64>(fn(&state appAudioState) f64 { state.writtenAt })
+                const now = appAudioNumber(gio.GetMonotonicTime())
                 if now - written < 1000000.0 return
-                const mixer = AppAudio { pointer = pointer }
+                const mixer = AppAudio {}
                 mixer.load()
-                sinty.EmitObjectEvent(pointer, "changed")
-                sinty.EmitObjectEvent(pointer, "history-changed")
+                appAudioEmit(false)
+                appAudioEmit(true)
             }
         )
+        var previous Option<sinty.FileWatch> = .None
+        var pending Option<Option<sinty.FileWatch>> = .Some(watch)
+        appAudioChange(fn(&state appAudioState) void capture(&previous, &pending) {
+            const taken = replace pending with .None
+            const found = taken else { return }
+            previous = replace state.fileWatch with found
+        })
+        match previous {
+            Some(old): old.Stop()
+            None: {}
+        }
     }
 
     fn scheduleSave(self) void {
-        if sinty.ObjectNumber(self.pointer, "save-timer", 0.0) != 0.0 return
-        const pointer = self.pointer
-        const id = glib.TimeoutAddFull(0, 400, fn() bool capture(pointer) {
-            sinty.SetObjectNumber(pointer, "save-timer", 0.0)
-            AppAudio { pointer = pointer }.save()
+        if appAudioRead<u32>(fn(&state appAudioState) u32 { state.saveTimer }) != 0 return
+        const id = sit.AddTimeout(sit.PriorityDefault(), 400, $fn() bool {
+            appAudioChange(fn(&state appAudioState) void { state.saveTimer = 0 })
+            AppAudio {}.save()
             false
         })
-        sinty.SetObjectNumber(self.pointer, "save-timer", f64.From(id))
+        appAudioChange(fn(&state appAudioState) void capture(id) { state.saveTimer = id })
     }
 
     fn save(self) void {
@@ -771,10 +858,10 @@ struct AppAudio {
         writer.EndObject()
         const path = AppAudioPath()
         discard sinty.MakePrivateFolder(sinty.ParentDirectory(path))
-        const now = appAudioNumber(glib.GetMonotonicTime())
-        sinty.SetObjectNumber(self.pointer, "written-at", now)
+        const now = appAudioNumber(gio.GetMonotonicTime())
+        appAudioChange(fn(&state appAudioState) void capture(now) { state.writtenAt = now })
         if sinty.WritePrivateFile(path, writer.Text()) return
-        glib.Warning("", "app audio: could not write " + path)
+        sit.Warning("", "app audio: could not write " + path)
     }
 }
 
@@ -865,29 +952,26 @@ fn loadHistory($value tree.Value, &events col.Vec<AppAudioEvent>) void {
 
 // Returns the file the mixer keeps its memory in.
 fn AppAudioPath() String {
-    glib.GetUserConfigDir() + "/singularity/app-audio.json"
-}
-
-fn appAudioObject() *void {
-    // SAFETY: a process-wide variable on the main thread.
-    unsafe {
-        return sinty.SharedStateObject(addressOf(appAudioState))
-    }
+    gio.XdgUserConfigDir() + "/singularity/app-audio.json"
 }
 
 // Returns the mixer of the process, loaded on first use.
 fn AppAudioDefault() AppAudio {
-    const pointer = appAudioObject()
-    const mixer = AppAudio { pointer = pointer }
-    if sinty.ObjectHas(pointer, "started") return mixer
-    sinty.SetObjectText(pointer, "started", "1")
+    const mixer = AppAudio {}
+    var first = false
+    appAudioChange(fn(&state appAudioState) void capture(&first) {
+        if state.started return
+        state.started = true
+        first = true
+    })
+    if !first return mixer
     mixer.load()
     const audio = AudioManagerDefault()
-    audio.OnMixerChanged(fn() void capture(pointer) {
-        AppAudio { pointer = pointer }.sync()
+    audio.OnMixerChanged(fn() void {
+        AppAudio {}.sync()
     })
-    audio.OnDevicesChanged(fn() void capture(pointer) {
-        AppAudio { pointer = pointer }.sync()
+    audio.OnDevicesChanged(fn() void {
+        AppAudio {}.sync()
     })
     mixer.watch()
     mixer.sync()

@@ -1,10 +1,11 @@
 package sinty.services
 
+import linux
 import sinty
 import sinty.i18n
-import sit.gio
-import sit.glib
-import sit.gobject
+import sit.gio as gio
+import std.bytes
+import std.concurrent
 import std.format
 import std.text
 
@@ -25,52 +26,6 @@ struct DownloadSpec {
     Limit u64
 }
 
-extern c fn downloadRead(
-    stream *void,
-    buffer *u8,
-    size usize,
-    stop *void,
-    problem **void
-) isize as g_input_stream_read
-
-extern c fn downloadSend(
-    session *void,
-    request *void,
-    stop *void,
-    problem **void
-) *void as soup_session_send
-extern c fn downloadContentLength(headers *void) i64
-as soup_message_headers_get_content_length
-extern c fn downloadOpenOutput(
-    file *void,
-    etag *const u8,
-    backup i32,
-    flags u32,
-    stop *void,
-    problem **void
-) *void as g_file_replace
-extern c fn downloadWriteOutput(
-    stream *void,
-    buffer *const u8,
-    size usize,
-    written *usize,
-    stop *void,
-    problem **void
-) i32
-as g_output_stream_write_all
-extern c fn downloadCloseOutput(stream *void, stop *void, problem **void) i32
-as g_output_stream_close
-extern c fn downloadHashCreate(kind i32) *void as g_checksum_new
-extern c fn downloadHashUpdate(hash *void, data *const u8, size isize) void
-as g_checksum_update
-extern c fn downloadHashString(hash *void) *const u8 as g_checksum_get_string
-extern c fn downloadHashFree(hash *void) void as g_checksum_free
-fn transferFailure(problem *void, fallback String) String {
-    if isNull(problem) return text.Copy(fallback)
-    const failure = glib.ErrorFrom(problem)
-    text.Copy(failure.Message)
-}
-
 fn updateDownloadProgress(progress fn(i32) void, received i64, total i64) void {
     if total <= 0 return
     const transferred = f64.From(received) else { return }
@@ -86,157 +41,68 @@ fn completedDownload(received i64) Result<void, String> {
     .Ok
 }
 
-fn copyDownloadResponse(
-    input *void,
-    output *void,
-    buffer *void,
-    hash *void,
-    stop *void,
-    progress fn(i32) void,
-    total i64,
-    limit u64
-) Result<void, String> {
-    // SAFETY: the streams, buffer and checksum are live for the transfer.
-    unsafe {
-        var received i64 = 0
-        while true {
-            var problem = null<*void>()
-            const count = downloadRead(
-                input, pointerCast<*u8>(buffer), 131072, stop,
-                addressOf(problem))
-            if count == 0 { return completedDownload(received) }
-            if count < 0 {
-                return .Err(transferFailure(problem,
-                        i18n.Tr("Could not read the speech model")))
-            }
-            const length = u64.From(count) else {
-                return .Err(i18n.Tr("Invalid speech model download"))
-            }
-            const used = u64.From(received) else { return .Err("Invalid size") }
-            if limit != 0 && length > limit - used {
-                return .Err("Download exceeds size limit")
-            }
-            const size = usize.From(length)
-            const data = pointerCast<*const u8>(buffer)
-            if downloadWriteOutput(output, data, size, null<*usize>(),
-                stop, addressOf(problem)) == 0 {
-                return .Err(transferFailure(problem,
-                        i18n.Tr("Could not save the speech model")))
-            }
-            downloadHashUpdate(hash, data, count)
-            received += i64.From(count)
-            updateDownloadProgress(progress, received, total)
-        }
-    }
-    .Ok
-}
-
-fn storeDownloadResponse(
-    input *void,
-    destination String,
-    expected String,
-    stop *void,
-    progress fn(i32) void,
-    total i64,
-    limit u64
-) Result<void, String> {
-    const file = gio.FileNewForPath(destination)
-    var problem = calendarNull()
-    // SAFETY: GIO returns owned streams; the checksum and buffer are local.
-    unsafe {
-        const output = downloadOpenOutput(file.Pointer(), null<*const u8>(),
-            0, 1, stop, addressOf(problem))
-        if isNull(output) {
-            return .Err(transferFailure(problem,
-                    i18n.Tr("Could not save the speech model")))
-        }
-        const hash = downloadHashCreate(2)
-        const buffer = downloadAllocate(131072)
-        const copied = copyDownloadResponse(
-            input, output, buffer, hash, stop, progress, total, limit)
-        const actual = glib.TextFromPointer(downloadHashString(hash))
-        downloadHashFree(hash)
-        calFree(buffer)
-        const closed = downloadCloseOutput(output, stop, addressOf(problem))
-        gobject.Unref(output)
-        const closing = transferFailure(problem,
-            i18n.Tr("Could not save the speech model"))
-        match copied {
-            Err(error): { return .Err(error) }
-            Ok: {}
-        }
-        if closed == 0 return .Err(closing)
-        if expected != "" && actual != expected {
-            return .Err(i18n.Tr("The download failed checksum verification"))
-        }
-        return .Ok
-    }
+fn downloadLimit(limit u64) u64 {
+    if limit == 0 return 18446744073709551615
+    limit
 }
 
 // Streams a file on a worker and calls progress on that worker.
 fn DownloadFile(
     offer DownloadSpec,
-    stop gio.Cancellable,
+    stop concurrent.Cancellation,
     progress fn(i32) void
 ) Result<void, String> {
-    if stop.IsCancelled() return .Err("Download cancelled")
-    const destination = text.Copy(offer.Destination)
-    downloadRequest(offer, destination, stop.Pointer(), progress)
-}
-
-fn downloadRequest(
-    offer DownloadSpec,
-    destination String,
-    stop *void,
-    progress fn(i32) void
-) Result<void, String> {
-    const uri = glib.NewCText(offer.Url)
-    const method = glib.NewCText("GET")
-    const agent = glib.NewCText(offer.Agent)
-    // SAFETY: the session and message are owned for this blocking job.
-    unsafe {
-        const request = calMessage(method.Pointer(), uri.Pointer())
-        if isNull(request) return .Err(i18n.Tr("Invalid speech model address"))
-        const session = calSession()
-        calAgent(session, agent.Pointer())
-        var problem = null<*void>()
-        const input = downloadSend(session, request, stop, addressOf(problem))
-        const status = calStatus(request)
-        const result Result<void, String> = if isNull(input) {
-            .Err(transferFailure(problem,
-                    i18n.Tr("Could not download the speech model")))
-        } else {
-            const received = saveDownloadTransfer(
-                input, request, offer, destination, stop, progress, status)
-            gobject.Unref(input)
-            received
+    if stop.IsRequested() return .Err("Download cancelled")
+    const made = sinty.NewHttpRequest("GET", offer.Url, bytes.FromText(""), 60, downloadLimit(offer.Limit)) else {
+        return .Err(i18n.Tr("Invalid speech model address"))
+    }
+    var request = made
+    request.SetHeader("User-Agent", offer.Agent) else { return .Err(i18n.Tr("Invalid speech model address")) }
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() | linux.TruncateFlag()
+    const output = linux.OpenFile(offer.Destination, flags, 384) else {
+        return .Err(i18n.Tr("Could not save the speech model"))
+    }
+    var hash = gio.NewChecksum(.Sha256)
+    var received i64 = 0
+    var failure = ""
+    const expected = offer.Size
+    const answered = sinty.HttpStream(
+        $request,
+        stop,
+        fn(head sinty.HttpHead) Result<bool, String> { .Ok(head.Status == 200) },
+        fn(piece bytes.Bytes, transfer sinty.HttpProgress) Result<void, String> capture(output, &hash, &received, &failure, expected, progress) {
+            linux.WriteAll(output, piece) else {
+                failure = i18n.Tr("Could not save the speech model")
+                return .Err(text.Copy(failure))
+            }
+            hash.Update(piece)
+            const count = i64.From(transfer.Received) else { return .Err("Invalid size") }
+            received = count
+            var total = expected
+            match transfer.Length {
+                Some(length): {
+                    const reported = i64.From(length) else { 0 }
+                    if reported > 0 { total = reported }
+                }
+                None: {}
+            }
+            updateDownloadProgress(progress, received, total)
+            .Ok
         }
-        gobject.Unref(request)
-        gobject.Unref(session)
-        return result
+    )
+    linux.CloseDescriptor(output)
+    const head = answered else problem {
+        if stop.IsRequested() return .Err("Download cancelled")
+        if failure != "" return .Err(failure)
+        if problem == "The answer is too large" return .Err("Download exceeds size limit")
+        return .Err(i18n.Tr("Could not download the speech model"))
     }
+    if head.Status != 200 {
+        return .Err(i18n.Fill1(i18n.Tr("The server answered %u"), format.I32(head.Status)))
+    }
+    completedDownload(received) else problem { return .Err(problem) }
+    if offer.Sha256 != "" && hash.GetString() != offer.Sha256 {
+        return .Err(i18n.Tr("The download failed checksum verification"))
+    }
+    .Ok
 }
-
-fn saveDownloadTransfer(
-    input *void,
-    request *void,
-    offer DownloadSpec,
-    destination String,
-    stop *void,
-    progress fn(i32) void,
-    status u32
-) Result<void, String> {
-    if status != 200 {
-        return .Err(i18n.Fill1(i18n.Tr("The server answered %u"),
-                format.U64(u64.From(status))))
-    }
-    var total = offer.Size
-    // SAFETY: the response owns the headers until the blocking job returns.
-    unsafe {
-        const reported = downloadContentLength(calReplyHeaders(request))
-        if reported > 0 { total = reported }
-    }
-    storeDownloadResponse(input, destination, offer.Sha256, stop, progress,
-        total, offer.Limit)
-}
-

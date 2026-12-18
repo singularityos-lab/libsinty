@@ -30,10 +30,10 @@ static xcb_atom_t intern(const char *name) {
     return a;
 }
 
-static gboolean ensure_conn(void) {
+static int ensure_conn(void) {
     if (conn) return !xcb_connection_has_error(conn);
     conn = xcb_connect(NULL, NULL);
-    if (!conn || xcb_connection_has_error(conn)) { conn = NULL; return FALSE; }
+    if (!conn || xcb_connection_has_error(conn)) { conn = NULL; return 0; }
     const xcb_setup_t *setup = xcb_get_setup(conn);
     xcb_screen_t *screen = xcb_setup_roots_iterator(setup).data;
     root = screen->root;
@@ -42,7 +42,7 @@ static gboolean ensure_conn(void) {
     A_WM_NAME       = intern("_NET_WM_NAME");
     A_UTF8          = intern("UTF8_STRING");
     A_ACTIVE_WINDOW = intern("_NET_ACTIVE_WINDOW");
-    return TRUE;
+    return 1;
 }
 
 /* Fetch a property's raw bytes. Caller frees the returned reply. */
@@ -54,8 +54,8 @@ static xcb_get_property_reply_t *get_prop(xcb_window_t w, xcb_atom_t prop,
 
 /* True if the X11 window matches the given app_id (its WM_CLASS instance or
  * class) or, failing that, the title (its _NET_WM_NAME). */
-static gboolean window_matches(xcb_window_t w, const char *app_id, const char *title) {
-    gboolean match = FALSE;
+static int window_matches(xcb_window_t w, const char *app_id, const char *title) {
+    int match = 0;
     if (app_id && *app_id) {
         xcb_get_property_reply_t *r = get_prop(w, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 256);
         if (r) {
@@ -67,7 +67,7 @@ static gboolean window_matches(xcb_window_t w, const char *app_id, const char *t
                 const char *inst = val;
                 const char *cls = (inst_len + 1 < len) ? val + inst_len + 1 : "";
                 if (strcasecmp(app_id, inst) == 0 || strcasecmp(app_id, cls) == 0)
-                    match = TRUE;
+                    match = 1;
             }
             free(r);
         }
@@ -77,9 +77,9 @@ static gboolean window_matches(xcb_window_t w, const char *app_id, const char *t
         if (r) {
             int len = xcb_get_property_value_length(r);
             if (len > 0) {
-                char *name = g_strndup(xcb_get_property_value(r), len);
-                if (strcasecmp(name, title) == 0) match = TRUE;
-                g_free(name);
+                char *name = strndup(xcb_get_property_value(r), len);
+                if (name && strcasecmp(name, title) == 0) match = 1;
+                free(name);
             }
             free(r);
         }
@@ -87,14 +87,14 @@ static gboolean window_matches(xcb_window_t w, const char *app_id, const char *t
     return match;
 }
 
-/* Read _NET_WM_ICON and build a texture from the largest image it contains. */
-static SitTexture *icon_texture(xcb_window_t w) {
+/* Read _NET_WM_ICON and copy out the largest image it contains. */
+static uint8_t *icon_pixels(xcb_window_t w, int *width, int *height) {
     /* 1 MiB of 32-bit words is plenty for any embedded icon set. */
     xcb_get_property_reply_t *r = get_prop(w, A_WM_ICON, XCB_ATOM_CARDINAL, 256 * 1024);
     if (!r) return NULL;
     int words = xcb_get_property_value_length(r) / 4;
     const uint32_t *data = xcb_get_property_value(r);
-    SitTexture *tex = NULL;
+    uint8_t *pixels = NULL;
 
     int best_w = 0, best_h = 0, best_off = -1;
     int i = 0;
@@ -112,13 +112,15 @@ static SitTexture *icon_texture(xcb_window_t w) {
         size_t npx = (size_t)best_w * best_h;
         /* _NET_WM_ICON pixels are 0xAARRGGBB CARDINALs; on little-endian that
          * is B,G,R,A in memory, matching SIT_MEMORY_B8G8R8A8 (straight alpha). */
-        GBytes *bytes = g_bytes_new(data + best_off, npx * 4);
-        tex = sit_memory_texture_new(best_w, best_h, SIT_MEMORY_B8G8R8A8,
-                                     bytes, (size_t)best_w * 4);
-        g_bytes_unref(bytes);
+        pixels = malloc(npx * 4);
+        if (pixels) {
+            memcpy(pixels, data + best_off, npx * 4);
+            *width = best_w;
+            *height = best_h;
+        }
     }
     free(r);
-    return tex;
+    return pixels;
 }
 
 /* The XID of the currently active X11 (XWayland) window, or 0 if none. Used to
@@ -135,20 +137,21 @@ uint32_t singularity_xwayland_active_window(void) {
     return xid;
 }
 
-SitTexture *singularity_xwayland_icon(const char *app_id, const char *title) {
+uint8_t *singularity_xwayland_icon(const char *app_id, const char *title,
+                                   int *width, int *height) {
     if (!ensure_conn()) return NULL;
 
     xcb_get_property_reply_t *r = get_prop(root, A_CLIENT_LIST, XCB_ATOM_WINDOW, 1024);
     if (!r) return NULL;
     int n = xcb_get_property_value_length(r) / 4;
     const xcb_window_t *wins = xcb_get_property_value(r);
-    SitTexture *tex = NULL;
+    uint8_t *pixels = NULL;
     for (int i = 0; i < n; i++) {
         if (window_matches(wins[i], app_id, title)) {
-            tex = icon_texture(wins[i]);
-            if (tex) break;
+            pixels = icon_pixels(wins[i], width, height);
+            if (pixels) break;
         }
     }
     free(r);
-    return tex;
+    return pixels;
 }

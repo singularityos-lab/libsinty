@@ -3,8 +3,9 @@ package sinty.services
 import sinty
 import sinty.i18n
 import sinty.system as system
-import sit.glib
+import sit
 import std.format
+import std.text
 
 fn resourceCheckIntervalSec() u32 { 5 }
 
@@ -18,55 +19,87 @@ fn resourceCpuSpikePct() f64 { 90.0 }
 
 fn resourceCpuSpikeSamples() i32 { 12 }
 
+struct resourceAlert {
+    summary String
+    body String
+    icon String
+}
+
+struct resourceState {
+    prevIdle f64
+    prevTotal f64
+    streak i32
+    memAlertActive bool
+    cpuAlertActive bool
+    timer u32
+    cooldown u32
+    cpuCooldown u32
+    alerts sinty.HandlersOf<resourceAlert>
+}
+
+@threadlocal
+var resources resourceState = resourceState {
+    prevIdle = 0.0 prevTotal = 0.0 streak = 0 memAlertActive = false cpuAlertActive = false
+    timer = 0 cooldown = 0 cpuCooldown = 0 alerts = sinty.NewHandlersOf<resourceAlert>()
+}
+
+fn resourceRead<T>(read fn(&resourceState) T) T {
+    resources.Edit(fn(&state resourceState) T capture(read) { read(&state) })
+}
+
+fn resourceChange(change fn(&resourceState) void) void {
+    resources.Edit(fn(&state resourceState) void capture(change) { change(&state) })
+}
+
 // Watches memory and processor use and raises an alert when either stays
 // high.
 struct ResourceMonitor {
-    State *void
+    fn streak(self) i32 { resourceRead<i32>(fn(&state resourceState) i32 { state.streak }) }
 
-    fn number(self, key String) f64 { sinty.ObjectNumber(self.State, key, 0.0) }
-
-    fn setNumber(self, key String, value f64) void { sinty.SetObjectNumber(self.State, key, value) }
-
-    fn source(self, key String) u32 { sinty.RoundToUnsigned(self.number(key)) }
-
-    fn flag(self, key String) bool { sinty.ObjectText(self.State, key) == "1" }
-
-    fn setFlag(self, key String, value bool) void { sinty.SetObjectText(self.State, key, if value { "1" } else { "" }) }
-
-    fn streak(self) i32 { sinty.RoundToInt(self.number("cpu-spike-streak")) }
-
-    fn setStreak(self, value i32) void { self.setNumber("cpu-spike-streak", f64.From(value)) }
+    fn setStreak(self, value i32) void { resourceChange(fn(&state resourceState) void capture(value) { state.streak = value }) }
 
     // Starts checking every few seconds.
     fn Start(self) void {
-        if self.source("timer-id") != 0 return
-        self.setNumber("prev-idle", 0.0)
-        self.setNumber("prev-total", 0.0)
-        const state = self.State
-        const timer = glib.TimeoutAddSecondsFull(0, resourceCheckIntervalSec(), fn() bool capture(state) {
-            ResourceMonitor { State = state }.checkResources()
+        const running = resourceRead<bool>(fn(&state resourceState) bool { state.timer != 0 })
+        if running return
+        resourceChange(fn(&state resourceState) void {
+            state.prevIdle = 0.0
+            state.prevTotal = 0.0
         })
-        self.setNumber("timer-id", sinty.FloatOfUnsigned(timer))
+        const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), resourceCheckIntervalSec(), $fn() bool {
+            ResourceMonitor {}.checkResources()
+        })
+        resourceChange(fn(&state resourceState) void capture(timer) { state.timer = timer })
         discard self.checkResources()
     }
 
     // Stops checking.
     fn Stop(self) void {
-        const timer = self.source("timer-id")
+        const timer = resourceRead<u32>(fn(&state resourceState) u32 {
+            const found = state.timer
+            state.timer = 0
+            found
+        })
         if timer == 0 return
-        discard glib.SourceRemove(timer)
-        self.setNumber("timer-id", 0.0)
+        discard sit.RemoveSource(timer)
     }
 
     // Calls a handler with the summary, body and icon of each alert.
     fn ConnectAlert(self, $handler fn(String, String, String) void) i32 {
-        sinty.ConnectObjectVariant(self.State, "alert", fn(value sinty.Variant) void capture($handler) {
-            handler(value.At(0).Text(), value.At(1).Text(), value.At(2).Text())
+        var pending Option<fn(resourceAlert) void> = .Some(fn(alert resourceAlert) void capture($handler) {
+            handler(alert.summary, alert.body, alert.icon)
+        })
+        resourceRead<i32>(fn(&state resourceState) i32 capture(&pending) {
+            const added = replace pending with .None
+            const found = added else { return -1 }
+            state.alerts.Add($found)
         })
     }
 
     // Removes a handler added with ConnectAlert.
-    fn DisconnectAlert(self, id i32) void { sinty.DisconnectObjectVariant(self.State, "alert", id) }
+    fn DisconnectAlert(self, id i32) void {
+        resourceChange(fn(&state resourceState) void capture(id) { state.alerts.Remove(id) })
+    }
 
     fn checkResources(self) bool {
         self.checkMemory()
@@ -80,17 +113,18 @@ struct ResourceMonitor {
         const total = f64.From(readings[0]) else { return }
         const available = f64.From(readings[1]) else { return }
         const usedPct = 1.0 - available / total
-        if self.flag("mem-alert-active") return
+        const active = resourceRead<bool>(fn(&state resourceState) bool { state.memAlertActive })
+        if active return
         const percent = format.I32(sinty.RoundToInt(usedPct * 100.0))
         if usedPct >= resourceMemCriticalPct() {
-            self.setFlag("mem-alert-active", true)
+            resourceChange(fn(&state resourceState) void { state.memAlertActive = true })
             self.sendAlert("Critical Memory Usage",
                 i18n.Fill1("Memory at %.0f%% used. Applications may become unstable.", percent), "dialog-warning")
             self.startMemCooldown()
             return
         }
         if usedPct >= resourceMemWarningPct() {
-            self.setFlag("mem-alert-active", true)
+            resourceChange(fn(&state resourceState) void { state.memAlertActive = true })
             self.sendAlert("High Memory Usage",
                 i18n.Fill1("Memory at %.0f%% used. Consider closing unused applications.", percent), "dialog-information")
             self.startMemCooldown()
@@ -102,15 +136,15 @@ struct ResourceMonitor {
         if ticks[0] == 0 && ticks[1] == 0 return
         const busy = f64.From(ticks[0]) else { return }
         const idle = f64.From(ticks[1]) else { return }
-        if self.number("prev-total") == 0.0 {
-            self.setNumber("prev-idle", idle)
-            self.setNumber("prev-total", busy)
-            return
-        }
-        const deltaBusy = busy - self.number("prev-total")
-        const deltaIdle = idle - self.number("prev-idle")
-        self.setNumber("prev-idle", idle)
-        self.setNumber("prev-total", busy)
+        const previous = resourceRead<[2]f64>(fn(&state resourceState) [2]f64 capture(busy, idle) {
+            const found = [state.prevTotal, state.prevIdle]
+            state.prevIdle = idle
+            state.prevTotal = busy
+            found
+        })
+        if previous[0] == 0.0 return
+        const deltaBusy = busy - previous[0]
+        const deltaIdle = idle - previous[1]
         if deltaBusy < 0.0 || deltaIdle < 0.0 || deltaBusy + deltaIdle <= 0.0 {
             self.setStreak(0)
             return
@@ -121,15 +155,15 @@ struct ResourceMonitor {
         } else {
             self.setStreak(0)
         }
-        if self.streak() < resourceCpuSpikeSamples() || self.flag("cpu-alert-active") return
-        self.setFlag("cpu-alert-active", true)
+        const alerting = resourceRead<bool>(fn(&state resourceState) bool { state.cpuAlertActive })
+        if self.streak() < resourceCpuSpikeSamples() || alerting return
+        resourceChange(fn(&state resourceState) void { state.cpuAlertActive = true })
         self.startCpuCooldown()
         const before = system.ProcessTimes("/proc")
-        const state = self.State
-        discard glib.TimeoutAddSecondsFull(0, 2, fn() bool capture(state, $before) {
-            const monitor = ResourceMonitor { State = state }
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 2, $fn() bool capture($before) {
+            const monitor = ResourceMonitor {}
             if monitor.streak() < resourceCpuSpikeSamples() {
-                monitor.setFlag("cpu-alert-active", false)
+                resourceChange(fn(&state resourceState) void { state.cpuAlertActive = false })
                 return false
             }
             const top = system.TopProcess(before, system.ProcessTimes("/proc"), 2.0)
@@ -147,36 +181,43 @@ struct ResourceMonitor {
     }
 
     fn sendAlert(self, summary String, body String, icon String) void {
-        sinty.EmitObjectVariant(self.State, "alert",
-            sinty.VariantTuple3(sinty.VariantText(summary), sinty.VariantText(body), sinty.VariantText(icon)))
+        const handlers = resourceRead<sinty.HandlerBatchOf<resourceAlert>>(
+            fn(&state resourceState) sinty.HandlerBatchOf<resourceAlert> { state.alerts.Take() })
+        handlers.Call(resourceAlert { summary = text.Copy(summary) body = text.Copy(body) icon = text.Copy(icon) })
+        var restored Option<sinty.HandlerBatchOf<resourceAlert>> = .Some(handlers)
+        resourceChange(fn(&state resourceState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.alerts.Restore($found)
+        })
     }
 
     fn startMemCooldown(self) void {
-        const previous = self.source("cooldown-id")
-        if previous != 0 { discard glib.SourceRemove(previous) }
-        const state = self.State
-        const source = glib.TimeoutAddSecondsFull(0, resourceCooldownSec(), fn() bool capture(state) {
-            const monitor = ResourceMonitor { State = state }
-            monitor.setNumber("cooldown-id", 0.0)
-            monitor.setFlag("mem-alert-active", false)
+        const previous = resourceRead<u32>(fn(&state resourceState) u32 { state.cooldown })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), resourceCooldownSec(), $fn() bool {
+            resourceChange(fn(&state resourceState) void {
+                state.cooldown = 0
+                state.memAlertActive = false
+            })
             false
         })
-        self.setNumber("cooldown-id", sinty.FloatOfUnsigned(source))
+        resourceChange(fn(&state resourceState) void capture(source) { state.cooldown = source })
     }
 
     fn startCpuCooldown(self) void {
-        const previous = self.source("cpu-cooldown-id")
-        if previous != 0 { discard glib.SourceRemove(previous) }
-        const state = self.State
-        const source = glib.TimeoutAddSecondsFull(0, resourceCooldownSec(), fn() bool capture(state) {
-            const monitor = ResourceMonitor { State = state }
-            monitor.setNumber("cpu-cooldown-id", 0.0)
-            monitor.setFlag("cpu-alert-active", false)
+        const previous = resourceRead<u32>(fn(&state resourceState) u32 { state.cpuCooldown })
+        if previous != 0 { discard sit.RemoveSource(previous) }
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), resourceCooldownSec(), $fn() bool {
+            resourceChange(fn(&state resourceState) void {
+                state.cpuCooldown = 0
+                state.cpuAlertActive = false
+            })
             false
         })
-        self.setNumber("cpu-cooldown-id", sinty.FloatOfUnsigned(source))
+        resourceChange(fn(&state resourceState) void capture(source) { state.cpuCooldown = source })
     }
 }
 
 // Returns the shared resource monitor.
-fn ResourceMonitorDefault() ResourceMonitor { ResourceMonitor { State = sinty.MainService("resource-monitor") } }
+fn ResourceMonitorDefault() ResourceMonitor { ResourceMonitor {} }

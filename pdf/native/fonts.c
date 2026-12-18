@@ -389,7 +389,7 @@ uint64_t sinty_pdf_font_find_family(
 }
 
 uint8_t *sinty_pdf_scratch(uint64_t size) {
-    return malloc(size == 0 ? 1 : size);
+    return calloc(size == 0 ? 1 : size, 1);
 }
 
 void sinty_pdf_scratch_free(uint8_t *data) {

@@ -14,7 +14,7 @@ struct pid_reply {
 	void *toplevel;
 	int32_t pid;
 	uint32_t source;
-	gboolean received;
+	int received;
 };
 
 static struct pid_reply pending_reply;
@@ -55,7 +55,7 @@ handle_pid(void *data, struct zsingularity_process_manager_v1 *mgr,
 		return;
 	pending_reply.pid = pid;
 	pending_reply.source = source;
-	pending_reply.received = TRUE;
+	pending_reply.received = 1;
 }
 
 static void
@@ -73,7 +73,7 @@ static const struct zsingularity_process_manager_v1_listener manager_listener = 
 };
 
 static SingularityProcessInfoResumeFunc resume_func;
-static gpointer resume_data;
+static void *resume_data;
 static struct zsingularity_process_manager_v1 *resume_manager;
 
 static void
@@ -122,17 +122,17 @@ static const struct wl_registry_listener resume_registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-gboolean
+int
 singularity_process_info_watch_resume(SingularityProcessInfoResumeFunc func,
-		gpointer user_data)
+		void *user_data)
 {
 	struct wl_display *display = singularity_wayland_display();
 	if (!display)
-		return FALSE;
+		return 0;
 	resume_func = func;
 	resume_data = user_data;
 	if (resume_manager)
-		return TRUE;
+		return 1;
 	struct wl_registry *registry = wl_display_get_registry(display);
 	wl_registry_add_listener(registry, &resume_registry_listener, NULL);
 	wl_display_roundtrip(display);
@@ -169,26 +169,26 @@ get_manager(void)
 	return manager;
 }
 
-gboolean
+int
 singularity_process_info_available(void)
 {
 	return get_manager() != NULL;
 }
 
-gboolean
-singularity_process_info_get_pid(void *toplevel, int *pid, guint *source)
+int
+singularity_process_info_get_pid(void *toplevel, int *pid, unsigned int *source)
 {
 	*pid = 0;
 	*source = 0;
 	struct zsingularity_process_manager_v1 *mgr = get_manager();
 	if (!mgr || !process_queue || !singularity_wayland_handle_is_valid(toplevel))
-		return FALSE;
+		return 0;
 	pending_reply = (struct pid_reply){ .toplevel = toplevel };
 	zsingularity_process_manager_v1_get_pid(mgr, toplevel);
 	if (wl_display_roundtrip_queue(bound_display, process_queue) < 0
 			|| !pending_reply.received || pending_reply.pid <= 0)
-		return FALSE;
+		return 0;
 	*pid = pending_reply.pid;
 	*source = pending_reply.source;
-	return TRUE;
+	return 1;
 }

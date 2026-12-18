@@ -1,5 +1,12 @@
-#include <glib.h>
-#include <pulse/glib-mainloop.h>
+#define _POSIX_C_SOURCE 200809L
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 #include <pulse/pulseaudio.h>
 
 typedef void (*SintyPulseEvent)(int kind, const void *record, void *data);
@@ -55,11 +62,21 @@ typedef struct {
 	double numbers[SINTY_PULSE_NUMBERS];
 } SintyPulseRecord;
 
+typedef struct SintyPulseQueued {
+	struct SintyPulseQueued *next;
+	int kind;
+	SintyPulseRecord record;
+} SintyPulseQueued;
+
 typedef struct {
-	pa_glib_mainloop *loop;
+	pa_threaded_mainloop *loop;
 	pa_context *context;
 	SintyPulseEvent event;
 	void *data;
+	int wake;
+	pthread_mutex_t lock;
+	SintyPulseQueued *head;
+	SintyPulseQueued *tail;
 } SintyPulse;
 
 typedef struct {
@@ -97,7 +114,7 @@ sinty_pulse_invalid_index(void)
 static SintyPulseRequest *
 request_new(SintyPulse *pulse, int kind)
 {
-	SintyPulseRequest *request = g_new0(SintyPulseRequest, 1);
+	SintyPulseRequest *request = calloc(1, sizeof(*request));
 
 	request->pulse = pulse;
 	request->context = pulse->context;
@@ -115,9 +132,67 @@ request_stale(SintyPulseRequest *request, pa_context *context)
 static void
 emit(SintyPulse *pulse, int kind, const SintyPulseRecord *record)
 {
-	SintyPulseRecord empty = { 0 };
+	SintyPulseQueued *queued = calloc(1, sizeof(*queued));
+	uint64_t one = 1;
 
-	pulse->event(kind, record ? record : &empty, pulse->data);
+	if (!queued)
+		return;
+	queued->kind = kind;
+	if (record) {
+		for (int field = 0; field < SINTY_PULSE_TEXTS; field++)
+			queued->record.texts[field] = record->texts[field] ?
+				strdup(record->texts[field]) : NULL;
+		memcpy(queued->record.numbers, record->numbers,
+			sizeof(record->numbers));
+	}
+	pthread_mutex_lock(&pulse->lock);
+	if (pulse->tail)
+		pulse->tail->next = queued;
+	else
+		pulse->head = queued;
+	pulse->tail = queued;
+	pthread_mutex_unlock(&pulse->lock);
+	if (write(pulse->wake, &one, sizeof(one)) < 0)
+		return;
+}
+
+static void
+release_queued(SintyPulseQueued *queued)
+{
+	for (int field = 0; field < SINTY_PULSE_TEXTS; field++)
+		free((char *)queued->record.texts[field]);
+	free(queued);
+}
+
+int
+sinty_pulse_wake_fd(void *handle)
+{
+	SintyPulse *pulse = handle;
+
+	return pulse->wake;
+}
+
+void
+sinty_pulse_dispatch(void *handle)
+{
+	SintyPulse *pulse = handle;
+	uint64_t count;
+	SintyPulseQueued *queued;
+
+	if (read(pulse->wake, &count, sizeof(count)) < 0)
+		count = 0;
+	pthread_mutex_lock(&pulse->lock);
+	queued = pulse->head;
+	pulse->head = NULL;
+	pulse->tail = NULL;
+	pthread_mutex_unlock(&pulse->lock);
+	while (queued) {
+		SintyPulseQueued *next = queued->next;
+
+		pulse->event(queued->kind, &queued->record, pulse->data);
+		release_queued(queued);
+		queued = next;
+	}
 }
 
 static void
@@ -161,19 +236,19 @@ on_server(pa_context *context, const pa_server_info *info, void *userdata)
 	SintyPulseRecord record = { 0 };
 
 	if (request_stale(request, context)) {
-		g_free(request);
+		free(request);
 		return;
 	}
 	if (!info) {
 		emit(request->pulse, SINTY_PULSE_SERVER_GONE, NULL);
-		g_free(request);
+		free(request);
 		return;
 	}
 	record.texts[SINTY_PULSE_DEFAULT_SINK_NAME] = info->default_sink_name;
 	record.texts[SINTY_PULSE_DEFAULT_SOURCE_NAME] =
 		info->default_source_name;
 	emit(request->pulse, SINTY_PULSE_SERVER, &record);
-	g_free(request);
+	free(request);
 }
 
 static void
@@ -186,7 +261,7 @@ on_sink(pa_context *context, const pa_sink_info *info, int eol, void *userdata)
 		if (!request_stale(request, context) &&
 				request->kind == SINTY_PULSE_SINK)
 			emit(request->pulse, SINTY_PULSE_SINKS_END, NULL);
-		g_free(request);
+		free(request);
 		return;
 	}
 	if (request_stale(request, context))
@@ -211,7 +286,7 @@ on_source(pa_context *context, const pa_source_info *info, int eol,
 		if (!request_stale(request, context) &&
 				request->kind == SINTY_PULSE_SOURCE)
 			emit(request->pulse, SINTY_PULSE_SOURCES_END, NULL);
-		g_free(request);
+		free(request);
 		return;
 	}
 	if (request_stale(request, context))
@@ -234,7 +309,7 @@ on_input(pa_context *context, const pa_sink_input_info *info, int eol,
 	if (eol != 0) {
 		if (!request_stale(request, context))
 			emit(request->pulse, SINTY_PULSE_INPUTS_END, NULL);
-		g_free(request);
+		free(request);
 		return;
 	}
 	if (request_stale(request, context))
@@ -273,7 +348,7 @@ on_module(pa_context *context, const pa_module_info *info, int eol,
 	if (eol != 0) {
 		if (!request_stale(request, context))
 			emit(request->pulse, SINTY_PULSE_MODULES_END, NULL);
-		g_free(request);
+		free(request);
 		return;
 	}
 	if (request_stale(request, context))
@@ -296,7 +371,7 @@ on_loaded(pa_context *context, uint32_t index, void *userdata)
 		record.numbers[SINTY_PULSE_INDEX] = index;
 		emit(request->pulse, SINTY_PULSE_MODULE_LOADED, &record);
 	}
-	g_free(request);
+	free(request);
 }
 
 static void
@@ -309,7 +384,7 @@ on_done(pa_context *context, int success, void *userdata)
 		record.numbers[SINTY_PULSE_MUTE] = success != 0;
 		emit(request->pulse, SINTY_PULSE_DONE, &record);
 	}
-	g_free(request);
+	free(request);
 }
 
 static void
@@ -350,9 +425,22 @@ on_state(pa_context *context, void *userdata)
 void *
 sinty_pulse_new(SintyPulseEvent event, void *data)
 {
-	SintyPulse *pulse = g_new0(SintyPulse, 1);
+	SintyPulse *pulse = calloc(1, sizeof(*pulse));
 
-	pulse->loop = pa_glib_mainloop_new(NULL);
+	if (!pulse)
+		return NULL;
+	pulse->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	pulse->loop = pa_threaded_mainloop_new();
+	if (pulse->wake < 0 || !pulse->loop ||
+			pa_threaded_mainloop_start(pulse->loop) < 0) {
+		if (pulse->loop)
+			pa_threaded_mainloop_free(pulse->loop);
+		if (pulse->wake >= 0)
+			close(pulse->wake);
+		free(pulse);
+		return NULL;
+	}
+	pthread_mutex_init(&pulse->lock, NULL);
 	pulse->event = event;
 	pulse->data = data;
 	return pulse;
@@ -363,25 +451,31 @@ sinty_pulse_connect(void *handle)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	if (pulse->context) {
 		pa_context_set_state_callback(pulse->context, NULL, NULL);
 		pa_context_set_subscribe_callback(pulse->context, NULL, NULL);
 		pa_context_disconnect(pulse->context);
 		pa_context_unref(pulse->context);
 	}
-	pulse->context = pa_context_new(pa_glib_mainloop_get_api(pulse->loop),
-		"Singularity Desktop");
+	pulse->context = pa_context_new(
+		pa_threaded_mainloop_get_api(pulse->loop), "Singularity Desktop");
 	pa_context_set_state_callback(pulse->context, on_state, pulse);
 	pa_context_connect(pulse->context, NULL, 0, NULL);
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 int
 sinty_pulse_ready(void *handle)
 {
 	SintyPulse *pulse = handle;
+	int ready;
 
-	return pulse->context &&
+	pa_threaded_mainloop_lock(pulse->loop);
+	ready = pulse->context &&
 		pa_context_get_state(pulse->context) == PA_CONTEXT_READY;
+	pa_threaded_mainloop_unlock(pulse->loop);
+	return ready;
 }
 
 #define REQUEST(pulse, kind) request_new(pulse, kind)
@@ -391,8 +485,10 @@ sinty_pulse_server_info(void *handle)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_server_info(pulse->context, on_server,
 		REQUEST(pulse, SINTY_PULSE_SERVER)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -400,8 +496,10 @@ sinty_pulse_list_sinks(void *handle)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_sink_info_list(pulse->context, on_sink,
 		REQUEST(pulse, SINTY_PULSE_SINK)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -409,8 +507,10 @@ sinty_pulse_list_sources(void *handle)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_source_info_list(pulse->context, on_source,
 		REQUEST(pulse, SINTY_PULSE_SOURCE)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -418,8 +518,10 @@ sinty_pulse_list_inputs(void *handle)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_sink_input_info_list(pulse->context, on_input,
 		REQUEST(pulse, SINTY_PULSE_INPUT)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -427,8 +529,10 @@ sinty_pulse_default_sink(void *handle, const char *name)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_sink_info_by_name(pulse->context, name, on_sink,
 		REQUEST(pulse, SINTY_PULSE_DEFAULT_SINK)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -436,8 +540,10 @@ sinty_pulse_default_source(void *handle, const char *name)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_source_info_by_name(pulse->context, name,
 		on_source, REQUEST(pulse, SINTY_PULSE_DEFAULT_SOURCE)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 static pa_cvolume
@@ -461,8 +567,10 @@ sinty_pulse_set_sink_volume(void *handle, uint32_t index, int channels,
 	SintyPulse *pulse = handle;
 	pa_cvolume volume = volume_of(channels, percent);
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_sink_volume_by_index(pulse->context, index,
 		&volume, NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -470,8 +578,10 @@ sinty_pulse_set_sink_mute(void *handle, uint32_t index, int mute)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_sink_mute_by_index(pulse->context, index, mute,
 		NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -481,8 +591,10 @@ sinty_pulse_set_source_volume(void *handle, uint32_t index, int channels,
 	SintyPulse *pulse = handle;
 	pa_cvolume volume = volume_of(channels, percent);
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_source_volume_by_index(pulse->context, index,
 		&volume, NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -490,8 +602,10 @@ sinty_pulse_set_source_mute(void *handle, uint32_t index, int mute)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_source_mute_by_index(pulse->context, index, mute,
 		NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -501,8 +615,10 @@ sinty_pulse_set_input_volume(void *handle, uint32_t index, int channels,
 	SintyPulse *pulse = handle;
 	pa_cvolume volume = volume_of(channels, percent);
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_sink_input_volume(pulse->context, index, &volume,
 		NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -510,8 +626,10 @@ sinty_pulse_set_input_mute(void *handle, uint32_t index, int mute)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_sink_input_mute(pulse->context, index, mute,
 		on_done, REQUEST(pulse, SINTY_PULSE_DONE)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -519,8 +637,10 @@ sinty_pulse_move_input(void *handle, uint32_t index, const char *sink)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_move_sink_input_by_name(pulse->context, index, sink,
 		on_done, REQUEST(pulse, SINTY_PULSE_DONE)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -528,7 +648,9 @@ sinty_pulse_set_default_sink(void *handle, const char *name)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_default_sink(pulse->context, name, NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -536,7 +658,9 @@ sinty_pulse_set_default_source(void *handle, const char *name)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_set_default_source(pulse->context, name, NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -544,8 +668,10 @@ sinty_pulse_list_modules(void *handle)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_get_module_info_list(pulse->context, on_module,
 		REQUEST(pulse, SINTY_PULSE_MODULE)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -553,7 +679,9 @@ sinty_pulse_unload_module(void *handle, uint32_t index)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_unload_module(pulse->context, index, NULL, NULL));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }
 
 void
@@ -561,6 +689,8 @@ sinty_pulse_load_module(void *handle, const char *name, const char *argument)
 {
 	SintyPulse *pulse = handle;
 
+	pa_threaded_mainloop_lock(pulse->loop);
 	drop(pa_context_load_module(pulse->context, name, argument, on_loaded,
 		REQUEST(pulse, SINTY_PULSE_MODULE_LOADED)));
+	pa_threaded_mainloop_unlock(pulse->loop);
 }

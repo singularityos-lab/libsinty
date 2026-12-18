@@ -1,60 +1,132 @@
 package sinty.wayland
 
-import sinty
-import sit.gio as gio
-import sit.glib
+import sinty.collections as col
 import std.format
 import std.parse
+import std.text
 import texts
 
-fn displayAddress() *void {
-    sinty.ObjectPointer(sinty.MainState(), "wayland-outputs")
+/// One mode an output can show.
+struct OutputMode {
+    Width i32
+    Height i32
+    Refresh i32
 }
 
-fn displayHeadField(head *void, field String) String {
-    field + "." + windowKey(head)
+/// An output head announced by the compositor's output manager.
+struct OutputHead {
+    Key String
+    Name String
+    Description String
+    Make String
+    Model String
+    SerialNumber String
+    PhysicalWidth i32
+    PhysicalHeight i32
+    X i32
+    Y i32
+    Transform i32
+    Scale f64
+    Enabled bool
+    Modes col.Vec<OutputMode>
+    CurrentMode Option<OutputMode>
+    PreferredMode Option<OutputMode>
+    AdaptiveSync u32
 }
 
-fn setDisplayHeadText(head *void, field String, value String) void {
-    const store = displayAddress()
-    if isNull(store) return
-    sinty.SetObjectText(store, displayHeadField(head, field), value)
+/// A mode the output manager reported for a head, and whether it is the preferred one.
+struct OutputModeEvent {
+    Key String
+    Mode OutputMode
+    Preferred bool
 }
 
-fn setDisplayHeadInt(head *void, field String, value i32) void {
-    setDisplayHeadText(head, field, format.I32(value))
+/// What the compositor's output manager just reported, keyed by the head it concerns.
+enum OutputEvent {
+    HeadAdded(String)
+    HeadIdentified(String)
+    HeadUpdated(String)
+    ModeAdded(OutputModeEvent)
+    CurrentModeChanged(OutputModeEvent)
+    HeadRemoved(String)
+    AdaptiveSyncChanged(String)
+    Done(u32)
 }
 
-fn setDisplayHeadCString(head *void, field String, value *const u8) void {
-    // SAFETY: the compositor callback supplies a live string or null.
-    unsafe {
-        setDisplayHeadText(head, field, glib.TextFromPointer(value))
+struct outputsState {
+    owner u32
+    changed Option<fn($OutputEvent) void>
+    heads col.Map<OutputHead>
+    order col.Vec<String>
+    serial u32
+}
+
+@threadlocal
+var outputs outputsState = outputsState {
+    owner = 0 changed = .None heads = col.NewMap<OutputHead>() order = col.NewVec<String>() serial = 0
+}
+
+fn newOutputHead(key String) OutputHead {
+    OutputHead {
+        Key = text.Copy(key) Name = "" Description = "" Make = "" Model = "" SerialNumber = ""
+        PhysicalWidth = 0 PhysicalHeight = 0 X = 0 Y = 0 Transform = 0 Scale = 1.0 Enabled = false
+        Modes = col.NewVec<OutputMode>() CurrentMode = .None PreferredMode = .None AdaptiveSync = 0
     }
 }
 
-fn displayModeId(width i32, height i32, refresh i32) String {
-    format.I32(width) + "x" + format.I32(height) + "@" + format.I32(refresh)
+fn editOutputHead(head *void, change fn(&OutputHead) void) void {
+    const key = windowKey(head)
+    outputs.Edit(fn(&state outputsState) void capture(key, change) {
+        if state.owner == 0 return
+        discard state.heads.Edit(key, change)
+    })
 }
 
-extern c fn displayHeadAdded(
-    head *void
-) void as singularity_display_manager_add_head {
+fn headText(value *const u8) String {
+    // SAFETY: the compositor callback supplies a live string or null.
+    unsafe { return texts.TextFromPointer(value) }
+}
+
+fn outputsChanged($event OutputEvent) void {
+    const taken = outputs.Edit(fn(&state outputsState) Option<fn($OutputEvent) void> {
+        replace state.changed with .None
+    })
+    match taken {
+        Some(handler): {
+            handler($event)
+            restoreOutputsChanged($handler)
+        }
+        None: {}
+    }
+}
+
+fn outputAttached(key String) bool {
+    outputs.Edit(fn(&state outputsState) bool capture(key) { state.owner != 0 && state.heads.Has(key) })
+}
+
+fn restoreOutputsChanged($handler fn($OutputEvent) void) void {
+    var pending Option<fn($OutputEvent) void> = .Some(handler)
+    outputs.Edit(fn(&state outputsState) void capture(&pending) {
+        if state.owner == 0 return
+        if state.changed.IsNone() { state.changed = replace pending with .None }
+    })
+}
+
+extern c fn displayHeadAdded(head *void) void as singularity_display_manager_add_head {
     AddOutputHead(head)
 }
 
-// Applies the output event to the attached display manager.
-//
-// SAFETY: pass a live head handle on the display thread.
-fn AddOutputHead(
-    head *void
-) void {
-    const store = displayAddress()
-    if isNull(store) return
+// Records a head the output manager announced.
+fn AddOutputHead(head *void) void {
     const key = windowKey(head)
-    var heads = appTrackList(store, "display-heads")
-    if heads.Contains(key) return
-    heads.Append(key + "")
-    appStoreList(store, "display-heads", heads)
+    const added = outputs.Edit(fn(&state outputsState) bool capture(key) {
+        if state.owner == 0 return false
+        if state.heads.Has(key) return false
+        state.heads.Set(key, newOutputHead(key))
+        state.order.Push(text.Copy(key))
+        true
+    })
+    if added { outputsChanged(.HeadAdded(text.Copy(key))) }
 }
 
 extern c fn displayHeadUpdated(
@@ -70,36 +142,38 @@ extern c fn displayHeadUpdated(
     enabled i32
 ) void as singularity_display_manager_update_head {
     UpdateOutputHead(
-        head, name, description, physicalWidth, physicalHeight,
-        x, y, transform, scale, enabled
+        head, headText(name), headText(description), physicalWidth, physicalHeight,
+        x, y, transform, scale, enabled != 0
     )
 }
 
-// Applies the output event to the attached display manager.
-//
-// SAFETY: pass a live head handle on the display thread.
-// Both strings must remain null-terminated during the call.
+// Applies the head's description event.
 fn UpdateOutputHead(
     head *void,
-    name *const u8,
-    description *const u8,
+    name String,
+    description String,
     physicalWidth i32,
     physicalHeight i32,
     x i32,
     y i32,
     transform i32,
     scale f64,
-    enabled i32
+    enabled bool
 ) void {
-    setDisplayHeadCString(head, "display-name", name)
-    setDisplayHeadCString(head, "display-description", description)
-    setDisplayHeadInt(head, "display-physical-width", physicalWidth)
-    setDisplayHeadInt(head, "display-physical-height", physicalHeight)
-    setDisplayHeadInt(head, "display-x", x)
-    setDisplayHeadInt(head, "display-y", y)
-    setDisplayHeadInt(head, "display-transform", transform)
-    setDisplayHeadText(head, "display-scale", format.F64(scale))
-    setDisplayHeadInt(head, "display-enabled", enabled)
+    editOutputHead(head, fn(&record OutputHead) void capture(name, description, physicalWidth, physicalHeight,
+        x, y, transform, scale, enabled) {
+        record.Name = text.Copy(name)
+        record.Description = text.Copy(description)
+        record.PhysicalWidth = physicalWidth
+        record.PhysicalHeight = physicalHeight
+        record.X = x
+        record.Y = y
+        record.Transform = transform
+        record.Scale = scale
+        record.Enabled = enabled
+    })
+    const key = windowKey(head)
+    if outputAttached(key) { outputsChanged(.HeadUpdated(text.Copy(key))) }
 }
 
 extern c fn displayHeadIdentification(
@@ -108,9 +182,16 @@ extern c fn displayHeadIdentification(
     model *const u8,
     serial *const u8
 ) void as singularity_display_manager_update_head_info {
-    setDisplayHeadCString(head, "display-make", make)
-    setDisplayHeadCString(head, "display-model", model)
-    setDisplayHeadCString(head, "display-serial-number", serial)
+    const maker = headText(make)
+    const product = headText(model)
+    const number = headText(serial)
+    editOutputHead(head, fn(&record OutputHead) void capture(maker, product, number) {
+        record.Make = text.Copy(maker)
+        record.Model = text.Copy(product)
+        record.SerialNumber = text.Copy(number)
+    })
+    const key = windowKey(head)
+    if outputAttached(key) { outputsChanged(.HeadIdentified(text.Copy(key))) }
 }
 
 extern c fn displayModeAdded(
@@ -120,31 +201,30 @@ extern c fn displayModeAdded(
     refresh i32,
     preferred i32
 ) void as singularity_display_manager_add_mode {
-    AddOutputMode(head, width, height, refresh, preferred)
+    AddOutputMode(head, OutputMode { Width = width Height = height Refresh = refresh }, preferred != 0)
 }
 
-// Applies the output event to the attached display manager.
-//
-// SAFETY: pass a live head handle on the display thread.
-fn AddOutputMode(
-    head *void,
-    width i32,
-    height i32,
-    refresh i32,
-    preferred i32
-) void {
-    const store = displayAddress()
-    if isNull(store) return
-    const key = displayHeadField(head, "display-modes")
-    var modes = appTrackList(store, key)
-    const mode = displayModeId(width, height, refresh)
-    if !modes.Contains(mode) {
-        modes.Append(mode + "")
-        appStoreList(store, key, modes)
-    }
-    if preferred != 0 {
-        setDisplayHeadText(head, "display-preferred-mode", mode)
-    }
+fn copyMode(mode OutputMode) OutputMode {
+    OutputMode { Width = mode.Width Height = mode.Height Refresh = mode.Refresh }
+}
+
+fn sameMode(left OutputMode, right OutputMode) bool {
+    left.Width == right.Width && left.Height == right.Height && left.Refresh == right.Refresh
+}
+
+// Records a mode of the head, and whether it is the preferred one.
+fn AddOutputMode(head *void, mode OutputMode, preferred bool) void {
+    editOutputHead(head, fn(&record OutputHead) void capture(mode, preferred) {
+        var known = false
+        record.Modes.Each(fn(index i32, item OutputMode) void capture(mode, &known) {
+            discard index
+            if sameMode(item, mode) { known = true }
+        })
+        if !known { record.Modes.Push(copyMode(mode)) }
+        if preferred { record.PreferredMode = .Some(copyMode(mode)) }
+    })
+    const key = windowKey(head)
+    if outputAttached(key) { outputsChanged(.ModeAdded(OutputModeEvent { Key = text.Copy(key) Mode = copyMode(mode) Preferred = preferred })) }
 }
 
 extern c fn displayCurrentMode(
@@ -153,58 +233,60 @@ extern c fn displayCurrentMode(
     height i32,
     refresh i32
 ) void as singularity_display_manager_set_current_mode {
-    setDisplayHeadText(
-        head, "display-current-mode", displayModeId(width, height, refresh)
-    )
+    const mode = OutputMode { Width = width Height = height Refresh = refresh }
+    editOutputHead(head, fn(&record OutputHead) void capture(mode) {
+        record.CurrentMode = .Some(copyMode(mode))
+    })
+    const key = windowKey(head)
+    if outputAttached(key) {
+        outputsChanged(.CurrentModeChanged(OutputModeEvent { Key = text.Copy(key) Mode = copyMode(mode) Preferred = false }))
+    }
 }
 
-extern c fn displayHeadRemoved(
-    head *void
-) void as singularity_display_manager_remove_head {
+extern c fn displayHeadRemoved(head *void) void as singularity_display_manager_remove_head {
     RemoveOutputHead(head)
 }
 
-// Applies the output event to the attached display manager.
-//
-// SAFETY: pass a live head handle on the display thread.
-fn RemoveOutputHead(
-    head *void
-) void {
-    const store = displayAddress()
-    if isNull(store) return
+// Forgets a head the output manager withdrew.
+fn RemoveOutputHead(head *void) void {
     const key = windowKey(head)
-    const heads = appTrackList(store, "display-heads").Without(key)
-    appStoreList(store, "display-heads", heads)
-    setDisplayHeadText(head, "display-modes", "")
-    setDisplayHeadText(head, "display-current-mode", "")
-    setDisplayHeadText(head, "display-preferred-mode", "")
-    sinty.EmitObjectEvent(store, "display-heads-changed")
+    var removed = false
+    outputs.Edit(fn(&state outputsState) void capture(key, &removed) {
+        if state.owner == 0 return
+        match state.heads.Remove(key) {
+            Some(_): { removed = true }
+            None: {}
+        }
+        var index = state.order.Len() - 1
+        while index >= 0 {
+            if col.TextAt(state.order, index) == key { discard state.order.RemoveAt(index) }
+            index -= 1
+        }
+    })
+    if removed { outputsChanged(.HeadRemoved(text.Copy(key))) }
 }
 
 extern c fn displaySyncChanged(
     head *void,
     state u32
 ) void as singularity_display_manager_update_adaptive_sync {
-    setDisplayHeadText(head, "display-adaptive-sync", format.U32(state))
+    editOutputHead(head, fn(&record OutputHead) void capture(state) {
+        record.AdaptiveSync = state
+    })
+    const key = windowKey(head)
+    if outputAttached(key) { outputsChanged(.AdaptiveSyncChanged(text.Copy(key))) }
 }
 
 extern c fn displaySerialChanged(
     serial u32
 ) void as singularity_display_manager_set_serial {
-    const store = displayAddress()
-    if isNull(store) return
-    const value = format.U32(serial)
-    sinty.SetObjectText(store, "display-configuration-serial", value)
-    discard glib.IdleAddFull(
-        0,
-        fn() bool {
-            const current = displayAddress()
-            if !isNull(current) {
-                sinty.EmitObjectEvent(current, "display-heads-changed")
-            }
-            false
-        }
-    )
+    var attached = false
+    outputs.Edit(fn(&state outputsState) void capture(serial, &attached) {
+        if state.owner == 0 return
+        state.serial = serial
+        attached = true
+    })
+    if attached { outputsChanged(.Done(serial)) }
 }
 
 fn windowKey(handle *void) String {
@@ -217,14 +299,6 @@ fn nativeWindowHandle(key String) *void {
         const number = parse.U64(key) else { return null<*void>() }
         return pointerFromAddress<*void>(usize.From(number))
     }
-}
-
-fn appTrackList(data *void, key String) texts.List {
-    texts.Split(sinty.ObjectText(data, key), 32).Without("")
-}
-
-fn appStoreList(data *void, key String, entries texts.List) void {
-    sinty.SetObjectText(data, key, texts.Join(entries, " "))
 }
 
 extern c fn beginShellOutputConfig(
@@ -247,22 +321,49 @@ extern c fn setShellOutputConfig(
 extern c fn finishShellOutputConfig() void
 as singularity_wayland_finish_output_config
 
-// Registers the output event receiver for the desktop thread.
-fn AttachOutputs(receiver gio.Cancellable) void {
-    sinty.SetObjectReference(sinty.MainState(), "wayland-outputs",
-        receiver.Pointer())
+// Receives every output manager event on this session, as it arrives, until DetachOutputs.
+fn AttachOutputs(session Session, $changed fn($OutputEvent) void) void {
+    const owner = session.id
+    var pending Option<fn($OutputEvent) void> = .Some(changed)
+    outputs.Edit(fn(&state outputsState) void capture(owner, &pending) {
+        state.owner = owner
+        state.changed = replace pending with .None
+    })
 }
 
-// Detaches only the receiver that is still registered.
-fn DetachOutputs(receiver gio.Cancellable) void {
-    if displayAddress() == receiver.Pointer() {
-        sinty.ForgetObjectData(sinty.MainState(), "wayland-outputs")
-    }
+// Detaches only the session that is still attached.
+fn DetachOutputs(session Session) void {
+    const owner = session.id
+    outputs.Edit(fn(&state outputsState) void capture(owner) {
+        if state.owner != owner return
+        state.owner = 0
+        state.changed = .None
+        state.heads.Clear()
+        state.order.Clear()
+        state.serial = 0
+    })
 }
 
-// Returns the current output event receiver when the desktop is active.
-fn ActiveOutputs() Option<gio.Cancellable> {
-    gio.CancellableFromOptional(displayAddress(), false)
+/// Visits one announced head; false when the compositor no longer advertises it.
+fn VisitOutputHead(key String, visit fn(OutputHead) void) bool {
+    outputs.Edit(fn(&state outputsState) bool capture(key, visit) { state.heads.Visit(key, visit) })
+}
+
+// Visits the announced heads in the order the compositor announced them.
+fn EachOutputHead(visit fn(OutputHead) void) void {
+    outputs.Edit(fn(&state outputsState) void capture(visit) {
+        var index = 0
+        while index < state.order.Len() {
+            const key = col.TextAt(state.order, index)
+            discard state.heads.Visit(key, visit)
+            index += 1
+        }
+    })
+}
+
+// Returns the serial of the last complete head description.
+fn OutputSerial() u32 {
+    outputs.Edit(fn(&state outputsState) u32 { state.serial })
 }
 
 // Begins an output transaction for the advertised serial.
@@ -284,9 +385,8 @@ fn ConfigureOutput(
     refresh i32,
     adaptive i32
 ) void {
-    const store = displayAddress()
-    if isNull(store) return
-    if !appTrackList(store, "display-heads").Contains(key) return
+    const known = outputs.Edit(fn(&state outputsState) bool capture(key) { state.heads.Has(key) })
+    if !known return
     const handle = nativeWindowHandle(key)
     // SAFETY: membership was checked on the Wayland dispatch thread.
     unsafe {

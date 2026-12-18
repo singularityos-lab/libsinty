@@ -1,35 +1,69 @@
 package sinty.services
 
 import sinty
-import sit.gobject
+import std.format
 import sinty.collections as col
 import std.text
 import texts
 
+struct callMonitorState {
+    paths texts.List
+    active bool
+    changed sinty.Handlers
+}
+
+@threadlocal
+var callMonitors col.Map<callMonitorState> = col.NewMap<callMonitorState>()
+
+fn callMonitorRead<T>(id u64, $fallback T, read fn(&callMonitorState) T) T {
+    const key = format.U64(id)
+    var result Option<T> = .None
+    callMonitors.Edit(fn(&monitors col.Map<callMonitorState>) void capture(key, &result, read) {
+        discard monitors.Edit(key, fn(&state callMonitorState) void capture(&result, read) { result = .Some(read(&state)) })
+    })
+    const found = result else { return fallback }
+    found
+}
+
+fn callMonitorChange(id u64, change fn(&callMonitorState) void) void {
+    const key = format.U64(id)
+    callMonitors.Edit(fn(&monitors col.Map<callMonitorState>) void capture(key, change) {
+        discard monitors.Edit(key, change)
+    })
+}
+
 // Tells whether a voice call is up: oFono calls on phones, otherwise a
 // Bluetooth hands-free input.
 struct CallMonitor {
-    // Holds the state object.
-    State *void
+    id u64
 
     // Tells whether a call is active.
-    fn VoiceActive(self) bool { sinty.ObjectHas(self.State, "voice-active") }
+    fn VoiceActive(self) bool {
+        callMonitorRead<bool>(self.id, false, fn(&state callMonitorState) bool { state.active })
+    }
 
     // Calls handler when VoiceActive changes.
     fn ConnectChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.State, "changed", $handler)
+        var id = 0
+        var pending Option<fn() void> = .Some(handler)
+        callMonitorChange(self.id, fn(&state callMonitorState) void capture(&id, &pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            id = state.changed.Add($callback)
+        })
+        id
     }
 
     // Disconnects a handler ConnectChanged returned.
     fn DisconnectChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.State, "changed", id)
+        callMonitorChange(self.id, fn(&state callMonitorState) void capture(id) { state.changed.Remove(id) })
     }
 
     // Returns the audio manager the fallback reads.
     fn AudioManager(self) AudioManager { AudioManagerDefault() }
 
     fn setup(self) void {
-        const state = self.State
+        const state = self.id
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: {
@@ -38,38 +72,36 @@ struct CallMonitor {
             }
         }
         callMonitorOfonoHasModems(bus, fn(present bool) void capture(state, bus) {
-            const monitor = CallMonitor { State = state }
+            const monitor = CallMonitor { id = state }
             if !present {
-                sinty.ForgetObjectData(state, "use-ofono")
                 monitor.wireHfpFallback()
                 return
             }
-            sinty.SetObjectText(state, "use-ofono", "1")
             monitor.subscribeOfono(bus)
             monitor.refreshOfonoCalls(bus)
         })
     }
 
     fn subscribeOfono(self, bus sinty.Bus) void {
-        const state = self.State
+        const state = self.id
         discard bus.Subscribe("org.ofono", "org.ofono.VoiceCallManager", "CallAdded", "", "",
             fn(sender String, parameters sinty.Variant) void capture(state) {
                 discard sender
-                CallMonitor { State = state }.addCall(parameters.At(0).Text())
+                CallMonitor { id = state }.addCall(parameters.At(0).Text())
             })
         discard bus.Subscribe("org.ofono", "org.ofono.VoiceCallManager", "CallRemoved", "", "",
             fn(sender String, parameters sinty.Variant) void capture(state) {
                 discard sender
-                CallMonitor { State = state }.removeCall(parameters.At(0).Text())
+                CallMonitor { id = state }.removeCall(parameters.At(0).Text())
             })
     }
 
     fn refreshOfonoCalls(self, bus sinty.Bus) void {
-        const state = self.State
+        const state = self.id
         CallMethod(bus, NewRemote("org.ofono", "/", "org.ofono.Manager"), "GetModems",
             sinty.VariantTuple0(), fn(reply Option<sinty.Variant>, failure String) void capture(state, bus) {
                 discard failure
-                const monitor = CallMonitor { State = state }
+                const monitor = CallMonitor { id = state }
                 const modems = match reply {
                     Some(found): found.At(0)
                     None: {
@@ -83,7 +115,7 @@ struct CallMonitor {
                     CallMethod(bus, NewRemote("org.ofono", modemPath, "org.ofono.VoiceCallManager"), "GetCalls",
                         sinty.VariantTuple0(), fn(calls Option<sinty.Variant>, problem String) void capture(state) {
                             discard problem
-                            const current = CallMonitor { State = state }
+                            const current = CallMonitor { id = state }
                             match calls {
                                 Some(found): {
                                     const list = found.At(0)
@@ -104,14 +136,19 @@ struct CallMonitor {
     }
 
     fn callPaths(self) texts.List {
-        const raw = sinty.ObjectText(self.State, "call-paths")
-        if raw == "" return texts.NewList()
-        texts.Split(raw, 10)
+        callMonitorRead<texts.List>(self.id, texts.NewList(), fn(&state callMonitorState) texts.List {
+            copyTextList(state.paths)
+        })
     }
 
     fn storeCalls(self, paths texts.List) void {
-        sinty.SetObjectText(self.State, "call-paths", texts.Join(paths, "\n"))
-        sinty.SetObjectNumber(self.State, "call-count", f64.From(paths.Len()))
+        const copied = copyTextList(paths)
+        var pending Option<texts.List> = .Some(copied)
+        callMonitorChange(self.id, fn(&state callMonitorState) void capture(&pending) {
+            const taken = replace pending with .None
+            const list = taken else { return }
+            state.paths = list
+        })
     }
 
     fn addCall(self, path String) void {
@@ -141,13 +178,13 @@ struct CallMonitor {
     }
 
     fn recomputeOfono(self) void {
-        self.setActive(sinty.ObjectNumber(self.State, "call-count", 0.0) > 0.0)
+        self.setActive(self.callPaths().Len() > 0)
     }
 
     fn wireHfpFallback(self) void {
-        const state = self.State
+        const state = self.id
         AudioManagerDefault().OnDevicesChanged(fn() void capture(state) {
-            CallMonitor { State = state }.recomputeHfp()
+            CallMonitor { id = state }.recomputeHfp()
         })
         self.recomputeHfp()
     }
@@ -168,12 +205,17 @@ struct CallMonitor {
 
     fn setActive(self, value bool) void {
         if value == self.VoiceActive() return
-        if value {
-            sinty.SetObjectText(self.State, "voice-active", "1")
-        } else {
-            sinty.ForgetObjectData(self.State, "voice-active")
-        }
-        sinty.EmitObjectEvent(self.State, "changed")
+        callMonitorChange(self.id, fn(&state callMonitorState) void capture(value) { state.active = value })
+        var none = sinty.NewHandlers()
+        const handlers = callMonitorRead<sinty.HandlerBatch>(self.id, none.Take(),
+            fn(&state callMonitorState) sinty.HandlerBatch { state.changed.Take() })
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        callMonitorChange(self.id, fn(&state callMonitorState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.changed.Restore($found)
+        })
     }
 }
 
@@ -190,8 +232,12 @@ fn callMonitorOfonoHasModems(bus sinty.Bus, $done fn(bool) void) void {
 
 // Returns a call monitor; without oFono modems it follows the audio inputs.
 fn NewCallMonitor() CallMonitor {
-    const created = sinty.NewStateObject()
-    const monitor = CallMonitor { State = gobject.Ref(created.Pointer()) }
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    callMonitors.Edit(fn(&monitors col.Map<callMonitorState>) void capture(key) {
+        monitors.Set(key, callMonitorState { paths = texts.NewList() active = false changed = sinty.NewHandlers() })
+    })
+    const monitor = CallMonitor { id = id }
     monitor.setup()
     monitor
 }

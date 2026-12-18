@@ -2,41 +2,78 @@ package sinty.services
 
 import sinty
 import sinty.system
-import sit.glib
+import sit
 import std.collections
 import std.text
 
-export c var sessionManagerState usize as sinty_session_manager = 0
-
 export c var sessionLockscreenPid i32 as sinty_session_lockscreen_pid = 0
+
+struct sessionManagerState {
+    locked bool
+    ending sinty.Handlers
+    lockedChanged sinty.Handlers
+}
+
+@threadlocal
+var sessionManager sessionManagerState = sessionManagerState {
+    locked = false ending = sinty.NewHandlers() lockedChanged = sinty.NewHandlers()
+}
+
+fn sessionAdd(ending bool, $handler fn() void) i32 {
+    var pending Option<fn() void> = .Some(handler)
+    sessionManager.Edit(fn(&state sessionManagerState) i32 capture(ending, &pending) {
+        const added = replace pending with .None
+        const found = added else { return -1 }
+        if ending return state.ending.Add($found)
+        state.lockedChanged.Add($found)
+    })
+}
+
+fn sessionRemove(ending bool, id i32) void {
+    sessionManager.Edit(fn(&state sessionManagerState) void capture(ending, id) {
+        if ending {
+            state.ending.Remove(id)
+            return
+        }
+        state.lockedChanged.Remove(id)
+    })
+}
+
+fn sessionEmit(ending bool) void {
+    const handlers = sessionManager.Edit(fn(&state sessionManagerState) sinty.HandlerBatch capture(ending) {
+        if ending return state.ending.Take()
+        state.lockedChanged.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    sessionManager.Edit(fn(&state sessionManagerState) void capture(ending, &restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        if ending {
+            state.ending.Restore($found)
+            return
+        }
+        state.lockedChanged.Restore($found)
+    })
+}
 
 // Locks, ends and powers off the session of the user.
 struct SessionManager {
-    pointer *void
-
     // Tells whether the Singularity lock screen this process started runs.
-    fn Locked(self) bool { sinty.ObjectHas(self.pointer, "locked") }
+    fn Locked(self) bool { sessionManager.Edit(fn(&state sessionManagerState) bool { state.locked }) }
 
     // Calls handler right before the session ends, so listeners can save
     // what they need; handlers run synchronously.
-    fn ConnectSessionEnding(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.pointer, "session-ending", $handler)
-    }
+    fn ConnectSessionEnding(self, $handler fn() void) i32 { sessionAdd(true, $handler) }
 
     // Removes a handler added with ConnectSessionEnding.
-    fn DisconnectSessionEnding(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.pointer, "session-ending", id)
-    }
+    fn DisconnectSessionEnding(self, id i32) void { sessionRemove(true, id) }
 
     // Calls handler whenever the lock screen starts or ends.
-    fn ConnectLockedChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.pointer, "notify::locked", $handler)
-    }
+    fn ConnectLockedChanged(self, $handler fn() void) i32 { sessionAdd(false, $handler) }
 
     // Removes a handler added with ConnectLockedChanged.
-    fn DisconnectLockedChanged(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.pointer, "notify::locked", id)
-    }
+    fn DisconnectLockedChanged(self, id i32) void { sessionRemove(false, id) }
 
     // Returns the process id of the running lock screen, or 0.
     fn LockscreenPid(self) i32 {
@@ -61,11 +98,9 @@ struct SessionManager {
         if lockscreen != "" {
             var command = collections.NewQueue<String>()
             command.Enqueue(text.Copy(lockscreen))
-            const pointer = self.pointer
-            const started = glib.SpawnWatched($command, fn(status i32) void capture(pointer) {
+            const started = sinty.SpawnWatched($command, fn(status i32) void {
                 discard status
-                const manager = SessionManager { pointer = pointer }
-                manager.setLockscreen(0)
+                SessionManager {}.setLockscreen(0)
             })
             match started {
                 Ok(pid): {
@@ -101,7 +136,7 @@ struct SessionManager {
 
     // Ends the session through the login manager.
     fn Logout(self) void {
-        sinty.EmitObjectEvent(self.pointer, "session-ending")
+        sessionEmit(true)
         const bus = match sinty.SystemBus() {
             Some(found): found
             None: { return }
@@ -116,7 +151,7 @@ struct SessionManager {
     // Powers the machine off: through the session broker on Sinty OS,
     // else the login manager.
     fn Shutdown(self) void {
-        sinty.EmitObjectEvent(self.pointer, "session-ending")
+        sessionEmit(true)
         if system.IsSintyOs() {
             requestSintyPower(false)
             return
@@ -126,7 +161,7 @@ struct SessionManager {
 
     // Restarts the machine, as Shutdown does.
     fn Reboot(self) void {
-        sinty.EmitObjectEvent(self.pointer, "session-ending")
+        sessionEmit(true)
         if system.IsSintyOs() {
             requestSintyPower(true)
             return
@@ -152,12 +187,8 @@ struct SessionManager {
         }
         const locked = pid != 0
         if locked == self.Locked() return
-        if locked {
-            sinty.SetObjectText(self.pointer, "locked", "1")
-        } else {
-            sinty.ForgetObjectData(self.pointer, "locked")
-        }
-        sinty.EmitObjectEvent(self.pointer, "notify::locked")
+        sessionManager.Edit(fn(&state sessionManagerState) void capture(locked) { state.locked = locked })
+        sessionEmit(false)
     }
 }
 
@@ -196,7 +227,7 @@ fn externalLocker() bool {
         if found == "" continue
         var command = collections.NewQueue<String>()
         command.Enqueue(text.Copy(found))
-        const started = glib.SpawnWatched($command, fn(status i32) void { discard status })
+        const started = sinty.SpawnWatched($command, fn(status i32) void { discard status })
         match started {
             Ok(pid): { return true }
             Err(problem): sessionWarning(found + " failed: " + problem)
@@ -205,18 +236,11 @@ fn externalLocker() bool {
     false
 }
 
-fn sessionWarning(message String) void { glib.Log("", glib.LogLevelFlagsLevelWarning(), message) }
+fn sessionWarning(message String) void { sit.Warning("", message) }
 
-fn sessionDebug(message String) void { glib.Log("", glib.LogLevelFlagsLevelDebug(), message) }
-
-fn sessionManagerObject() *void {
-    // SAFETY: a process-wide variable on the main thread.
-    unsafe {
-        return sinty.SharedStateObject(addressOf(sessionManagerState))
-    }
-}
+fn sessionDebug(message String) void { sit.Debug("", message) }
 
 // Returns the session manager of the process.
 fn SessionManagerDefault() SessionManager {
-    SessionManager { pointer = sessionManagerObject() }
+    SessionManager {}
 }

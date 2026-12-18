@@ -1,0 +1,147 @@
+package sinty
+
+import std.bytes
+import texts
+
+extern c fn netStreamOpenNative(
+    host *const u8,
+    port u16,
+    tls i32,
+    trustAny i32,
+    timeoutSeconds u32
+) u64 as sinty_net_stream_open
+extern c fn netStreamOkNative(handle u64) i32 as sinty_net_stream_ok
+extern c fn netStreamErrorNative(handle u64) *const u8 as sinty_net_stream_error
+extern c fn netStreamWriteNative(handle u64, data *const u8, length u64) i32 as sinty_net_stream_write
+extern c fn netStreamReadNative(handle u64, buffer *u8, capacity u64) i64 as sinty_net_stream_read
+extern c fn netStreamCloseNative(handle u64) void as sinty_net_stream_close
+extern c fn netBufferNewNative(size u64) *u8 as sinty_net_buffer_new
+extern c fn netBufferFreeNative(buffer *u8) void as sinty_net_buffer_free
+
+fn netStreamChunk() u64 { 65536 }
+
+/// A connected TCP stream, over TLS when asked; closed when dropped. Every call blocks, so use it
+/// from a worker.
+struct NetStream {
+    handle u64
+
+    fn drop(&self) void {
+        // SAFETY: the handle came from sinty_net_stream_open and is closed only here.
+        unsafe { netStreamCloseNative(self.handle) }
+    }
+
+    fn failure(self) String {
+        // SAFETY: the error text lives as long as the stream and is copied at once.
+        unsafe { return texts.TextFromPointer(netStreamErrorNative(self.handle)) }
+    }
+
+    /// Sends every byte of data.
+    fn Write(&self, data bytes.Bytes) Result<void, String> {
+        const length = data.Len() else { return .Err("The request is too large") }
+        if length == 0 return .Ok
+        // SAFETY: the buffer holds length bytes and is freed before returning.
+        unsafe {
+            const buffer = netBufferNewNative(length)
+            if isNull(buffer) return .Err("The request is too large")
+            data.CopyToRaw(buffer, length) else {
+                netBufferFreeNative(buffer)
+                return .Err("The request is too large")
+            }
+            const status = netStreamWriteNative(self.handle, buffer, length)
+            netBufferFreeNative(buffer)
+            if status != 0 return .Err(self.failure())
+        }
+        .Ok
+    }
+
+    /// Reads what has arrived, at most capacity bytes; empty once the peer closed the stream.
+    fn Read(&self, capacity u64) Result<own bytes.Bytes, String> {
+        // SAFETY: the buffer holds capacity bytes and is freed before returning.
+        unsafe {
+            const buffer = netBufferNewNative(capacity)
+            if isNull(buffer) return .Err("Could not receive")
+            const count = netStreamReadNative(self.handle, buffer, capacity)
+            if count < 0 {
+                netBufferFreeNative(buffer)
+                return .Err(self.failure())
+            }
+            const size = u64.From(count) else {
+                netBufferFreeNative(buffer)
+                return .Err("Could not receive")
+            }
+            const data = bytes.CopyFromRaw(pointerCast<*const u8>(buffer), size) else {
+                netBufferFreeNative(buffer)
+                return .Err("Could not receive")
+            }
+            netBufferFreeNative(buffer)
+            return .Ok(data)
+        }
+    }
+
+    /// Reads until the peer closes the stream, failing past limit bytes.
+    fn ReadToEnd(&self, limit u64) Result<own bytes.Bytes, String> {
+        const made = bytes.NewBuilder(limit) else { return .Err("Could not receive") }
+        var builder = made
+        var total u64 = 0
+        while true {
+            const chunk = self.Read(netStreamChunk()) else problem { return .Err(problem) }
+            const size = chunk.Len() else { return .Err("Could not receive") }
+            if size == 0 break
+            total += size
+            if total > limit return .Err("The reply is too large")
+            builder.Write(chunk) else { return .Err("Could not receive") }
+        }
+        const finished = builder.Finish() else { return .Err("Could not receive") }
+        .Ok(finished)
+    }
+}
+
+/// Connects to host and port, over TLS when tls is set. With trustAny any certificate is accepted,
+/// as devices on a local network such as printers use self-signed ones.
+fn OpenNetStream(
+    host String,
+    port u16,
+    tls bool,
+    trustAny bool,
+    timeoutSeconds u32
+) Result<own NetStream, String> {
+    const name = texts.NewCText(host)
+    var handle u64 = 0
+    // SAFETY: the name outlives the call; the handle is owned by the returned stream.
+    unsafe {
+        handle = netStreamOpenNative(
+            name.Pointer(),
+            port,
+            if tls { 1 } else { 0 },
+            if trustAny { 1 } else { 0 },
+            timeoutSeconds
+        )
+    }
+    if handle == 0 return .Err("Could not connect")
+    const stream = own NetStream { handle = handle }
+    // SAFETY: the handle is live until the stream drops.
+    unsafe {
+        if netStreamOkNative(handle) == 0 {
+            const problem = stream.failure()
+            return .Err(problem)
+        }
+    }
+    .Ok(stream)
+}
+
+/// Connects, sends request and returns what the peer sends back until it closes the connection, at
+/// most limit bytes. Blocks: call it from a worker.
+fn ExchangeOverSocket(
+    host String,
+    port u16,
+    tls bool,
+    trustAny bool,
+    request bytes.Bytes,
+    limit u64,
+    timeoutSeconds u32
+) Result<own bytes.Bytes, String> {
+    const opened = OpenNetStream(host, port, tls, trustAny, timeoutSeconds) else problem { return .Err(problem) }
+    var stream = opened
+    stream.Write(request) else problem { return .Err(problem) }
+    stream.ReadToEnd(limit)
+}

@@ -1,12 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
-#include <sit/sit.h>
 #include <wayland-client.h>
 
-#ifdef SIT_WINDOWING_WAYLAND
-#include <sit/display/wayland/sitwayland.h>
-#endif
+#include "connection.h"
 
 #include "singularity-key-hold-unstable-v1-client-protocol.h"
 #include "key_hold.h"
@@ -88,20 +85,14 @@ singularity_key_hold_init(SingularityKeyHoldCallback callback, void *data)
 	if (hold.registry) {
 		return hold.manager != NULL;
 	}
-#ifdef SIT_WINDOWING_WAYLAND
-	SitDisplay *sit_display = sit_display_get_default();
-	if (!sit_display || !SIT_IS_WAYLAND_DISPLAY(sit_display)) {
+	hold.display = sinty_wayland_display();
+	if (!hold.display) {
 		return 0;
 	}
-	hold.display = sit_wayland_display_get_wl_display(
-		SIT_WAYLAND_DISPLAY(sit_display));
 	hold.registry = wl_display_get_registry(hold.display);
 	wl_registry_add_listener(hold.registry, &registry_listener, NULL);
 	wl_display_roundtrip(hold.display);
 	return hold.manager != NULL;
-#else
-	return 0;
-#endif
 }
 
 int

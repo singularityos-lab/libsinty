@@ -3,16 +3,97 @@ package sinty.services
 import sinty
 import sinty.collections as col
 import sinty.i18n
-import sit.glib
-import sit.gobject
+import sit
 import std.text
 import texts
 
-export c var calendarTrackerState usize as sinty_calendar_tracker = 0
+struct calendarSet {
+    generation u64
+    account String
+    profile String
+    busy bool
+    again bool
+    syncing String
+    discovered String
+    discoveryError String
+    errors col.Map<String>
+    offline col.Map<bool>
+    conflicts col.Map<i32>
+    delay u32
+    periodic u32
+}
 
-fn calendarTracker() *void {
-    // SAFETY: the tracker belongs to the main context for the process lifetime.
-    unsafe { return sinty.SharedStateObject(addressOf(calendarTrackerState)) }
+struct calendarTrackerState {
+    sets col.Map<calendarSet>
+    accounts texts.List
+    changed sinty.Handlers
+}
+
+@threadlocal
+var calendarTracking calendarTrackerState = calendarTrackerState {
+    sets = col.NewMap<calendarSet>()
+    accounts = texts.NewList()
+    changed = sinty.NewHandlers()
+}
+
+struct calendarOwner {
+    account String
+    generation u64
+}
+
+fn calendarRead<T>(read fn(&calendarTrackerState) T) T {
+    calendarTracking.Edit(fn(&state calendarTrackerState) T capture(read) { read(&state) })
+}
+
+fn calendarChange(change fn(&calendarTrackerState) void) void {
+    calendarTracking.Edit(fn(&state calendarTrackerState) void capture(change) { change(&state) })
+}
+
+fn calendarSetRead<T>(owner calendarOwner, $fallback T, read fn(&calendarSet) T) T {
+    const generation = owner.generation
+    var found Option<T> = .None
+    calendarChange(fn(&state calendarTrackerState) void capture(owner, generation, read, &found) {
+        discard state.sets.Edit(owner.account, fn(&set calendarSet) void capture(generation, read, &found) {
+            if set.generation != generation return
+            found = .Some(read(&set))
+        })
+    })
+    match found {
+        Some(value): value
+        None: fallback
+    }
+}
+
+fn calendarSetChange(owner calendarOwner, change fn(&calendarSet) void) void {
+    calendarChange(fn(&state calendarTrackerState) void capture(owner, change) {
+        discard state.sets.Edit(owner.account, fn(&set calendarSet) void capture(owner, change) {
+            if set.generation != owner.generation return
+            change(&set)
+        })
+    })
+}
+
+fn calendarOwnerOf(account String) Option<calendarOwner> {
+    calendarRead<Option<calendarOwner>>(fn(&state calendarTrackerState) Option<calendarOwner> capture(account) {
+        var found Option<calendarOwner> = .None
+        discard state.sets.Visit(account, fn(set calendarSet) void capture(&found) {
+            found = .Some(calendarOwner { account = text.Copy(set.account) generation = set.generation })
+        })
+        found
+    })
+}
+
+fn calendarEmitChanged() void {
+    const handlers = calendarRead<sinty.HandlerBatch>(fn(&state calendarTrackerState) sinty.HandlerBatch {
+        state.changed.Take()
+    })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    calendarChange(fn(&state calendarTrackerState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.changed.Restore($found)
+    })
 }
 
 // Sync results are local to the tracker, never part of the mirror.
@@ -27,60 +108,78 @@ struct CalendarSyncStatus {
     Conflicts i32
 }
 
+fn calendarIdleStatus() CalendarSyncStatus {
+    CalendarSyncStatus {
+        Offline = false
+        LastError = ""
+        Syncing = false
+        Conflicts = 0
+    }
+}
+
 // Reads the last sync result for one collection.
 fn CalendarStatus(remote CalendarRemote) CalendarSyncStatus {
-    const owner = sinty.ObjectPointer(calendarTracker(),
-        "set-" + remote.AccountId)
-    if isNull(owner) {
-        return CalendarSyncStatus {
-            Offline = false
-            LastError = ""
-            Syncing = false
-            Conflicts = 0
-        }
-    }
     const key = remote.ProviderId()
-    const conflicts = match i32.From(sinty.ObjectNumber(owner,
-            "conflicts-" + key, 0.0)) {
-        Ok(value): value
-        Err(problem): { discard problem 0 }
-    }
-    CalendarSyncStatus {
-        Offline = sinty.ObjectHas(owner, "offline-" + key)
-        LastError = sinty.ObjectText(owner, "error-" + key)
-        Syncing = sinty.ObjectText(owner, "syncing") == key
-        Conflicts = conflicts
-    }
+    const account = text.Copy(remote.AccountId)
+    calendarRead<CalendarSyncStatus>(fn(&state calendarTrackerState) CalendarSyncStatus capture(account, key) {
+        var status = calendarIdleStatus()
+        discard state.sets.Visit(account, fn(set calendarSet) void capture(key, &status) {
+            var conflicts = 0
+            discard set.conflicts.Visit(key, fn(count i32) void capture(&conflicts) { conflicts = count })
+            var error = ""
+            discard set.errors.Visit(key, fn(message String) void capture(&error) { error = text.Copy(message) })
+            status = CalendarSyncStatus {
+                Offline = set.offline.Has(key)
+                LastError = error
+                Syncing = set.syncing == key
+                Conflicts = conflicts
+            }
+        })
+        status
+    })
 }
 
 // Returns the most recent error listing calendars for this account.
 fn CalendarDiscoveryError(account String) String {
-    const owner = sinty.ObjectPointer(calendarTracker(), "set-" + account)
-    if isNull(owner) return ""
-    sinty.ObjectText(owner, "discovery-error")
+    calendarRead<String>(fn(&state calendarTrackerState) String capture(account) {
+        var found = ""
+        discard state.sets.Visit(account, fn(set calendarSet) void capture(&found) {
+            found = text.Copy(set.discoveryError)
+        })
+        found
+    })
 }
 
 // Subscribes to account calendar changes on the main thread.
 fn ConnectCalendarStatus($changed fn() void) i32 {
-    sinty.ConnectObjectEvent(calendarTracker(), "changed", $changed)
+    var id = 0
+    var pending Option<fn() void> = .Some(changed)
+    calendarChange(fn(&state calendarTrackerState) void capture(&id, &pending) {
+        const taken = replace pending with .None
+        const callback = taken else { return }
+        id = state.changed.Add($callback)
+    })
+    id
 }
 
 // Removes a calendar status subscription.
 fn DisconnectCalendarStatus(id i32) void {
-    sinty.DisconnectObjectEvent(calendarTracker(), "changed", id)
+    calendarChange(fn(&state calendarTrackerState) void capture(id) { state.changed.Remove(id) })
 }
 
-fn calendarCurrent(owner *void) bool {
-    const key = "set-" + sinty.ObjectText(owner, "account")
-    sinty.ObjectPointer(calendarTracker(), key) == owner
+fn calendarCurrent(owner calendarOwner) bool {
+    calendarSetRead<bool>(owner, false, fn(&set calendarSet) bool { true })
 }
 
-fn calendarEndRefresh(owner *void) void {
-    sinty.ForgetObjectData(owner, "busy")
-    sinty.ForgetObjectData(owner, "syncing")
-    if !calendarCurrent(owner) return
-    if sinty.ObjectHas(owner, "again") {
-        sinty.ForgetObjectData(owner, "again")
+fn calendarEndRefresh(owner calendarOwner) void {
+    var again = false
+    calendarSetChange(owner, fn(&set calendarSet) void capture(&again) {
+        set.busy = false
+        set.syncing = ""
+        again = set.again
+        set.again = false
+    })
+    if again {
         calendarBeginRefresh(owner)
     }
 }
@@ -90,7 +189,7 @@ fn calendarQueueError() String {
 }
 
 fn calendarNextCollection(
-    owner *void,
+    owner calendarOwner,
     remotes col.Vec<CalendarRemote>,
     index i32
 ) void {
@@ -99,12 +198,12 @@ fn calendarNextCollection(
         calendarEndRefresh(owner)
         return
     }
-    const row = sinty.ObjectText(owner, "profile")
+    const row = calendarSetRead<String>(owner, "", fn(&set calendarSet) String { text.Copy(set.profile) })
     const remote = col.At(remotes, index)
     const key = remote.ProviderId()
-    sinty.SetObjectText(owner, "syncing", key)
+    calendarSetChange(owner, fn(&set calendarSet) void capture(key) { set.syncing = text.Copy(key) })
     const target = text.Copy(key)
-    const held = gobject.ObjectFrom(owner, false)
+    const held = calendarOwner { account = text.Copy(owner.account) generation = owner.generation }
     const list = col.CloneVec(remotes)
     const queued = sinty.RunWithResult<Result<i32, CalendarSyncError>>(
         fn() Result<i32, CalendarSyncError> capture($row, $remote) {
@@ -117,53 +216,64 @@ fn calendarNextCollection(
         },
         fn(result Result<i32, CalendarSyncError>) void capture($held, $target,
             $list, index) {
-            const state = held.Pointer()
-            if !calendarCurrent(state) return
-            sinty.ForgetObjectData(state, "syncing")
-            sinty.ForgetObjectData(state, "offline-" + target)
+            if !calendarCurrent(held) return
             match result {
                 Ok(conflicts): {
-                    sinty.ForgetObjectData(state, "error-" + target)
-                    const count = sinty.ObjectNumber(state,
-                        "conflicts-" + target, 0.0)
-                    sinty.SetObjectNumber(state, "conflicts-" + target,
-                        count + f64.From(conflicts))
+                    calendarSetChange(held, fn(&set calendarSet) void capture(target, conflicts) {
+                        set.syncing = ""
+                        discard set.offline.Remove(target)
+                        discard set.errors.Remove(target)
+                        var count = 0
+                        discard set.conflicts.Visit(target, fn(value i32) void capture(&count) { count = value })
+                        set.conflicts.Set(text.Copy(target), count + conflicts)
+                    })
                 }
                 Err(problem): {
-                    if problem.Offline {
-                        sinty.SetObjectNumber(state, "offline-" + target, 1)
-                    }
-                    sinty.SetObjectText(state, "error-" + target,
-                        problem.Message)
+                    const offline = problem.Offline
+                    const message = text.Copy(problem.Message)
+                    calendarSetChange(held, fn(&set calendarSet) void capture(target, offline, message) {
+                        set.syncing = ""
+                        discard set.offline.Remove(target)
+                        if offline {
+                            set.offline.Set(text.Copy(target), true)
+                        }
+                        set.errors.Set(text.Copy(target), text.Copy(message))
+                    })
                 }
             }
-            sinty.EmitObjectEvent(calendarTracker(), "changed")
-            calendarNextCollection(state, list, index + 1)
+            calendarEmitChanged()
+            calendarNextCollection(held, list, index + 1)
         })
     if !queued {
-        sinty.SetObjectText(owner, "error-" + key, calendarQueueError())
+        calendarSetChange(owner, fn(&set calendarSet) void capture(key) {
+            set.errors.Set(text.Copy(key), calendarQueueError())
+        })
         calendarEndRefresh(owner)
-        sinty.EmitObjectEvent(calendarTracker(), "changed")
+        calendarEmitChanged()
     }
 }
 
-fn calendarBeginRefresh(owner *void) void {
-    if sinty.ObjectHas(owner, "busy") {
-        sinty.SetObjectNumber(owner, "again", 1)
-        return
-    }
-    const row = sinty.ObjectText(owner, "profile")
-    sinty.SetObjectNumber(owner, "busy", 1)
-    const known = sinty.ObjectText(owner, "discovered")
+fn calendarBeginRefresh(owner calendarOwner) void {
+    var busy = false
+    calendarSetChange(owner, fn(&set calendarSet) void capture(&busy) {
+        if set.busy {
+            set.again = true
+            busy = true
+            return
+        }
+        set.busy = true
+    })
+    if busy return
+    const row = calendarSetRead<String>(owner, "", fn(&set calendarSet) String { text.Copy(set.profile) })
+    const known = calendarSetRead<String>(owner, "", fn(&set calendarSet) String { text.Copy(set.discovered) })
     if known != "" {
-        const remotes = calendarDescriptors(sinty.ObjectText(owner, "account"),
-            known)
+        const remotes = calendarDescriptors(owner.account, known)
         if remotes.Len() > 0 {
             calendarNextCollection(owner, remotes, 0)
             return
         }
     }
-    const held = gobject.ObjectFrom(owner, false)
+    const held = calendarOwner { account = text.Copy(owner.account) generation = owner.generation }
     const queued = sinty.RunWithResult<Result<col.Vec<CalendarRemote>,
     CalendarSyncError>>(
         fn() Result<col.Vec<CalendarRemote>, CalendarSyncError> capture($row) {
@@ -176,53 +286,58 @@ fn calendarBeginRefresh(owner *void) void {
         },
         fn(result Result<col.Vec<CalendarRemote>,
             CalendarSyncError>) void capture($held) {
-            const state = held.Pointer()
-            if !calendarCurrent(state) return
+            if !calendarCurrent(held) return
             match result {
                 Ok(remotes): {
-                    sinty.ForgetObjectData(state, "discovery-error")
-                    const account = sinty.ObjectText(state, "account")
-                    sinty.SetObjectText(state, "discovered",
-                        calendarIndexData(account, remotes))
-                    sinty.EmitObjectEvent(calendarTracker(), "changed")
-                    calendarNextCollection(state, remotes, 0)
+                    const discovered = calendarIndexData(held.account, remotes)
+                    calendarSetChange(held, fn(&set calendarSet) void capture(discovered) {
+                        set.discoveryError = ""
+                        set.discovered = text.Copy(discovered)
+                    })
+                    calendarEmitChanged()
+                    calendarNextCollection(held, remotes, 0)
                 }
                 Err(problem): {
-                    sinty.SetObjectText(state, "discovery-error",
-                        problem.Message)
-                    calendarEndRefresh(state)
-                    sinty.EmitObjectEvent(calendarTracker(), "changed")
+                    const message = text.Copy(problem.Message)
+                    calendarSetChange(held, fn(&set calendarSet) void capture(message) {
+                        set.discoveryError = text.Copy(message)
+                    })
+                    calendarEndRefresh(held)
+                    calendarEmitChanged()
                 }
             }
         })
     if !queued {
-        sinty.SetObjectText(owner, "discovery-error", calendarQueueError())
+        calendarSetChange(owner, fn(&set calendarSet) void {
+            set.discoveryError = calendarQueueError()
+        })
         calendarEndRefresh(owner)
-        sinty.EmitObjectEvent(calendarTracker(), "changed")
+        calendarEmitChanged()
     }
 }
 
-fn calendarCancelDelay(owner *void) void {
-    const timer = u32.From(sinty.ObjectNumber(owner, "delay",
-            0.0)) else { return }
-    if timer != 0 { discard glib.SourceRemove(timer) }
-    sinty.ForgetObjectData(owner, "delay")
+fn calendarCancelDelay(owner calendarOwner) void {
+    var timer u32 = 0
+    calendarSetChange(owner, fn(&set calendarSet) void capture(&timer) {
+        timer = set.delay
+        set.delay = 0
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
 }
 
 fn calendarDropSet(id String) void {
-    const tracker = calendarTracker()
-    const key = "set-" + id
-    const owner = sinty.ObjectPointer(tracker, key)
-    if isNull(owner) return
+    const owner = calendarOwnerOf(id) else { return }
     calendarCancelDelay(owner)
-    const timer = u32.From(sinty.ObjectNumber(owner, "periodic",
-            0.0)) else { return }
-    if timer != 0 { discard glib.SourceRemove(timer) }
-    sinty.ForgetObjectData(tracker, key)
+    var timer u32 = 0
+    calendarChange(fn(&state calendarTrackerState) void capture(id, &timer) {
+        const removed = state.sets.Remove(id) else { return }
+        timer = removed.periodic
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
 }
 
 fn calendarAccounts() texts.List {
-    texts.Lines(sinty.ObjectText(calendarTracker(), "accounts"))
+    calendarRead<texts.List>(fn(&state calendarTrackerState) texts.List { copyTextList(state.accounts) })
 }
 
 fn calendarCapability(row sinty.Variant, key String) bool {
@@ -232,10 +347,17 @@ fn calendarCapability(row sinty.Variant, key String) bool {
     }
 }
 
+fn calendarProfileOf(id String) Option<String> {
+    calendarRead<Option<String>>(fn(&state calendarTrackerState) Option<String> capture(id) {
+        var found Option<String> = .None
+        discard state.sets.Visit(id, fn(set calendarSet) void capture(&found) { found = .Some(text.Copy(set.profile)) })
+        found
+    })
+}
+
 // Starts and retires account sets from a ListAccounts reply.
 fn TrackAccountCalendars(rows sinty.Variant) texts.List {
     if !rows.Is("aa{sv}") return calendarAccounts()
-    const tracker = calendarTracker()
     const previous = calendarAccounts()
     var ids = texts.NewList()
     var i = 0
@@ -249,34 +371,54 @@ fn TrackAccountCalendars(rows sinty.Variant) texts.List {
             continue
         }
         ids.Append(text.Copy(id))
-        const key = "set-" + id
         const profile = row.Print()
-        const previousSet = sinty.ObjectPointer(tracker, key)
-        if !isNull(previousSet) && sinty.ObjectText(previousSet,
-            "profile") == profile {
-            continue
+        match calendarProfileOf(id) {
+            Some(known): {
+                if known == profile continue
+            }
+            None: {}
         }
         calendarDropSet(id)
-        const owner = sinty.NewStateObject()
-        sinty.SetObjectReference(tracker, key, owner.Pointer())
-        sinty.SetObjectText(owner.Pointer(), "account", id)
-        sinty.SetObjectText(owner.Pointer(), "profile", profile)
-        const held = gobject.ObjectFrom(owner.Pointer(), false)
-        const timer = glib.TimeoutAddSecondsFull(0, 300,
-            fn() bool capture($held) {
-                if !calendarCurrent(held.Pointer()) return false
-                calendarBeginRefresh(held.Pointer())
+        const owner = calendarOwner { account = text.Copy(id) generation = sinty.NewStateId() }
+        calendarChange(fn(&state calendarTrackerState) void capture(owner, profile) {
+            state.sets.Set(text.Copy(owner.account), calendarSet {
+                generation = owner.generation
+                account = text.Copy(owner.account)
+                profile = text.Copy(profile)
+                busy = false
+                again = false
+                syncing = ""
+                discovered = ""
+                discoveryError = ""
+                errors = col.NewMap<String>()
+                offline = col.NewMap<bool>()
+                conflicts = col.NewMap<i32>()
+                delay = 0
+                periodic = 0
+            })
+        })
+        const held = calendarOwner { account = text.Copy(id) generation = owner.generation }
+        const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 300,
+            $fn() bool capture($held) {
+                if !calendarCurrent(held) return false
+                calendarBeginRefresh(held)
                 true
             })
-        sinty.SetObjectNumber(owner.Pointer(), "periodic", f64.From(timer))
-        calendarBeginRefresh(owner.Pointer())
+        calendarSetChange(owner, fn(&set calendarSet) void capture(timer) { set.periodic = timer })
+        calendarBeginRefresh(owner)
     }
     i = 0
     while i < previous.Len() {
         if !ids.Contains(previous.At(i)) { calendarDropSet(previous.At(i)) }
         i += 1
     }
-    sinty.SetObjectText(tracker, "accounts", texts.Join(ids, "\n"))
+    const kept = copyTextList(ids)
+    var pending Option<texts.List> = .Some(kept)
+    calendarChange(fn(&state calendarTrackerState) void capture(&pending) {
+        const taken = replace pending with .None
+        const list = taken else { return }
+        state.accounts = list
+    })
     ids
 }
 
@@ -285,8 +427,10 @@ fn RefreshAccountCalendars() void {
     const ids = calendarAccounts()
     var i = 0
     while i < ids.Len() {
-        const owner = sinty.ObjectPointer(calendarTracker(), "set-" + ids.At(i))
-        if !isNull(owner) { calendarBeginRefresh(owner) }
+        match calendarOwnerOf(ids.At(i)) {
+            Some(owner): calendarBeginRefresh(owner)
+            None: {}
+        }
         i += 1
     }
 }
@@ -295,17 +439,15 @@ fn RefreshAccountCalendars() void {
 fn ScheduleCalendarSync(provider String) void {
     const id = calendarProviderAccount(provider)
     if id == "" return
-    const owner = sinty.ObjectPointer(calendarTracker(), "set-" + id)
-    if isNull(owner) return
+    const owner = calendarOwnerOf(id) else { return }
     calendarCancelDelay(owner)
-    const held = gobject.ObjectFrom(owner, false)
-    const timer = glib.TimeoutAddFull(0, 1200, fn() bool capture($held) {
-        const state = held.Pointer()
-        sinty.ForgetObjectData(state, "delay")
-        if calendarCurrent(state) { calendarBeginRefresh(state) }
+    const held = calendarOwner { account = text.Copy(owner.account) generation = owner.generation }
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 1200, $fn() bool capture($held) {
+        calendarSetChange(held, fn(&set calendarSet) void { set.delay = 0 })
+        if calendarCurrent(held) { calendarBeginRefresh(held) }
         false
     })
-    sinty.SetObjectNumber(owner, "delay", f64.From(timer))
+    calendarSetChange(owner, fn(&set calendarSet) void capture(timer) { set.delay = timer })
 }
 
 // Retires the active account sets and their timers.
@@ -316,5 +458,5 @@ fn StopAccountCalendars() void {
         calendarDropSet(ids.At(i))
         i += 1
     }
-    sinty.ForgetObjectData(calendarTracker(), "accounts")
+    calendarChange(fn(&state calendarTrackerState) void { state.accounts = texts.NewList() })
 }

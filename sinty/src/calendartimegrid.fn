@@ -1,0 +1,1166 @@
+package sinty
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+/// CalendarTimeGrid.HOUR_H.
+fn CalendarHourHeight() i32 { 48 }
+
+struct timedSlot {
+    startMin i32
+    endMin i32
+    column i32
+    columns i32
+    offsetX i32
+    offsetY i32
+}
+
+fn newTimedSlot() timedSlot {
+    timedSlot { startMin = 0 endMin = 0 column = 0 columns = 1 offsetX = 0 offsetY = 0 }
+}
+
+struct calendarTimeGridState {
+    start gio.DateTime
+    days i32
+    showWeekends bool
+    columns col.Vec<sit.Overlay>
+    allDayCells col.Vec<sit.Box>
+    nowColumn i32
+    clockSource u32
+    ghost Option<sit.Box>
+    ghostSlot timedSlot
+    dragOrigin f64
+    scrolled bool
+    pendingMinute i32
+    slots col.Map<timedSlot>
+    dragged col.Map<bool>
+    activated HandlersOf<CalendarEventActivation>
+    daySelected HandlersOf<gio.DateTime>
+    createRequested HandlersOf<CalendarCreateRequest>
+    eventMoved HandlersOf<CalendarEventShift>
+    eventCopied HandlersOf<CalendarEventShift>
+}
+
+@threadlocal
+var calendarTimeGrids col.Map<calendarTimeGridState> = col.NewMap<calendarTimeGridState>()
+
+/// Singularity.Widgets.CalendarTimeGrid: the hour grid of the week and day views.
+struct CalendarTimeGrid {
+    Root sit.Box
+    key String
+    header sit.Grid
+    nowLine sit.Box
+    scroll sit.ScrolledWindow
+
+    fn Share(self) CalendarTimeGrid {
+        CalendarTimeGrid { Root = self.Root key = text.Copy(self.key) header = self.header nowLine = self.nowLine scroll = self.scroll }
+    }
+
+    fn change(self, apply fn(&calendarTimeGridState) void) void {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, apply) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(apply) { apply(&state) })
+        })
+    }
+
+    fn startDate(self) Option<gio.DateTime> {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) Option<gio.DateTime> capture(key) {
+            var found Option<gio.DateTime> = .None
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(&found) { found = .Some(state.start.Clone()) })
+            found
+        })
+    }
+
+    fn intOf(self, field i32) i32 {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) i32 capture(key, field) {
+            var found = -1
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(field, &found) {
+                if field == 0 { found = state.days }
+                if field == 1 { found = state.nowColumn }
+                if field == 2 { found = state.pendingMinute }
+            })
+            found
+        })
+    }
+
+    fn days(self) i32 { self.intOf(0) }
+
+    fn dragOrigin(self) f64 {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) f64 capture(key) {
+            var found = 0.0
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(&found) { found = state.dragOrigin })
+            found
+        })
+    }
+
+    fn column(self, index i32) Option<sit.Overlay> {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) Option<sit.Overlay> capture(key, index) {
+            var found Option<sit.Overlay> = .None
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(index, &found) {
+                if index < 0 || index >= state.columns.Len() return
+                state.columns.Visit(index, fn(ov sit.Overlay) void capture(&found) { found = .Some(ov) })
+            })
+            found
+        })
+    }
+
+    fn allDayCell(self, index i32) Option<sit.Box> {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) Option<sit.Box> capture(key, index) {
+            var found Option<sit.Box> = .None
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(index, &found) {
+                if index < 0 || index >= state.allDayCells.Len() return
+                state.allDayCells.Visit(index, fn(cell sit.Box) void capture(&found) { found = .Some(cell) })
+            })
+            found
+        })
+    }
+
+    fn slotOf(self, widget sit.Widget) Option<timedSlot> {
+        const key = text.Copy(self.key)
+        const chip = WidgetKey(widget)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) Option<timedSlot> capture(key, chip) {
+            var found Option<timedSlot> = .None
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(chip, &found) {
+                discard state.slots.Visit(chip, fn(slot timedSlot) void capture(&found) { found = .Some(slot) })
+            })
+            found
+        })
+    }
+
+    fn editSlot(self, widget sit.Widget, apply fn(&timedSlot) void) void {
+        const chip = WidgetKey(widget)
+        self.change(fn(&state calendarTimeGridState) void capture(chip, apply) {
+            discard state.slots.Edit(chip, fn(&slot timedSlot) void capture(apply) { apply(&slot) })
+        })
+    }
+
+    fn isDragged(self, widget sit.Widget) bool {
+        const key = text.Copy(self.key)
+        const chip = WidgetKey(widget)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) bool capture(key, chip) {
+            var found = false
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(chip, &found) {
+                discard state.dragged.Visit(chip, fn(value bool) void capture(&found) { found = value })
+            })
+            found
+        })
+    }
+
+    fn setDragged(self, widget sit.Widget, value bool) void {
+        const chip = WidgetKey(widget)
+        self.change(fn(&state calendarTimeGridState) void capture(chip, value) { state.dragged.Set(chip, value) })
+    }
+
+    /// show_weekends.
+    fn ShowWeekends(self) bool {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) bool capture(key) {
+            var found = true
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(&found) { found = state.showWeekends })
+            found
+        })
+    }
+
+    /// show_weekends setter.
+    fn SetShowWeekends(self, value bool) void {
+        self.change(fn(&state calendarTimeGridState) void capture(value) { state.showWeekends = value })
+        self.applyWeekends()
+    }
+
+    fn applyWeekends(self) void {
+        const start = self.startDate() else { return }
+        const days = self.days()
+        const showWeekends = self.ShowWeekends()
+        var d = 0
+        while d < days {
+            const shifted = start.AddDays(d)
+            const index = d
+            d += 1
+            const day = shifted else { continue }
+            const visible = days == 1 || showWeekends || day.GetDayOfWeek() < 6
+            match self.column(index) {
+                Some(ov): ov.SetVisible(visible)
+                None: {}
+            }
+            match self.allDayCell(index) {
+                Some(cell): cell.SetVisible(visible)
+                None: {}
+            }
+            match self.header.GetChildAt(index + 1, 0) {
+                Some(header): header.SetVisible(visible)
+                None: {}
+            }
+        }
+    }
+
+    /// Signal event_activated.
+    fn OnEventActivated(self, $handler fn(CalendarEventActivation) void) i32 {
+        const key = text.Copy(self.key)
+        var pending Option<fn(CalendarEventActivation) void> = .Some($handler)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.activated.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectEventActivated(self, id i32) void {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(id) { state.activated.Remove(id) })
+        })
+    }
+
+    fn emitEventActivated(self, value CalendarEventActivation) void {
+        const key = text.Copy(self.key)
+        var taken Option<HandlerBatchOf<CalendarEventActivation>> = .None
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&taken) { taken = .Some(state.activated.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(value)
+        var pending Option<HandlerBatchOf<CalendarEventActivation>> = .Some($batch)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.activated.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// Signal day_selected.
+    fn OnDaySelected(self, $handler fn(gio.DateTime) void) i32 {
+        const key = text.Copy(self.key)
+        var pending Option<fn(gio.DateTime) void> = .Some($handler)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.daySelected.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectDaySelected(self, id i32) void {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(id) { state.daySelected.Remove(id) })
+        })
+    }
+
+    fn emitDaySelected(self, value gio.DateTime) void {
+        const key = text.Copy(self.key)
+        var taken Option<HandlerBatchOf<gio.DateTime>> = .None
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&taken) { taken = .Some(state.daySelected.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(value)
+        var pending Option<HandlerBatchOf<gio.DateTime>> = .Some($batch)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.daySelected.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// Signal create_requested.
+    fn OnCreateRequested(self, $handler fn(CalendarCreateRequest) void) i32 {
+        const key = text.Copy(self.key)
+        var pending Option<fn(CalendarCreateRequest) void> = .Some($handler)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.createRequested.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectCreateRequested(self, id i32) void {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(id) { state.createRequested.Remove(id) })
+        })
+    }
+
+    fn emitCreateRequested(self, value CalendarCreateRequest) void {
+        const key = text.Copy(self.key)
+        var taken Option<HandlerBatchOf<CalendarCreateRequest>> = .None
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&taken) { taken = .Some(state.createRequested.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(value)
+        var pending Option<HandlerBatchOf<CalendarCreateRequest>> = .Some($batch)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.createRequested.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// Signal event_moved.
+    fn OnEventMoved(self, $handler fn(CalendarEventShift) void) i32 {
+        const key = text.Copy(self.key)
+        var pending Option<fn(CalendarEventShift) void> = .Some($handler)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.eventMoved.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectEventMoved(self, id i32) void {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(id) { state.eventMoved.Remove(id) })
+        })
+    }
+
+    fn emitEventMoved(self, value CalendarEventShift) void {
+        const key = text.Copy(self.key)
+        var taken Option<HandlerBatchOf<CalendarEventShift>> = .None
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&taken) { taken = .Some(state.eventMoved.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(value)
+        var pending Option<HandlerBatchOf<CalendarEventShift>> = .Some($batch)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.eventMoved.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// Signal event_copied.
+    fn OnEventCopied(self, $handler fn(CalendarEventShift) void) i32 {
+        const key = text.Copy(self.key)
+        var pending Option<fn(CalendarEventShift) void> = .Some($handler)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.eventCopied.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectEventCopied(self, id i32) void {
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, id) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(id) { state.eventCopied.Remove(id) })
+        })
+    }
+
+    fn emitEventCopied(self, value CalendarEventShift) void {
+        const key = text.Copy(self.key)
+        var taken Option<HandlerBatchOf<CalendarEventShift>> = .None
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &taken) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&taken) { taken = .Some(state.eventCopied.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(value)
+        var pending Option<HandlerBatchOf<CalendarEventShift>> = .Some($batch)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &pending) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.eventCopied.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    fn emitCreate(self, start gio.DateTime, end gio.DateTime, allDay bool) void {
+        self.emitCreateRequested(CalendarCreateRequest { Start = start.Clone() End = end.Clone() AllDay = allDay })
+    }
+
+    /// range_start.
+    fn RangeStart(self) Option<gio.DateTime> { self.startDate() }
+
+    /// CalendarTimeGrid.scroll_to_time: shows `time` near the top with an hour of context above it; before the view
+    /// is shown the position is kept and applied when it appears.
+    fn ScrollToTime(self, time gio.DateTime) void {
+        const minute = time.GetHour() * 60 + time.GetMinute()
+        var scrolled = false
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &scrolled) {
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(&scrolled) { scrolled = state.scrolled })
+        })
+        if !self.scroll.GetMapped() || !scrolled {
+            self.change(fn(&state calendarTimeGridState) void capture(minute) { state.pendingMinute = minute })
+            return
+        }
+        const grid = self.Share()
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture($grid, minute) {
+            grid.applyScrollMinute(minute)
+            false
+        })
+    }
+
+    fn applyScrollMinute(self, minute i32) void {
+        const y = calendarMaxF((f64.From(minute) - 60.0) * f64.From(CalendarHourHeight()) / 60.0, 0.0)
+        self.scroll.GetVadjustment().SetValue(y)
+    }
+
+    /// CalendarTimeGrid.scroll_to_working_hours.
+    fn ScrollToWorkingHours(self) void {
+        const now = gio.NewDateTimeNowLocal() else { return }
+        var hour = 7
+        if self.intOf(1) >= 0 {
+            hour = now.GetHour() - 2
+            if hour < 0 { hour = 0 }
+        }
+        self.scroll.GetVadjustment().SetValue(f64.From(hour * CalendarHourHeight()))
+    }
+
+    fn showGhost(self, ov sit.Overlay, a i32, b i32) void {
+        var current Option<sit.Box> = .None
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &current) {
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(&current) { current = state.ghost })
+        })
+        var onColumn = false
+        match current {
+            Some(ghost): {
+                match ghost.GetParent() {
+                    Some(parent): { onColumn = parent.Id().Slot == ov.Id().Slot && parent.Id().Generation == ov.Id().Generation }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        if !onColumn {
+            self.clearGhost()
+            const ghost = sit.NewBox(.Vertical, 0)
+            ghost.AddCssClass("cal-create-ghost")
+            ghost.SetCanTarget(false)
+            ghost.SetValign(.Fill)
+            ghost.SetHalign(.Fill)
+            self.change(fn(&state calendarTimeGridState) void capture(ghost) { state.ghost = .Some(ghost) })
+            ov.AddOverlay(ghost)
+        }
+        self.change(fn(&state calendarTimeGridState) void capture(a, b) {
+            state.ghostSlot = timedSlot { startMin = a endMin = b column = 0 columns = 1 offsetX = 0 offsetY = 0 }
+        })
+        match self.ghostWidget() {
+            Some(ghost): ghost.QueueResize()
+            None: {}
+        }
+        ov.QueueAllocate()
+    }
+
+    fn ghostWidget(self) Option<sit.Box> {
+        var current Option<sit.Box> = .None
+        const key = text.Copy(self.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &current) {
+            discard table.Visit(key, fn(state calendarTimeGridState) void capture(&current) { current = state.ghost })
+        })
+        current
+    }
+
+    fn clearGhost(self) void {
+        const ghost = self.ghostWidget() else { return }
+        self.removeFromColumn(ghost)
+        self.change(fn(&state calendarTimeGridState) void { state.ghost = .None })
+    }
+
+    fn removeFromColumn(self, widget sit.Widget) void {
+        const parent = widget.GetParent() else { return }
+        const days = self.days()
+        var d = 0
+        while d < days {
+            const found = self.column(d)
+            d += 1
+            const ov = found else { continue }
+            if ov.Id().Slot == parent.Id().Slot && ov.Id().Generation == parent.Id().Generation {
+                ov.RemoveOverlay(widget)
+                return
+            }
+        }
+    }
+
+    fn positionChild(self, ov sit.Overlay, widget sit.WidgetRef) Option<sit.Rectangle> {
+        const width = ov.GetWidth()
+        if widget.Id().Slot == self.nowLine.Id().Slot && widget.Id().Generation == self.nowLine.Id().Generation {
+            const now = gio.NewDateTimeNowLocal() else { return .None }
+            return .Some(sit.Rectangle { X = 0 Y = (now.GetHour() * 60 + now.GetMinute()) * CalendarHourHeight() / 60 Width = width Height = 2 })
+        }
+        var slot = newTimedSlot()
+        var known = false
+        match self.ghostWidget() {
+            Some(ghost): {
+                if ghost.Id().Slot == widget.Id().Slot && ghost.Id().Generation == widget.Id().Generation {
+                    const key = text.Copy(self.key)
+                    calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &slot) {
+                        discard table.Visit(key, fn(state calendarTimeGridState) void capture(&slot) { slot = state.ghostSlot })
+                    })
+                    known = true
+                }
+            }
+            None: {}
+        }
+        if !known {
+            const found = self.slotOf(widget) else { return .None }
+            slot = found
+        }
+        const usable = width - 6
+        var divisor = slot.columns
+        if divisor < 1 { divisor = 1 }
+        const colW = usable / divisor
+        var rectWidth = colW - 2
+        if rectWidth < 8 { rectWidth = 8 }
+        var rectHeight = (slot.endMin - slot.startMin) * CalendarHourHeight() / 60 - 2
+        if rectHeight < 22 { rectHeight = 22 }
+        .Some(sit.Rectangle {
+            X = 2 + slot.column * colW + slot.offsetX
+            Y = slot.startMin * CalendarHourHeight() / 60 + 1 + slot.offsetY
+            Width = rectWidth
+            Height = rectHeight
+        })
+    }
+
+    /// CalendarTimeGrid.set_date.
+    fn SetDate(self, date gio.DateTime) void {
+        const begin = if self.days() == 7 { CalendarWeekStart(date) } else { CalendarDayStart(date) }
+        const start = begin else { return }
+        var pending Option<gio.DateTime> = .Some($start)
+        self.change(fn(&state calendarTimeGridState) void capture(&pending) {
+            const taken = replace pending with .None
+            match taken {
+                Some(value): { state.start = value }
+                None: {}
+            }
+        })
+        self.updateHeader()
+        self.applyWeekends()
+        self.Refresh()
+    }
+
+    fn updateHeader(self) void {
+        var d = 0
+        while d < 7 {
+            match self.header.GetChildAt(d + 1, 0) {
+                Some(old): self.header.Remove(old)
+                None: {}
+            }
+            d += 1
+        }
+        const start = self.startDate() else { return }
+        const today = gio.NewDateTimeNowLocal() else { return }
+        const days = self.days()
+        var i = 0
+        while i < days {
+            const shifted = start.AddDays(i)
+            const index = i
+            i += 1
+            const date = shifted else { continue }
+            const isToday = CalendarSameDay(date, today)
+            const btn = sit.NewButton()
+            btn.AddCssClass("flat")
+            btn.AddCssClass("cal-week-day-btn")
+            btn.SetHexpand(true)
+            const vbox = sit.NewBox(.Vertical, 2)
+            vbox.SetHalign(.Center)
+            const pattern = if days == 1 { "%A" } else { "%a" }
+            const dow = date.Format(pattern) else { "" }
+            const dowLbl = sit.NewLabel(dow)
+            dowLbl.AddCssClass("cal-dow-label")
+            const dayLbl = sit.NewLabel(format.I64(i64.From(date.GetDayOfMonth())))
+            if isToday {
+                dayLbl.AddCssClass("cal-today-badge")
+            } else {
+                dayLbl.AddCssClass("cal-week-day-num")
+            }
+            dayLbl.SetHalign(.Center)
+            vbox.Append(dowLbl)
+            vbox.Append(dayLbl)
+            btn.SetChild(vbox)
+            const grid = self.Share()
+            const captured = date.Clone()
+            discard btn.OnClicked(fn() void capture($grid, $captured) { grid.emitDaySelected(captured) })
+            self.header.Attach(btn, index + 1, 0, 1, 1)
+        }
+    }
+
+    fn placeNowLine(self) void {
+        self.removeFromColumn(self.nowLine)
+        self.change(fn(&state calendarTimeGridState) void { state.nowColumn = -1 })
+        const start = self.startDate() else { return }
+        const today = gio.NewDateTimeNowLocal() else { return }
+        const days = self.days()
+        var d = 0
+        while d < days {
+            const shifted = start.AddDays(d)
+            const index = d
+            d += 1
+            const day = shifted else { continue }
+            if !CalendarSameDay(day, today) continue
+            match self.column(index) {
+                Some(ov): ov.AddOverlay(self.nowLine)
+                None: {}
+            }
+            self.change(fn(&state calendarTimeGridState) void capture(index) { state.nowColumn = index })
+        }
+    }
+
+    /// CalendarTimeGrid.refresh.
+    fn Refresh(self) void {
+        const start = self.startDate() else { return }
+        const rangeEnd = start.AddDays(self.days()) else { return }
+        const grid = self.Share()
+        CalendarManagerDefault().GetEvents(start, rangeEnd, fn($events col.Vec<CalendarEvent>) void capture($grid) {
+            var sorted = CalendarCopyEvents(events)
+            sorted.Sort(fn(a CalendarEvent, b CalendarEvent) i32 { a.StartTime.Compare(b.StartTime) })
+            grid.fill(sorted)
+        })
+    }
+
+    fn fill(self, events col.Vec<CalendarEvent>) void {
+        const days = self.days()
+        var d = 0
+        while d < days {
+            const index = d
+            d += 1
+            match self.column(index) {
+                Some(ov): {
+                    const main = ov.GetChild()
+                    var c = ov.GetFirstChild()
+                    while true {
+                        const current = match c {
+                            Some(found): found
+                            None: { break }
+                        }
+                        c = current.GetNextSibling()
+                        var isMain = false
+                        match main {
+                            Some(m): { isMain = m.Id().Slot == current.Id().Slot && m.Id().Generation == current.Id().Generation }
+                            None: {}
+                        }
+                        if !isMain { ov.RemoveOverlay(current) }
+                    }
+                }
+                None: {}
+            }
+            match self.allDayCell(index) {
+                Some(cell): {
+                    var a = cell.GetFirstChild()
+                    while true {
+                        const current = match a {
+                            Some(found): found
+                            None: { break }
+                        }
+                        a = current.GetNextSibling()
+                        cell.Remove(current)
+                    }
+                }
+                None: {}
+            }
+        }
+        self.change(fn(&state calendarTimeGridState) void {
+            state.slots.Clear()
+            state.dragged.Clear()
+        })
+        self.placeNowLine()
+        const start = self.startDate() else { return }
+        var i = 0
+        while i < days {
+            const shifted = start.AddDays(i)
+            const column = i
+            i += 1
+            const day = shifted else { continue }
+            const dayEndFound = day.AddDays(1)
+            const dayEnd = dayEndFound else { continue }
+            var timed = col.NewVec<CalendarEvent>()
+            const grid = self.Share()
+            events.Each(fn(e i32, evt CalendarEvent) void capture(grid, day, column, &timed) {
+                discard e
+                if !CalendarCoversDay(evt, day) return
+                if CalendarSpansDays(evt) {
+                    const chip = NewCalendarEventChip(evt, false)
+                    chip.Root.AddCssClass("compact")
+                    const cap = evt.Clone()
+                    const held = grid.Share()
+                    const source = chip.Root.AsWidget()
+                    discard chip.Root.OnClicked(fn() void capture($held, $cap, source) {
+                        held.emitEventActivated(CalendarEventActivation { Event = cap.Clone() Source = source })
+                    })
+                    match grid.allDayCell(column) {
+                        Some(cell): cell.Append(chip.Root)
+                        None: {}
+                    }
+                    return
+                }
+                timed.Push(evt.Clone())
+            })
+            var slots = col.NewVec<timedSlot>()
+            timed.Each(fn(e i32, evt CalendarEvent) void capture(day, dayEnd, &slots) {
+                discard e
+                var slot = newTimedSlot()
+                const s = if evt.StartTime.Compare(day) < 0 { day.Clone() } else { evt.StartTime.Clone() }
+                const end = if evt.EndTime.Compare(dayEnd) > 0 { dayEnd.Clone() } else { evt.EndTime.Clone() }
+                const startMinutes = i32.From(s.Difference(day) / 60000000) else { 0 }
+                const endMinutes = i32.From(end.Difference(day) / 60000000) else { 0 }
+                slot.startMin = startMinutes
+                slot.endMin = endMinutes
+                if slot.endMin < slot.startMin + 20 { slot.endMin = slot.startMin + 20 }
+                slots.Push(slot)
+            })
+            calendarAssignColumns(&slots)
+            const target = self.column(column) else { continue }
+            var n = 0
+            while n < timed.Len() {
+                const position = n
+                n += 1
+                var evt = NewCalendarEvent(day, day)
+                timed.Visit(position, fn(found CalendarEvent) void capture(&evt) { evt = found.Clone() })
+                var slot = newTimedSlot()
+                slots.Visit(position, fn(found timedSlot) void capture(&slot) { slot = found })
+                const chip = NewCalendarEventChip(evt, true)
+                chip.Root.RemoveCssClass("cal-event-chip")
+                chip.Root.AddCssClass("cal-timed-event")
+                CalendarTint(chip.Root, evt.Color)
+                const chipKey = WidgetKey(chip.Root)
+                self.change(fn(&state calendarTimeGridState) void capture(chipKey, slot) { state.slots.Set(chipKey, slot) })
+                chip.Root.SetValign(.Fill)
+                chip.Root.SetHalign(.Fill)
+                match chip.Root.GetChild() {
+                    Some(inner): inner.SetValign(.Start)
+                    None: {}
+                }
+                self.attachMoveGesture(chip.Root, evt, column)
+                const held = self.Share()
+                const cap = evt.Clone()
+                const button = chip.Root
+                discard chip.Root.OnClicked(fn() void capture($held, $cap, button) {
+                    if held.isDragged(button) {
+                        held.setDragged(button, false)
+                        return
+                    }
+                    held.emitEventActivated(CalendarEventActivation { Event = cap.Clone() Source = button.AsWidget() })
+                })
+                target.AddOverlay(chip.Root)
+            }
+        }
+    }
+
+    fn attachMoveGesture(self, chip sit.Button, evt CalendarEvent, column i32) void {
+        const drag = sit.NewGestureDrag()
+        drag.SetPropagationPhase(.Capture)
+        const forUpdate = self.Share()
+        discard drag.OnDragUpdate(fn(dx f64, dy f64) void capture($forUpdate, drag, chip) {
+            if calendarAbs(dy) < 6.0 && calendarAbs(dx) < 12.0 return
+            discard drag.SetState(.Claimed)
+            forUpdate.setDragged(chip, true)
+            chip.AddCssClass("dragging")
+            if (drag.GetCurrentEventState() & sit.ModifierTypeControlMask()) != 0 {
+                chip.AddCssClass("copying")
+            } else {
+                chip.RemoveCssClass("copying")
+            }
+            const ox = TruncateToInt(dx)
+            const oy = TruncateToInt(dy)
+            forUpdate.editSlot(chip, fn(&slot timedSlot) void capture(ox, oy) {
+                slot.offsetX = ox
+                slot.offsetY = oy
+            })
+            match chip.GetParent() {
+                Some(parent): parent.QueueAllocate()
+                None: {}
+            }
+        })
+        const forEnd = self.Share()
+        const cap = evt.Clone()
+        discard drag.OnDragEnd(fn(dx f64, dy f64) void capture($forEnd, $cap, drag, chip, column) {
+            const copy = (drag.GetCurrentEventState() & sit.ModifierTypeControlMask()) != 0
+            chip.RemoveCssClass("dragging")
+            chip.RemoveCssClass("copying")
+            forEnd.editSlot(chip, fn(&slot timedSlot) void {
+                slot.offsetX = 0
+                slot.offsetY = 0
+            })
+            match chip.GetParent() {
+                Some(parent): parent.QueueAllocate()
+                None: {}
+            }
+            if !forEnd.isDragged(chip) return
+            const minutes = RoundToInt(dy / f64.From(CalendarHourHeight()) * 60.0 / 15.0) * 15
+            var columnWidth = 1
+            match forEnd.column(0) {
+                Some(first): { if first.GetWidth() > 1 { columnWidth = first.GetWidth() } }
+                None: {}
+            }
+            const days = forEnd.days()
+            var dayShift = 0
+            if days > 1 { dayShift = RoundToInt(dx / f64.From(columnWidth)) }
+            var shifted = column + dayShift
+            if shifted < 0 { shifted = 0 }
+            if shifted > days - 1 { shifted = days - 1 }
+            dayShift = shifted - column
+            if minutes == 0 && dayShift == 0 {
+                chip.QueueAllocate()
+                return
+            }
+            const moved = cap.StartTime.AddDays(dayShift) else { return }
+            const target = moved.AddMinutes(minutes) else { return }
+            const shift = CalendarEventShift { Event = cap.Clone() NewStart = target }
+            if copy {
+                forEnd.emitEventCopied(shift)
+            } else {
+                forEnd.emitEventMoved(shift)
+            }
+        })
+        chip.AddController(drag)
+    }
+
+    fn attachCreateGestures(self, ov sit.Overlay, column i32) void {
+        const drag = sit.NewGestureDrag()
+        const forBegin = self.Share()
+        discard drag.OnDragBegin(fn(x f64, y f64) void capture($forBegin, drag, ov) {
+            forBegin.change(fn(&state calendarTimeGridState) void capture(y) { state.dragOrigin = y })
+            const picked = ov.Pick(x, y, sit.PickFlagsDefault())
+            const target = picked else { return }
+            const main = ov.GetChild() else { return }
+            const isMain = target.Id().Slot == main.Id().Slot && target.Id().Generation == main.Id().Generation
+            if !isMain && !target.IsAncestor(main) {
+                discard drag.SetState(.Denied)
+            }
+        })
+        const forUpdate = self.Share()
+        discard drag.OnDragUpdate(fn(dx f64, dy f64) void capture($forUpdate, ov) {
+            if calendarAbs(dy) < 8.0 return
+            const y0 = forUpdate.dragOrigin()
+            const a = calendarMinuteAt(calendarMinF(y0, y0 + dy))
+            const b = calendarMinuteAt(calendarMaxF(y0, y0 + dy)) + 15
+            forUpdate.showGhost(ov, a, b)
+        })
+        const forEnd = self.Share()
+        discard drag.OnDragEnd(fn(dx f64, dy f64) void capture($forEnd, column) {
+            discard dx
+            forEnd.clearGhost()
+            const start = forEnd.startDate() else { return }
+            const day = start.AddDays(column) else { return }
+            if calendarAbs(dy) < 8.0 return
+            const y0 = forEnd.dragOrigin()
+            const a = calendarMinuteAt(calendarMinF(y0, y0 + dy))
+            const b = calendarMinuteAt(calendarMaxF(y0, y0 + dy)) + 15
+            const from = day.AddMinutes(a) else { return }
+            const to = day.AddMinutes(b) else { return }
+            forEnd.emitCreate(from, to, false)
+        })
+        ov.AddController(drag)
+        const click = sit.NewGestureClick()
+        const forClick = self.Share()
+        discard click.OnPressed(fn(n i32, x f64, y f64) void capture($forClick, column) {
+            discard x
+            if n != 2 return
+            const start = forClick.startDate() else { return }
+            const day = start.AddDays(column) else { return }
+            const a = calendarMinuteAt(y) / 30 * 30
+            const from = day.AddMinutes(a) else { return }
+            const to = day.AddMinutes(a + 60) else { return }
+            forClick.emitCreate(from, to, false)
+        })
+        ov.AddController(click)
+    }
+}
+
+fn calendarAbs(value f64) f64 {
+    if value < 0.0 return -value
+    value
+}
+
+fn calendarMinF(a f64, b f64) f64 {
+    if a < b return a
+    b
+}
+
+fn calendarMaxF(a f64, b f64) f64 {
+    if a > b return a
+    b
+}
+
+fn calendarMinuteAt(y f64) i32 {
+    const minutes = TruncateToInt(y / f64.From(CalendarHourHeight()) * 60.0)
+    var snapped = minutes / 15 * 15
+    if snapped < 0 { snapped = 0 }
+    if snapped > 24 * 60 - 15 { snapped = 24 * 60 - 15 }
+    snapped
+}
+
+/// CalendarTimeGrid._assign_columns: side by side columns for overlapping events.
+fn calendarAssignColumns(&slots col.Vec<timedSlot>) void {
+    var i = 0
+    while i < slots.Len() {
+        var clusterEnd = 0
+        slots.Visit(i, fn(slot timedSlot) void capture(&clusterEnd) { clusterEnd = slot.endMin })
+        var j = i
+        var active = col.NewVec<timedSlot>()
+        var maxCols = 0
+        while j < slots.Len() {
+            var slot = newTimedSlot()
+            slots.Visit(j, fn(found timedSlot) void capture(&slot) { slot = found })
+            if j != i && slot.startMin >= clusterEnd break
+            var column = 0
+            while true {
+                var taken = false
+                const wanted = column
+                const startMin = slot.startMin
+                active.Each(fn(k i32, other timedSlot) void capture(&taken, wanted, startMin) {
+                    discard k
+                    if other.endMin > startMin && other.column == wanted { taken = true }
+                })
+                if !taken break
+                column += 1
+            }
+            slot.column = column
+            slots.Put(j, slot)
+            active.Push(slot)
+            if column + 1 > maxCols { maxCols = column + 1 }
+            if slot.endMin > clusterEnd { clusterEnd = slot.endMin }
+            j += 1
+        }
+        var k = i
+        while k < j {
+            const total = maxCols
+            slots.Edit(k, fn(&slot timedSlot) void capture(total) { slot.columns = total })
+            k += 1
+        }
+        i = j
+    }
+}
+
+/// new CalendarTimeGrid(mgr, days).
+fn NewCalendarTimeGrid(mgr CalendarManager, days i32) CalendarTimeGrid {
+    discard mgr
+    const root = sit.NewBox(.Vertical, 0)
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const header = sit.NewGrid()
+    header.AddCssClass("cal-week-header")
+    header.SetColumnHomogeneous(false)
+    const spacer = sit.NewBox(.Vertical, 0)
+    spacer.SetSizeRequest(56, -1)
+    header.Attach(spacer, 0, 0, 1, 1)
+    root.Append(header)
+    const allDayOuter = sit.NewBox(.Horizontal, 0)
+    allDayOuter.AddCssClass("cal-all-day-row")
+    const allDayLabel = sit.NewLabel(i18n.Tr("All day"))
+    allDayLabel.AddCssClass("cal-time-label")
+    allDayLabel.SetSizeRequest(56, -1)
+    allDayLabel.SetXalign(1.0)
+    allDayOuter.Append(allDayLabel)
+    const allDayRow = sit.NewBox(.Horizontal, 0)
+    allDayRow.SetHomogeneous(true)
+    allDayRow.SetHexpand(true)
+    allDayOuter.Append(allDayRow)
+    root.Append(allDayOuter)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetHexpand(true)
+    scroll.SetVexpand(true)
+    scroll.SetPolicy(.Never, .Automatic)
+    const outer = sit.NewBox(.Horizontal, 0)
+    const timeCol = sit.NewFixed()
+    timeCol.AddCssClass("cal-time-gutter")
+    timeCol.SetSizeRequest(56, CalendarHourHeight() * 24)
+    var h = 1
+    while h < 24 {
+        const stamp = gio.NewDateTimeLocal(2024, 1, 1, h, 0, 0.0)
+        match stamp {
+            Some(time): {
+                const lbl = sit.NewLabel(CalendarTimeLabel(time))
+                lbl.AddCssClass("cal-time-label")
+                lbl.SetXalign(1.0)
+                lbl.SetSizeRequest(52, 16)
+                timeCol.Put(lbl, 0.0, f64.From(h * CalendarHourHeight() - 8))
+            }
+            None: {}
+        }
+        h += 1
+    }
+    outer.Append(timeCol)
+    const cols = sit.NewBox(.Horizontal, 0)
+    cols.SetHomogeneous(true)
+    cols.SetHexpand(true)
+    outer.Append(cols)
+    scroll.SetChild(outer)
+    root.Append(scroll)
+    const nowLine = sit.NewBox(.Horizontal, 0)
+    nowLine.AddCssClass("cal-now-line")
+    nowLine.SetCanTarget(false)
+    nowLine.SetSizeRequest(-1, 2)
+    const now = gio.NewDateTimeNowLocal() else { return CalendarTimeGrid { Root = root key = "" header = header nowLine = nowLine scroll = scroll } }
+    const today = CalendarDayStart(now) else { return CalendarTimeGrid { Root = root key = "" header = header nowLine = nowLine scroll = scroll } }
+    const key = "calendar-timegrid-" + format.U64(NewStateId())
+    const owner = text.Copy(key)
+    const state = calendarTimeGridState {
+        start = today days = days showWeekends = true columns = col.NewVec<sit.Overlay>() allDayCells = col.NewVec<sit.Box>()
+        nowColumn = -1 clockSource = 0 ghost = .None ghostSlot = newTimedSlot() dragOrigin = 0.0 scrolled = false pendingMinute = -1
+        slots = col.NewMap<timedSlot>() dragged = col.NewMap<bool>()
+        activated = NewHandlersOf<CalendarEventActivation>() daySelected = NewHandlersOf<gio.DateTime>()
+        createRequested = NewHandlersOf<CalendarCreateRequest>() eventMoved = NewHandlersOf<CalendarEventShift>()
+        eventCopied = NewHandlersOf<CalendarEventShift>()
+    }
+    var pending Option<calendarTimeGridState> = .Some($state)
+    calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(owner, &pending) {
+        const taken = replace pending with .None
+        const value = taken else { return }
+        table.Set(owner, $value)
+    })
+    const grid = CalendarTimeGrid { Root = root key = $key header = header nowLine = nowLine scroll = scroll }
+    var d = 0
+    while d < days {
+        const column = d
+        d += 1
+        const cell = sit.NewBox(.Vertical, 2)
+        cell.AddCssClass("cal-all-day-cell")
+        cell.SetHexpand(true)
+        cell.SetSizeRequest(-1, 26)
+        const click = sit.NewGestureClick()
+        const forAllDay = grid.Share()
+        discard click.OnPressed(fn(n i32, x f64, y f64) void capture($forAllDay, column) {
+            discard x
+            discard y
+            if n != 2 return
+            const start = forAllDay.startDate() else { return }
+            const day = start.AddDays(column) else { return }
+            const next = day.AddDays(1) else { return }
+            forAllDay.emitCreate(day, next, true)
+        })
+        cell.AddController(click)
+        allDayRow.Append(cell)
+        const bg = sit.NewBox(.Vertical, 0)
+        bg.AddCssClass("cal-day-column")
+        bg.SetSizeRequest(-1, CalendarHourHeight() * 24)
+        bg.SetHexpand(true)
+        var hour = 0
+        while hour < 24 {
+            const hr = sit.NewBox(.Vertical, 0)
+            hr.AddCssClass("cal-hour-slot")
+            hr.SetSizeRequest(-1, CalendarHourHeight())
+            bg.Append(hr)
+            hour += 1
+        }
+        const ov = sit.NewOverlay()
+        ov.SetHexpand(true)
+        ov.SetChild(bg)
+        const forPosition = grid.Share()
+        ov.OnGetChildPosition(fn(widget sit.WidgetRef) Option<sit.Rectangle> capture($forPosition, ov) {
+            forPosition.positionChild(ov, widget)
+        })
+        grid.attachCreateGestures(ov, column)
+        grid.change(fn(&state calendarTimeGridState) void capture(cell, ov) {
+            state.allDayCells.Push(cell)
+            state.columns.Push(ov)
+        })
+        cols.Append(ov)
+    }
+    const forMap = grid.Share()
+    discard scroll.OnMap(fn() void capture($forMap) {
+        var already = false
+        const key = text.Copy(forMap.key)
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(key, &already) {
+            discard table.Edit(key, fn(&state calendarTimeGridState) void capture(&already) {
+                already = state.scrolled
+                state.scrolled = true
+            })
+        })
+        if already return
+        const held = forMap.Share()
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture($held) {
+            const minute = held.intOf(2)
+            if minute >= 0 {
+                held.applyScrollMinute(minute)
+            } else {
+                held.ScrollToWorkingHours()
+            }
+            held.change(fn(&state calendarTimeGridState) void { state.pendingMinute = -1 })
+            false
+        })
+    })
+    const forClock = grid.Share()
+    const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), 60, fn() bool capture($forClock) {
+        forClock.placeNowLine()
+        true
+    })
+    grid.change(fn(&state calendarTimeGridState) void capture(source) { state.clockSource = source })
+    const forget = text.Copy(grid.key)
+    discard root.OnDestroy(fn() void capture($forget) {
+        var clock u32 = 0
+        calendarTimeGrids.Edit(fn(&table col.Map<calendarTimeGridState>) void capture(forget, &clock) {
+            discard table.Visit(forget, fn(state calendarTimeGridState) void capture(&clock) { clock = state.clockSource })
+            discard table.Remove(forget)
+        })
+        if clock != 0 { discard sit.RemoveSource(clock) }
+    })
+    grid
+}
+
+/// Singularity.Widgets.CalendarWeekView.
+fn NewCalendarWeekView(mgr CalendarManager) CalendarTimeGrid {
+    const grid = NewCalendarTimeGrid(mgr, 7)
+    grid.Root.AddCssClass("cal-week-view")
+    const now = gio.NewDateTimeNowLocal() else { return grid }
+    grid.SetDate(now)
+    grid
+}
+
+/// Singularity.Widgets.CalendarDayView.
+fn NewCalendarDayView(mgr CalendarManager) CalendarTimeGrid {
+    const grid = NewCalendarTimeGrid(mgr, 1)
+    grid.Root.AddCssClass("cal-day-view")
+    const now = gio.NewDateTimeNowLocal() else { return grid }
+    grid.SetDate(now)
+    grid
+}

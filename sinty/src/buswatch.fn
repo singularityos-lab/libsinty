@@ -1,0 +1,141 @@
+package sinty
+
+import sinty.collections as col
+import std.format
+import std.text
+
+struct busNameWatch {
+    bus Bus
+    name String
+    subscription u32
+    initialized bool
+    previous i32
+    appeared Option<fn(String, String) void>
+    vanished Option<fn(String) void>
+}
+
+struct busNameWatchTable {
+    next u32
+    watches col.Map<busNameWatch>
+}
+
+@threadlocal
+var busNameWatches busNameWatchTable = busNameWatchTable { next = 0 watches = col.NewMap<busNameWatch>() }
+
+fn busWatchPreviousNone() i32 { 0 }
+fn busWatchPreviousAppeared() i32 { 1 }
+fn busWatchPreviousVanished() i32 { 2 }
+
+fn busWatchEdit<R>(id u32, $fallback R, change fn(&busNameWatch) R) R {
+    const key = format.U64(u64.From(id))
+    var outcome Option<R> = .None
+    busNameWatches.Edit(fn(&table busNameWatchTable) void capture(key, change, &outcome) {
+        discard table.watches.Edit(key, fn(&watch busNameWatch) void capture(change, &outcome) { outcome = .Some(change(&watch)) })
+    })
+    match outcome {
+        Some(found): found
+        None: fallback
+    }
+}
+
+fn busWatchAppeared(id u32, owner String) void {
+    const handler = busWatchEdit<Option<fn(String, String) void>>(id, .None,
+        fn(&watch busNameWatch) Option<fn(String, String) void> {
+            if watch.previous == busWatchPreviousAppeared() return .None
+            watch.previous = busWatchPreviousAppeared()
+            replace watch.appeared with .None
+        })
+    const found = handler else { return }
+    const name = busWatchEdit<String>(id, "", fn(&watch busNameWatch) String { text.Copy(watch.name) })
+    found(name, owner)
+    var restored Option<fn(String, String) void> = .Some(found)
+    discard busWatchEdit<bool>(id, false, fn(&watch busNameWatch) bool capture(&restored) {
+        if watch.appeared.IsNone() { watch.appeared = replace restored with .None }
+        true
+    })
+}
+
+fn busWatchVanished(id u32) void {
+    const handler = busWatchEdit<Option<fn(String) void>>(id, .None,
+        fn(&watch busNameWatch) Option<fn(String) void> {
+            if watch.previous == busWatchPreviousVanished() return .None
+            watch.previous = busWatchPreviousVanished()
+            replace watch.vanished with .None
+        })
+    const found = handler else { return }
+    const name = busWatchEdit<String>(id, "", fn(&watch busNameWatch) String { text.Copy(watch.name) })
+    found(name)
+    var restored Option<fn(String) void> = .Some(found)
+    discard busWatchEdit<bool>(id, false, fn(&watch busNameWatch) bool capture(&restored) {
+        if watch.vanished.IsNone() { watch.vanished = replace restored with .None }
+        true
+    })
+}
+
+fn busWatchOwnerChanged(id u32, oldOwner String, newOwner String) void {
+    const ready = busWatchEdit<bool>(id, false, fn(&watch busNameWatch) bool { watch.initialized })
+    if !ready return
+    if text.ByteLen(oldOwner) > 0 { busWatchVanished(id) }
+    if text.ByteLen(newOwner) > 0 { busWatchAppeared(id, newOwner) }
+}
+
+/// Stops a watch made with Bus.WatchNameWith, as g_bus_unwatch_name: no handler runs after it returns.
+fn UnwatchBusName(id u32) void {
+    if id == 0 return
+    const key = format.U64(u64.From(id))
+    const removed = busNameWatches.Edit(fn(&table busNameWatchTable) Option<busNameWatch> capture(key) {
+        table.watches.Remove(key)
+    })
+    const watch = removed else { return }
+    watch.bus.Unsubscribe(watch.subscription)
+}
+
+methods Bus {
+    /// g_bus_watch_name_on_connection with G_BUS_NAME_WATCHER_FLAGS_NONE: appeared gets the name and its owner when
+    /// the name gains one, vanished the name when it has none, each only on a change of state and the first once
+    /// GetNameOwner has answered.
+    fn WatchNameWith(self, name String, $appeared fn(String, String) void, $vanished fn(String) void) u32 {
+        const connection = self.Connection.id
+        var pendingAppeared Option<fn(String, String) void> = .Some(appeared)
+        var pendingVanished Option<fn(String) void> = .Some(vanished)
+        const id = busNameWatches.Edit(fn(&table busNameWatchTable) u32 capture(connection, name, &pendingAppeared, &pendingVanished) {
+            table.next += 1
+            table.watches.Set(format.U64(u64.From(table.next)), busNameWatch {
+                bus = Bus { Connection = BusConnection { id = connection } } name = text.Copy(name) subscription = 0 initialized = false
+                previous = busWatchPreviousNone() appeared = replace pendingAppeared with .None vanished = replace pendingVanished with .None
+            })
+            table.next
+        })
+        const subscription = self.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+            "/org/freedesktop/DBus", name,
+            fn(sender String, parameters Variant) void capture(id) {
+                discard sender
+                busWatchOwnerChanged(id, parameters.At(1).Text(), parameters.At(2).Text())
+            })
+        discard busWatchEdit<bool>(id, false, fn(&watch busNameWatch) bool capture(subscription) {
+            watch.subscription = subscription
+            true
+        })
+        self.CallWith("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+            VariantTuple1(VariantText(name)), 0, -1,
+            fn(reply Option<Variant>, problem String) void capture(id) {
+                discard problem
+                const live = busWatchEdit<bool>(id, false, fn(&watch busNameWatch) bool {
+                    watch.initialized = true
+                    true
+                })
+                if !live return
+                match reply {
+                    Some(value): {
+                        if value.Is("(s)") {
+                            busWatchAppeared(id, value.At(0).Text())
+                            return
+                        }
+                        busWatchVanished(id)
+                    }
+                    None: busWatchVanished(id)
+                }
+            })
+        id
+    }
+}

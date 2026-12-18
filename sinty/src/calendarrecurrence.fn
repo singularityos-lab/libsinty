@@ -1,0 +1,701 @@
+package sinty
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as numeric
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// Singularity.Calendar.RecurrenceFrequency.
+enum RecurrenceFrequency {
+    None
+    Daily
+    Weekly
+    Monthly
+    Yearly
+}
+
+/// RecurrenceFrequency.to_rrule.
+fn RecurrenceFrequencyToRrule(value RecurrenceFrequency) String {
+    match value {
+        Daily: "DAILY"
+        Weekly: "WEEKLY"
+        Monthly: "MONTHLY"
+        Yearly: "YEARLY"
+        None: ""
+    }
+}
+
+/// RecurrenceFrequency.from_rrule.
+fn RecurrenceFrequencyFromRrule(value String) RecurrenceFrequency {
+    const up = gio.AsciiStrup(value)
+    if up == "DAILY" return .Daily
+    if up == "WEEKLY" return .Weekly
+    if up == "MONTHLY" return .Monthly
+    if up == "YEARLY" return .Yearly
+    .None
+}
+
+fn recurrenceSame(left RecurrenceFrequency, right RecurrenceFrequency) bool {
+    RecurrenceFrequencyToRrule(left) == RecurrenceFrequencyToRrule(right)
+}
+
+/// Singularity.Calendar.RecurrenceWeekday: a weekday 1 (Monday) to 7, with an optional nth position.
+struct RecurrenceWeekday {
+    Position i32
+    Weekday i32
+}
+
+fn recurrenceDayCodes() [7]String { ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] }
+
+fn recurrenceMaxPeriods() i32 { 20000 }
+
+/// Singularity.Calendar.RecurrenceRule: an RRULE with the expansion the calendar uses.
+struct RecurrenceRule implements col.Cloner<RecurrenceRule> {
+    Frequency RecurrenceFrequency
+    Interval i32
+    Count i32
+    Until Option<gio.DateTime>
+    ByWeekday col.Vec<RecurrenceWeekday>
+    ByMonthDay col.Vec<i32>
+    ByMonth col.Vec<i32>
+    BySetPos col.Vec<i32>
+
+    fn Clone(self) RecurrenceRule {
+        RecurrenceRule {
+            Frequency = self.Frequency Interval = self.Interval Count = self.Count Until = recurrenceCopyDate(self.Until)
+            ByWeekday = recurrenceCopyWeekdays(self.ByWeekday) ByMonthDay = recurrenceCopyInts(self.ByMonthDay)
+            ByMonth = recurrenceCopyInts(self.ByMonth) BySetPos = recurrenceCopyInts(self.BySetPos)
+        }
+    }
+
+    /// RecurrenceRule.to_rrule.
+    fn ToRrule(self) String {
+        if recurrenceSame(self.Frequency, .None) return ""
+        var out = "FREQ=" + RecurrenceFrequencyToRrule(self.Frequency)
+        if self.Interval > 1 { out = out + ";INTERVAL=" + format.I64(i64.From(self.Interval)) }
+        if self.ByWeekday.Len() > 0 {
+            var codes = texts.NewList()
+            self.ByWeekday.Each(fn(index i32, day RecurrenceWeekday) void capture(&codes) {
+                discard index
+                var prefix = ""
+                if day.Position != 0 { prefix = format.I64(i64.From(day.Position)) }
+                const slot = usize.From(day.Weekday - 1) else { return }
+                codes.Append(prefix + recurrenceDayCodes()[slot])
+            })
+            out = out + ";BYDAY=" + texts.Join(codes, ",")
+        }
+        if self.ByMonthDay.Len() > 0 { out = out + ";BYMONTHDAY=" + recurrenceJoinInts(self.ByMonthDay) }
+        if self.ByMonth.Len() > 0 { out = out + ";BYMONTH=" + recurrenceJoinInts(self.ByMonth) }
+        if self.BySetPos.Len() > 0 { out = out + ";BYSETPOS=" + recurrenceJoinInts(self.BySetPos) }
+        if self.Count > 0 {
+            out = out + ";COUNT=" + format.I64(i64.From(self.Count))
+            return out
+        }
+        const untilCopy = recurrenceCopyDate(self.Until)
+        match untilCopy {
+            Some(until): {
+                const utc = until.ToUtc() else { return out }
+                const stamp = utc.Format("%Y%m%dT%H%M%SZ") else { return out }
+                out = out + ";UNTIL=" + stamp
+            }
+            None: {}
+        }
+        out
+    }
+
+    /// RecurrenceRule.describe.
+    fn Describe(self, start gio.DateTime) String {
+        var phrase = ""
+        match self.Frequency {
+            None: { return i18n.Tr("Does not repeat") }
+            Daily: {
+                phrase = recurrenceEvery(self.Interval, i18n.Tr("Every day"), i18n.Tr("Every %d days"))
+            }
+            Weekly: {
+                phrase = recurrenceEvery(self.Interval, i18n.Tr("Every week"), i18n.Tr("Every %d weeks"))
+                if self.ByWeekday.Len() > 0 {
+                    var names = texts.NewList()
+                    const abbreviated = self.ByWeekday.Len() > 2
+                    self.sortedWeekdays().Each(fn(index i32, day RecurrenceWeekday) void capture(abbreviated, &names) {
+                        discard index
+                        names.Append(RecurrenceWeekdayName(day.Weekday, abbreviated))
+                    })
+                    phrase = phrase + " " + i18n.Fill1(i18n.Tr("on %s"), texts.Join(names, ", "))
+                }
+            }
+            Monthly: {
+                phrase = recurrenceEvery(self.Interval, i18n.Tr("Every month"), i18n.Tr("Every %d months"))
+                phrase = phrase + " " + self.describeMonthPart(start)
+            }
+            Yearly: {
+                phrase = recurrenceEvery(self.Interval, i18n.Tr("Every year"), i18n.Tr("Every %d years"))
+                if self.ByMonth.Len() > 0 || self.ByWeekday.Len() > 0 || self.ByMonthDay.Len() > 0 {
+                    var monthNumber = start.GetMonth()
+                    if self.ByMonth.Len() > 0 { monthNumber = recurrenceIntAt(self.ByMonth, 0) }
+                    var month = ""
+                    match gio.NewDateTimeLocal(2024, monthNumber, 1, 0, 0, 0.0) {
+                        Some(found): {
+                            match found.Format("%B") {
+                                Some(name): { month = name }
+                                None: {}
+                            }
+                        }
+                        None: {}
+                    }
+                    phrase = phrase + " " + i18n.Fill1(i18n.Tr("in %s"), month) + " " + self.describeMonthPart(start)
+                } else {
+                    var day = ""
+                    match start.Format("%-d %B") {
+                        Some(found): { day = gio.StrStrip(found) }
+                        None: {}
+                    }
+                    phrase = phrase + " " + i18n.Fill1(i18n.Tr("on %s"), day)
+                }
+            }
+        }
+        if self.Count > 0 {
+            return phrase + ", " + i18n.Fill1(i18n.TrN("%d time", "%d times", self.Count), format.I64(i64.From(self.Count)))
+        }
+        const untilCopy = recurrenceCopyDate(self.Until)
+        match untilCopy {
+            Some(until): {
+                match until.Format("%x") {
+                    Some(day): { phrase = phrase + ", " + i18n.Fill1(i18n.Tr("until %s"), day) }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        phrase
+    }
+
+    fn describeMonthPart(self, start gio.DateTime) String {
+        if self.ByWeekday.Len() > 0 {
+            var parts = texts.NewList()
+            var fallback = 0
+            if self.BySetPos.Len() > 0 { fallback = recurrenceIntAt(self.BySetPos, 0) }
+            self.ByWeekday.Each(fn(index i32, day RecurrenceWeekday) void capture(fallback, &parts) {
+                discard index
+                var position = fallback
+                if day.Position != 0 { position = day.Position }
+                if position != 0 {
+                    parts.Append(i18n.Fill2(i18n.Tr("on the %s %s"), RecurrenceOrdinal(position), RecurrenceWeekdayName(day.Weekday, false)))
+                } else {
+                    parts.Append(i18n.Fill1(i18n.Tr("on every %s"), RecurrenceWeekdayName(day.Weekday, false)))
+                }
+            })
+            return texts.Join(parts, ", ")
+        }
+        if self.ByMonthDay.Len() > 0 {
+            var days = texts.NewList()
+            self.ByMonthDay.Each(fn(index i32, day i32) void capture(&days) {
+                discard index
+                if day == -1 {
+                    days.Append(i18n.Tr("the last day"))
+                } else {
+                    days.Append(format.I64(i64.From(day)))
+                }
+            })
+            return i18n.Fill1(i18n.Tr("on day %s"), texts.Join(days, ", "))
+        }
+        i18n.Fill1(i18n.Tr("on day %d"), format.I64(i64.From(start.GetDayOfMonth())))
+    }
+
+    fn sortedWeekdays(self) col.Vec<RecurrenceWeekday> {
+        var list = recurrenceCopyWeekdays(self.ByWeekday)
+        list.Sort(fn(a RecurrenceWeekday, b RecurrenceWeekday) i32 { a.Weekday - b.Weekday })
+        list
+    }
+
+    /// RecurrenceRule.occurrences.
+    fn Occurrences(
+        self, dtstart gio.DateTime, rangeStart gio.DateTime, rangeEnd gio.DateTime,
+        exdates Option<texts.List>, duration i64, limit i32
+    ) col.Vec<gio.DateTime> {
+        var result = col.NewVec<gio.DateTime>()
+        if recurrenceSame(self.Frequency, .None) {
+            const finish = dtstart.Add(duration) else { return result }
+            if dtstart.Compare(rangeEnd) < 0 && finish.Compare(rangeStart) > 0 { result.Push(dtstart.Clone()) }
+            return result
+        }
+        var excluded = col.NewMap<bool>()
+        match exdates {
+            Some(list): {
+                var index = 0
+                while index < list.Len() {
+                    match gio.NewDateTimeFromIso8601(list.At(index), .Some(gio.NewTimeZoneLocal())) {
+                        Some(parsed): excluded.Set(RecurrenceOccurrenceKey(parsed), true)
+                        None: {}
+                    }
+                    index += 1
+                }
+            }
+            None: {}
+        }
+        var emitted = 0
+        var periods = 0
+        const first = self.periodStart(dtstart) else { return result }
+        var period = first
+        while periods < recurrenceMaxPeriods() && period.Compare(rangeEnd) < 0 {
+            periods += 1
+            const candidates = self.expandPeriod(period, dtstart)
+            var at = 0
+            while at < candidates.Len() {
+                var picked Option<gio.DateTime> = .None
+                candidates.Visit(at, fn(value gio.DateTime) void capture(&picked) { picked = .Some(value.Clone()) })
+                at += 1
+                const candidate = picked else { continue }
+                if candidate.Compare(dtstart) < 0 continue
+                const untilCopy = recurrenceCopyDate(self.Until)
+                match untilCopy {
+                    Some(until): { if candidate.Compare(until) > 0 return result }
+                    None: {}
+                }
+                if self.Count > 0 && emitted >= self.Count return result
+                emitted += 1
+                if candidate.Compare(rangeEnd) >= 0 return result
+                var before = candidate.Compare(rangeStart) < 0
+                if duration > 0 {
+                    const finish = candidate.Add(duration) else { continue }
+                    before = finish.Compare(rangeStart) <= 0
+                }
+                if before || excluded.Has(RecurrenceOccurrenceKey(candidate)) continue
+                result.Push($candidate)
+                if result.Len() >= limit return result
+            }
+            const next = self.nextPeriod(period) else { return result }
+            period = next
+        }
+        result
+    }
+
+    fn periodStart(self, dtstart gio.DateTime) Option<gio.DateTime> {
+        const day = gio.NewDateTimeLocal(dtstart.GetYear(), dtstart.GetMonth(), dtstart.GetDayOfMonth(), 0, 0, 0.0) else { return .None }
+        match self.Frequency {
+            Weekly: day.AddDays(-(dtstart.GetDayOfWeek() - 1))
+            Monthly: gio.NewDateTimeLocal(dtstart.GetYear(), dtstart.GetMonth(), 1, 0, 0, 0.0)
+            Yearly: gio.NewDateTimeLocal(dtstart.GetYear(), 1, 1, 0, 0, 0.0)
+            _: .Some(day)
+        }
+    }
+
+    fn nextPeriod(self, period gio.DateTime) Option<gio.DateTime> {
+        match self.Frequency {
+            Weekly: period.AddWeeks(self.Interval)
+            Monthly: period.AddMonths(self.Interval)
+            Yearly: period.AddYears(self.Interval)
+            _: period.AddDays(self.Interval)
+        }
+    }
+
+    fn monthAllowed(self, month i32) bool {
+        if self.ByMonth.Len() == 0 return true
+        var found = false
+        self.ByMonth.Each(fn(index i32, m i32) void capture(month, &found) {
+            discard index
+            if m == month { found = true }
+        })
+        found
+    }
+
+    fn monthDayAllowed(self, date gio.DateTime) bool {
+        if self.ByMonthDay.Len() == 0 return true
+        const total = CalendarDaysInMonth(date.GetYear(), date.GetMonth())
+        const today = date.GetDayOfMonth()
+        var found = false
+        self.ByMonthDay.Each(fn(index i32, d i32) void capture(total, today, &found) {
+            discard index
+            var actual = total + d + 1
+            if d > 0 { actual = d }
+            if actual == today { found = true }
+        })
+        found
+    }
+
+    fn weekdayAllowed(self, date gio.DateTime) bool {
+        if self.ByWeekday.Len() == 0 return true
+        const weekday = date.GetDayOfWeek()
+        var found = false
+        self.ByWeekday.Each(fn(index i32, day RecurrenceWeekday) void capture(weekday, &found) {
+            discard index
+            if day.Weekday == weekday { found = true }
+        })
+        found
+    }
+
+    fn monthCandidates(self, year i32, month i32, dtstart gio.DateTime) col.Vec<gio.DateTime> {
+        var list = col.NewVec<gio.DateTime>()
+        const total = CalendarDaysInMonth(year, month)
+        if self.ByWeekday.Len() > 0 {
+            var w = 0
+            while w < self.ByWeekday.Len() {
+                var wd = RecurrenceWeekday { Position = 0 Weekday = 0 }
+                self.ByWeekday.Visit(w, fn(value RecurrenceWeekday) void capture(&wd) { wd = value })
+                w += 1
+                var matches = col.NewVec<i32>()
+                var d = 1
+                while d <= total {
+                    match gio.NewDateTimeLocal(year, month, d, 0, 0, 0.0) {
+                        Some(date): { if date.GetDayOfWeek() == wd.Weekday { matches.Push(d) } }
+                        None: {}
+                    }
+                    d += 1
+                }
+                if wd.Position == 0 {
+                    var m = 0
+                    while m < matches.Len() {
+                        match recurrenceAtTime(year, month, recurrenceIntAt(matches, m), dtstart) {
+                            Some(value): { if self.monthDayAllowed(value) { list.Push($value) } }
+                            None: {}
+                        }
+                        m += 1
+                    }
+                } else {
+                    var index = matches.Len() + wd.Position
+                    if wd.Position > 0 { index = wd.Position - 1 }
+                    if index >= 0 && index < matches.Len() {
+                        match recurrenceAtTime(year, month, recurrenceIntAt(matches, index), dtstart) {
+                            Some(value): { if self.monthDayAllowed(value) { list.Push($value) } }
+                            None: {}
+                        }
+                    }
+                }
+            }
+            return list
+        }
+        if self.ByMonthDay.Len() > 0 {
+            var at = 0
+            while at < self.ByMonthDay.Len() {
+                const d = recurrenceIntAt(self.ByMonthDay, at)
+                at += 1
+                var actual = total + d + 1
+                if d > 0 { actual = d }
+                match recurrenceAtTime(year, month, actual, dtstart) {
+                    Some(value): list.Push($value)
+                    None: {}
+                }
+            }
+            return list
+        }
+        match recurrenceAtTime(year, month, dtstart.GetDayOfMonth(), dtstart) {
+            Some(value): list.Push($value)
+            None: {}
+        }
+        list
+    }
+
+    fn expandPeriod(self, period gio.DateTime, dtstart gio.DateTime) col.Vec<gio.DateTime> {
+        var list = col.NewVec<gio.DateTime>()
+        match self.Frequency {
+            Daily: {
+                match recurrenceAtTime(period.GetYear(), period.GetMonth(), period.GetDayOfMonth(), dtstart) {
+                    Some(value): {
+                        if self.monthAllowed(value.GetMonth()) && self.monthDayAllowed(value) && self.weekdayAllowed(value) { list.Push($value) }
+                    }
+                    None: {}
+                }
+            }
+            Weekly: {
+                var i = 0
+                while i < 7 {
+                    const shifted = period.AddDays(i)
+                    i += 1
+                    const day = shifted else { continue }
+                    var wanted = self.weekdayAllowed(day)
+                    if self.ByWeekday.Len() == 0 { wanted = day.GetDayOfWeek() == dtstart.GetDayOfWeek() }
+                    if !wanted || !self.monthAllowed(day.GetMonth()) continue
+                    match recurrenceAtTime(day.GetYear(), day.GetMonth(), day.GetDayOfMonth(), dtstart) {
+                        Some(value): list.Push($value)
+                        None: {}
+                    }
+                }
+            }
+            Monthly: {
+                if self.monthAllowed(period.GetMonth()) { recurrenceAppend(&list, self.monthCandidates(period.GetYear(), period.GetMonth(), dtstart)) }
+            }
+            Yearly: {
+                if self.ByMonth.Len() > 0 {
+                    var at = 0
+                    while at < self.ByMonth.Len() {
+                        recurrenceAppend(&list, self.monthCandidates(period.GetYear(), recurrenceIntAt(self.ByMonth, at), dtstart))
+                        at += 1
+                    }
+                } else {
+                    if self.ByWeekday.Len() > 0 || self.ByMonthDay.Len() > 0 {
+                        recurrenceAppend(&list, self.monthCandidates(period.GetYear(), dtstart.GetMonth(), dtstart))
+                    } else {
+                        match recurrenceAtTime(period.GetYear(), dtstart.GetMonth(), dtstart.GetDayOfMonth(), dtstart) {
+                            Some(value): list.Push($value)
+                            None: {}
+                        }
+                    }
+                }
+            }
+            None: {}
+        }
+        list.Sort(fn(a gio.DateTime, b gio.DateTime) i32 { a.Compare(b) })
+        if self.BySetPos.Len() == 0 || list.Len() == 0 return list
+        var picked = col.NewVec<gio.DateTime>()
+        var at = 0
+        while at < self.BySetPos.Len() {
+            const pos = recurrenceIntAt(self.BySetPos, at)
+            at += 1
+            var index = list.Len() + pos
+            if pos > 0 { index = pos - 1 }
+            if index < 0 || index >= list.Len() continue
+            var chosen Option<gio.DateTime> = .None
+            list.Visit(index, fn(value gio.DateTime) void capture(&chosen) { chosen = .Some(value.Clone()) })
+            const value = chosen else { continue }
+            var seen = false
+            picked.Each(fn(i i32, other gio.DateTime) void capture(value, &seen) {
+                discard i
+                if other.Equal(value) { seen = true }
+            })
+            if !seen { picked.Push($value) }
+        }
+        picked.Sort(fn(a gio.DateTime, b gio.DateTime) i32 { a.Compare(b) })
+        picked
+    }
+}
+
+/// new RecurrenceRule(frequency, interval).
+fn NewRecurrenceRule(frequency RecurrenceFrequency, interval i32) RecurrenceRule {
+    RecurrenceRule {
+        Frequency = frequency Interval = interval Count = 0 Until = .None ByWeekday = col.NewVec<RecurrenceWeekday>()
+        ByMonthDay = col.NewVec<i32>() ByMonth = col.NewVec<i32>() BySetPos = col.NewVec<i32>()
+    }
+}
+
+/// RecurrenceRule.parse.
+fn RecurrenceRuleParse(source Option<String>) Option<RecurrenceRule> {
+    var value = ""
+    match source {
+        Some(raw): { value = gio.StrStrip(raw) }
+        None: { return .None }
+    }
+    if text.StartsWith(value, "RRULE:") {
+        const rest = text.Slice(value, 6, text.ByteLen(value)) else { return .None }
+        value = text.Copy(rest)
+    }
+    if value == "" return .None
+    var rule = NewRecurrenceRule(.None, 1)
+    const parts = texts.Split(value, 59)
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        const eq = recurrenceIndexOf(part, 61)
+        if eq <= 0 continue
+        const split = u64.From(eq) else { continue }
+        const keySlice = text.Slice(part, 0, split) else { continue }
+        const key = gio.AsciiStrup(keySlice)
+        const valSlice = text.Slice(part, split + 1, text.ByteLen(part)) else { continue }
+        const val = text.Copy(valSlice)
+        if key == "FREQ" {
+            rule.Frequency = RecurrenceFrequencyFromRrule(val)
+            continue
+        }
+        if key == "INTERVAL" {
+            rule.Interval = numeric.MaxInt(1, numeric.ParseInt(val))
+            continue
+        }
+        if key == "COUNT" {
+            rule.Count = numeric.MaxInt(0, numeric.ParseInt(val))
+            continue
+        }
+        if key == "UNTIL" {
+            rule.Until = recurrenceParseUntil(val)
+            continue
+        }
+        if key == "BYDAY" {
+            var days = col.NewVec<RecurrenceWeekday>()
+            const items = texts.Split(val, 44)
+            var at = 0
+            while at < items.Len() {
+                const code = gio.AsciiStrup(gio.StrStrip(items.At(at)))
+                at += 1
+                const size = text.ByteLen(code)
+                if size < 2 continue
+                const daySlice = text.Slice(code, size - 2, size) else { continue }
+                const weekday = recurrenceWeekdayFromCode(daySlice)
+                if weekday == 0 continue
+                const prefix = text.Slice(code, 0, size - 2) else { continue }
+                var position = 0
+                if prefix != "" { position = numeric.ParseInt(prefix) }
+                days.Push(RecurrenceWeekday { Weekday = weekday Position = position })
+            }
+            rule.ByWeekday = days
+            continue
+        }
+        if key == "BYMONTHDAY" {
+            rule.ByMonthDay = recurrenceParseIntList(val, -31, 31)
+            continue
+        }
+        if key == "BYMONTH" {
+            rule.ByMonth = recurrenceParseIntList(val, 1, 12)
+            continue
+        }
+        if key == "BYSETPOS" { rule.BySetPos = recurrenceParseIntList(val, -366, 366) }
+    }
+    if recurrenceSame(rule.Frequency, .None) return .None
+    .Some(rule)
+}
+
+/// RecurrenceRule.weekday_name.
+fn RecurrenceWeekdayName(weekday i32, abbreviated bool) String {
+    const monday = gio.NewDateTimeLocal(2024, 1, 1, 12, 0, 0.0) else { return "" }
+    const day = monday.AddDays(weekday - 1) else { return "" }
+    var pattern = "%A"
+    if abbreviated { pattern = "%a" }
+    match day.Format(pattern) {
+        Some(name): name
+        None: ""
+    }
+}
+
+/// RecurrenceRule.ordinal.
+fn RecurrenceOrdinal(position i32) String {
+    if position == 1 return i18n.Tr("first")
+    if position == 2 return i18n.Tr("second")
+    if position == 3 return i18n.Tr("third")
+    if position == 4 return i18n.Tr("fourth")
+    if position == 5 return i18n.Tr("fifth")
+    if position == -1 return i18n.Tr("last")
+    if position == -2 return i18n.Tr("second to last")
+    format.I64(i64.From(position))
+}
+
+/// RecurrenceRule.occurrence_key.
+fn RecurrenceOccurrenceKey(value gio.DateTime) String {
+    const local = value.ToLocal() else { return "" }
+    match local.Format("%Y%m%dT%H%M") {
+        Some(key): key
+        None: ""
+    }
+}
+
+fn recurrenceEvery(interval i32, one String, many String) String {
+    if interval == 1 return text.Copy(one)
+    i18n.Fill1(many, format.I64(i64.From(interval)))
+}
+
+fn recurrenceIndexOf(value String, code u64) i32 {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const at = text.ByteAt(value, index) else { return -1 }
+        if at == code {
+            const found = i32.From(index) else { return -1 }
+            return found
+        }
+        index += 1
+    }
+    -1
+}
+
+fn recurrenceParseIntList(value String, min i32, max i32) col.Vec<i32> {
+    var result = col.NewVec<i32>()
+    const items = texts.Split(value, 44)
+    var index = 0
+    while index < items.Len() {
+        const number = numeric.ParseInt(gio.StrStrip(items.At(index)))
+        index += 1
+        if number != 0 && number >= min && number <= max { result.Push(number) }
+    }
+    result
+}
+
+fn recurrenceParseUntil(value String) Option<gio.DateTime> {
+    const source = gio.StrStrip(value)
+    const size = text.ByteLen(source)
+    if size < 8 return .None
+    const year = recurrenceDigits(source, 0, 4)
+    const month = recurrenceDigits(source, 4, 2)
+    const day = recurrenceDigits(source, 6, 2)
+    if size >= 15 {
+        const marker = text.ByteAt(source, 8) else { return .None }
+        if marker == 84 {
+            const hour = recurrenceDigits(source, 9, 2)
+            const minute = recurrenceDigits(source, 11, 2)
+            const second = recurrenceDigits(source, 13, 2)
+            if text.EndsWith(source, "Z") {
+                const utc = gio.NewDateTimeUtc(year, month, day, hour, minute, numeric.Real(second)) else { return .None }
+                return utc.ToLocal()
+            }
+            return gio.NewDateTimeLocal(year, month, day, hour, minute, numeric.Real(second))
+        }
+    }
+    gio.NewDateTimeLocal(year, month, day, 23, 59, 59.0)
+}
+
+fn recurrenceDigits(source String, start u64, length u64) i32 {
+    const piece = text.Slice(source, start, start + length) else { return 0 }
+    numeric.ParseInt(piece)
+}
+
+fn recurrenceWeekdayFromCode(code String) i32 {
+    const codes = recurrenceDayCodes()
+    var i usize = 0
+    while i < 7 {
+        if codes[i] == code {
+            const day = i32.From(i) else { return 0 }
+            return day + 1
+        }
+        i += 1
+    }
+    0
+}
+
+fn recurrenceJoinInts(values col.Vec<i32>) String {
+    var parts = texts.NewList()
+    values.Each(fn(index i32, value i32) void capture(&parts) {
+        discard index
+        parts.Append(format.I64(i64.From(value)))
+    })
+    texts.Join(parts, ",")
+}
+
+fn recurrenceIntAt(values col.Vec<i32>, index i32) i32 {
+    var found = 0
+    values.Visit(index, fn(value i32) void capture(&found) { found = value })
+    found
+}
+
+fn recurrenceAtTime(year i32, month i32, day i32, dtstart gio.DateTime) Option<gio.DateTime> {
+    if day < 1 || day > CalendarDaysInMonth(year, month) return .None
+    gio.NewDateTimeLocal(year, month, day, dtstart.GetHour(), dtstart.GetMinute(), dtstart.GetSeconds())
+}
+
+fn recurrenceAppend(&list col.Vec<gio.DateTime>, more col.Vec<gio.DateTime>) void {
+    more.Each(fn(index i32, value gio.DateTime) void capture(&list) {
+        discard index
+        list.Push(value.Clone())
+    })
+}
+
+fn recurrenceCopyDate(value Option<gio.DateTime>) Option<gio.DateTime> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn recurrenceCopyWeekdays(values col.Vec<RecurrenceWeekday>) col.Vec<RecurrenceWeekday> {
+    var copy = col.NewVec<RecurrenceWeekday>()
+    values.Each(fn(index i32, value RecurrenceWeekday) void capture(&copy) {
+        discard index
+        copy.Push(RecurrenceWeekday { Position = value.Position Weekday = value.Weekday })
+    })
+    copy
+}
+
+fn recurrenceCopyInts(values col.Vec<i32>) col.Vec<i32> {
+    var copy = col.NewVec<i32>()
+    values.Each(fn(index i32, value i32) void capture(&copy) {
+        discard index
+        copy.Push(value)
+    })
+    copy
+}

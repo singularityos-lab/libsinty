@@ -2,70 +2,31 @@ package sinty.services
 
 import sinty
 import sinty.collections as col
-import sit.glib
-import std.format
-import std.parse
+import sit
 import std.text
 
-export c var removableMonitorState usize as sinty_removable_monitor = 0
-
-fn removableMonitorObject() *void {
-    // SAFETY: a process-wide variable on the main thread.
-    unsafe {
-        return sinty.SharedStateObject(addressOf(removableMonitorState))
-    }
+struct removableState {
+    started bool
+    serial u64
+    media col.Vec<RemovableMedium>
+    ejecting col.Map<bool>
+    problems col.Map<EjectProblem>
+    watch Option<UDisksWatch>
+    changed sinty.Handlers
 }
 
-fn removableProblemKey(drive String) String {
-    "removable-problem." + drive
+@threadlocal
+var removable removableState = removableState {
+    started = false serial = 0 media = col.NewVec<RemovableMedium>() ejecting = col.NewMap<bool>()
+    problems = col.NewMap<EjectProblem>() watch = .None changed = sinty.NewHandlers()
 }
 
-fn removableEjectingKey(drive String) String {
-    "removable-ejecting." + drive
+fn removableRead<T>(read fn(&removableState) T) T {
+    removable.Edit(fn(&state removableState) T capture(read) { read(&state) })
 }
 
-fn removableStoredProblem(pointer *void, drive String) EjectProblem {
-    const stored = sinty.ObjectText(pointer, removableProblemKey(drive))
-    if stored == "busy" return .Busy
-    if stored == "denied" return .NotAuthorized
-    if stored == "failed" return .Failed
-    .None
-}
-
-fn removableSetProblem(pointer *void, drive String, problem EjectProblem)
-    void {
-    const key = removableProblemKey(drive)
-    match problem {
-        None: sinty.ForgetObjectData(pointer, key)
-        Busy: sinty.SetObjectText(pointer, key, "busy")
-        NotAuthorized: sinty.SetObjectText(pointer, key, "denied")
-        Failed: sinty.SetObjectText(pointer, key, "failed")
-    }
-}
-
-fn removableStoredSize(pointer *void, key String) u64 {
-    match parse.U64(sinty.ObjectText(pointer, key)) {
-        Ok(value): value
-        Err(_): 0
-    }
-}
-
-fn removableStore(pointer *void, media col.Vec<RemovableMedium>) void {
-    sinty.SetObjectNumber(pointer, "removable-count",
-        sinty.FloatOfInt(media.Len()))
-    media.Each(fn(position i32, medium RemovableMedium) void capture(pointer) {
-        const key = "removable." + format.I32(position) + "."
-        sinty.SetObjectText(pointer, key + "drive", medium.Drive)
-        sinty.SetObjectText(pointer, key + "title", medium.Title)
-        sinty.SetObjectText(pointer, key + "icon", medium.IconName)
-        sinty.SetObjectText(pointer, key + "symbolic", medium.SymbolicIcon)
-        sinty.SetObjectText(pointer, key + "mount", medium.MountPoint)
-        sinty.SetObjectText(pointer, key + "size", format.U64(medium.Size))
-        sinty.SetObjectText(pointer, key + "free", format.U64(medium.Free))
-        var usage = ""
-        if medium.HasUsage { usage = "1" }
-        sinty.SetObjectText(pointer, key + "usage", usage)
-    })
+fn removableChange(change fn(&removableState) void) void {
+    removable.Edit(fn(&state removableState) void capture(change) { change(&state) })
 }
 
 fn removableScanSync() col.Vec<RemovableMedium> {
@@ -79,103 +40,120 @@ fn removableScanSync() col.Vec<RemovableMedium> {
     }
 }
 
-fn removableRefresh(pointer *void) void {
-    const serial = sinty.ObjectNumber(pointer, "removable-serial", 0.0) + 1.0
-    sinty.SetObjectNumber(pointer, "removable-serial", serial)
+fn removableEmitChanged() void {
+    const handlers = removableRead<sinty.HandlerBatch>(fn(&state removableState) sinty.HandlerBatch { state.changed.Take() })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    removableChange(fn(&state removableState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.changed.Restore($found)
+    })
+}
+
+fn removableRefresh() void {
+    const serial = removableRead<u64>(fn(&state removableState) u64 {
+        state.serial += 1
+        state.serial
+    })
     discard sinty.RunWithResult<col.Vec<RemovableMedium>>(
         fn() col.Vec<RemovableMedium> { removableScanSync() },
-        fn(filled col.Vec<RemovableMedium>) void capture(pointer, serial) {
-            const current = sinty.ObjectNumber(pointer, "removable-serial", 0.0)
-            if current != serial return
-            removableStore(pointer, filled)
-            sinty.EmitObjectEvent(pointer, "removable-changed")
+        fn(filled col.Vec<RemovableMedium>) void capture(serial) {
+            var pending Option<col.Vec<RemovableMedium>> = .Some(col.CloneVec(filled))
+            const current = removableRead<bool>(fn(&state removableState) bool capture(serial, &pending) {
+                if state.serial != serial return false
+                const media = replace pending with .None
+                const found = media else { return false }
+                state.media = found
+                true
+            })
+            if !current return
+            removableEmitChanged()
         })
 }
 
-fn removableConnect(pointer *void) void {
-    const bus = match sinty.SystemBus() {
-        Some(found): found
-        None: { return }
-    }
-    const watch = WatchUDisks(bus, fn() void capture(pointer) {
-        removableRefresh(pointer)
-    })
-    sinty.SetObjectReference(pointer, "removable-watch", watch.State.Pointer())
-    discard glib.TimeoutAddSecondsFull(0, 30, fn() bool capture(pointer) {
-        removableRefresh(pointer)
+fn removableConnect() void {
+    const bus = sinty.SystemBus() else { return }
+    const watch = WatchUDisks(bus, fn() void { removableRefresh() })
+    removableChange(fn(&state removableState) void capture(watch) { state.watch = .Some(watch) })
+    discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 30, $fn() bool {
+        removableRefresh()
         true
     })
-    removableRefresh(pointer)
+    removableRefresh()
 }
 
 // Follows the removable media of the system through UDisks2.
 struct RemovableMonitor {
-    pointer *void
-
     // Lists the media, with the usage of mounted ones.
     fn Media(self) col.Vec<RemovableMedium> {
-        const pointer = self.pointer
-        var media = col.NewVec<RemovableMedium>()
-        const count = sinty.TruncateToInt(sinty.ObjectNumber(pointer,
-            "removable-count", 0.0))
-        var index = 0
-        while index < count {
-            const key = "removable." + format.I32(index) + "."
-            index += 1
-            const drive = sinty.ObjectText(pointer, key + "drive")
-            media.Push(RemovableMedium {
-                Drive = text.Copy(drive)
-                Title = sinty.ObjectText(pointer, key + "title")
-                IconName = sinty.ObjectText(pointer, key + "icon")
-                SymbolicIcon = sinty.ObjectText(pointer, key + "symbolic")
-                MountPoint = sinty.ObjectText(pointer, key + "mount")
-                Size = removableStoredSize(pointer, key + "size")
-                Free = removableStoredSize(pointer, key + "free")
-                HasUsage = sinty.ObjectText(pointer, key + "usage") == "1"
-                Busy = sinty.ObjectHas(pointer, removableEjectingKey(drive))
-                Problem = removableStoredProblem(pointer, drive)
+        removableRead<col.Vec<RemovableMedium>>(fn(&state removableState) col.Vec<RemovableMedium> {
+            var media = col.NewVec<RemovableMedium>()
+            state.media.Each(fn(index i32, stored RemovableMedium) void capture(&media, &state) {
+                discard index
+                var medium = stored.Clone()
+                medium.Busy = state.ejecting.Has(stored.Drive)
+                medium.Problem = .None
+                discard state.problems.Visit(stored.Drive, fn(problem EjectProblem) void capture(&medium) {
+                    medium.Problem = problem
+                })
+                media.Push($medium)
             })
-        }
-        media
+            media
+        })
     }
 
     // Tells whether a volume of any medium is mounted.
     fn AnyMounted(self) bool {
-        const count = sinty.TruncateToInt(sinty.ObjectNumber(self.pointer,
-            "removable-count", 0.0))
-        var index = 0
-        while index < count {
-            const key = "removable." + format.I32(index) + ".mount"
-            index += 1
-            if sinty.ObjectText(self.pointer, key) != "" return true
-        }
-        false
+        removableRead<bool>(fn(&state removableState) bool {
+            var mounted = false
+            state.media.Each(fn(index i32, medium RemovableMedium) void capture(&mounted) {
+                discard index
+                if medium.MountPoint != "" {
+                    mounted = true
+                }
+            })
+            mounted
+        })
     }
 
     // Runs handler after the media change, and returns an id for
     // Disconnect.
     fn OnChanged(self, $handler fn() void) i32 {
-        sinty.ConnectObjectEvent(self.pointer, "removable-changed", $handler)
+        var pending Option<fn() void> = .Some(handler)
+        removableRead<i32>(fn(&state removableState) i32 capture(&pending) {
+            const added = replace pending with .None
+            const found = added else { return -1 }
+            state.changed.Add($found)
+        })
     }
 
     // Stops a handler added with OnChanged.
     fn Disconnect(self, id i32) void {
-        sinty.DisconnectObjectEvent(self.pointer, "removable-changed", id)
+        removableChange(fn(&state removableState) void capture(id) { state.changed.Remove(id) })
     }
 
     // Ejects a medium, unless it is being ejected already.
     fn Eject(self, drive String) void {
-        const pointer = self.pointer
-        if sinty.ObjectHas(pointer, removableEjectingKey(drive)) return
-        sinty.SetObjectText(pointer, removableEjectingKey(drive), "1")
-        sinty.ForgetObjectData(pointer, removableProblemKey(drive))
-        removableRefresh(pointer)
+        const start = removableRead<bool>(fn(&state removableState) bool capture(drive) {
+            if state.ejecting.Has(drive) return false
+            state.ejecting.Set(text.Copy(drive), true)
+            discard state.problems.Remove(drive)
+            true
+        })
+        if !start return
+        removableRefresh()
         const wanted = text.Copy(drive)
-        EjectRemovable(drive, fn(problem EjectProblem) void
-            capture(pointer, $wanted) {
-            sinty.ForgetObjectData(pointer, removableEjectingKey(wanted))
-            removableSetProblem(pointer, wanted, problem)
-            removableRefresh(pointer)
+        EjectRemovable(drive, fn(problem EjectProblem) void capture($wanted) {
+            removableChange(fn(&state removableState) void capture(wanted, problem) {
+                discard state.ejecting.Remove(wanted)
+                discard state.problems.Remove(wanted)
+                match problem {
+                    None: {}
+                    _: state.problems.Set(text.Copy(wanted), problem)
+                }
+            })
+            removableRefresh()
         })
     }
 }
@@ -183,10 +161,14 @@ struct RemovableMonitor {
 // Returns the monitor of removable media, which follows UDisks2 from the
 // first call on.
 fn RemovableMonitorDefault() RemovableMonitor {
-    const pointer = removableMonitorObject()
-    const monitor = RemovableMonitor { pointer = pointer }
-    if sinty.ObjectHas(pointer, "removable-started") return monitor
-    sinty.SetObjectText(pointer, "removable-started", "1")
-    removableConnect(pointer)
+    const monitor = RemovableMonitor {}
+    const first = removableRead<bool>(fn(&state removableState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if first {
+        removableConnect()
+    }
     monitor
 }

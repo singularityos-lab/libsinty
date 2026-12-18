@@ -1,0 +1,306 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import std.text
+import texts
+
+/// UpDeviceKind values.
+fn UPowerKindUnknown() u32 { 0 }
+fn UPowerKindLinePower() u32 { 1 }
+fn UPowerKindBattery() u32 { 2 }
+fn UPowerKindUps() u32 { 3 }
+fn UPowerKindPhone() u32 { 8 }
+fn UPowerKindMediaPlayer() u32 { 9 }
+fn UPowerKindTablet() u32 { 10 }
+fn UPowerKindHeadset() u32 { 17 }
+fn UPowerKindHeadphones() u32 { 19 }
+
+/// UpDeviceState values.
+fn UPowerStateUnknown() u32 { 0 }
+fn UPowerStateCharging() u32 { 1 }
+fn UPowerStateDischarging() u32 { 2 }
+fn UPowerStateFullyCharged() u32 { 4 }
+
+/// UpDevice: the properties of one UPower device as last reported.
+struct UPowerDevice implements col.Cloner<UPowerDevice> {
+    ObjectPath String
+    NativePath String
+    Model String
+    Vendor String
+    Serial String
+    Kind u32
+    State u32
+    Percentage f64
+    IsPresent bool
+    IconName String
+
+    fn Clone(self) UPowerDevice {
+        UPowerDevice {
+            ObjectPath = text.Copy(self.ObjectPath)
+            NativePath = text.Copy(self.NativePath)
+            Model = text.Copy(self.Model)
+            Vendor = text.Copy(self.Vendor)
+            Serial = text.Copy(self.Serial)
+            Kind = self.Kind
+            State = self.State
+            Percentage = self.Percentage
+            IsPresent = self.IsPresent
+            IconName = text.Copy(self.IconName)
+        }
+    }
+}
+
+struct upowerClientState {
+    started bool
+    bus Option<sinty.Bus>
+    devices col.Vec<UPowerDevice>
+    added sinty.HandlersOf<UPowerDevice>
+    removed sinty.HandlersOf<String>
+    changed sinty.HandlersOf<UPowerDevice>
+    subscriptions col.Vec<u32>
+}
+
+@threadlocal
+var upowerClient upowerClientState = upowerClientState {
+    started = false
+    bus = .None
+    devices = col.NewVec<UPowerDevice>()
+    added = sinty.NewHandlersOf<UPowerDevice>()
+    removed = sinty.NewHandlersOf<String>()
+    changed = sinty.NewHandlersOf<UPowerDevice>()
+    subscriptions = col.NewVec<u32>()
+}
+
+fn upowerDeviceOf(path String, values sinty.Variant) UPowerDevice {
+    UPowerDevice {
+        ObjectPath = text.Copy(path)
+        NativePath = TextOf(values, "NativePath", "")
+        Model = TextOf(values, "Model", "")
+        Vendor = TextOf(values, "Vendor", "")
+        Serial = TextOf(values, "Serial", "")
+        Kind = Uint32Of(values, "Type", 0)
+        State = Uint32Of(values, "State", 0)
+        Percentage = DoubleOf(values, "Percentage", 0.0)
+        IsPresent = BoolOf(values, "IsPresent", false)
+        IconName = TextOf(values, "IconName", "")
+    }
+}
+
+fn upowerApply(&device UPowerDevice, values sinty.Variant) void {
+    device.NativePath = TextOf(values, "NativePath", device.NativePath)
+    device.Model = TextOf(values, "Model", device.Model)
+    device.Vendor = TextOf(values, "Vendor", device.Vendor)
+    device.Serial = TextOf(values, "Serial", device.Serial)
+    device.Kind = Uint32Of(values, "Type", device.Kind)
+    device.State = Uint32Of(values, "State", device.State)
+    device.Percentage = DoubleOf(values, "Percentage", device.Percentage)
+    device.IsPresent = BoolOf(values, "IsPresent", device.IsPresent)
+    device.IconName = TextOf(values, "IconName", device.IconName)
+}
+
+fn upowerReadDevice(bus sinty.Bus, path String) Option<UPowerDevice> {
+    const reply = bus.CallSync(
+        "org.freedesktop.UPower",
+        path,
+        "org.freedesktop.DBus.Properties",
+        "GetAll",
+        sinty.VariantTuple1(sinty.VariantText("org.freedesktop.UPower.Device")),
+        3000
+    ) else {
+        return .None
+    }
+    .Some(upowerDeviceOf(path, reply.At(0)))
+}
+
+fn upowerIndexOf(&state upowerClientState, path String) i32 {
+    var found = -1
+    state.devices.Each(fn(index i32, device UPowerDevice) void capture(path, &found) {
+        const objectPath = text.Copy(device.ObjectPath)
+        const wanted = text.Copy(path)
+        if found < 0 && objectPath == wanted { found = index }
+    })
+    found
+}
+
+fn upowerDeviceAdded(path String) void {
+    var bus Option<sinty.Bus> = .None
+    var known = false
+    upowerClient.Edit(fn(&state upowerClientState) void capture(path, &bus, &known) {
+        bus = state.bus
+        known = upowerIndexOf(&state, path) >= 0
+    })
+    if known return
+    const connection = bus else { return }
+    const device = upowerReadDevice(connection, path) else { return }
+    upowerClient.Edit(fn(&state upowerClientState) void capture(device) { state.devices.Push(device.Clone()) })
+    var batch Option<sinty.HandlerBatchOf<UPowerDevice>> = .None
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&batch) { batch = .Some(state.added.Take()) })
+    const taken = replace batch with .None
+    const run = taken else { return }
+    run.Call(device.Clone())
+    var back Option<sinty.HandlerBatchOf<UPowerDevice>> = .Some($run)
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&back) {
+        const restored = replace back with .None
+        const kept = restored else { return }
+        state.added.Restore($kept)
+    })
+}
+
+fn upowerDeviceRemoved(path String) void {
+    var removed = false
+    upowerClient.Edit(fn(&state upowerClientState) void capture(path, &removed) {
+        const index = upowerIndexOf(&state, path)
+        if index < 0 return
+        discard state.devices.RemoveAt(index)
+        removed = true
+    })
+    if !removed return
+    var batch Option<sinty.HandlerBatchOf<String>> = .None
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&batch) { batch = .Some(state.removed.Take()) })
+    const taken = replace batch with .None
+    const run = taken else { return }
+    run.Call(text.Copy(path))
+    var back Option<sinty.HandlerBatchOf<String>> = .Some($run)
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&back) {
+        const restored = replace back with .None
+        const kept = restored else { return }
+        state.removed.Restore($kept)
+    })
+}
+
+fn upowerDeviceChanged(path String, values sinty.Variant) void {
+    var updated Option<UPowerDevice> = .None
+    upowerClient.Edit(fn(&state upowerClientState) void capture(path, values, &updated) {
+        const index = upowerIndexOf(&state, path)
+        if index < 0 return
+        state.devices.Edit(index, fn(&device UPowerDevice) void capture(values, &updated) {
+            upowerApply(&device, values)
+            updated = .Some(device.Clone())
+        })
+    })
+    const device = updated else { return }
+    var batch Option<sinty.HandlerBatchOf<UPowerDevice>> = .None
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&batch) { batch = .Some(state.changed.Take()) })
+    const taken = replace batch with .None
+    const run = taken else { return }
+    run.Call(device)
+    var back Option<sinty.HandlerBatchOf<UPowerDevice>> = .Some($run)
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&back) {
+        const restored = replace back with .None
+        const kept = restored else { return }
+        state.changed.Restore($kept)
+    })
+}
+
+/// UpClient: the devices UPower knows, kept current from its signals.
+struct UPowerClient {
+    /// up_client_get_devices2.
+    fn Devices(self) col.Vec<UPowerDevice> {
+        var copy = col.NewVec<UPowerDevice>()
+        upowerClient.Edit(fn(&state upowerClientState) void capture(&copy) {
+            state.devices.Each(fn(index i32, device UPowerDevice) void capture(&copy) {
+                discard index
+                copy.Push(device.Clone())
+            })
+        })
+        copy
+    }
+
+    /// UpClient::device-added.
+    fn ConnectDeviceAdded(self, $handler fn(UPowerDevice) void) i32 {
+        var pending Option<fn(UPowerDevice) void> = .Some($handler)
+        var id = -1
+        upowerClient.Edit(fn(&state upowerClientState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.added.Add($run)
+        })
+        id
+    }
+
+    fn DisconnectDeviceAdded(self, id i32) void {
+        upowerClient.Edit(fn(&state upowerClientState) void capture(id) { state.added.Remove(id) })
+    }
+
+    /// UpClient::device-removed: the object path of the device.
+    fn ConnectDeviceRemoved(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        var id = -1
+        upowerClient.Edit(fn(&state upowerClientState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.removed.Add($run)
+        })
+        id
+    }
+
+    fn DisconnectDeviceRemoved(self, id i32) void {
+        upowerClient.Edit(fn(&state upowerClientState) void capture(id) { state.removed.Remove(id) })
+    }
+
+    /// notify on any UpDevice: the device after its properties changed.
+    fn ConnectDeviceChanged(self, $handler fn(UPowerDevice) void) i32 {
+        var pending Option<fn(UPowerDevice) void> = .Some($handler)
+        var id = -1
+        upowerClient.Edit(fn(&state upowerClientState) void capture(&pending, &id) {
+            const callback = replace pending with .None
+            const run = callback else { return }
+            id = state.changed.Add($run)
+        })
+        id
+    }
+
+    fn DisconnectDeviceChanged(self, id i32) void {
+        upowerClient.Edit(fn(&state upowerClientState) void capture(id) { state.changed.Remove(id) })
+    }
+}
+
+/// up_client_new_full: None when the system bus cannot be reached.
+fn UPowerClientDefault() Option<UPowerClient> {
+    var started = false
+    var reachable = false
+    upowerClient.Edit(fn(&state upowerClientState) void capture(&started, &reachable) {
+        started = state.started
+        reachable = state.bus.IsSome()
+    })
+    if started {
+        if !reachable return .None
+        return .Some(UPowerClient {})
+    }
+    upowerClient.Edit(fn(&state upowerClientState) void { state.started = true })
+    const bus = sinty.SystemBus() else { return .None }
+    upowerClient.Edit(fn(&state upowerClientState) void capture(bus) { state.bus = .Some(bus) })
+    const added = bus.Subscribe("org.freedesktop.UPower", "org.freedesktop.UPower", "DeviceAdded", "/org/freedesktop/UPower", "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            upowerDeviceAdded(parameters.At(0).Text())
+        })
+    const removed = bus.Subscribe("org.freedesktop.UPower", "org.freedesktop.UPower", "DeviceRemoved", "/org/freedesktop/UPower", "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            upowerDeviceRemoved(parameters.At(0).Text())
+        })
+    const changed = bus.SubscribeSignal("org.freedesktop.UPower", "org.freedesktop.DBus.Properties", "PropertiesChanged", "",
+        "org.freedesktop.UPower.Device", 0,
+        fn(origin sinty.BusSignal, parameters sinty.Variant) void {
+            if parameters.At(0).Text() != "org.freedesktop.UPower.Device" return
+            upowerDeviceChanged(origin.Path, parameters.At(1))
+        })
+    upowerClient.Edit(fn(&state upowerClientState) void capture(added, removed, changed) {
+        state.subscriptions.Push(added)
+        state.subscriptions.Push(removed)
+        state.subscriptions.Push(changed)
+    })
+    const paths = upowerDevices(bus)
+    var index = 0
+    while index < paths.Len() {
+        const path = paths.At(index)
+        index += 1
+        match upowerReadDevice(bus, path) {
+            Some(device): upowerClient.Edit(fn(&state upowerClientState) void capture(device) { state.devices.Push(device.Clone()) })
+            None: {}
+        }
+    }
+    .Some(UPowerClient {})
+}

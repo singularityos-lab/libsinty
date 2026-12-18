@@ -4,49 +4,99 @@ import sinty
 import sinty.collections as col
 import sinty.i18n
 import sinty.system as system
-import sit.gobject
 import std.collections
-import std.format
+import std.shared
 import std.text
 import texts
 
 // Holds the charge end threshold the desktop sets when limiting charge.
 fn BatteryManagerLimitPercent() i32 { system.ChargeLimitPercent() }
 
+struct batteryManagerState {
+    made bool
+    sysfsRoot String
+    chargeLimitBackend String
+    batteries col.Vec<system.BatteryHealth>
+    changed sinty.Handlers
+}
+
+@threadlocal
+var batteryManager batteryManagerState = batteryManagerState {
+    made = false sysfsRoot = "" chargeLimitBackend = "" batteries = col.NewVec<system.BatteryHealth>()
+    changed = sinty.NewHandlers()
+}
+
+fn batteryRead<T>(read fn(&batteryManagerState) T) T {
+    batteryManager.Edit(fn(&state batteryManagerState) T capture(read) { read(&state) })
+}
+
+fn batteryChange(change fn(&batteryManagerState) void) void {
+    batteryManager.Edit(fn(&state batteryManagerState) void capture(change) { change(&state) })
+}
+
+fn copyBatteryHealth(battery system.BatteryHealth) system.BatteryHealth {
+    system.BatteryHealth {
+        Name = text.Copy(battery.Name)
+        Path = text.Copy(battery.Path)
+        Model = text.Copy(battery.Model)
+        Status = text.Copy(battery.Status)
+        Level = battery.Level
+        Full = battery.Full
+        Design = battery.Design
+        Cycles = battery.Cycles
+        ChargeLimit = battery.ChargeLimit
+    }
+}
+
 // Keeps the system batteries and their charge limit, shared by the process.
 struct BatteryManager {
-    // Holds the state object.
-    State *void
-
     // Returns the power_supply directory the batteries are read from.
-    fn SysfsRoot(self) String { sinty.ObjectText(self.State, "sysfs-root") }
+    fn SysfsRoot(self) String { batteryRead<String>(fn(&state batteryManagerState) String { text.Copy(state.sysfsRoot) }) }
 
     // Names the charge limit backend, or "" when charge limits are turned off.
-    fn ChargeLimitBackend(self) String { sinty.ObjectText(self.State, "charge-limit-backend") }
+    fn ChargeLimitBackend(self) String {
+        batteryRead<String>(fn(&state batteryManagerState) String { text.Copy(state.chargeLimitBackend) })
+    }
 
     // Calls handler after the batteries are read again.
-    fn ConnectChanged(self, $handler fn() void) i32 { sinty.ConnectObjectEvent(self.State, "changed", $handler) }
+    fn ConnectChanged(self, $handler fn() void) i32 {
+        var id = 0
+        var pending Option<fn() void> = .Some(handler)
+        batteryChange(fn(&state batteryManagerState) void capture(&id, &pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            id = state.changed.Add($callback)
+        })
+        id
+    }
 
     // Disconnects a handler ConnectChanged returned.
-    fn DisconnectChanged(self, id i32) void { sinty.DisconnectObjectEvent(self.State, "changed", id) }
+    fn DisconnectChanged(self, id i32) void {
+        batteryChange(fn(&state batteryManagerState) void capture(id) { state.changed.Remove(id) })
+    }
 
     // Returns how many batteries were found.
-    fn BatteryCount(self) i32 { sinty.TruncateToInt(sinty.ObjectNumber(self.State, "count", 0.0)) }
+    fn BatteryCount(self) i32 { batteryRead<i32>(fn(&state batteryManagerState) i32 { state.batteries.Len() }) }
 
     // Returns the battery at index, in name order.
     fn Battery(self, index i32) system.BatteryHealth {
-        const key = "battery." + format.I32(index) + "."
-        system.BatteryHealth {
-            Name = sinty.ObjectText(self.State, key + "name")
-            Path = sinty.ObjectText(self.State, key + "path")
-            Model = sinty.ObjectText(self.State, key + "model")
-            Status = sinty.ObjectText(self.State, key + "status")
-            Level = sinty.TruncateToInt(sinty.ObjectNumber(self.State, key + "level", -1.0))
-            Full = sinty.ObjectNumber(self.State, key + "full", 0.0)
-            Design = sinty.ObjectNumber(self.State, key + "design", 0.0)
-            Cycles = sinty.TruncateToInt(sinty.ObjectNumber(self.State, key + "cycles", -1.0))
-            ChargeLimit = sinty.TruncateToInt(sinty.ObjectNumber(self.State, key + "charge-limit", -1.0))
-        }
+        batteryRead<system.BatteryHealth>(fn(&state batteryManagerState) system.BatteryHealth capture(index) {
+            if index < 0 || index >= state.batteries.Len() {
+                return system.BatteryHealth {
+                    Name = "" Path = "" Model = "" Status = "" Level = -1 Full = 0.0 Design = 0.0 Cycles = -1 ChargeLimit = -1
+                }
+            }
+            var found Option<system.BatteryHealth> = .None
+            state.batteries.Visit(index, fn(battery system.BatteryHealth) void capture(&found) {
+                found = .Some(copyBatteryHealth(battery))
+            })
+            const battery = found else {
+                return system.BatteryHealth {
+                    Name = "" Path = "" Model = "" Status = "" Level = -1 Full = 0.0 Design = 0.0 Cycles = -1 ChargeLimit = -1
+                }
+            }
+            battery
+        })
     }
 
     // Returns the first battery, or nothing when the machine has none.
@@ -58,31 +108,29 @@ struct BatteryManager {
     // Reads the batteries again and reports the change.
     fn Refresh(self) void {
         var found = system.ScanBatteries(self.SysfsRoot())
-        var count = 0
+        var listed = col.NewVec<system.BatteryHealth>()
         while true {
             match found.Dequeue() {
-                Some(battery): {
-                    self.store(count, battery)
-                    count += 1
-                }
+                Some(battery): listed.Push(copyBatteryHealth(battery))
                 None: { break }
             }
         }
-        sinty.SetObjectNumber(self.State, "count", f64.From(count))
-        sinty.EmitObjectEvent(self.State, "changed")
-    }
-
-    fn store(self, index i32, battery system.BatteryHealth) void {
-        const key = "battery." + format.I32(index) + "."
-        sinty.SetObjectText(self.State, key + "name", battery.Name)
-        sinty.SetObjectText(self.State, key + "path", battery.Path)
-        sinty.SetObjectText(self.State, key + "model", battery.Model)
-        sinty.SetObjectText(self.State, key + "status", battery.Status)
-        sinty.SetObjectNumber(self.State, key + "level", f64.From(battery.Level))
-        sinty.SetObjectNumber(self.State, key + "full", battery.Full)
-        sinty.SetObjectNumber(self.State, key + "design", battery.Design)
-        sinty.SetObjectNumber(self.State, key + "cycles", f64.From(battery.Cycles))
-        sinty.SetObjectNumber(self.State, key + "charge-limit", f64.From(battery.ChargeLimit))
+        var pending Option<col.Vec<system.BatteryHealth>> = .Some(listed)
+        batteryChange(fn(&state batteryManagerState) void capture(&pending) {
+            const taken = replace pending with .None
+            const batteries = taken else { return }
+            state.batteries = batteries
+        })
+        const handlers = batteryRead<sinty.HandlerBatch>(fn(&state batteryManagerState) sinty.HandlerBatch {
+            state.changed.Take()
+        })
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        batteryChange(fn(&state batteryManagerState) void capture(&restored) {
+            const back = replace restored with .None
+            const batch = back else { return }
+            state.changed.Restore($batch)
+        })
     }
 
     // Tells whether a battery takes a charge limit the backend can set.
@@ -132,7 +180,6 @@ struct BatteryManager {
                 }
                 done(listed)
             })
-        gobject.Unref(bus.Pointer())
     }
 
     // Limits every battery that takes it to the charge limit, or lifts the
@@ -149,16 +196,18 @@ struct BatteryManager {
             if battery.LimitSupported() { names.Append(text.Copy(battery.Name)) }
             index += 1
         }
-        const state = self.State
+        const finish = shared.New($done)
+        const later = finish.Clone()
         const queued = sinty.RunWithResult<String>(
             fn() String capture($names, limited) { batteryManagerSetLimits(names, limited) },
-            fn(problem String) void capture(state, $done) {
-                BatteryManager { State = state }.Refresh()
-                done(problem)
+            fn(problem String) void capture($later) {
+                BatteryManager {}.Refresh()
+                later.With(fn(callback fn(String) void) void capture(problem) { callback(problem) })
             })
         if !queued {
             self.Refresh()
-            done(i18n.Tr("Could not start the operation."))
+            const problem = i18n.Tr("Could not start the operation.")
+            finish.With(fn(callback fn(String) void) void capture(problem) { callback(problem) })
         }
     }
 }
@@ -185,18 +234,22 @@ fn batteryManagerSetLimits(names texts.List, limited bool) String {
             Err(problem): { failure = text.Copy(problem) }
         }
     }
-    gobject.Unref(bus.Pointer())
     failure
 }
 
 // Returns the shared battery manager, reading the batteries on first use.
 fn BatteryManagerDefault() BatteryManager {
-    const state = sinty.MainService("battery-manager")
-    const manager = BatteryManager { State = state }
-    if sinty.ObjectHas(state, "made") return manager
-    sinty.SetObjectText(state, "made", "1")
-    sinty.SetObjectText(state, "sysfs-root", BatterySysfsPath())
-    if ChargeLimitAllowed() { sinty.SetObjectText(state, "charge-limit-backend", "upower") }
-    manager.Refresh()
+    const manager = BatteryManager {}
+    var first = false
+    batteryChange(fn(&state batteryManagerState) void capture(&first) {
+        if state.made return
+        state.made = true
+        first = true
+        state.sysfsRoot = BatterySysfsPath()
+        if ChargeLimitAllowed() { state.chargeLimitBackend = "upower" }
+    })
+    if first {
+        manager.Refresh()
+    }
     manager
 }

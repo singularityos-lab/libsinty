@@ -1,0 +1,346 @@
+package sinty
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// CalendarLayout.day_start.
+fn CalendarDayStart(date gio.DateTime) Option<gio.DateTime> {
+    gio.NewDateTimeLocal(date.GetYear(), date.GetMonth(), date.GetDayOfMonth(), 0, 0, 0.0)
+}
+
+/// CalendarLayout.week_start.
+fn CalendarWeekStart(date gio.DateTime) Option<gio.DateTime> {
+    const offset = (date.GetDayOfWeek() - CalendarFirstWeekday() + 7) % 7
+    const day = CalendarDayStart(date) else { return .None }
+    day.AddDays(-offset)
+}
+
+/// CalendarLayout.same_day.
+fn CalendarSameDay(a gio.DateTime, b gio.DateTime) bool {
+    a.GetYear() == b.GetYear() && a.GetDayOfYear() == b.GetDayOfYear()
+}
+
+/// CalendarLayout.covers_day.
+fn CalendarCoversDay(evt CalendarEvent, day gio.DateTime) bool {
+    const start = CalendarDayStart(day) else { return false }
+    const end = start.AddDays(1) else { return false }
+    if evt.AllDay {
+        var eventEnd = evt.EndTime.Clone()
+        if evt.EndTime.Compare(evt.StartTime) <= 0 {
+            const next = evt.StartTime.AddDays(1) else { return false }
+            eventEnd = next
+        }
+        const first = CalendarDayStart(evt.StartTime) else { return false }
+        return first.Compare(end) < 0 && eventEnd.Compare(start) > 0
+    }
+    evt.StartTime.Compare(end) < 0 && evt.EndTime.Compare(start) > 0
+        || (evt.StartTime.Compare(start) >= 0 && evt.StartTime.Compare(end) < 0)
+}
+
+/// CalendarLayout.spans_days.
+fn CalendarSpansDays(evt CalendarEvent) bool {
+    if evt.AllDay return true
+    evt.EndTime.Difference(evt.StartTime) >= icsDay()
+}
+
+/// CalendarLayout.time_label.
+fn CalendarTimeLabel(time gio.DateTime) String {
+    match time.Format("%H:%M") {
+        Some(label): label
+        None: ""
+    }
+}
+
+fn calendarShortDay(time gio.DateTime) String {
+    const formatted = time.Format("%-d %b") else { return "" }
+    gio.StrStrip(formatted)
+}
+
+/// CalendarLayout.time_range.
+fn CalendarTimeRange(evt CalendarEvent) String {
+    if evt.AllDay return i18n.Tr("All day")
+    if CalendarSameDay(evt.StartTime, evt.EndTime) || evt.EndTime.Difference(evt.StartTime) < icsDay()
+        && evt.EndTime.GetHour() == 0 && evt.EndTime.GetMinute() == 0 {
+        return CalendarTimeLabel(evt.StartTime) + " - " + CalendarTimeLabel(evt.EndTime)
+    }
+    calendarShortDay(evt.StartTime) + " " + CalendarTimeLabel(evt.StartTime) + " - " +
+        calendarShortDay(evt.EndTime) + " " + CalendarTimeLabel(evt.EndTime)
+}
+
+@threadlocal
+var calendarColorProviders col.Map<sit.CssProvider> = col.NewMap<sit.CssProvider>()
+
+/// CalendarLayout.tint.
+fn CalendarTint(widget sit.Widget, color String) void {
+    var hex = text.Copy(color)
+    if hex == "" { hex = "#3584e4" }
+    match sit.ParseRgba(hex) {
+        Some(parsed): { discard parsed }
+        None: { hex = "#3584e4" }
+    }
+    var cleaned = texts.Replace(hex, "#", "")
+    cleaned = texts.Replace(cleaned, "(", "")
+    cleaned = texts.Replace(cleaned, ")", "")
+    cleaned = texts.Replace(cleaned, ",", "")
+    cleaned = texts.Replace(cleaned, " ", "")
+    const key = "cal-color-" + cleaned
+    const known = calendarColorProviders.Edit(fn(&map col.Map<sit.CssProvider>) bool capture(key) { map.Has(key) })
+    if !known {
+        const provider = sit.NewCssProvider()
+        provider.LoadFromString(
+            "." + key + " { --cal-event-color: " + hex + "; }\n" +
+            "." + key + ".cal-event-chip, ." + key + ".cal-timed-event { background-color: alpha(" + hex +
+                ", 0.2); background-image: none; border-left: 3px solid " + hex + "; }\n" +
+            "." + key + ".cal-event-chip:hover, ." + key + ".cal-timed-event:hover { background-color: alpha(" + hex +
+                ", 0.32); background-image: none; }\n" +
+            "." + key + ".cal-event-dot, ." + key + ".cal-color-swatch { background-color: " + hex + "; }\n" +
+            "." + key + ".cal-event-chip { padding: 1px 2px; min-height: 18px; border-radius: 5px; }\n" +
+            "." + key + ".cal-timed-event { padding: 1px 4px; border-radius: 6px; }\n")
+        calendarColorProviders.Edit(fn(&map col.Map<sit.CssProvider>) void capture(key, provider) { map.Set(key, provider) })
+        match sit.DisplayGetDefault() {
+            Some(display): sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 5)
+            None: {}
+        }
+    }
+    widget.AddCssClass(key)
+}
+
+/// Payload of event_activated: the event and the widget that shows it.
+struct CalendarEventActivation {
+    Event CalendarEvent
+    Source sit.WidgetRef
+}
+
+/// Payload of create_requested.
+struct CalendarCreateRequest {
+    Start gio.DateTime
+    End gio.DateTime
+    AllDay bool
+}
+
+/// Payload of event_moved and event_copied.
+struct CalendarEventShift {
+    Event CalendarEvent
+    NewStart gio.DateTime
+}
+
+struct calendarAgendaState {
+    compact bool
+    activated HandlersOf<CalendarEventActivation>
+}
+
+@threadlocal
+var calendarAgendas col.Map<calendarAgendaState> = col.NewMap<calendarAgendaState>()
+
+/// Singularity.Widgets.CalendarAgenda.
+struct CalendarAgenda {
+    Root sit.Box
+    key String
+
+    fn Share(self) CalendarAgenda { CalendarAgenda { Root = self.Root key = text.Copy(self.key) } }
+
+    fn Compact(self) bool {
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) bool capture(self) {
+            var found = false
+            discard table.Visit(self.key, fn(state calendarAgendaState) void capture(&found) { found = state.compact })
+            found
+        })
+    }
+
+    fn SetCompact(self, value bool) void {
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) void capture(self, value) {
+            discard table.Edit(self.key, fn(&state calendarAgendaState) void capture(value) { state.compact = value })
+        })
+    }
+
+    /// Signal event_activated.
+    fn OnEventActivated(self, $handler fn(CalendarEventActivation) void) i32 {
+        var pending Option<fn(CalendarEventActivation) void> = .Some($handler)
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) i32 capture(self, &pending) {
+            var id = -1
+            discard table.Edit(self.key, fn(&state calendarAgendaState) void capture(&pending, &id) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(handler): { id = state.activated.Add($handler) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn DisconnectEventActivated(self, id i32) void {
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) void capture(self, id) {
+            discard table.Edit(self.key, fn(&state calendarAgendaState) void capture(id) { state.activated.Remove(id) })
+        })
+    }
+
+    fn emitActivated(self, evt CalendarEvent, source sit.WidgetRef) void {
+        var taken Option<HandlerBatchOf<CalendarEventActivation>> = .None
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) void capture(self, &taken) {
+            discard table.Edit(self.key, fn(&state calendarAgendaState) void capture(&taken) { taken = .Some(state.activated.Take()) })
+        })
+        const batch = taken else { return }
+        batch.Call(CalendarEventActivation { Event = evt.Clone() Source = source })
+        var pending Option<HandlerBatchOf<CalendarEventActivation>> = .Some($batch)
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) void capture(self, &pending) {
+            discard table.Edit(self.key, fn(&state calendarAgendaState) void capture(&pending) {
+                const back = replace pending with .None
+                match back {
+                    Some(value): state.activated.Restore($value)
+                    None: {}
+                }
+            })
+        })
+    }
+
+    /// CalendarAgenda.show_events.
+    fn ShowEvents(self, events col.Vec<CalendarEvent>) void {
+        var child = self.Root.GetFirstChild()
+        while true {
+            const current = match child {
+                Some(found): found
+                None: { break }
+            }
+            child = current.GetNextSibling()
+            self.Root.Remove(current)
+        }
+        var lastDay = ""
+        const compact = self.Compact()
+        const agenda = self.Share()
+        events.Each(fn(index i32, evt CalendarEvent) void capture(agenda, compact, &lastDay) {
+            discard index
+            const key = evt.StartTime.Format("%Y-%m-%d") else { "" }
+            if key != lastDay {
+                lastDay = text.Copy(key)
+                agenda.Root.Append(CalendarAgendaDayHeader(evt.StartTime, compact))
+            }
+            const row = CalendarAgendaEventRow(evt)
+            const cap = evt.Clone()
+            const held = agenda.Share()
+            const source = row.AsWidget()
+            discard row.OnClicked(fn() void capture($held, $cap, source) { held.emitActivated(cap, source) })
+            agenda.Root.Append(row)
+        })
+    }
+}
+
+/// new CalendarAgenda().
+fn NewCalendarAgenda() CalendarAgenda {
+    const root = sit.NewBox(.Vertical, 2)
+    root.AddCssClass("cal-agenda")
+    const key = "calendar-agenda-" + format.U64(NewStateId())
+    const owner = text.Copy(key)
+    calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) void capture(owner) {
+        table.Set(owner, calendarAgendaState { compact = false activated = NewHandlersOf<CalendarEventActivation>() })
+    })
+    const forget = text.Copy(key)
+    discard root.OnDestroy(fn() void capture($forget) {
+        calendarAgendas.Edit(fn(&table col.Map<calendarAgendaState>) void capture(forget) { discard table.Remove(forget) })
+    })
+    CalendarAgenda { Root = root key = $key }
+}
+
+/// CalendarAgenda.day_header.
+fn CalendarAgendaDayHeader(day gio.DateTime, compact bool) sit.Label {
+    var label = ""
+    const now = gio.NewDateTimeNowLocal() else { return sit.NewLabel("") }
+    if compact {
+        const tomorrow = now.AddDays(1) else { return sit.NewLabel("") }
+        if CalendarSameDay(day, now) {
+            label = i18n.Tr("Today")
+        } else {
+            if CalendarSameDay(day, tomorrow) {
+                label = i18n.Tr("Tomorrow")
+            } else {
+                const formatted = day.Format("%A %-d %B") else { "" }
+                label = formatted
+            }
+        }
+    } else {
+        const formatted = day.Format("%A %-d %B %Y") else { "" }
+        label = formatted
+        if CalendarSameDay(day, now) { label = i18n.Tr("Today") + ", " + label }
+    }
+    const header = sit.NewLabel(label)
+    header.AddCssClass("cal-agenda-day")
+    header.SetXalign(0.0)
+    header
+}
+
+/// CalendarAgenda.event_row.
+fn CalendarAgendaEventRow(evt CalendarEvent) sit.Button {
+    const row = sit.NewButton()
+    row.AddCssClass("flat")
+    row.AddCssClass("cal-agenda-row")
+    const hbox = sit.NewBox(.Horizontal, 10)
+    const swatch = sit.NewBox(.Horizontal, 0)
+    swatch.AddCssClass("cal-color-swatch")
+    swatch.SetValign(.Center)
+    CalendarTint(swatch, evt.Color)
+    hbox.Append(swatch)
+    var shown = CalendarTimeLabel(evt.StartTime)
+    if evt.AllDay { shown = i18n.Tr("All day") }
+    const time = sit.NewLabel(shown)
+    time.SetWidthChars(8)
+    time.SetXalign(0.0)
+    time.AddCssClass("dim-label")
+    hbox.Append(time)
+    const title = sit.NewLabel(evt.Title)
+    title.SetXalign(0.0)
+    title.SetHexpand(true)
+    title.SetEllipsize(.End)
+    hbox.Append(title)
+    if evt.Location != "" {
+        const loc = sit.NewLabel(evt.Location)
+        loc.AddCssClass("dim-label")
+        loc.SetEllipsize(.End)
+        loc.SetMaxWidthChars(30)
+        hbox.Append(loc)
+    }
+    row.SetChild(hbox)
+    row
+}
+
+/// Singularity.Widgets.CalendarEventChip.
+struct CalendarEventChip {
+    Root sit.Button
+    EventData CalendarEvent
+}
+
+/// new CalendarEventChip(evt, show_time).
+fn NewCalendarEventChip(evt CalendarEvent, showTime bool) CalendarEventChip {
+    const root = sit.NewButton()
+    root.AddCssClass("cal-event-chip")
+    root.SetTooltipText(evt.Title + "\n" + CalendarTimeRange(evt))
+    CalendarTint(root, evt.Color)
+    const box = sit.NewBox(.Horizontal, 4)
+    box.SetMarginStart(4)
+    box.SetMarginEnd(4)
+    if !evt.AllDay && showTime {
+        const timeLabel = sit.NewLabel(CalendarTimeLabel(evt.StartTime))
+        timeLabel.AddCssClass("cal-event-time")
+        box.Append(timeLabel)
+    }
+    var shown = text.Copy(evt.Title)
+    if shown == "" { shown = i18n.Tr("Untitled") }
+    const titleLabel = sit.NewLabel(shown)
+    titleLabel.SetEllipsize(.End)
+    titleLabel.SetHalign(.Start)
+    titleLabel.SetHexpand(true)
+    titleLabel.SetXalign(0.0)
+    box.Append(titleLabel)
+    if evt.IsRecurring() {
+        const icon = sit.NewImageFromIconName("media-playlist-repeat-symbolic")
+        icon.SetPixelSize(10)
+        icon.AddCssClass("dim-label")
+        box.Append(icon)
+    }
+    root.SetChild(box)
+    CalendarEventChip { Root = root EventData = evt.Clone() }
+}

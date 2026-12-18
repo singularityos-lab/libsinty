@@ -1,7 +1,6 @@
 package sinty.wayland
 
-import sinty
-import sit.gobject
+import sinty.collections as col
 import sinty.numeric as numeric
 
 extern c fn formCardAvailable() i32 as singularity_motion_card_available
@@ -32,16 +31,71 @@ extern c fn formCardRelease(
 ) void as singularity_motion_card_release
 extern c fn formCardFree(card *void) void as singularity_motion_card_free
 
-extern c fn formCardDrop(holder *void) void as shell_form_card_drop {
-    gobject.Unref(holder)
+struct cardEntry {
+    id u32
+    card u64
+    landed Option<fn() void>
 }
 
-extern c fn formCardDone(holder *void) void as shell_form_card_done {
-    const card = sinty.ObjectPointer(holder, "card")
-    sinty.ForgetObjectData(holder, "card")
-    sinty.EmitObjectEvent(holder, "landed")
-    // SAFETY: the bridge emits done once and drops its reference during free.
-    unsafe { formCardFree(card) }
+struct cardTable {
+    last u32
+    entries col.Vec<cardEntry>
+}
+
+@threadlocal
+var cards cardTable = cardTable { last = 0 entries = col.NewVec<cardEntry>() }
+
+fn cardIndex(&table cardTable, id u32) i32 {
+    var index = 0
+    while index < table.entries.Len() {
+        var matched = false
+        table.entries.Visit(index, fn(entry cardEntry) void capture(id, &matched) { matched = entry.id == id })
+        if matched return index
+        index += 1
+    }
+    -1
+}
+
+fn cardAddress(id u32) u64 {
+    cards.Edit(fn(&table cardTable) u64 capture(id) {
+        const index = cardIndex(&table, id)
+        if index < 0 return 0
+        var address u64 = 0
+        table.entries.Visit(index, fn(entry cardEntry) void capture(&address) { address = entry.card })
+        address
+    })
+}
+
+fn takeCard(id u32) Option<cardEntry> {
+    cards.Edit(fn(&table cardTable) Option<cardEntry> capture(id) {
+        const index = cardIndex(&table, id)
+        if index < 0 return .None
+        .Some(table.entries.RemoveAt(index))
+    })
+}
+
+fn cardId(data *void) u32 {
+    // SAFETY: the bridge returns the card id it was given as data.
+    unsafe {
+        const narrowed = u32.From(u64.From(pointerAddress(data))) else { return 0 }
+        return narrowed
+    }
+}
+
+extern c fn formCardDrop(data *void) void as shell_form_card_drop {
+    discard data
+}
+
+extern c fn formCardDone(data *void) void as shell_form_card_done {
+    const entry = takeCard(cardId(data)) else { return }
+    const cardEntry { id card landed } = entry
+    discard id
+    match landed {
+        Some(handler): handler()
+        None: {}
+    }
+    // SAFETY: the bridge emits done once; the entry is gone, so nothing frees the card again.
+    unsafe { formCardFree(managerPointer(card)) }
 }
 
 // Reports whether the display supports interactive window cards.
@@ -66,19 +120,15 @@ struct CardRect {
 
 // A compositor card retained by the gesture until its animation finishes.
 struct MotionCard {
-    holder gobject.Object
+    id u32
 
     fn handle(self) *void {
-        if self.holder.IsNull() {
-            // SAFETY: an absent card has no native handle.
-            unsafe { return null<*void>() }
-        }
-        sinty.ObjectPointer(self.holder.Pointer(), "card")
+        managerPointer(cardAddress(self.id))
     }
 
     // Reports whether the compositor still owns the animation.
     fn Active(self) bool {
-        !isNull(self.handle())
+        cardAddress(self.id) != 0
     }
 
     // Runs when the compositor finishes placing the card.
@@ -87,7 +137,15 @@ struct MotionCard {
             done()
             return
         }
-        sinty.OnObjectEvent(self.holder.Pointer(), "landed", $done)
+        const id = self.id
+        var pending Option<fn() void> = .Some(done)
+        cards.Edit(fn(&table cardTable) void capture(id, &pending) {
+            const index = cardIndex(&table, id)
+            if index < 0 return
+            table.entries.Edit(index, fn(&entry cardEntry) void capture(&pending) {
+                entry.landed = replace pending with .None
+            })
+        })
     }
 
     // Updates the drag rectangle without releasing the card.
@@ -108,7 +166,7 @@ struct MotionCard {
     fn Land(self, hide bool, rect CardRect, vx f64, vy f64) void {
         const card = self.handle()
         if isNull(card) return
-        // SAFETY: the bridge holds the receiver through the done event.
+        // SAFETY: the card stays registered until the done event.
         unsafe {
             formCardRelease(
                 card, if hide { 1 } else { 0 },
@@ -122,37 +180,30 @@ struct MotionCard {
 
     // Frees the card at once, landed or not; it never reports landing.
     fn Close(self) void {
-        const card = self.handle()
-        if isNull(card) return
-        sinty.ForgetObjectData(self.holder.Pointer(), "card")
-        // SAFETY: the handle is cleared first, so the done callback cannot free it again.
-        unsafe { formCardFree(card) }
+        const entry = takeCard(self.id) else { return }
+        // SAFETY: the entry is gone first, so the done callback cannot free the card again.
+        unsafe { formCardFree(managerPointer(entry.card)) }
     }
 }
 
-// Retrieves a card previously attached to this gesture.
-fn FindCard(state gobject.Object, slot String) MotionCard {
-    const data = sinty.ObjectPointer(state.Pointer(), slot)
-    MotionCard { holder = gobject.ObjectFromNullable(data) }
-}
-
-// Attaches a new card to the gesture, retaining it until completion.
-fn StartCard(state gobject.Object, slot String, key String) MotionCard {
+// Starts a card for a tracked window; the caller keeps it until it lands or closes.
+fn StartCard(key String) MotionCard {
     const handle = liveHandle(key)
-    const holder = sinty.NewStateObject()
-    if !isNull(handle) {
-        // SAFETY: the bridge consumes its reference even on failure.
-        unsafe {
-            const card = formCardNew(
-                handle, formCardDone, gobject.Ref(holder.Pointer()),
-                    formCardDrop
-            )
-            if !isNull(card) {
-                sinty.SetObjectPointer(holder.Pointer(), "card", card)
-                sinty.SetObjectReference(state.Pointer(), slot,
-                    holder.Pointer())
-            }
-        }
+    const id = cards.Edit(fn(&table cardTable) u32 {
+        table.last += 1
+        table.last
+    })
+    if isNull(handle) return MotionCard { id = id }
+    var card u64 = 0
+    // SAFETY: the bridge keeps the id as plain data and reports done once.
+    unsafe {
+        card = u64.From(pointerAddress(formCardNew(handle, formCardDone,
+            pointerFromAddress<*void>(usize.From(id)), formCardDrop)))
     }
-    MotionCard { holder = holder }
+    if card != 0 {
+        cards.Edit(fn(&table cardTable) void capture(id, card) {
+            table.entries.Push(cardEntry { id = id card = card landed = .None })
+        })
+    }
+    MotionCard { id = id }
 }

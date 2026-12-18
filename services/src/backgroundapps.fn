@@ -1,0 +1,204 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import std.collections
+import std.text
+import texts
+
+/// BackgroundApps.BUS_NAME.
+fn BackgroundAppsBusName() String { "org.freedesktop.background.Monitor" }
+/// BackgroundApps.OBJECT_PATH.
+fn BackgroundAppsObjectPath() String { "/org/freedesktop/background/monitor" }
+/// BackgroundApps.INTERFACE.
+fn BackgroundAppsInterface() String { "org.freedesktop.background.Monitor" }
+/// BackgroundApps.CONFIG_FILE.
+fn BackgroundAppsConfigFile() String { "singularity/background-apps.conf" }
+/// BackgroundApps.DEFAULT_STOP_COMMAND.
+fn BackgroundAppsDefaultStopCommand() String { "flatpak kill {instance}" }
+
+struct backgroundAppsState {
+    connection Option<sinty.Bus>
+    apps col.Vec<BackgroundApp>
+    available bool
+    signalId u32
+    ownerId u32
+    changed sinty.Handlers
+}
+
+@threadlocal
+var backgroundApps backgroundAppsState = backgroundAppsState {
+    connection = .None apps = col.NewVec<BackgroundApp>() available = false signalId = 0 ownerId = 0 changed = sinty.NewHandlers()
+}
+
+/// BackgroundApps: the apps the portal reports as running in the background.
+struct BackgroundApps {}
+
+/// BackgroundApps.get_default.
+fn BackgroundAppsDefault() BackgroundApps { BackgroundApps {} }
+
+fn backgroundAppCopy(app BackgroundApp) BackgroundApp {
+    BackgroundApp { AppId = text.Copy(app.AppId) Instance = text.Copy(app.Instance) Message = text.Copy(app.Message) }
+}
+
+fn backgroundAppsBus() Option<sinty.Bus> {
+    backgroundApps.Edit(fn(&s backgroundAppsState) Option<sinty.Bus> {
+        match s.connection {
+            Some(bus): .Some(bus.Share())
+            None: .None
+        }
+    })
+}
+
+methods BackgroundApps {
+    /// BackgroundApps.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        backgroundApps.Edit(fn(&s backgroundAppsState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    fn emitChanged(self) void {
+        const handlers = backgroundApps.Edit(fn(&s backgroundAppsState) sinty.HandlerBatch { s.changed.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        backgroundApps.Edit(fn(&s backgroundAppsState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
+    }
+
+    /// BackgroundApps.available.
+    fn Available(self) bool { backgroundApps.Edit(fn(&s backgroundAppsState) bool { s.available }) }
+
+    /// BackgroundApps.list.
+    fn List(self) col.Vec<BackgroundApp> {
+        backgroundApps.Edit(fn(&s backgroundAppsState) col.Vec<BackgroundApp> {
+            var copied = col.NewVec<BackgroundApp>()
+            s.apps.Each(fn(index i32, app BackgroundApp) void capture(&copied) {
+                discard index
+                copied.Push(backgroundAppCopy(app))
+            })
+            copied
+        })
+    }
+
+    /// BackgroundApps.start.
+    fn Start(self, $done fn() void) void {
+        match backgroundAppsBus() {
+            Some(_): {
+                done()
+                return
+            }
+            None: {}
+        }
+        const bus = sinty.SessionBus() else {
+            done()
+            return
+        }
+        const apps = BackgroundApps {}
+        const connection = bus.Share()
+        backgroundApps.Edit(fn(&s backgroundAppsState) void capture(connection) {
+            s.connection = .Some(connection.Share())
+        })
+        const signalId = bus.Subscribe("", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            BackgroundAppsObjectPath(), BackgroundAppsInterface(), fn(sender String, parameters sinty.Variant) void capture(apps) {
+                discard sender
+                discard parameters
+                apps.Refresh(fn() void {})
+            })
+        const ownerId = bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+            "/org/freedesktop/DBus", BackgroundAppsBusName(), fn(sender String, parameters sinty.Variant) void capture(apps) {
+                discard sender
+                discard parameters
+                apps.Refresh(fn() void {})
+            })
+        backgroundApps.Edit(fn(&s backgroundAppsState) void capture(signalId, ownerId) {
+            s.signalId = signalId
+            s.ownerId = ownerId
+        })
+        self.Refresh($done)
+    }
+
+    /// BackgroundApps.refresh.
+    fn Refresh(self, $done fn() void) void {
+        const bus = backgroundAppsBus() else {
+            done()
+            return
+        }
+        const apps = BackgroundApps {}
+        bus.CallWith(BackgroundAppsBusName(), BackgroundAppsObjectPath(), "org.freedesktop.DBus.Properties", "Get",
+            sinty.VariantTuple2(sinty.VariantText(BackgroundAppsInterface()), sinty.VariantText("BackgroundApps")), 0, 5000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(apps, $done) {
+                discard problem
+                var available = false
+                var found = col.NewVec<BackgroundApp>()
+                match reply {
+                    Some(value): {
+                        if value.Is("(v)") {
+                            available = true
+                            found = BackgroundAppsParse(value.At(0).Unboxed())
+                        }
+                    }
+                    None: {}
+                }
+                var pending Option<col.Vec<BackgroundApp>> = .Some(found)
+                backgroundApps.Edit(fn(&s backgroundAppsState) void capture(available, &pending) {
+                    s.available = available
+                    const taken = replace pending with .None else { return }
+                    s.apps = taken
+                })
+                apps.emitChanged()
+                done()
+            })
+    }
+
+    /// BackgroundApps.stop.
+    fn Stop(self, app BackgroundApp, $done fn(bool) void) void {
+        const bus = backgroundAppsBus() else {
+            backgroundAppsStopCommand(backgroundAppCopy(app), $done)
+            return
+        }
+        const target = backgroundAppCopy(app)
+        QuitApp(bus, app.AppId, fn(quit bool) void capture($target, $done) {
+            if quit {
+                done(true)
+                return
+            }
+            backgroundAppsStopCommand(target, fn(stopped bool) void capture($done) { done(stopped) })
+        })
+    }
+}
+
+fn backgroundAppsStopCommand(app BackgroundApp, $done fn(bool) void) void {
+    const template = BackgroundAppsStopCommandTemplate()
+    if template == "" {
+        done(false)
+        return
+    }
+    const argv = BackgroundAppsStopArgv(template, app)
+    if argv.Len() == 0 {
+        done(false)
+        return
+    }
+    runCommand(argv, fn(status i32) void capture($done) { done(status == 0) })
+}
+
+/// BackgroundApps.parse.
+fn BackgroundAppsParse(list sinty.Variant) col.Vec<BackgroundApp> {
+    var result = col.NewVec<BackgroundApp>()
+    var queue = ParseBackgroundApps(list)
+    while true {
+        const app = queue.Dequeue() else { break }
+        result.Push($app)
+    }
+    result
+}
+
+/// BackgroundApps.stop_command_template.
+fn BackgroundAppsStopCommandTemplate() String { BackgroundStopTemplate() }
+
+/// BackgroundApps.stop_argv.
+fn BackgroundAppsStopArgv(template String, app BackgroundApp) texts.List { BackgroundStopArguments(template, app) }

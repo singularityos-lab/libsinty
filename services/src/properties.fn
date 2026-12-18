@@ -1,7 +1,7 @@
 package sinty.services
 
 import sinty
-import sit.gobject
+import sinty.collections as col
 import std.format
 import std.parse
 import std.text
@@ -334,57 +334,150 @@ fn RemoteErrorName(message String) String {
     text.Copy(halves.Before)
 }
 
-// Returns one more owner of a state object, for a callback that keeps it.
-fn stateOwner(state gobject.Object) gobject.Object {
-    gobject.ObjectFrom(gobject.Ref(state.Pointer()), true)
+enum sharedCallback {
+    Event(fn() void)
+    Path(fn(String, bool) void)
+    Variant(fn(Option<sinty.Variant>) void)
+    Pair(fn(String, String) void)
 }
 
-// Keeps a callback on a new state object so several watchers can share it.
-fn sharedEvent($changed fn() void) gobject.Object {
-    const state = sinty.NewStateObject()
-    sinty.OnObjectEvent(state.Pointer(), "changed", $changed)
-    state
+fn sharedCallEvent(callback sharedCallback) void {
+    match callback {
+        Event(changed): changed()
+        _: {}
+    }
 }
 
-// Keeps a path callback on a new state object: an emitted text starting
-// with "+" reports an added path, "-" a removed one.
-fn sharedPathChange($changed fn(String, bool) void) gobject.Object {
-    const state = sinty.NewStateObject()
-    sinty.OnObjectText(state.Pointer(), "changed",
-        fn(value String) void capture($changed) {
-            if text.ByteLen(value) == 0 return
-            changed(texts.Slice(value, 1, text.ByteLen(value)),
-                text.StartsWith(value, "+"))
+fn sharedCallPath(callback sharedCallback, path String, added bool) void {
+    match callback {
+        Path(changed): changed(path, added)
+        _: {}
+    }
+}
+
+fn sharedCallVariant(callback sharedCallback, value Option<sinty.Variant>) void {
+    match callback {
+        Variant(changed): changed(value)
+        _: {}
+    }
+}
+
+fn sharedCallPair(callback sharedCallback, first String, second String) void {
+    match callback {
+        Pair(changed): changed(first, second)
+        _: {}
+    }
+}
+
+struct sharedEntry {
+    callback Option<sharedCallback>
+    owners i32
+}
+
+@threadlocal
+var sharedCallbacks col.Map<sharedEntry> = col.NewMap<sharedEntry>()
+
+// One owner of a callback several watchers share; the callback goes when
+// the last owner is dropped.
+struct sharedOwner {
+    id u64
+
+    fn take(self) Option<sharedCallback> {
+        const key = format.U64(self.id)
+        sharedCallbacks.Edit(fn(&entries col.Map<sharedEntry>) Option<sharedCallback> capture(key) {
+            var taken Option<sharedCallback> = .None
+            discard entries.Edit(key, fn(&entry sharedEntry) void capture(&taken) {
+                taken = replace entry.callback with .None
+            })
+            taken
         })
-    state
-}
+    }
 
-// Keeps a callback on a new state object: an emitted variant pointer is
-// reported as a copy, a null pointer as None.
-fn sharedVariantChange($changed fn(Option<sinty.Variant>) void) gobject.Object {
-    const state = sinty.NewStateObject()
-    sinty.OnObjectPointer(state.Pointer(), "changed",
-        fn(value *void) void capture($changed) {
-            if isNull(value) {
-                changed(.None)
-                return
+    fn restore(self, $callback sharedCallback) void {
+        const key = format.U64(self.id)
+        var pending Option<sharedCallback> = .Some(callback)
+        sharedCallbacks.Edit(fn(&entries col.Map<sharedEntry>) void capture(key, &pending) {
+            discard entries.Edit(key, fn(&entry sharedEntry) void capture(&pending) {
+                entry.callback = replace pending with .None
+            })
+        })
+    }
+
+    fn event(self) void {
+        const taken = self.take() else { return }
+        sharedCallEvent(taken)
+        self.restore($taken)
+    }
+
+    fn path(self, path String, added bool) void {
+        const taken = self.take() else { return }
+        sharedCallPath(taken, path, added)
+        self.restore($taken)
+    }
+
+    fn variant(self, value Option<sinty.Variant>) void {
+        const taken = self.take() else { return }
+        sharedCallVariant(taken, value)
+        self.restore($taken)
+    }
+
+    fn pair(self, first String, second String) void {
+        const taken = self.take() else { return }
+        sharedCallPair(taken, first, second)
+        self.restore($taken)
+    }
+
+    fn drop(&self) void {
+        const key = format.U64(self.id)
+        sharedCallbacks.Edit(fn(&entries col.Map<sharedEntry>) void capture(key) {
+            var last = false
+            discard entries.Edit(key, fn(&entry sharedEntry) void capture(&last) {
+                entry.owners -= 1
+                last = entry.owners <= 0
+            })
+            if last {
+                discard entries.Remove(key)
             }
-            changed(.Some(sinty.VariantBorrowed(value).Copy()))
         })
-    state
+    }
 }
 
-// Keeps a callback on a new state object: an emitted text holds two values
-// split at the first newline.
-fn sharedPairChange($changed fn(String, String) void) gobject.Object {
-    const state = sinty.NewStateObject()
-    sinty.OnObjectText(state.Pointer(), "changed",
-        fn(value String) void capture($changed) {
-            match text.Find(value, "\n") {
-                Some(at): changed(texts.Slice(value, 0, at),
-                    texts.Slice(value, at + 1, text.ByteLen(value)))
-                None: changed(value, "")
-            }
-        })
-    state
+fn sharedOwnerOf($callback sharedCallback) sharedOwner {
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    var pending Option<sharedCallback> = .Some(callback)
+    sharedCallbacks.Edit(fn(&entries col.Map<sharedEntry>) void capture(key, &pending) {
+        entries.Set(key, sharedEntry { callback = replace pending with .None owners = 1 })
+    })
+    sharedOwner { id = id }
+}
+
+// Returns one more owner of a shared callback, for a watcher that keeps it.
+fn stateOwner(state sharedOwner) sharedOwner {
+    const key = format.U64(state.id)
+    sharedCallbacks.Edit(fn(&entries col.Map<sharedEntry>) void capture(key) {
+        discard entries.Edit(key, fn(&entry sharedEntry) void { entry.owners += 1 })
+    })
+    sharedOwner { id = state.id }
+}
+
+// Keeps a callback several watchers can share.
+fn sharedEvent($changed fn() void) sharedOwner {
+    sharedOwnerOf(.Event(changed))
+}
+
+// Keeps a path callback several watchers can share; it gets the path and
+// true for an added one.
+fn sharedPathChange($changed fn(String, bool) void) sharedOwner {
+    sharedOwnerOf(.Path(changed))
+}
+
+// Keeps a variant callback several watchers can share.
+fn sharedVariantChange($changed fn(Option<sinty.Variant>) void) sharedOwner {
+    sharedOwnerOf(.Variant(changed))
+}
+
+// Keeps a callback of two texts several watchers can share.
+fn sharedPairChange($changed fn(String, String) void) sharedOwner {
+    sharedOwnerOf(.Pair(changed))
 }
