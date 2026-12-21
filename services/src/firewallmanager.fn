@@ -1,0 +1,327 @@
+package sinty.services
+
+import sinty
+import sinty.system as system
+import sit.gio as gio
+import std.collections
+import std.text
+import texts
+
+struct firewallManagerState {
+    backend FirewallBackend
+    ready bool
+    current Option<own FirewallStatus>
+    changed sinty.Handlers
+}
+
+@threadlocal
+var firewallManager firewallManagerState = firewallManagerState {
+    backend = .Missing
+    ready = false
+    current = .None
+    changed = sinty.NewHandlers()
+}
+
+/// FirewallManager.
+struct FirewallManager {}
+
+/// FirewallManager.get_default.
+fn FirewallManagerDefault() FirewallManager {
+    FirewallManager {}
+}
+
+fn cloneFirewallRules(&rules collections.Queue<system.FirewallRule>) own collections.Queue<system.FirewallRule> {
+    var out = collections.NewQueue<system.FirewallRule>()
+    var idx = 0
+    const n = rules.Len()
+    while idx < n {
+        match rules.At(idx, fn(r system.FirewallRule) system.FirewallRule {
+            system.FirewallRule {
+                Id = text.Copy(r.Id)
+                Label = text.Copy(r.Label)
+                Ports = system.CopyTexts(r.Ports)
+                PublicToo = r.PublicToo
+                Removable = r.Removable
+            }
+        }) {
+            Some(rule): {
+                out.Enqueue(system.FirewallRule {
+                    Id = text.Copy(rule.Id)
+                    Label = text.Copy(rule.Label)
+                    Ports = system.CopyTexts(rule.Ports)
+                    PublicToo = rule.PublicToo
+                    Removable = rule.Removable
+                })
+            }
+            None: {}
+        }
+        idx += 1
+    }
+    $out
+}
+
+fn cloneFirewallStatus(&cur FirewallStatus) own FirewallStatus {
+    own FirewallStatus {
+        Enabled = cur.Enabled
+        CanToggle = cur.CanToggle
+        Profile = cur.Profile
+        Zone = text.Copy(cur.Zone)
+        Rules = cloneFirewallRules(&cur.Rules)
+    }
+}
+
+methods FirewallManager {
+    /// FirewallManager.backend.
+    fn Backend(self) FirewallBackend {
+        discard self
+        firewallManager.Edit(fn(&s firewallManagerState) FirewallBackend { s.backend })
+    }
+
+    /// FirewallManager.ready.
+    fn Ready(self) bool {
+        discard self
+        firewallManager.Edit(fn(&s firewallManagerState) bool { s.ready })
+    }
+
+    /// FirewallManager.current.
+    fn Current(self) Option<own FirewallStatus> {
+        discard self
+        firewallManager.Edit(fn(&s firewallManagerState) Option<own FirewallStatus> {
+            const held = replace s.current with .None
+            match held {
+                Some(cur): {
+                    var mutCur = cur
+                    const out = cloneFirewallStatus(&mutCur)
+                    s.current = .Some($mutCur)
+                    .Some($out)
+                }
+                None: .None
+            }
+        })
+    }
+
+    /// FirewallManager.changed.
+    fn OnChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some(handler)
+        firewallManager.Edit(fn(&s firewallManagerState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            s.changed.Add($callback)
+        })
+    }
+
+    fn emitChanged(self) void {
+        discard self
+        const handlers = firewallManager.Edit(fn(&s firewallManagerState) sinty.HandlerBatch { s.changed.Take() })
+        handlers.Call()
+        var back Option<sinty.HandlerBatch> = .Some(handlers)
+        firewallManager.Edit(fn(&s firewallManagerState) void capture(&back) {
+            const restored = replace back with .None else { return }
+            s.changed.Restore($restored)
+        })
+    }
+
+    /// FirewallManager.detect.
+    fn Detect(self) FirewallBackend {
+        const already = firewallManager.Edit(fn(&s firewallManagerState) bool { s.ready })
+        if already return self.Backend()
+        var chosen FirewallBackend = .Missing
+        match sinty.SystemBus() {
+            Some(bus): { chosen = DetectFirewall(bus) }
+            None: {}
+        }
+        firewallManager.Edit(fn(&s firewallManagerState) void capture(chosen) {
+            s.backend = chosen
+            s.ready = true
+        })
+        chosen
+    }
+
+    /// FirewallManager.refresh.
+    fn Refresh(self) Option<own FirewallStatus> {
+        const backend = self.Detect()
+        match backend {
+            Missing: { return .None }
+            _: {}
+        }
+        const bus = sinty.SystemBus() else {
+            firewallManager.Edit(fn(&s firewallManagerState) void { s.current = .None })
+            self.emitChanged()
+            return .None
+        }
+        match ReadFirewall(bus, backend) {
+            Ok(st): {
+                var box Option<own FirewallStatus> = .Some(st)
+                firewallManager.Edit(fn(&s firewallManagerState) void capture(&box) {
+                    const taken = replace box with .None else { return }
+                    s.current = .Some(taken)
+                })
+            }
+            Err(err): {
+                discard err
+                firewallManager.Edit(fn(&s firewallManagerState) void { s.current = .None })
+            }
+        }
+        self.emitChanged()
+        self.Current()
+    }
+
+    fn requireBusAndBackend(self) Result<sinty.Bus, String> {
+        const backend = self.Detect()
+        match backend {
+            Missing: { return .Err(gio.Gettext("No firewall is available on this system.")) }
+            _: {}
+        }
+        const bus = sinty.SystemBus() else { return .Err(gio.Gettext("No firewall is available on this system.")) }
+        .Ok(bus)
+    }
+
+    /// FirewallManager.set_enabled.
+    fn SetEnabled(self, enabled bool) Result<void, String> {
+        const bus = self.requireBusAndBackend() else err { return .Err(err) }
+        const msg = SetFirewallEnabled(bus, self.Backend(), enabled)
+        if msg == "" {
+            discard self.Refresh()
+            return .Ok
+        }
+        .Err(msg)
+    }
+
+    /// FirewallManager.set_profile.
+    fn SetProfile(self, profile system.FirewallProfile) Result<void, String> {
+        const bus = self.requireBusAndBackend() else err { return .Err(err) }
+        const msg = SetFirewallProfile(bus, self.Backend(), profile)
+        if msg == "" {
+            discard self.Refresh()
+            return .Ok
+        }
+        .Err(msg)
+    }
+
+    /// FirewallManager.allow_app.
+    fn AllowApp(self, id String, label String, ports texts.List, publicToo bool) Result<void, String> {
+        const bus = self.requireBusAndBackend() else err { return .Err(err) }
+        const msg = AllowFirewallApp(bus, self.Backend(), id, label, ports, publicToo)
+        if msg == "" {
+            discard self.Refresh()
+            return .Ok
+        }
+        .Err(msg)
+    }
+
+    /// FirewallManager.revoke_app.
+    fn RevokeApp(self, id String) Result<void, String> {
+        const bus = self.requireBusAndBackend() else err { return .Err(err) }
+        const msg = RevokeFirewallApp(bus, self.Backend(), id)
+        if msg == "" {
+            discard self.Refresh()
+            return .Ok
+        }
+        .Err(msg)
+    }
+
+    /// FirewallManager.register_app.
+    fn RegisterApp(self, id String, label String, ports texts.List, publicToo bool) bool {
+        const backend = self.Detect()
+        match backend {
+            Missing: { return false }
+            _: {}
+        }
+        var st = self.Current()
+        if st.IsNone() { st = self.Refresh() }
+        match replace st with .None {
+            Some(status): {
+                var stMut = status
+                const wantSpec = system.FirewallPortSpec(ports)
+                var already = false
+                var idx = 0
+                const n = stMut.Rules.Len()
+                while idx < n {
+                    match stMut.Rules.At(idx, fn(r system.FirewallRule) system.FirewallRule {
+                        system.FirewallRule {
+                            Id = text.Copy(r.Id)
+                            Label = text.Copy(r.Label)
+                            Ports = system.CopyTexts(r.Ports)
+                            PublicToo = r.PublicToo
+                            Removable = r.Removable
+                        }
+                    }) {
+                        Some(rule): {
+                            if rule.Id == id && system.FirewallPortSpec(rule.Ports) == wantSpec && rule.PublicToo == publicToo {
+                                already = true
+                                break
+                            }
+                        }
+                        None: {}
+                    }
+                    idx += 1
+                }
+                if already return true
+            }
+            None: {}
+        }
+        match self.AllowApp(id, label, ports, publicToo) {
+            Ok: true
+            Err(_): false
+        }
+    }
+
+    /// RegisterApp off the main thread, as the authorization dialog can take a while.
+    fn RegisterAppAsync(self, id String, label String, ports texts.List, publicToo bool) void {
+        discard self
+        const app = text.Copy(id)
+        const title = text.Copy(label)
+        const wanted = system.CopyTexts(ports)
+        discard sinty.RunWithResult<bool>(
+            fn() bool capture($app, $title, $wanted, publicToo) { FirewallManagerDefault().RegisterApp(app, title, wanted, publicToo) },
+            fn(done bool) void {
+                if done { discard FirewallManagerDefault().Refresh() }
+            }
+        )
+    }
+
+    /// FirewallManager.unregister_app.
+    fn UnregisterApp(self, id String) bool {
+        const backend = self.Detect()
+        match backend {
+            Missing: { return false }
+            _: {}
+        }
+        var st = self.Current()
+        if st.IsNone() { st = self.Refresh() }
+        var present = false
+        match replace st with .None {
+            Some(status): {
+                var stMut = status
+                var idx = 0
+                const n = stMut.Rules.Len()
+                while idx < n {
+                    match stMut.Rules.At(idx, fn(r system.FirewallRule) system.FirewallRule {
+                        system.FirewallRule {
+                            Id = text.Copy(r.Id)
+                            Label = text.Copy(r.Label)
+                            Ports = system.CopyTexts(r.Ports)
+                            PublicToo = r.PublicToo
+                            Removable = r.Removable
+                        }
+                    }) {
+                        Some(rule): {
+                            if rule.Id == id && rule.Removable {
+                                present = true
+                                break
+                            }
+                        }
+                        None: {}
+                    }
+                    idx += 1
+                }
+            }
+            None: {}
+        }
+        if !present return true
+        match self.RevokeApp(id) {
+            Ok: true
+            Err(_): false
+        }
+    }
+}

@@ -1,0 +1,140 @@
+package sinty
+
+import sinty.collections as col
+import std.format
+import std.text
+import texts
+
+extern c fn moduleOpenNative(path *const u8, error **u8) u64 as sinty_module_open
+
+extern c fn moduleSymbolNative(handle u64, name *const u8, error **u8) u64 as sinty_module_symbol
+
+extern c fn moduleCloseNative(handle u64, error **u8) i32 as sinty_module_close
+
+/// FnModule: an open native module handle.
+struct FnModule {
+    Handle u64
+}
+
+/// FnModuleAbiVersion: the ABI major expected from every Fn module.
+fn FnModuleAbiVersion() u32 { 1 }
+
+@threadlocal
+var overviewModules col.Vec<FnModule> = col.NewVec<FnModule>()
+
+fn keepOverviewModule(module FnModule) void {
+    overviewModules.Edit(fn(&modules col.Vec<FnModule>) void capture(module) {
+        modules.Push(module)
+    })
+}
+
+fn moduleErrorText(error *u8, fallback String) String {
+    if isNull(error) return text.Copy(fallback)
+    // SAFETY: the native helper returns a malloc string and transfers ownership.
+    return texts.TextFromMalloc(error)
+}
+
+fn moduleNoError() *u8 {
+    // SAFETY: null is an absent error pointer and is never dereferenced.
+    unsafe { return null<*u8>() }
+}
+
+/// ModuleOpen: dlopen path with a textual error.
+fn ModuleOpen(path String) Result<FnModule, String> {
+    const native = texts.NewCText(path)
+    var error = moduleNoError()
+    var handle u64 = 0
+    // SAFETY: the NUL-terminated path and error slot outlive the call.
+    unsafe {
+        handle = moduleOpenNative(native.Pointer(), addressOf(error))
+    }
+    if handle != 0 return .Ok(FnModule { Handle = handle })
+    .Err(moduleErrorText(error, "dlopen failed for " + path))
+}
+
+/// ModuleSymbol: dlsym address with a textual error.
+fn ModuleSymbol(module FnModule, name String) Result<usize, String> {
+    const native = texts.NewCText(name)
+    var error = moduleNoError()
+    var address u64 = 0
+    // SAFETY: the NUL-terminated name and error slot outlive the call.
+    unsafe {
+        address = moduleSymbolNative(module.Handle, native.Pointer(), addressOf(error))
+    }
+    if address != 0 {
+        return .Ok(usize.From(address))
+    }
+    .Err(moduleErrorText(error, "dlsym failed for " + name))
+}
+
+/// ModuleClose: dlclose the handle with a textual error.
+fn ModuleClose(module FnModule) Result<void, String> {
+    var error = moduleNoError()
+    var status i32 = 0
+    // SAFETY: the error slot outlives the call.
+    unsafe {
+        status = moduleCloseNative(module.Handle, addressOf(error))
+    }
+    if status == 0 return .Ok
+    .Err(moduleErrorText(error, "dlclose failed"))
+}
+
+fn moduleCheckAbi(module FnModule) Result<bool, String> {
+    const resolved = ModuleSymbol(module, "sinty_module_abi") else problem {
+        return .Err("missing module ABI symbol sinty_module_abi: " + text.Copy(problem))
+    }
+    const address = resolved
+    var abi u32 = 0
+    // SAFETY: a module ABI 1 entry returns the ABI major as a 32-bit value.
+    unsafe {
+        const entry = pointerFromAddress<extern c fn() u32>(address)
+        abi = entry()
+    }
+    if abi != FnModuleAbiVersion() {
+        return .Err("module ABI " + format.U32(abi) + " is not supported")
+    }
+    .Ok(true)
+}
+
+/// OverviewWidgetProviderHandle: the shared sinty handle for provider.
+fn OverviewWidgetProviderHandle(provider OverviewWidgetProvider) String {
+    text.Copy(provider.key)
+}
+
+/// LoadOverviewWidgetModule: opens an overview widget module and resolves its factory symbol.
+fn LoadOverviewWidgetModule(path String, symbol String) Result<OverviewWidgetProvider, String> {
+    const opened = ModuleOpen(path) else problem {
+        return .Err("dlopen failed: " + text.Copy(problem))
+    }
+    const module = opened
+    const compatible = moduleCheckAbi(module) else problem {
+        discard ModuleClose(module)
+        return .Err("dlopen failed: " + text.Copy(problem))
+    }
+    if !compatible {
+        discard ModuleClose(module)
+        return .Err("dlopen failed: unsupported module ABI")
+    }
+    const resolved = ModuleSymbol(module, symbol) else problem {
+        discard ModuleClose(module)
+        return .Err("symbol not found: " + text.Copy(problem))
+    }
+    const address = resolved
+    var key = ""
+    // SAFETY: the factory returns a transferred sinty provider handle string.
+    unsafe {
+        const factory = pointerFromAddress<extern c fn() String>(address)
+        key = factory()
+    }
+    if text.IsEmpty(key) {
+        discard ModuleClose(module)
+        return .Err("factory did not return an OverviewWidgetProvider")
+    }
+    keepOverviewModule(module)
+    .Ok(OverviewWidgetProvider { key = key })
+}
+
+/// InstallOverviewWidgetModuleLoader: registers the Fn module loader with the registry.
+fn InstallOverviewWidgetModuleLoader() void {
+    RegisterOverviewWidgetModuleLoader(LoadOverviewWidgetModule)
+}

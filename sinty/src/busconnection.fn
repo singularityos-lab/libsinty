@@ -35,12 +35,13 @@ struct busState {
     input Option<Receiver<busPacket>>
     deferred col.Vec<busPacket>
     output Option<own dbus.Outbound>
-    control own dbus.Control
+    control Option<own dbus.Control>
     pending col.Map<busPending>
     signals col.Map<busSignal>
     exports col.Map<busExport>
     owners col.Map<String>
     invocations col.Map<bool>
+    shared bool
 }
 
 @threadlocal
@@ -61,7 +62,7 @@ fn closeBus(connection BusConnection, problem String) void {
     const retired = openBuses.Edit(fn(&connections col.Map<busState>) Option<busState> capture(key) {
         connections.Remove(key)
     }) else { return }
-    const busState { name input deferred output control pending signals exports owners invocations } = retired
+    const busState { name input deferred output control pending signals exports owners invocations shared } = retired
     discard name
     discard input
     discard deferred
@@ -70,8 +71,14 @@ fn closeBus(connection BusConnection, problem String) void {
     discard exports
     discard owners
     discard invocations
-    var live = control
-    discard live.Abort()
+    discard shared
+    match control {
+        Some(live): {
+            var open = live
+            discard open.Abort()
+        }
+        None: {}
+    }
     var waiting = pending
     while waiting.Len() > 0 {
         const request = waiting.Remove(waiting.KeyAt(0)) else { break }
@@ -115,18 +122,19 @@ fn installBus($connected own dbus.Connection) BusConnection {
         id
     })
     const key = format.U64(id)
-    const Channel { sender receiver } = channel<busPacket>(64)
+    const Channel { sender receiver } = channel<busPacket>(2048)
     var pending Option<busState> = .Some(busState {
         name = Name
         input = .Some(receiver)
         deferred = col.NewVec<busPacket>()
         output = .Some(Outbound)
-        control = Control
+        control = .Some(Control)
         pending = col.NewMap<busPending>()
         signals = col.NewMap<busSignal>()
         exports = col.NewMap<busExport>()
         owners = col.NewMap<String>()
         invocations = col.NewMap<bool>()
+        shared = false
     })
     openBuses.Edit(fn(&connections col.Map<busState>) void capture(key, &pending) {
         const state = replace pending with .None else { return }
@@ -143,6 +151,77 @@ fn installBus($connected own dbus.Connection) BusConnection {
 enum busPacket {
     Packet(own dbus.Message)
     Disconnected(String)
+}
+
+fn sharedBusMessage(event sit.ApplicationBusEvent) own dbus.Message {
+    var message = dbus.NewMethodCall("", event.Path, event.Interface, event.Member)
+    if event.Kind == sit.ApplicationBusEventReturn() { message.Kind = .MethodReturn }
+    if event.Kind == sit.ApplicationBusEventError() { message.Kind = .Failure }
+    if event.Kind == sit.ApplicationBusEventSignal() { message.Kind = .Signal }
+    message.Serial = event.Serial
+    message.ReplySerial = event.ReplySerial
+    message.ErrorName = text.Copy(event.ErrorName)
+    message.Sender = text.Copy(event.Sender)
+    message.NoReply = event.NoReply
+    if event.Arguments.Type() != "()" {
+        const created = dbus.NewEncoder() else { return message }
+        var encoder = created
+        const signature = dbus.EncodeArguments(&encoder, event.Arguments)
+        discard message.SetArguments(signature, $encoder)
+    }
+    message
+}
+
+fn installSharedBus() Result<BusConnection, String> {
+    const name = sit.ApplicationBusUniqueName()
+    if text.ByteLen(name) == 0 return .Err("D-Bus connection closed")
+    const id = nextBusId.Edit(fn(&next u64) u64 {
+        const live = next + 1
+        next = live
+        live
+    })
+    const Channel { sender as packetSender receiver as packetReceiver } = channel<busPacket>(2048)
+    const Channel { sender as eventSender receiver as eventReceiver } = channel<sit.ApplicationBusEvent>(2048)
+    const key = format.U64(id)
+    var pending Option<busState> = .Some(busState {
+        name = text.Copy(name)
+        input = .Some(packetReceiver)
+        deferred = col.NewVec<busPacket>()
+        output = .None
+        control = .None
+        pending = col.NewMap<busPending>()
+        signals = col.NewMap<busSignal>()
+        exports = col.NewMap<busExport>()
+        owners = col.NewMap<String>()
+        invocations = col.NewMap<bool>()
+        shared = true
+    })
+    openBuses.Edit(fn(&connections col.Map<busState>) void capture(key, &pending) {
+        const state = replace pending with .None else { return }
+        connections.Set(key, $state)
+    })
+    const connection = BusConnection { id = id }
+    const dispatcher = sit.GetUiDispatcher()
+    startUiTask(spawn readSharedBus(id, $eventReceiver, $packetSender, $dispatcher))
+    sit.ApplicationBusSetInbox($eventSender)
+    const rule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'"
+    discard sendBus(connection, $dbus.NewAddMatch(rule))
+    .Ok(connection)
+}
+
+/// readBus for the connection shared with the application: sit hands over the messages that
+/// belong to this library, and the UI thread dispatches them as for an own connection.
+task readSharedBus(id u64, $events Receiver<sit.ApplicationBusEvent>, $outbox Sender<busPacket>, $dispatcher sit.UiDispatcher) void {
+    while true {
+        const event = events.receive() else error {
+            discard error
+            break
+        }
+        outbox.send(.Packet($sharedBusMessage(event))) else { return }
+        dispatcher.Post(fn() void capture(id) { drainBus(BusConnection { id = id }) })
+    }
+    outbox.send(.Disconnected("D-Bus connection closed")) else { return }
+    dispatcher.Post(fn() void capture(id) { drainBus(BusConnection { id = id }) })
 }
 
 struct busRead {
@@ -258,6 +337,11 @@ fn synchronousBusCall(connection BusConnection, $message own dbus.Message, limit
 }
 
 fn sendBus(connection BusConnection, $message own dbus.Message) Result<u32, String> {
+    var shared = false
+    withBus(connection, fn(&state busState) void capture(&shared) {
+        shared = state.shared
+    })
+    if shared return sit.ApplicationBusSend($message)
     var outbound Option<own dbus.Outbound> = .None
     withBus(connection, fn(&state busState) void capture(&outbound) {
         outbound = replace state.output with .None

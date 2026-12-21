@@ -3,6 +3,7 @@ package sinty
 import dbus
 import sinty.collections as col
 import sinty.xml as xml
+import sit
 import std.format
 import std.text
 import texts
@@ -69,7 +70,7 @@ fn busSignalMatch(rule String, field String, value String) String {
 
 fn busServiceCall(connection BusConnection, method String, body Variant, $done fn(Option<Variant>, String) void) void {
     const bus = Bus { Connection = connection }
-    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method, body, 2000, $done)
+    bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method, body, 25000, $done)
 }
 
 fn busSubscribe(
@@ -211,7 +212,7 @@ fn busExportObject(
     }
     const tree = xml.ParseStrict(definition) else { return .Err("Invalid introspection XML") }
     const root = tree.Root
-    var entry = tree.First(root)
+    var entry = if tree.Name(root) == "interface" { root } else { tree.First(root) }
     var signatures = col.NewMap<String>()
     var properties = col.NewMap<String>()
     var xmlText = ""
@@ -264,14 +265,51 @@ fn busExportObject(
         state.exports.Set(key, $resource)
     })
     if isPresent(pending) return .Err("Cannot export D-Bus interface")
+    if busShared(connection) { sit.ApplicationBusClaimPath(path) }
     .Ok(id)
 }
 
 fn busUnexport(connection BusConnection, id u32) void {
     const key = busResourceKey(id)
-    withBus(connection, fn(&state busState) void capture(key) {
-        discard state.exports.Remove(key)
+    var shared = false
+    var path = ""
+    withBus(connection, fn(&state busState) void capture(key, &shared, &path) {
+        shared = state.shared
+        const removed = state.exports.Remove(key) else { return }
+        path = text.Copy(removed.path)
     })
+    if shared && text.ByteLen(path) > 0 { sit.ApplicationBusReleasePath(path) }
+}
+
+fn busShared(connection BusConnection) bool {
+    var shared = false
+    withBus(connection, fn(&state busState) void capture(&shared) { shared = state.shared })
+    shared
+}
+
+/// The child nodes of a path, one element for each next segment of the exported paths below it.
+fn busChildNodes(connection BusConnection, path String) String {
+    const prefix = if path == "/" { "/" } else { path + "/" }
+    var names = col.NewMap<bool>()
+    withBus(connection, fn(&state busState) void capture(prefix, &names) {
+        state.exports.Each(fn(key String, entry busExport) void capture(prefix, &names) {
+            discard key
+            if !text.StartsWith(entry.path, prefix) return
+            const rest = texts.Slice(entry.path, text.ByteLen(prefix), text.ByteLen(entry.path))
+            var child = text.Copy(rest)
+            match text.Find(rest, "/") {
+                Some(cut): { child = texts.Slice(rest, 0, cut) }
+                None: {}
+            }
+            if child != "" { names.Set(child, true) }
+        })
+    })
+    var nodes = ""
+    names.Each(fn(name String, present bool) void capture(&nodes) {
+        discard present
+        nodes = nodes + "<node name=\"" + name + "\"/>"
+    })
+    nodes
 }
 
 fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant) void {
@@ -315,11 +353,14 @@ fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant)
             if method { exported = text.Copy(key) }
         })
     })
-    if node != "" {
-        if message.Interface == "org.freedesktop.DBus.Introspectable" && message.Member == "Introspect" && body.Is("()") {
-            call.Return(VariantTuple1(VariantText("<node>" + node + "</node>")))
+    if message.Interface == "org.freedesktop.DBus.Introspectable" && message.Member == "Introspect" && body.Is("()") {
+        const children = busChildNodes(connection, message.Path)
+        if node != "" || children != "" {
+            call.Return(VariantTuple1(VariantText("<node>" + node + children + "</node>")))
             return
         }
+    }
+    if node != "" {
         if message.Interface == "org.freedesktop.DBus.Peer" && body.Is("()") {
             if message.Member == "Ping" {
                 call.ReturnEmpty()

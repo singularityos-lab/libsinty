@@ -1,0 +1,427 @@
+package sinty.services
+
+import sinty
+import sit.gio as gio
+import texts
+import sinty.collections as col
+import std.format
+import std.text
+
+struct accountServiceState {
+    users col.Map<AccountUser>
+    userAdded sinty.HandlersOf<AccountUser>
+    userRemoved sinty.HandlersOf<AccountUser>
+    started bool
+}
+
+struct accountListSession {
+    List col.Vec<AccountUser>
+    Pending i32
+    Finished bool
+    Done Option<fn(col.Vec<AccountUser>) void>
+}
+
+@threadlocal
+var accountListSessions col.Map<accountListSession> = col.NewMap<accountListSession>()
+
+@threadlocal
+var accountCreatePending col.Map<fn(Result<AccountUser, String>) void> = col.NewMap<fn(Result<AccountUser, String>) void>()
+
+@threadlocal
+var accountCurrentPending col.Map<fn(Option<AccountUser>) void> = col.NewMap<fn(Option<AccountUser>) void>()
+
+fn accountsserviceTakeCreate(key String) Option<fn(Result<AccountUser, String>) void> {
+    accountCreatePending.Edit(fn(&table col.Map<fn(Result<AccountUser, String>) void>) Option<fn(Result<AccountUser, String>) void> capture(key) {
+        table.Remove(key)
+    })
+}
+
+fn accountsserviceTakeCurrent(key String) Option<fn(Option<AccountUser>) void> {
+    accountCurrentPending.Edit(fn(&table col.Map<fn(Option<AccountUser>) void>) Option<fn(Option<AccountUser>) void> capture(key) {
+        table.Remove(key)
+    })
+}
+
+fn accountsserviceListTake(key String) void {
+    var callbackOpt Option<fn(col.Vec<AccountUser>) void> = .None
+    var resultList = col.NewVec<AccountUser>()
+    accountListSessions.Edit(fn(&table col.Map<accountListSession>) void capture(key, &callbackOpt, &resultList) {
+        discard table.Edit(key, fn(&st accountListSession) void capture(&callbackOpt, &resultList) {
+                callbackOpt = replace st.Done with .None
+                resultList = replace st.List with col.NewVec<AccountUser>()
+            })
+        discard table.Remove(key)
+    })
+    const callback = callbackOpt else { return }
+    callback(resultList)
+}
+
+fn accountsserviceListAdd(key String, user Option<AccountUser>) void {
+    var finish = false
+    accountListSessions.Edit(fn(&table col.Map<accountListSession>) void capture(key, user, &finish) {
+        discard table.Edit(key, fn(&st accountListSession) void capture(user, &finish) {
+                match user {
+                    Some(found): { st.List.Push(found.Clone()) }
+                    None: {}
+                }
+                st.Pending = st.Pending - 1
+                if st.Pending <= 0 && !st.Finished {
+                    st.Finished = true
+                    finish = true
+                }
+            })
+    })
+    if finish {
+        accountsserviceListTake(key)
+    }
+}
+
+@threadlocal
+var accountService accountServiceState = accountServiceState {
+    users = col.NewMap<AccountUser>()
+    userAdded = sinty.NewHandlersOf<AccountUser>()
+    userRemoved = sinty.NewHandlersOf<AccountUser>()
+    started = false
+}
+
+/// Users.AccountsService.
+struct AccountsService {}
+
+fn accountServiceEmitAdded(user AccountUser) void {
+    const handlers = accountService.Edit(fn(&s accountServiceState) sinty.HandlerBatchOf<AccountUser> { s.userAdded.Take() })
+    handlers.Call(user)
+    var back Option<sinty.HandlerBatchOf<AccountUser>> = .Some(handlers)
+    accountService.Edit(fn(&s accountServiceState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        s.userAdded.Restore($restored)
+    })
+}
+
+fn accountServiceEmitRemoved(user AccountUser) void {
+    const handlers = accountService.Edit(fn(&s accountServiceState) sinty.HandlerBatchOf<AccountUser> { s.userRemoved.Take() })
+    handlers.Call(user)
+    var back Option<sinty.HandlerBatchOf<AccountUser>> = .Some(handlers)
+    accountService.Edit(fn(&s accountServiceState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        s.userRemoved.Restore($restored)
+    })
+}
+
+fn accountServiceInit() void {
+    const bus = sinty.SystemBus() else { return }
+    WatchAccountUsers(bus, fn(path String, added bool) void capture(bus) {
+        if added {
+            const pathCopy = text.Copy(path)
+            FetchAccountUser(bus, text.Copy(pathCopy), fn(user Option<AccountUser>) void capture($pathCopy) {
+                    match user {
+                        Some(found): {
+                            const storedCopy = found.Clone()
+                            const emitCopy = found.Clone()
+                            accountService.Edit(fn(&s accountServiceState) void capture(pathCopy, storedCopy) {
+                                    s.users.Set(text.Copy(pathCopy), storedCopy.Clone())
+                                })
+                            accountServiceEmitAdded(emitCopy)
+                        }
+                        None: {}
+                    }
+                })
+            return
+        }
+        var removed Option<AccountUser> = .None
+        accountService.Edit(fn(&s accountServiceState) void capture(path, &removed) { removed = s.users.Remove(path) })
+        match removed {
+            Some(user): { accountServiceEmitRemoved(user) }
+            None: {}
+        }
+    })
+}
+
+/// AccountsService.get_default.
+fn AccountsServiceDefault() AccountsService {
+    const first = accountService.Edit(fn(&s accountServiceState) bool {
+        if s.started { return false }
+        s.started = true
+        true
+    })
+    if first { accountServiceInit() }
+    AccountsService {}
+}
+
+/// AccountsService.user_added.
+fn AccountsServiceUserAdded(self AccountsService, $handler fn(AccountUser) void) i32 {
+    discard self
+    var pending Option<fn(AccountUser) void> = .Some($handler)
+    accountService.Edit(fn(&s accountServiceState) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        s.userAdded.Add($callback)
+    })
+}
+
+fn AccountsServiceDisconnectUserAdded(self AccountsService, id i32) void {
+    discard self
+    accountService.Edit(fn(&s accountServiceState) void capture(id) { s.userAdded.Remove(id) })
+}
+
+/// AccountsService.user_removed.
+fn AccountsServiceUserRemoved(self AccountsService, $handler fn(AccountUser) void) i32 {
+    discard self
+    var pending Option<fn(AccountUser) void> = .Some($handler)
+    accountService.Edit(fn(&s accountServiceState) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        s.userRemoved.Add($callback)
+    })
+}
+
+fn AccountsServiceDisconnectUserRemoved(self AccountsService, id i32) void {
+    discard self
+    accountService.Edit(fn(&s accountServiceState) void capture(id) { s.userRemoved.Remove(id) })
+}
+
+/// AccountsService.fetch_user.
+fn AccountsServiceFetchUser(self AccountsService, path String, $done fn(Option<AccountUser>) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(.None)
+        return
+    }
+    FetchAccountUser(bus, path, $done)
+}
+
+/// AccountsService.list_users.
+fn AccountsServiceListUsers(self AccountsService, $done fn(col.Vec<AccountUser>) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(col.NewVec<AccountUser>())
+        return
+    }
+    const sessionKey = "list-" + format.U64(sinty.NewStateId())
+    var pendingSession Option<accountListSession> = .Some(accountListSession {
+        List = col.NewVec<AccountUser>()
+        Pending = 0
+        Finished = false
+        Done = .Some($done)
+    })
+    accountListSessions.Edit(fn(&table col.Map<accountListSession>) void capture(sessionKey, &pendingSession) {
+        const session = replace pendingSession with .None else { return }
+        table.Set(text.Copy(sessionKey), $session)
+    })
+    ListAccountUsers(bus, fn(paths texts.List) void capture(bus, $sessionKey) {
+        if paths.Len() == 0 {
+            accountsserviceListTake(sessionKey)
+            return
+        }
+        var pending = paths.Len()
+        accountListSessions.Edit(fn(&table col.Map<accountListSession>) void capture(sessionKey, pending) {
+                discard table.Edit(sessionKey, fn(&st accountListSession) void capture(pending) {
+                        st.Pending = pending
+                    })
+            })
+        var index = 0
+        while index < paths.Len() {
+            const path = text.Copy(paths.At(index))
+            index = index + 1
+            const fetchKey = text.Copy(sessionKey)
+            FetchAccountUser(bus, path, fn(user Option<AccountUser>) void capture($fetchKey) {
+                    accountsserviceListAdd(fetchKey, user)
+                })
+        }
+    })
+}
+
+/// AccountsService.create_user.
+fn AccountsServiceCreateUser(self AccountsService, name String, fullName String, accountType i32, $done fn(Result<AccountUser, String>) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(.Err(gio.Gettext("Manager not initialized")))
+        return
+    }
+    const token = "create-" + format.U64(sinty.NewStateId())
+    var pendingDone Option<fn(Result<AccountUser, String>) void> = .Some($done)
+    accountCreatePending.Edit(fn(&table col.Map<fn(Result<AccountUser, String>) void>) void capture(token, &pendingDone) {
+        const callback = replace pendingDone with .None else { return }
+        table.Set(text.Copy(token), $callback)
+    })
+    CreateAccountUser(bus, name, fullName, accountType, fn(path String, failure String) void capture(bus, $token) {
+        if path == "" {
+            const callbackOpt = accountsserviceTakeCreate(token)
+            const callback = callbackOpt else { return }
+            callback(.Err(text.Copy(failure)))
+            return
+        }
+        const fetchToken = text.Copy(token)
+        FetchAccountUser(bus, path, fn(user Option<AccountUser>) void capture($fetchToken) {
+                const callbackOpt = accountsserviceTakeCreate(fetchToken)
+                const callback = callbackOpt else { return }
+                match user {
+                    Some(found): { callback(.Ok(found.Clone())) }
+                    None: { callback(.Err(gio.Gettext("Manager not initialized"))) }
+                }
+            })
+    })
+}
+
+/// AccountsService.delete_user.
+fn AccountsServiceDeleteUser(self AccountsService, user AccountUser, removeFiles bool, $done fn(String) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(gio.Gettext("Manager not initialized"))
+        return
+    }
+    DeleteAccountUser(bus, user.Uid, removeFiles, $done)
+}
+
+/// AccountsService.set_desktop_string.
+fn AccountsServiceSetDesktopString(self AccountsService, key String, value String, $done fn(String) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done("")
+        return
+    }
+    SetDesktopAccountString(bus, key, value, $done)
+}
+
+/// AccountsService.get_current_user.
+fn AccountsServiceGetCurrentUser(self AccountsService, $done fn(Option<AccountUser>) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(.None)
+        return
+    }
+    const token = "current-" + format.U64(sinty.NewStateId())
+    var pendingDone Option<fn(Option<AccountUser>) void> = .Some($done)
+    accountCurrentPending.Edit(fn(&table col.Map<fn(Option<AccountUser>) void>) void capture(token, &pendingDone) {
+        const callback = replace pendingDone with .None else { return }
+        table.Set(text.Copy(token), $callback)
+    })
+    FindAccountUserByName(bus, CurrentUserName(), fn(path String, failure String) void capture(bus, $token) {
+        discard failure
+        if path == "" {
+            const callbackOpt = accountsserviceTakeCurrent(token)
+            const callback = callbackOpt else { return }
+            callback(.None)
+            return
+        }
+        const fetchToken = text.Copy(token)
+        FetchAccountUser(bus, path, fn(user Option<AccountUser>) void capture($fetchToken) {
+                const callbackOpt = accountsserviceTakeCurrent(fetchToken)
+                const callback = callbackOpt else { return }
+                match user {
+                    Some(found): { callback(.Some(found.Clone())) }
+                    None: { callback(.None) }
+                }
+            })
+    })
+}
+
+/// AccountsService.set_user_icon.
+fn AccountsServiceSetUserIcon(self AccountsService, user AccountUser, path String, $done fn(String) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(gio.Gettext("Manager not initialized"))
+        return
+    }
+    SetAccountIconFile(bus, user.Path, path, $done)
+}
+
+/// AccountsService.set_account_type.
+fn AccountsServiceSetAccountType(self AccountsService, user AccountUser, accountType i32, $done fn(String) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(gio.Gettext("Manager not initialized"))
+        return
+    }
+    SetAccountType(bus, user.Path, accountType, $done)
+}
+
+/// AccountsService.set_locked.
+fn AccountsServiceSetLocked(self AccountsService, user AccountUser, locked bool, $done fn(String) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(gio.Gettext("Manager not initialized"))
+        return
+    }
+    SetAccountLocked(bus, user.Path, locked, $done)
+}
+
+/// AccountsService.set_password.
+fn AccountsServiceSetPassword(self AccountsService, user AccountUser, password String, $done fn(String) void) void {
+    discard self
+    const bus = sinty.SystemBus() else {
+        done(gio.Gettext("Manager not initialized"))
+        return
+    }
+    SetAccountPassword(bus, user.Path, password, "", $done)
+}
+
+methods AccountsService {
+    fn UserAdded(self, $handler fn(AccountUser) void) i32 {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceUserAdded(acct, $handler)
+    }
+    fn DisconnectUserAdded(self, id i32) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceDisconnectUserAdded(acct, id)
+    }
+    fn UserRemoved(self, $handler fn(AccountUser) void) i32 {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceUserRemoved(acct, $handler)
+    }
+    fn DisconnectUserRemoved(self, id i32) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceDisconnectUserRemoved(acct, id)
+    }
+    fn FetchUser(self, path String, $done fn(Option<AccountUser>) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceFetchUser(acct, path, $done)
+    }
+    fn ListUsers(self, $done fn(col.Vec<AccountUser>) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceListUsers(acct, $done)
+    }
+    fn CreateUser(self, name String, fullName String, accountType i32, $done fn(Result<AccountUser, String>) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceCreateUser(acct, name, fullName, accountType, $done)
+    }
+    fn DeleteUser(self, user AccountUser, removeFiles bool, $done fn(String) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceDeleteUser(acct, user, removeFiles, $done)
+    }
+    fn SetDesktopString(self, key String, value String, $done fn(String) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceSetDesktopString(acct, key, value, $done)
+    }
+    fn GetCurrentUser(self, $done fn(Option<AccountUser>) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceGetCurrentUser(acct, $done)
+    }
+    fn SetUserIcon(self, user AccountUser, path String, $done fn(String) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceSetUserIcon(acct, user, path, $done)
+    }
+    fn SetAccountType(self, user AccountUser, accountType i32, $done fn(String) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceSetAccountType(acct, user, accountType, $done)
+    }
+    fn SetLocked(self, user AccountUser, locked bool, $done fn(String) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceSetLocked(acct, user, locked, $done)
+    }
+    fn SetPassword(self, user AccountUser, password String, $done fn(String) void) void {
+        discard self
+        const acct = AccountsService {}
+        AccountsServiceSetPassword(acct, user, password, $done)
+    }
+}

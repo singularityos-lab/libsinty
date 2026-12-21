@@ -1,0 +1,409 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import std.collections
+import std.text
+import sit.gio as gio
+
+/// Singularity.Home.Hub doorbell payload.
+struct homeHubBell {
+    Device Option<HomeDevice>
+    Snapshot String
+}
+
+fn homeRoomCopy(r HomeRoom) HomeRoom {
+    HomeRoom { Id = text.Copy(r.Id) Name = text.Copy(r.Name) }
+}
+
+fn homeDeviceCopy(d HomeDevice) HomeDevice {
+    HomeDevice {
+        Id = text.Copy(d.Id)
+        Name = text.Copy(d.Name)
+        Room = text.Copy(d.Room)
+        Kind = d.Kind
+        On = d.On
+        Level = d.Level
+        HasTemperature = d.HasTemperature
+        Temperature = d.Temperature
+        HasTarget = d.HasTarget
+        Target = d.Target
+        HasHumidity = d.HasHumidity
+        Humidity = d.Humidity
+        Snapshot = text.Copy(d.Snapshot)
+        Reachable = d.Reachable
+    }
+}
+
+fn homeSceneCopy(sc HomeScene) HomeScene {
+    HomeScene { Id = text.Copy(sc.Id) Name = text.Copy(sc.Name) Icon = text.Copy(sc.Icon) }
+}
+
+fn homeBridgeCopy(b HomeBridge) HomeBridge {
+    HomeBridge {
+        Id = text.Copy(b.Id)
+        Kind = text.Copy(b.Kind)
+        Address = text.Copy(b.Address)
+        Status = text.Copy(b.Status)
+    }
+}
+
+struct homeHubState {
+    started bool
+    bus Option<sinty.Bus>
+    rooms col.Vec<HomeRoom>
+    devices col.Vec<HomeDevice>
+    scenes col.Vec<HomeScene>
+    available bool
+    changed sinty.Handlers
+    doorbell sinty.HandlersOf<homeHubBell>
+}
+
+@threadlocal
+var homeHub homeHubState = homeHubState {
+    started = false
+    bus = .None
+    rooms = col.NewVec<HomeRoom>()
+    devices = col.NewVec<HomeDevice>()
+    scenes = col.NewVec<HomeScene>()
+    available = false
+    changed = sinty.NewHandlers()
+    doorbell = sinty.NewHandlersOf<homeHubBell>()
+}
+
+fn homeHubEmitChanged() void {
+    const handlers = homeHub.Edit(fn(&s homeHubState) sinty.HandlerBatch { s.changed.Take() })
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    homeHub.Edit(fn(&s homeHubState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        s.changed.Restore($restored)
+    })
+}
+
+fn homeHubEmitDoorbell(bell homeHubBell) void {
+    const handlers = homeHub.Edit(fn(&s homeHubState) sinty.HandlerBatchOf<homeHubBell> { s.doorbell.Take() })
+    handlers.Call(bell)
+    var back Option<sinty.HandlerBatchOf<homeHubBell>> = .Some(handlers)
+    homeHub.Edit(fn(&s homeHubState) void capture(&back) {
+        const restored = replace back with .None else { return }
+        s.doorbell.Restore($restored)
+    })
+}
+
+fn homeHubDeviceLookup(id String) Option<HomeDevice> {
+    var found Option<HomeDevice> = .None
+    homeHub.Edit(fn(&s homeHubState) void capture(id, &found) {
+        s.devices.Each(fn(index i32, d HomeDevice) void capture(id, &found) {
+                discard index
+                if text.Equal(d.Id, id) { found = .Some(homeDeviceCopy(d)) }
+            })
+    })
+    found
+}
+
+fn homeHubReload(bus sinty.Bus) void {
+    match ReadHomeState(bus) {
+        Some(state): {
+            var source = state
+            var rooms = col.NewVec<HomeRoom>()
+            var devices = col.NewVec<HomeDevice>()
+            var scenes = col.NewVec<HomeScene>()
+            while true {
+                const item = source.Rooms.Dequeue() else { break }
+                rooms.Push(homeRoomCopy(item))
+            }
+            while true {
+                const item = source.Devices.Dequeue() else { break }
+                devices.Push(homeDeviceCopy(item))
+            }
+            while true {
+                const item = source.Scenes.Dequeue() else { break }
+                scenes.Push(homeSceneCopy(item))
+            }
+            var pendingRooms Option<col.Vec<HomeRoom>> = .Some($rooms)
+            var pendingDevices Option<col.Vec<HomeDevice>> = .Some($devices)
+            var pendingScenes Option<col.Vec<HomeScene>> = .Some($scenes)
+            homeHub.Edit(fn(&s homeHubState) void capture(&pendingRooms, &pendingDevices, &pendingScenes) {
+                const roomList = replace pendingRooms with .None else { col.NewVec<HomeRoom>() }
+                const deviceList = replace pendingDevices with .None else { col.NewVec<HomeDevice>() }
+                const sceneList = replace pendingScenes with .None else { col.NewVec<HomeScene>() }
+                s.rooms = roomList
+                s.devices = deviceList
+                s.scenes = sceneList
+                s.available = true
+            })
+            homeHubEmitChanged()
+        }
+        None: {
+            homeHub.Edit(fn(&s homeHubState) void {
+                s.rooms.Clear()
+                s.devices.Clear()
+                s.scenes.Clear()
+                s.available = false
+            })
+            homeHubEmitChanged()
+        }
+    }
+}
+
+/// Singularity.Home.Hub.get_default.
+fn HomeHubDefault() HomeHub {
+    const first = homeHub.Edit(fn(&s homeHubState) bool {
+        if s.started { return false }
+        s.started = true
+        true
+    })
+    if first {
+        match sinty.SystemBus() {
+            Some(bus): {
+                homeHub.Edit(fn(&s homeHubState) void capture(bus) { s.bus = .Some(bus) })
+                homeHubReload(bus)
+                discard WatchHomeHub(bus, fn(deviceId String, snapshot String) void capture(bus) {
+                    if deviceId == "" {
+                        homeHubReload(bus)
+                        return
+                    }
+                    homeHubEmitDoorbell(homeHubBell { Device = homeHubDeviceLookup(deviceId) Snapshot = text.Copy(snapshot) })
+                })
+            }
+            None: {}
+        }
+    }
+    HomeHub {}
+}
+
+/// Singularity.Home.Hub.
+struct HomeHub {}
+
+fn HomeHubAvailable(self HomeHub) bool {
+    discard self
+    homeHub.Edit(fn(&s homeHubState) bool { s.available })
+}
+
+fn HomeHubRooms(self HomeHub) col.Vec<HomeRoom> {
+    discard self
+    var out = col.NewVec<HomeRoom>()
+    homeHub.Edit(fn(&s homeHubState) void capture(&out) {
+        s.rooms.Each(fn(index i32, r HomeRoom) void capture(&out) {
+                discard index
+                out.Push(homeRoomCopy(r))
+            })
+    })
+    out
+}
+
+fn HomeHubDevices(self HomeHub) col.Vec<HomeDevice> {
+    discard self
+    var out = col.NewVec<HomeDevice>()
+    homeHub.Edit(fn(&s homeHubState) void capture(&out) {
+        s.devices.Each(fn(index i32, d HomeDevice) void capture(&out) {
+                discard index
+                out.Push(homeDeviceCopy(d))
+            })
+    })
+    out
+}
+
+fn HomeHubScenes(self HomeHub) col.Vec<HomeScene> {
+    discard self
+    var out = col.NewVec<HomeScene>()
+    homeHub.Edit(fn(&s homeHubState) void capture(&out) {
+        s.scenes.Each(fn(index i32, sc HomeScene) void capture(&out) {
+                discard index
+                out.Push(homeSceneCopy(sc))
+            })
+    })
+    out
+}
+
+fn HomeHubOnChanged(self HomeHub, $handler fn() void) i32 {
+    discard self
+    var pending Option<fn() void> = .Some($handler)
+    homeHub.Edit(fn(&s homeHubState) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        s.changed.Add($callback)
+    })
+}
+
+fn HomeHubDisconnectChanged(self HomeHub, id i32) void {
+    discard self
+    homeHub.Edit(fn(&s homeHubState) void capture(id) { s.changed.Remove(id) })
+}
+
+fn HomeHubOnDoorbell(self HomeHub, $handler fn(Option<HomeDevice>, String) void) i32 {
+    discard self
+    var pending Option<fn(homeHubBell) void> = .Some(fn(bell homeHubBell) void capture($handler) {
+        handler(bell.Device, bell.Snapshot)
+    })
+    homeHub.Edit(fn(&s homeHubState) i32 capture(&pending) {
+        const callback = replace pending with .None else { return -1 }
+        s.doorbell.Add($callback)
+    })
+}
+
+fn HomeHubDisconnectDoorbell(self HomeHub, id i32) void {
+    discard self
+    homeHub.Edit(fn(&s homeHubState) void capture(id) { s.doorbell.Remove(id) })
+}
+
+/// Singularity.Home.Hub.device.
+fn HomeHubDevice(self HomeHub, id String) Option<HomeDevice> {
+    discard self
+    homeHubDeviceLookup(id)
+}
+
+/// Singularity.Home.Hub.in_room.
+fn HomeHubInRoom(self HomeHub, room String) col.Vec<HomeDevice> {
+    discard self
+    var out = col.NewVec<HomeDevice>()
+    homeHub.Edit(fn(&s homeHubState) void capture(room, &out) {
+        s.devices.Each(fn(index i32, d HomeDevice) void capture(room, &out) {
+                discard index
+                if text.Equal(d.Room, room) { out.Push(homeDeviceCopy(d)) }
+            })
+    })
+    out
+}
+
+/// Singularity.Home.Hub.first_of.
+fn HomeHubFirstOf(self HomeHub, kind HomeDeviceKind) Option<HomeDevice> {
+    discard self
+    var found Option<HomeDevice> = .None
+    homeHub.Edit(fn(&s homeHubState) void capture(kind, &found) {
+        s.devices.Each(fn(index i32, d HomeDevice) void capture(kind, &found) {
+                discard index
+                if found.IsNone() && d.Kind == kind { found = .Some(homeDeviceCopy(d)) }
+            })
+    })
+    found
+}
+
+/// Singularity.Home.Hub.door_for.
+fn HomeHubDoorFor(self HomeHub, camera Option<HomeDevice>) Option<HomeDevice> {
+    discard self
+    const devices = HomeHubDevices(self)
+    var fallback Option<HomeDevice> = .None
+    var result Option<HomeDevice> = .None
+    var camRoom = ""
+    var camKnown = false
+    match camera {
+        Some(cam): {
+            camRoom = text.Copy(cam.Room)
+            camKnown = true
+        }
+        None: {}
+    }
+    devices.Each(fn(index i32, d HomeDevice) void capture(camKnown, camRoom, &fallback, &result) {
+        discard index
+        if result.IsSome() { return }
+        if d.Kind != HomeDeviceKind.Lock || !d.Reachable { return }
+        if camKnown && camRoom != "" && text.Equal(d.Room, camRoom) && d.On {
+            result = .Some(homeDeviceCopy(d))
+            return
+        }
+        if fallback.IsNone() && d.On { fallback = .Some(homeDeviceCopy(d)) }
+    })
+    if result.IsSome() { return result }
+    result = fallback
+    result
+}
+
+fn homeHubDone(bus sinty.Bus, method String, parameters sinty.Variant) String {
+    const remote = HomeHubRemote()
+    match bus.CallSync(remote.Name, remote.Path, remote.Interface, method, parameters, 10000) {
+        Ok(reply): {
+            discard reply
+            ""
+        }
+        Err(problem): { homeHubStripError(problem) }
+    }
+}
+
+fn homeHubStripError(problem String) String { text.Copy(problem) }
+
+/// Singularity.Home.Hub.set_device.
+fn HomeHubSetDevice(self HomeHub, device HomeDevice, attrs sinty.Variant, $done fn(String) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(gio.Gettext("The home hub is not running"))
+        return
+    }
+    done(SetHomeDevice(bus, device.Id, attrs))
+}
+
+/// Singularity.Home.Hub.toggle.
+fn HomeHubToggle(self HomeHub, device HomeDevice, $done fn(String) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(gio.Gettext("The home hub is not running"))
+        return
+    }
+    done(ToggleHomeDevice(bus, device))
+}
+
+/// Singularity.Home.Hub.move_device.
+fn HomeHubMoveDevice(self HomeHub, device HomeDevice, room String, $done fn(String) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(gio.Gettext("The home hub is not running"))
+        return
+    }
+    done(MoveHomeDevice(bus, device, room))
+}
+
+/// Singularity.Home.Hub.activate_scene.
+fn HomeHubActivateScene(self HomeHub, scene HomeScene, $done fn(String) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(gio.Gettext("The home hub is not running"))
+        return
+    }
+    done(ActivateHomeScene(bus, scene.Id))
+}
+
+/// Singularity.Home.Hub.list_bridges.
+fn HomeHubListBridges(self HomeHub, $done fn(Result<col.Vec<HomeBridge>, String>) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(.Err(gio.Gettext("The home hub is not running")))
+        return
+    }
+    var out = col.NewVec<HomeBridge>()
+    var bridges = HomeBridges(bus)
+    while true {
+        const item = bridges.Dequeue() else { break }
+        out.Push(homeBridgeCopy(item))
+    }
+    done(.Ok(out))
+}
+
+/// Singularity.Home.Hub.add_bridge.
+fn HomeHubAddBridge(self HomeHub, kind String, address String, token String, $done fn(Result<String, String>) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(.Err(gio.Gettext("The home hub is not running")))
+        return
+    }
+    done(AddHomeBridge(bus, kind, address, token))
+}
+
+/// Singularity.Home.Hub.remove_bridge.
+fn HomeHubRemoveBridge(self HomeHub, id String, $done fn(String) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(gio.Gettext("The home hub is not running"))
+        return
+    }
+    done(RemoveHomeBridge(bus, id))
+}
+
+/// Singularity.Home.Hub.commission.
+fn HomeHubCommission(self HomeHub, bridge String, code String, $done fn(String) void) void {
+    discard self
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
+        done(gio.Gettext("The home hub is not running"))
+        return
+    }
+    done(CommissionHomeDevice(bus, bridge, code))
+}

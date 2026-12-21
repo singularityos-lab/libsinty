@@ -1,0 +1,918 @@
+package sinty.services
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format as format
+import std.fs
+import std.parse as parse
+import std.path
+import std.text as text
+import texts
+
+struct accountIcsProp {
+    Name String
+    Raw String
+}
+
+struct accountIcsComponent {
+    Name String
+    Props col.Vec<accountIcsProp>
+    Children col.Vec<accountIcsComponent>
+}
+
+fn accountIcsFindByte(value String, wanted u64) i32 {
+    var index u64 = 0
+    const length = text.ByteLen(value)
+    while index < length {
+        const code = texts.ByteAt(value, index)
+        if code == wanted {
+            const at = i32.From(index) else { -1 }
+            return at
+        }
+        index = index + 1
+    }
+    - 1
+}
+
+fn accountIcsLineHead(raw String) String {
+    const colon = accountIcsFindByte(raw, 58)
+    if colon < 0 { return texts.Trim(raw) }
+    const end = u64.From(colon) else { 0 }
+    texts.Trim(texts.Slice(raw, 0, end))
+}
+
+fn accountIcsLineValue(raw String) String {
+    const colon = accountIcsFindByte(raw, 58)
+    if colon < 0 { return "" }
+    const start = u64.From(colon + 1) else { 0 }
+    texts.Trim(texts.Slice(raw, start, text.ByteLen(raw)))
+}
+
+fn accountIcsPropName(raw String) String {
+    const head = accountIcsLineHead(raw)
+    const semi = accountIcsFindByte(head, 59)
+    if semi < 0 { return gio.AsciiStrup(head) }
+    const end = u64.From(semi) else { 0 }
+    gio.AsciiStrup(texts.Slice(head, 0, end))
+}
+
+fn accountIcsSplitLines(source String) col.Vec<String> {
+    var lines = col.NewVec<String>()
+    var start u64 = 0
+    const length = text.ByteLen(source)
+    var index u64 = 0
+    while index < length {
+        const code = texts.ByteAt(source, index)
+        if code == 10 {
+            const end = index + 1
+            lines.Push(texts.Slice(source, start, end))
+            start = end
+        }
+        index = index + 1
+    }
+    if start < length {
+        lines.Push(texts.Slice(source, start, length))
+    }
+    lines
+}
+
+fn accountIcsParseBlock(lines col.Vec<String>, &index i32) Option<accountIcsComponent> {
+    if index >= lines.Len() { return .None }
+    const headLine = col.TextAt(lines, index)
+    if !text.Equal(accountIcsLineHead(headLine), "BEGIN") { return .None }
+    const compValue = accountIcsLineValue(headLine)
+    if text.ByteLen(compValue) == 0 { return .None }
+    const compName = gio.AsciiStrup(compValue)
+    index += 1
+    var props = col.NewVec<accountIcsProp>()
+    var children = col.NewVec<accountIcsComponent>()
+    while index < lines.Len() {
+        const raw = text.Copy(col.TextAt(lines, index))
+        const head = accountIcsLineHead(raw)
+        const value = accountIcsLineValue(raw)
+        if text.Equal(head, "END") && text.Equal(gio.AsciiStrup(value), compName) {
+            index += 1
+            return .Some(accountIcsComponent { Name = compName Props = props Children = children })
+        }
+        if text.Equal(head, "BEGIN") {
+            const child = accountIcsParseBlock(lines, &index) else { return .None }
+            children.Push($child)
+            continue
+        }
+        var propRaw = text.Copy(raw)
+        index += 1
+        while index < lines.Len() {
+            const next = col.TextAt(lines, index)
+            if text.ByteLen(next) == 0 { break }
+            const first = texts.ByteAt(next, 0)
+            if first != 32 && first != 9 { break }
+            propRaw += next
+            index += 1
+        }
+        props.Push(accountIcsProp { Name = accountIcsPropName(raw) Raw = propRaw })
+    }
+    .None
+}
+
+fn accountIcsParse(source String) Option<accountIcsComponent> {
+    const lines = accountIcsSplitLines(source)
+    var index i32 = 0
+    while index < lines.Len() && text.ByteLen(texts.Trim(col.TextAt(lines, index))) == 0 {
+        index += 1
+    }
+    accountIcsParseBlock(lines, &index)
+}
+
+fn accountIcsCopyComponent(source accountIcsComponent) accountIcsComponent {
+    var props = col.NewVec<accountIcsProp>()
+    source.Props.Each(fn(index i32, prop accountIcsProp) void capture(&props) {
+        discard index
+        props.Push(accountIcsProp { Name = text.Copy(prop.Name) Raw = text.Copy(prop.Raw) })
+    })
+    var children = col.NewVec<accountIcsComponent>()
+    source.Children.Each(fn(index i32, child accountIcsComponent) void capture(&children) {
+        discard index
+        children.Push(accountIcsCopyComponent(child))
+    })
+    accountIcsComponent { Name = text.Copy(source.Name) Props = props Children = children }
+}
+
+fn accountIcsSerialize(component accountIcsComponent) String {
+    var out = "BEGIN:" + component.Name + "\r\n"
+    component.Props.Each(fn(index i32, prop accountIcsProp) void capture(&out) {
+        discard index
+        out += prop.Raw
+    })
+    component.Children.Each(fn(index i32, child accountIcsComponent) void capture(&out) {
+        discard index
+        out += accountIcsSerialize(child)
+    })
+    out += "END:" + component.Name + "\r\n"
+    out
+}
+
+fn accountIcsManaged(name String) bool {
+    if text.Equal(name, "UID") { return true }
+    if text.Equal(name, "DTSTAMP") { return true }
+    if text.Equal(name, "DTSTART") { return true }
+    if text.Equal(name, "DTEND") { return true }
+    if text.Equal(name, "DURATION") { return true }
+    if text.Equal(name, "SUMMARY") { return true }
+    if text.Equal(name, "DESCRIPTION") { return true }
+    if text.Equal(name, "LOCATION") { return true }
+    if text.Equal(name, "RRULE") { return true }
+    if text.Equal(name, "EXDATE") { return true }
+    if text.Equal(name, "ORGANIZER") { return true }
+    if text.Equal(name, "ATTENDEE") { return true }
+    text.Equal(name, "STATUS")
+}
+
+fn accountIcsHasRecurrenceId(component accountIcsComponent) bool {
+    var found = false
+    component.Props.Each(fn(index i32, prop accountIcsProp) void capture(&found) {
+        discard index
+        if text.Equal(prop.Name, "RECURRENCE-ID") { found = true }
+    })
+    found
+}
+
+fn accountIcsSetProp(&component accountIcsComponent, name String, value String) void {
+    var found = false
+    var at i32 = -1
+    component.Props.Each(fn(index i32, prop accountIcsProp) void capture(name, &found, &at) {
+        if found { return }
+        if text.Equal(prop.Name, name) {
+            found = true
+            at = index
+        }
+    })
+    const raw = name + ":" + value + "\r\n"
+    if found {
+        component.Props.Edit(at, fn(&prop accountIcsProp) void capture(raw) { prop.Raw = text.Copy(raw) })
+        return
+    }
+    component.Props.Push(accountIcsProp { Name = text.Copy(name) Raw = text.Copy(raw) })
+}
+
+fn accountIcsUtcNow() String {
+    const now = gio.NewDateTimeNowUtc() else { return "19700101T000000Z" }
+    match now.Format("%Y%m%dT%H%M%SZ") {
+        Some(found): { return text.Copy(found) }
+        None: {}
+    }
+    "19700101T000000Z"
+}
+
+fn AccountCalendarCompose(evt sinty.CalendarEvent, previous Option<String>) String {
+    var copy = evt.Clone()
+    copy.OccurrenceStart = .None
+    var list = col.NewVec<sinty.CalendarEvent>()
+    list.Push($copy)
+    const fresh = sinty.IcsSerialize(list, "")
+    var prev = text.Copy(fresh)
+    match previous {
+        Some(found): { prev = text.Copy(found) }
+        None: { return fresh }
+    }
+    if text.ByteLen(prev) == 0 { return fresh }
+    const oldRootOpt = accountIcsParse(prev)
+    const newRootOpt = accountIcsParse(fresh)
+    const oldRootValue = oldRootOpt else { return fresh }
+    const newRoot = newRootOpt else { return fresh }
+    var oldRoot = oldRootValue
+    var oldEventIdx i32 = -1
+    oldRoot.Children.Each(fn(index i32, child accountIcsComponent) void capture(&oldEventIdx) {
+        if oldEventIdx >= 0 { return }
+        if text.Equal(child.Name, "VEVENT") && !accountIcsHasRecurrenceId(child) { oldEventIdx = index }
+    })
+    var newEventOpt Option<accountIcsComponent> = .None
+    newRoot.Children.Each(fn(index i32, child accountIcsComponent) void capture(&newEventOpt) {
+        discard index
+        if newEventOpt.IsNone() && text.Equal(child.Name, "VEVENT") { newEventOpt = .Some(accountIcsCopyComponent(child)) }
+    })
+    const newEvent = newEventOpt else { return fresh }
+    if oldEventIdx < 0 { return fresh }
+    discard oldRoot.Children.Edit(oldEventIdx, fn(&oldEvent accountIcsComponent) void capture(newEvent) {
+        var props = col.NewVec<accountIcsProp>()
+        oldEvent.Props.Each(fn(index i32, prop accountIcsProp) void capture(&props) {
+                discard index
+                if accountIcsManaged(prop.Name) { return }
+                props.Push(accountIcsProp { Name = text.Copy(prop.Name) Raw = text.Copy(prop.Raw) })
+            })
+        newEvent.Props.Each(fn(index i32, prop accountIcsProp) void capture(&props) {
+                discard index
+                if !accountIcsManaged(prop.Name) { return }
+                props.Push(accountIcsProp { Name = text.Copy(prop.Name) Raw = text.Copy(prop.Raw) })
+            })
+        oldEvent.Props = props
+        var children = col.NewVec<accountIcsComponent>()
+        oldEvent.Children.Each(fn(index i32, child accountIcsComponent) void capture(&children) {
+                discard index
+                if text.Equal(child.Name, "VALARM") { return }
+                children.Push(accountIcsCopyComponent(child))
+            })
+        newEvent.Children.Each(fn(index i32, child accountIcsComponent) void capture(&children) {
+                discard index
+                if !text.Equal(child.Name, "VALARM") { return }
+                children.Push(accountIcsCopyComponent(child))
+            })
+        oldEvent.Children = children
+        var sequence i32 = 0
+        oldEvent.Props.Each(fn(index i32, prop accountIcsProp) void capture(&sequence) {
+                discard index
+                if !text.Equal(prop.Name, "SEQUENCE") { return }
+                const sequenceText = gio.StrStrip(accountIcsLineValue(prop.Raw))
+                const parsed = parse.I32(sequenceText) else { 0 }
+                sequence = parsed
+            })
+        accountIcsSetProp(&oldEvent, "SEQUENCE", format.I32(sequence + 1))
+        accountIcsSetProp(&oldEvent, "LAST-MODIFIED", accountIcsUtcNow())
+    })
+    var rootProps = col.NewVec<accountIcsProp>()
+    oldRoot.Props.Each(fn(index i32, prop accountIcsProp) void capture(&rootProps) {
+        discard index
+        if text.Equal(prop.Name, "METHOD") { return }
+        rootProps.Push(accountIcsProp { Name = text.Copy(prop.Name) Raw = text.Copy(prop.Raw) })
+    })
+    oldRoot.Props = rootProps
+    accountIcsSerialize(oldRoot)
+}
+
+struct accountCalendarProviderState {
+    Remote CalendarRemote
+    Id String
+    Color String
+    Visible bool
+    AccountName String
+    Provider sinty.CalendarProvider
+    Parsed col.Map<col.Vec<sinty.CalendarEvent>>
+    ParsedFrom col.Map<String>
+}
+
+@threadlocal
+var accountCalendarProviders col.Map<accountCalendarProviderState> = col.NewMap<accountCalendarProviderState>()
+
+struct accountCalendarsState {
+    Started bool
+    Manager sinty.CalendarManager
+    Providers col.Map<sinty.CalendarProvider>
+    StatusHandler i32
+    AddedHandler i32
+    RemovedHandler i32
+    ChangedHandler i32
+    ReloadedHandler i32
+}
+
+@threadlocal
+var accountCalendars accountCalendarsState = accountCalendarsState {
+    Started = false
+    Manager = sinty.CalendarManagerDefault()
+    Providers = col.NewMap<sinty.CalendarProvider>()
+    StatusHandler = 0
+    AddedHandler = 0
+    RemovedHandler = 0
+    ChangedHandler = 0
+    ReloadedHandler = 0
+}
+
+fn accountCalendarVisibilityPath() String {
+    path.Join(sinty.CalendarDir(), "accounts.ini")
+}
+
+fn accountCalendarLoadVisibility(id String) Option<bool> {
+    const opened = keyfile.Open(accountCalendarVisibilityPath(), keyfile.NoFlags())
+    const file = match opened {
+        Ok(found): found
+        Err(_): { return .None }
+    }
+    match file.Boolean(id, "visible") {
+        Ok(found): .Some(found)
+        Err(_): .None
+    }
+}
+
+fn accountCalendarRememberVisibility(id String, visible bool) void {
+    var file = keyfile.New()
+    match keyfile.Open(accountCalendarVisibilityPath(), keyfile.NoFlags()) {
+        Ok(opened): { file = opened }
+        Err(_): {}
+    }
+    discard file.SetString(id, "visible", if visible { "true" } else { "false" })
+    discard gio.MkdirWithParents(sinty.CalendarDir(), 493)
+    match gio.FileSetContents(accountCalendarVisibilityPath(), bytes.FromText(file.Text())) {
+        Ok: {}
+        Err(problem): gio.Warning("Singularity", "Failed to save calendar visibility: " + problem.Message)
+    }
+}
+
+fn accountCalendarProviderGet(id String) Option<accountCalendarProviderState> {
+    var found Option<accountCalendarProviderState> = .None
+    accountCalendarProviders.Edit(fn(&table col.Map<accountCalendarProviderState>) void capture(id, &found) {
+        discard table.Visit(id, fn(st accountCalendarProviderState) void capture(&found) {
+                found = .Some(accountCalendarProviderState {
+                    Remote = st.Remote.Clone()
+                    Id = text.Copy(st.Id)
+                    Color = text.Copy(st.Color)
+                    Visible = st.Visible
+                    AccountName = text.Copy(st.AccountName)
+                    Provider = st.Provider.Share()
+                    Parsed = col.NewMap<col.Vec<sinty.CalendarEvent>>()
+                    ParsedFrom = col.NewMap<String>()
+                })
+            })
+    })
+    found
+}
+
+fn accountCalendarEventsOf(id String, item CalendarItem) col.Vec<sinty.CalendarEvent> {
+    var cached Option<col.Vec<sinty.CalendarEvent>> = .None
+    accountCalendarProviders.Edit(fn(&table col.Map<accountCalendarProviderState>) void capture(id, item, &cached) {
+        discard table.Edit(id, fn(&st accountCalendarProviderState) void capture(id, item, &cached) {
+                var sameSource = false
+                discard st.ParsedFrom.Visit(item.Uid, fn(data String) void capture(item, &sameSource) {
+                        if text.Equal(data, item.Data) { sameSource = true }
+                    })
+                if sameSource {
+                    discard st.Parsed.Visit(item.Uid, fn(list col.Vec<sinty.CalendarEvent>) void capture(&cached) {
+                            var copy = col.NewVec<sinty.CalendarEvent>()
+                            list.Each(fn(index i32, evt sinty.CalendarEvent) void capture(&copy) {
+                                    discard index
+                                    copy.Push(evt.Clone())
+                                })
+                            cached = .Some(copy)
+                        })
+                    return
+                }
+                const document = sinty.IcsParse(item.Data)
+                var parsedList = col.NewVec<sinty.CalendarEvent>()
+                document.Events.Each(fn(index i32, evt sinty.CalendarEvent) void capture(id, &parsedList) {
+                        discard index
+                        var copy = evt.Clone()
+                        copy.CalendarId = text.Copy(id)
+                        parsedList.Push($copy)
+                    })
+                st.ParsedFrom.Set(text.Copy(item.Uid), text.Copy(item.Data))
+                var stored = col.NewVec<sinty.CalendarEvent>()
+                parsedList.Each(fn(index i32, evt sinty.CalendarEvent) void capture(&stored) {
+                        discard index
+                        stored.Push(evt.Clone())
+                    })
+                st.Parsed.Set(text.Copy(item.Uid), $stored)
+                cached = .Some(parsedList)
+            })
+    })
+    const result = cached else { return col.NewVec<sinty.CalendarEvent>() }
+    result
+}
+
+fn accountCalendarAllEvents(id String) col.Vec<sinty.CalendarEvent> {
+    var result = col.NewVec<sinty.CalendarEvent>()
+    const state = accountCalendarProviderGet(id) else { return result }
+    const items = AccountCalendarItems(state.Remote)
+    items.Each(fn(index i32, item CalendarItem) void capture(id, &result) {
+        discard index
+        accountCalendarEventsOf(id, item).Each(fn(inner i32, evt sinty.CalendarEvent) void capture(&result) {
+                discard inner
+                result.Push(evt.Clone())
+            })
+    })
+    result
+}
+
+fn accountCalendarItemFor(id String, eventId String) Option<CalendarItem> {
+    var result Option<CalendarItem> = .None
+    const state = accountCalendarProviderGet(id) else { return .None }
+    const mirrorOpt = calendarMirrorRead(state.Remote)
+    const mirror = mirrorOpt else { return .None }
+    if mirror.items.Has(eventId) {
+        discard mirror.items.Visit(eventId, fn(item CalendarItem) void capture(&result) { result = .Some(item.Clone()) })
+        return result
+    }
+    mirror.items.Each(fn(key String, item CalendarItem) void capture(id, eventId, &result) {
+        discard key
+        if result.IsSome() { return }
+        accountCalendarEventsOf(id, item).Each(fn(index i32, evt sinty.CalendarEvent) void capture(eventId, item, &result) {
+                discard index
+                if result.IsNone() && text.Equal(evt.Id, eventId) { result = .Some(item.Clone()) }
+            })
+    })
+    result
+}
+
+fn accountCalendarItemExists(remote CalendarRemote, uid String) bool {
+    const mirrorOpt = calendarMirrorRead(remote)
+    const mirror = mirrorOpt else { return false }
+    mirror.items.Has(uid)
+}
+
+fn accountCalendarPut(remote CalendarRemote, uid String, data String) bool {
+    const create = !accountCalendarItemExists(remote, uid)
+    const payload = text.Copy(data)
+    ChangeCalendarItem(remote.Clone(), uid, create, fn(existing String) Option<String> capture($payload) {
+        discard existing
+        .Some(text.Copy(payload))
+    })
+}
+
+fn accountCalendarRemove(remote CalendarRemote, uid String) bool {
+    ChangeCalendarItem(remote.Clone(), uid, false, fn(existing String) Option<String> {
+        discard existing
+        .None
+    })
+}
+
+fn accountCalendarEmitEvents(id String) void {
+    const state = accountCalendarProviderGet(id) else { return }
+    state.Provider.EmitEventsChanged()
+}
+
+fn accountCalendarProviderGetEventsRaw(id String, start gio.DateTime, end gio.DateTime, $done fn($Result<col.Vec<sinty.CalendarEvent>, String>) void) void {
+    const state = accountCalendarProviderGet(id) else {
+        done(.Err("The calendar is not available"))
+        return
+    }
+    const all = accountCalendarAllEvents(id)
+    var expanded = sinty.CalendarExpand(all, start.Clone(), end.Clone(), id, state.Color)
+    done(.Ok(expanded))
+}
+
+fn accountCalendarProviderImportRaw(id String, filePath String, $done fn($Result<void, String>) void) void {
+    const state = accountCalendarProviderGet(id) else {
+        done(.Err("The calendar is not available"))
+        return
+    }
+    const source = match fs.ReadTextSync(filePath, 67108864) {
+        Ok(found): found
+        Err(_): {
+            done(.Err("Could not read the file"))
+            return
+        }
+    }
+    const document = sinty.IcsParse(source)
+    document.Events.Each(fn(index i32, evt sinty.CalendarEvent) void capture(state) {
+        discard index
+        var uid = text.Copy(evt.Id)
+        if text.ByteLen(uid) == 0 { uid = gio.UuidStringRandom() }
+        var payload = evt.Clone()
+        payload.Id = text.Copy(uid)
+        const composed = AccountCalendarCompose(payload, .None)
+        discard accountCalendarPut(state.Remote, uid, composed)
+    })
+    accountCalendarEmitEvents(id)
+    done(.Ok)
+}
+
+fn accountCalendarProviderExportRaw(id String, filePath String, $done fn($Result<void, String>) void) void {
+    const state = accountCalendarProviderGet(id) else {
+        done(.Err("The calendar is not available"))
+        return
+    }
+    const serialized = sinty.IcsSerialize(accountCalendarAllEvents(id), "PUBLISH")
+    match gio.FileSetContents(filePath, bytes.FromText(serialized)) {
+        Ok: { done(.Ok) }
+        Err(problem): { done(.Err(text.Copy(problem.Message))) }
+    }
+}
+
+fn accountCalendarProviderAddEventRaw(id String, evt sinty.CalendarEvent) void {
+    const state = accountCalendarProviderGet(id) else { return }
+    var copy = evt.Clone()
+    if text.ByteLen(copy.Id) == 0 { copy.Id = gio.UuidStringRandom() }
+    const composed = AccountCalendarCompose(copy, .None)
+    discard accountCalendarPut(state.Remote, copy.Id, composed)
+    accountCalendarEmitEvents(id)
+}
+
+fn accountCalendarProviderUpdateEventRaw(id String, evt sinty.CalendarEvent) void {
+    const state = accountCalendarProviderGet(id) else { return }
+    var copy = evt.Clone()
+    const itemOpt = accountCalendarItemFor(id, copy.Id)
+    const item = itemOpt else {
+        accountCalendarProviderAddEventRaw(id, copy)
+        return
+    }
+    if !text.Equal(item.Uid, copy.Id) {
+        gio.Warning("Singularity", "Changing a single occurrence of " + item.Uid + " on an online calendar is not supported")
+        return
+    }
+    const composed = AccountCalendarCompose(copy, .Some(text.Copy(item.Data)))
+    const payload = text.Copy(composed)
+    discard ChangeCalendarItem(state.Remote.Clone(), item.Uid, false, fn(existing String) Option<String> capture($payload) {
+        discard existing
+        .Some(text.Copy(payload))
+    })
+    accountCalendarEmitEvents(id)
+}
+
+fn accountCalendarProviderDeleteEventRaw(id String, eventId String) void {
+    const state = accountCalendarProviderGet(id) else { return }
+    const itemOpt = accountCalendarItemFor(id, eventId)
+    const item = itemOpt else { return }
+    discard accountCalendarRemove(state.Remote, item.Uid)
+    accountCalendarEmitEvents(id)
+}
+
+fn accountCalendarProviderFindEventRaw(id String, eventId String) Option<sinty.CalendarEvent> {
+    const all = accountCalendarAllEvents(id)
+    var found Option<sinty.CalendarEvent> = .None
+    all.Each(fn(index i32, evt sinty.CalendarEvent) void capture(id, eventId, &found) {
+        discard index
+        if found.IsSome() { return }
+        if text.Equal(evt.Id, eventId) {
+            var copy = evt.Clone()
+            copy.CalendarId = text.Copy(id)
+            found = .Some(copy)
+        }
+    })
+    found
+}
+
+fn accountCalendarProviderSetVisibleRaw(id String, value bool) void {
+    accountCalendarProviders.Edit(fn(&table col.Map<accountCalendarProviderState>) void capture(id, value) {
+        discard table.Edit(id, fn(&st accountCalendarProviderState) void capture(value) {
+                st.Visible = value
+            })
+    })
+    accountCalendarRememberVisibility(id, value)
+}
+
+/// Singularity.Calendar.AccountCalendarProvider.
+struct AccountCalendarProvider {
+    Id String
+
+    fn Name(self) String {
+        const state = accountCalendarProviderGet(self.Id) else { return "" }
+        text.Copy(state.Remote.Name)
+    }
+
+    fn Id(self) String { text.Copy(self.Id) }
+
+    fn Color(self) String {
+        const state = accountCalendarProviderGet(self.Id) else { return "" }
+        text.Copy(state.Color)
+    }
+
+    fn AccountName(self) String {
+        const state = accountCalendarProviderGet(self.Id) else { return "" }
+        text.Copy(state.AccountName)
+    }
+
+    fn AccountId(self) String {
+        const state = accountCalendarProviderGet(self.Id) else { return "" }
+        text.Copy(state.Remote.AccountId)
+    }
+
+    fn ReadOnly(self) bool {
+        const state = accountCalendarProviderGet(self.Id) else { return true }
+        state.Remote.ReadOnly
+    }
+
+    fn IsVisible(self) bool {
+        const state = accountCalendarProviderGet(self.Id) else { return false }
+        state.Visible
+    }
+
+    fn SetIsVisible(self, value bool) void {
+        const state = accountCalendarProviderGet(self.Id) else { return }
+        if state.Visible == value { return }
+        state.Provider.SetIsVisible(value)
+    }
+
+    fn RememberVisibility(self) void {
+        const state = accountCalendarProviderGet(self.Id) else { return }
+        accountCalendarRememberVisibility(self.Id, state.Visible)
+    }
+
+    fn Offline(self) bool {
+        const state = accountCalendarProviderGet(self.Id) else { return false }
+        CalendarStatus(state.Remote).Offline
+    }
+
+    fn LastError(self) String {
+        const state = accountCalendarProviderGet(self.Id) else { return "" }
+        text.Copy(CalendarStatus(state.Remote).LastError)
+    }
+
+    fn GetEvents(self, start gio.DateTime, end gio.DateTime, $done fn($Result<col.Vec<sinty.CalendarEvent>, String>) void) void {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderGetEventsRaw(id, start, end, $done)
+    }
+
+    fn ImportFile(self, filePath String, $done fn($Result<void, String>) void) void {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderImportRaw(id, filePath, $done)
+    }
+
+    fn ExportFile(self, filePath String, $done fn($Result<void, String>) void) void {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderExportRaw(id, filePath, $done)
+    }
+
+    fn AddEvent(self, evt sinty.CalendarEvent) void {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderAddEventRaw(id, evt)
+    }
+
+    fn DeleteEvent(self, eventId String) void {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderDeleteEventRaw(id, eventId)
+    }
+
+    fn UpdateEvent(self, evt sinty.CalendarEvent) void {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderUpdateEventRaw(id, evt)
+    }
+
+    fn FindEvent(self, eventId String) Option<sinty.CalendarEvent> {
+        const id = text.Copy(self.Id)
+        accountCalendarProviderFindEventRaw(id, eventId)
+    }
+}
+
+/// provider as AccountCalendarProvider.
+fn AccountCalendarProviderFrom(provider sinty.CalendarProvider) Option<AccountCalendarProvider> {
+    if provider.Kind() != .Account { return .None }
+    const id = provider.Id()
+    var exists = false
+    accountCalendarProviders.Edit(fn(&table col.Map<accountCalendarProviderState>) bool capture(id, &exists) {
+        exists = table.Has(id)
+        true
+    })
+    if !exists { return .None }
+    .Some(AccountCalendarProvider { Id = text.Copy(id) })
+}
+
+fn accountCalendarsOps(id String) sinty.CalendarProviderOps {
+    const idGet = text.Copy(id)
+    const idImport = text.Copy(id)
+    const idVisibility = text.Copy(id)
+    const idAdd = text.Copy(id)
+    const idDelete = text.Copy(id)
+    const idUpdate = text.Copy(id)
+    const idFind = text.Copy(id)
+    const idExport = text.Copy(id)
+    sinty.CalendarProviderOps {
+        GetEvents = fn(start gio.DateTime, end gio.DateTime, $done fn($Result<col.Vec<sinty.CalendarEvent>, String>) void) void capture($idGet) {
+            accountCalendarProviderGetEventsRaw(idGet, start, end, $done)
+        }
+        ImportFile = fn(filePath String, $done fn($Result<void, String>) void) void capture($idImport) {
+            accountCalendarProviderImportRaw(idImport, filePath, $done)
+        }
+        VisibilityChanged = .Some(fn(value bool) void capture($idVisibility) {
+            accountCalendarProviderSetVisibleRaw(idVisibility, value)
+        })
+        AddEvent = .Some(fn(evt sinty.CalendarEvent) void capture($idAdd) {
+            accountCalendarProviderAddEventRaw(idAdd, evt)
+        })
+        DeleteEvent = .Some(fn(eventId String) void capture($idDelete) {
+            accountCalendarProviderDeleteEventRaw(idDelete, eventId)
+        })
+        UpdateEvent = .Some(fn(evt sinty.CalendarEvent) void capture($idUpdate) {
+            accountCalendarProviderUpdateEventRaw(idUpdate, evt)
+        })
+        FindEvent = .Some(fn(eventId String) Option<sinty.CalendarEvent> capture($idFind) {
+            accountCalendarProviderFindEventRaw(idFind, eventId)
+        })
+        ExportFile = .Some(fn(filePath String, $done fn($Result<void, String>) void) void capture($idExport) {
+            accountCalendarProviderExportRaw(idExport, filePath, $done)
+        })
+    }
+}
+
+fn accountCalendarsAddProvider(remote CalendarRemote) void {
+    const id = remote.ProviderId()
+    var exists = false
+    accountCalendars.Edit(fn(&table accountCalendarsState) bool capture(id, &exists) {
+        exists = table.Providers.Has(id)
+        true
+    })
+    if exists { return }
+    const color = remote.DisplayColor()
+    var accountName = text.Copy(remote.AccountId)
+    match sinty.AccountsManagerDefault().GetAccount(remote.AccountId) {
+        Some(account): { accountName = account.DisplayName() }
+        None: {}
+    }
+    var visible = true
+    match accountCalendarLoadVisibility(id) {
+        Some(found): { visible = found }
+        None: {}
+    }
+    const ops = accountCalendarsOps(id)
+    const handle = sinty.NewCalendarProvider(id, remote.Name, color, visible, .Account, $ops)
+    var pendingState Option<sinty.CalendarProvider> = .Some(handle.Share())
+    accountCalendarProviders.Edit(fn(&table col.Map<accountCalendarProviderState>) void capture(id, remote, color, accountName, visible, &pendingState) {
+        const stored = replace pendingState with .None else { return }
+        table.Set(text.Copy(id), accountCalendarProviderState {
+            Remote = remote.Clone()
+            Id = text.Copy(id)
+            Color = text.Copy(color)
+            Visible = visible
+            AccountName = text.Copy(accountName)
+            Provider = stored
+            Parsed = col.NewMap<col.Vec<sinty.CalendarEvent>>()
+            ParsedFrom = col.NewMap<String>()
+        })
+    })
+    var pendingMap Option<sinty.CalendarProvider> = .Some(handle.Share())
+    var manager = sinty.CalendarManagerDefault()
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(id, &pendingMap, &manager) {
+        const stored = replace pendingMap with .None else { return }
+        table.Providers.Set(text.Copy(id), $stored)
+        manager = table.Manager
+    })
+    manager.RegisterProvider(handle)
+}
+
+fn accountCalendarsDropProvider(id String) void {
+    var handleOpt Option<sinty.CalendarProvider> = .None
+    var manager = sinty.CalendarManagerDefault()
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(id, &handleOpt, &manager) {
+        const removed = table.Providers.Remove(id)
+        manager = table.Manager
+        match removed {
+            Some(handle): { handleOpt = .Some(handle) }
+            None: {}
+        }
+    })
+    match handleOpt {
+        Some(handle): { manager.UnregisterProvider(handle.Id()) }
+        None: {}
+    }
+    discard accountCalendarProviders.Edit(fn(&table col.Map<accountCalendarProviderState>) Option<accountCalendarProviderState> capture(id) {
+        table.Remove(id)
+    })
+}
+
+fn accountCalendarsReconcile() void {
+    var desired = col.NewMap<CalendarRemote>()
+    calendarRead<bool>(fn(&state calendarTrackerState) bool capture(&desired) {
+        state.sets.Each(fn(account String, set calendarSet) void capture(&desired) {
+                if text.ByteLen(set.discovered) == 0 { return }
+                const remotes = calendarDescriptors(account, set.discovered)
+                remotes.Each(fn(index i32, remote CalendarRemote) void capture(&desired) {
+                        discard index
+                        const key = remote.ProviderId()
+                        desired.Set(text.Copy(key), remote.Clone())
+                    })
+            })
+        true
+    })
+    var stale = col.NewVec<String>()
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(&desired, &stale) {
+        table.Providers.Each(fn(id String, handle sinty.CalendarProvider) void capture(&desired, &stale) {
+                discard handle
+                if !desired.Has(id) { stale.Push(text.Copy(id)) }
+            })
+    })
+    stale.Each(fn(index i32, id String) void {
+        discard index
+        accountCalendarsDropProvider(id)
+    })
+    var missing = col.NewVec<CalendarRemote>()
+    desired.Each(fn(key String, remote CalendarRemote) void capture(&missing) {
+        var exists = false
+        accountCalendars.Edit(fn(&table accountCalendarsState) bool capture(key, &exists) {
+                exists = table.Providers.Has(key)
+                true
+            })
+        if !exists { missing.Push(remote.Clone()) }
+    })
+    missing.Each(fn(index i32, remote CalendarRemote) void {
+        discard index
+        accountCalendarsAddProvider(remote)
+    })
+}
+
+fn accountCalendarsRefreshAccounts() void {
+    const reply = calendarAccountCall("ListAccounts", sinty.VariantTuple0())
+    match reply {
+        Ok(value): {
+            if value.Is("(aa{sv})") && value.Len() > 0 {
+                discard TrackAccountCalendars(value.At(0))
+            }
+        }
+        Err(_): {}
+    }
+    accountCalendarsReconcile()
+}
+
+fn accountCalendarsStatusChanged() void {
+    accountCalendarsReconcile()
+    var handles = col.NewVec<sinty.CalendarProvider>()
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(&handles) {
+        table.Providers.Each(fn(id String, handle sinty.CalendarProvider) void capture(&handles) {
+                discard id
+                handles.Push(handle.Share())
+            })
+    })
+    handles.Each(fn(index i32, handle sinty.CalendarProvider) void {
+        discard index
+        const copy = handle.Share()
+        copy.EmitEventsChanged()
+    })
+}
+
+fn accountCalendarsOnAccountsChanged(account sinty.Account) void {
+    discard account
+    accountCalendarsRefreshAccounts()
+}
+
+/// Registers the calendars of every online account with the manager.
+fn AccountCalendarsRegisterAll(manager sinty.CalendarManager) void {
+    var already = false
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(&already, manager) {
+        if table.Started {
+            already = true
+            return
+        }
+        table.Started = true
+        table.Manager = manager
+    })
+    if already { return }
+    const statusId = ConnectCalendarStatus(fn() void { accountCalendarsStatusChanged() })
+    const accounts = sinty.AccountsManagerDefault()
+    const addedId = accounts.OnAccountAdded(fn(account sinty.Account) void { accountCalendarsOnAccountsChanged(account) })
+    const removedId = accounts.OnAccountRemoved(fn(account sinty.Account) void { accountCalendarsOnAccountsChanged(account) })
+    const changedId = accounts.OnAccountChanged(fn(account sinty.Account) void { accountCalendarsOnAccountsChanged(account) })
+    const reloadedId = accounts.OnReloaded(fn() void { accountCalendarsRefreshAccounts() })
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(statusId, addedId, removedId, changedId, reloadedId) {
+        table.StatusHandler = statusId
+        table.AddedHandler = addedId
+        table.RemovedHandler = removedId
+        table.ChangedHandler = changedId
+        table.ReloadedHandler = reloadedId
+    })
+    accountCalendarsRefreshAccounts()
+}
+
+/// Syncs every online calendar now.
+fn AccountCalendarsRefreshOnline() void {
+    RefreshAccountCalendars()
+}
+
+fn AccountCalendarsStop() void {
+    StopAccountCalendars()
+    const statusId = accountCalendars.Edit(fn(&table accountCalendarsState) i32 {
+        const id = table.StatusHandler
+        table.StatusHandler = 0
+        id
+    })
+    DisconnectCalendarStatus(statusId)
+    const accounts = sinty.AccountsManagerDefault()
+    accountCalendars.Edit(fn(&table accountCalendarsState) void capture(accounts) {
+        if table.AddedHandler > 0 { accounts.DisconnectAccountAdded(table.AddedHandler) }
+        if table.RemovedHandler > 0 { accounts.DisconnectAccountRemoved(table.RemovedHandler) }
+        if table.ChangedHandler > 0 { accounts.DisconnectAccountChanged(table.ChangedHandler) }
+        if table.ReloadedHandler > 0 { accounts.DisconnectReloaded(table.ReloadedHandler) }
+        table.AddedHandler = 0
+        table.RemovedHandler = 0
+        table.ChangedHandler = 0
+        table.ReloadedHandler = 0
+        table.Started = false
+    })
+}

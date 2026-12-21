@@ -1,40 +1,263 @@
 package sinty
 
+import sinty.collections as col
+import std.format
 import std.text
+import texts
 
+/// Dbusmenu.MENUITEM_EVENT_ACTIVATED.
 fn DbusmenuMenuitemEventActivated() String { "clicked" }
 
+/// Dbusmenu.MENUITEM_EVENT_OPENED.
+fn DbusmenuMenuitemEventOpened() String { "opened" }
+
+/// Dbusmenu.MENUITEM_EVENT_CLOSED.
+fn DbusmenuMenuitemEventClosed() String { "closed" }
+
+struct dbusmenuItemState {
+    id i32
+    label String
+    enabled bool
+    visible bool
+    childDisplay String
+    shortcut Option<Variant>
+    children col.Vec<i32>
+}
+
+struct dbusmenuClientState {
+    root i32
+    items col.Map<dbusmenuItemState>
+}
+
+@threadlocal
+var dbusmenuClientStates col.Map<dbusmenuClientState> = col.NewMap<dbusmenuClientState>()
+
+/// Dbusmenu.Client: follows the com.canonical.dbusmenu menu exported by one application.
 struct DbusmenuClient {
     key String
-    fn GetRoot(self) Option<DbusmenuMenuitem> { .None }
+    busName String
+    objectPath String
+
+    fn Clone(self) DbusmenuClient {
+        DbusmenuClient { key = text.Copy(self.key) busName = text.Copy(self.busName) objectPath = text.Copy(self.objectPath) }
+    }
+
+    /// Dbusmenu.Client.get_root: the root menu item, fetched with GetLayout.
+    fn GetRoot(self) Option<DbusmenuMenuitem> {
+        const bus = SessionBus() else { return .None }
+        const reply = bus.CallSync(
+            self.busName,
+            self.objectPath,
+            "com.canonical.dbusmenu",
+            "GetLayout",
+            VariantTuple3(VariantInt32(0), VariantInt32(-1), VariantStrings(texts.NewList())),
+            1200
+        ) else {
+            return .None
+        }
+        if !reply.Is("(u(ia{sv}av))") return .None
+        var nodes = col.NewVec<dbusmenuItemState>()
+        const rootId = dbusmenuParseNode(reply.At(1), &nodes)
+        dbusmenuClientStates.Edit(fn(&clients col.Map<dbusmenuClientState>) void capture(self, &nodes, rootId) {
+            discard clients.Edit(self.key, fn(&state dbusmenuClientState) void capture(&nodes, rootId) {
+                state.root = rootId
+                state.items.Clear()
+                var index = 0
+                while index < nodes.Len() {
+                    const item = nodes.Take(index)
+                    state.items.Set(format.I32(item.id), $item)
+                    index += 1
+                }
+            })
+        })
+        .Some(DbusmenuMenuitem { key = text.Copy(self.key) busName = text.Copy(self.busName) objectPath = text.Copy(self.objectPath) id = rootId })
+    }
 }
 
+/// Dbusmenu.Client(bus_name, object_path).
 fn NewDbusmenuClient(busName String, objectPath String) DbusmenuClient {
-    DbusmenuClient { key = text.Copy(busName + objectPath) }
+    const key = busName + "\n" + objectPath
+    dbusmenuClientStates.Edit(fn(&clients col.Map<dbusmenuClientState>) void capture(key) {
+        if clients.Has(key) return
+        const initial = dbusmenuClientState { root = -1 items = col.NewMap<dbusmenuItemState>() }
+        clients.Set(key, $initial)
+    })
+    DbusmenuClient { key = text.Copy(key) busName = text.Copy(busName) objectPath = text.Copy(objectPath) }
 }
 
+fn dbusmenuParseNode(node Variant, &nodes col.Vec<dbusmenuItemState>) i32 {
+    const id = node.At(0).Int32()
+    const props = node.At(1)
+    var item = dbusmenuItemState {
+        id = id
+        label = props.LookupText("label", "")
+        enabled = props.LookupBool("enabled", true)
+        visible = props.LookupBool("visible", true)
+        childDisplay = props.LookupText("children-display", "")
+        shortcut = .None
+        children = col.NewVec<i32>()
+    }
+    match props.Lookup("shortcut") {
+        Some(value): { item.shortcut = .Some(value.Copy()) }
+        None: {}
+    }
+    const children = node.At(2)
+    var index = 0
+    while index < children.Len() {
+        const child = children.At(index).Unboxed()
+        index += 1
+        if !child.Is("(ia{sv}av)") continue
+        const childId = dbusmenuParseNode(child, &nodes)
+        item.children.Push(childId)
+    }
+    const result = item
+    nodes.Push($result)
+    id
+}
+
+/// Dbusmenu.Menuitem: one entry of the remote menu tree.
 struct DbusmenuMenuitem {
     key String
     busName String
     objectPath String
     id i32
-    fn GetId(self) i32 { self.id }
-    fn Label(self) String { "" }
-    fn Enabled(self) bool { true }
-    fn Visible(self) bool { true }
-    fn ChildDisplay(self) String { "" }
-    fn Shortcut(self) Option<Variant> { .None }
-    fn HandleEvent(self, event String, value Variant, timestamp u32) void {
-        discard event
-        discard value
-        discard timestamp
+
+    fn Clone(self) DbusmenuMenuitem {
+        DbusmenuMenuitem { key = text.Copy(self.key) busName = text.Copy(self.busName) objectPath = text.Copy(self.objectPath) id = self.id }
     }
-    fn SendAboutToShow(self) void {}
+
+    /// Dbusmenu.Menuitem.get_id.
+    fn GetId(self) i32 { self.id }
+
+
+    /// Dbusmenu.Menuitem.property_get(label).
+    fn Label(self) String {
+        var result = ""
+        discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(self, &result) {
+            discard menus.Visit(self.key, fn(client dbusmenuClientState) void capture(self, &result) {
+                discard client.items.Visit(format.I32(self.id), fn(item dbusmenuItemState) void capture(&result) {
+                    result = text.Copy(item.label)
+                })
+            })
+            0
+        })
+        result
+    }
+
+    /// Dbusmenu.Menuitem.property_get_bool(enabled).
+    fn Enabled(self) bool {
+        var result = false
+        discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(self, &result) {
+            discard menus.Visit(self.key, fn(client dbusmenuClientState) void capture(self, &result) {
+                discard client.items.Visit(format.I32(self.id), fn(item dbusmenuItemState) void capture(&result) {
+                    result = item.enabled
+                })
+            })
+            0
+        })
+        result
+    }
+
+    /// Dbusmenu.Menuitem.property_get_bool(visible).
+    fn Visible(self) bool {
+        var result = false
+        discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(self, &result) {
+            discard menus.Visit(self.key, fn(client dbusmenuClientState) void capture(self, &result) {
+                discard client.items.Visit(format.I32(self.id), fn(item dbusmenuItemState) void capture(&result) {
+                    result = item.visible
+                })
+            })
+            0
+        })
+        result
+    }
+
+    /// Dbusmenu.Menuitem.property_get(child-display).
+    fn ChildDisplay(self) String {
+        var result = ""
+        discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(self, &result) {
+            discard menus.Visit(self.key, fn(client dbusmenuClientState) void capture(self, &result) {
+                discard client.items.Visit(format.I32(self.id), fn(item dbusmenuItemState) void capture(&result) {
+                    result = text.Copy(item.childDisplay)
+                })
+            })
+            0
+        })
+        result
+    }
+
+    /// Dbusmenu.Menuitem.property_get_variant(shortcut).
+    fn Shortcut(self) Option<Variant> {
+        var result Option<Variant> = .None
+        discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(self, &result) {
+            discard menus.Visit(self.key, fn(client dbusmenuClientState) void capture(self, &result) {
+                discard client.items.Visit(format.I32(self.id), fn(item dbusmenuItemState) void capture(&result) {
+                    result = copyOptionalVariant(item.shortcut)
+                })
+            })
+            0
+        })
+        result
+    }
+
+    /// Dbusmenu.Menuitem.handle_event: sends the Event method for this item.
+    fn HandleEvent(self, event String, value Variant, timestamp u32) void {
+        const bus = SessionBus() else { return }
+        var args = NewVariantBuilder("(isvu)")
+        args.Add(VariantInt32(self.id))
+        args.Add(VariantText(event))
+        args.Add(VariantBoxed(value))
+        args.Add(VariantUint32(timestamp))
+        bus.Call(self.busName, self.objectPath, "com.canonical.dbusmenu", "Event", args.End(), 1000,
+            fn(reply Option<Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+    }
+
+    /// Dbusmenu.Menuitem.send_about_to_show.
+    fn SendAboutToShow(self) void {
+        const bus = SessionBus() else { return }
+        bus.Call(self.busName, self.objectPath, "com.canonical.dbusmenu", "AboutToShow",
+            VariantTuple1(VariantInt32(self.id)), 1000,
+            fn(reply Option<Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+    }
 }
 
-fn DbusmenuMenuitemChildCount(item DbusmenuMenuitem) i32 { discard item 0 }
+/// Dbusmenu.Menuitem.get_children count.
+fn DbusmenuMenuitemChildCount(item DbusmenuMenuitem) i32 {
+    var count = 0
+    discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(item, &count) {
+        discard menus.Visit(item.key, fn(client dbusmenuClientState) void capture(item, &count) {
+            discard client.items.Visit(format.I32(item.id), fn(state dbusmenuItemState) void capture(&count) {
+                count = state.children.Len()
+            })
+        })
+        0
+    })
+    count
+}
+
+/// Dbusmenu.Menuitem.get_children entry at index.
 fn DbusmenuMenuitemChild(item DbusmenuMenuitem, itemIndex i32) Option<DbusmenuMenuitem> {
-    discard item
-    discard itemIndex
-    .None
+    if itemIndex < 0 return .None
+    var childId i32 = -1
+    var found = false
+    discard dbusmenuClientStates.With(fn(menus col.Map<dbusmenuClientState>) i32 capture(item, itemIndex, &childId, &found) {
+        discard menus.Visit(item.key, fn(client dbusmenuClientState) void capture(item, itemIndex, &childId, &found) {
+            discard client.items.Visit(format.I32(item.id), fn(state dbusmenuItemState) void capture(itemIndex, &childId, &found) {
+                if itemIndex >= state.children.Len() return
+                state.children.Visit(itemIndex, fn(value i32) void capture(&childId, &found) {
+                    childId = value
+                    found = true
+                })
+            })
+        })
+        0
+    })
+    if !found return .None
+    .Some(DbusmenuMenuitem { key = text.Copy(item.key) busName = text.Copy(item.busName) objectPath = text.Copy(item.objectPath) id = childId })
 }
