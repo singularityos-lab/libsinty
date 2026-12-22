@@ -1,0 +1,352 @@
+package sinty.services
+
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as sjson
+import sinty.xml as xml
+import std.json as json
+import std.path
+import std.text
+import texts
+
+// Address books of one account share the mirror format with its calendars.
+fn contactsDirectory(id String) String {
+    const events = AccountCalendarDirectory(id)
+    if events == "" return ""
+    path.Join(gio.PathDirname(events), "contacts")
+}
+
+fn contactsProfile(row sinty.Variant) sinty.Variant {
+    var fields = sinty.NewVariantBuilder("a{sv}")
+    var i = 0
+    while i < row.Len() {
+        const entry = row.At(i)
+        i += 1
+        const key = entry.At(0).Text()
+        if key == "content" continue
+        const value = row.Lookup(key) else { continue }
+        fields.AddEntry(key, value)
+    }
+    fields.AddEntry("content", sinty.VariantText("contacts"))
+    fields.End()
+}
+
+fn contactsAccounts() col.Vec<sinty.Variant> {
+    var found = col.NewVec<sinty.Variant>()
+    const reply = calendarAccountCall("ListAccounts", sinty.VariantTuple0()) else { return found }
+    if !reply.Is("(aa{sv})") return found
+    const rows = reply.At(0)
+    var i = 0
+    while i < rows.Len() {
+        const account = contactsProfile(rows.At(i))
+        i += 1
+        if contactsCapable(account) { found.Push($account) }
+    }
+    found
+}
+
+// Accounts that need attention keep showing what was synced before.
+fn contactsCapable(account sinty.Variant) bool {
+    if contactsDirectory(account.LookupText("id", "")) == "" return false
+    for key in ["capabilities", "enabled"] {
+        const values = account.Lookup(key) else { return false }
+        if !values.Is("as") || !values.Strings().Contains("contacts") return false
+    }
+    true
+}
+
+fn bookRequest(fields String) String {
+    "<d:propfind" + bookPrefix() + "><d:prop>" + fields + "</d:prop></d:propfind>"
+}
+
+fn bookPrefix() String { " xmlns:d=\"DAV:\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\"" }
+
+fn bookIs(doc xml.Tree, row i32) bool {
+    const types = davProperty(doc, row, "resourcetype")
+    types >= 0 && doc.Child(types, "addressbook") >= 0
+}
+
+fn bookList(account sinty.Variant, url String, depth String) Result<col.Vec<CalendarRemote>, CalendarSyncError> {
+    const doc = davRead(account, url, depth, "PROPFIND", bookRequest("<d:resourcetype/><d:displayname/>" +
+        "<d:current-user-privilege-set/>")) else problem { return .Err($problem) }
+    var books = col.NewVec<CalendarRemote>()
+    var node = doc.First(doc.Root)
+    while node >= 0 {
+        const row = node
+        node = doc.Next(node)
+        if !bookIs(doc, row) continue
+        const href = davHref(doc, row)
+        if href == "" continue
+        var address = calendarResolve(url, href)
+        if !text.EndsWith(address, "/") { address += "/" }
+        if calendarOrigin(address) != calendarOrigin(url) {
+            return .Err(calendarError("Invalid address book address"))
+        }
+        books.Push(CalendarRemote {
+            AccountId = account.LookupText("id", "") Kind = "carddav" Url = address RemoteId = ""
+            Name = davName(doc, row, href) Color = "" ReadOnly = davReadOnly(doc, row)
+        })
+    }
+    .Ok($books)
+}
+
+fn bookDiscover(account sinty.Variant, start String) Result<col.Vec<CalendarRemote>, CalendarSyncError> {
+    var url = text.Copy(start)
+    var attempt = 0
+    while attempt < 3 {
+        const first = attempt == 0
+        attempt += 1
+        const read = davRead(account, url, "0", "PROPFIND", bookRequest("<d:resourcetype/>" +
+            "<d:current-user-principal/><a:addressbook-home-set/>"))
+        const doc = match read {
+            Ok(found): found
+            Err(problem): {
+                if !first || problem.Offline { return .Err(problem) }
+                url = calendarResolve(start, "/.well-known/carddav")
+                continue
+            }
+        }
+        var home = ""
+        var principal = ""
+        var direct = false
+        var node = doc.First(doc.Root)
+        while node >= 0 {
+            const row = node
+            node = doc.Next(node)
+            if doc.Local(row) != "response" continue
+            if bookIs(doc, row) { direct = true }
+            const shelf = davHref(doc, davProperty(doc, row, "addressbook-home-set"))
+            if shelf != "" { home = calendarResolve(url, shelf) }
+            const user = davHref(doc, davProperty(doc, row, "current-user-principal"))
+            if user != "" { principal = calendarResolve(url, user) }
+        }
+        if direct { return bookList(account, url, "0") }
+        if home != "" { return bookList(account, home, "1") }
+        if principal == "" && first {
+            url = calendarResolve(start, "/.well-known/carddav")
+            continue
+        }
+        if principal == "" || principal == url break
+        url = text.Copy(principal)
+    }
+    .Err(calendarError("The server does not offer contacts"))
+}
+
+fn bookFetch(account sinty.Variant, base String) Result<col.Vec<CalendarItem>, CalendarSyncError> {
+    const index = davRead(account, base, "1", "PROPFIND", bookRequest("<d:getetag/><d:resourcetype/>")) else problem {
+        return .Err($problem)
+    }
+    var links = texts.NewList()
+    var node = index.First(index.Root)
+    while node >= 0 {
+        const row = node
+        node = index.Next(node)
+        if index.Local(row) != "response" continue
+        const types = davProperty(index, row, "resourcetype")
+        if types >= 0 && index.Child(types, "collection") >= 0 continue
+        const raw = davHref(index, row)
+        if davItemPath(base, raw) != "" { links.Append($raw) }
+    }
+    var items = col.NewVec<CalendarItem>()
+    var i = 0
+    while i < links.Len() {
+        var request = "<a:addressbook-multiget" + bookPrefix() + "><d:prop><d:getetag/><a:address-data/></d:prop>"
+        const end = i + 50
+        while i < end && i < links.Len() {
+            request += "<d:href>" + gio.MarkupEscapeText(links.At(i)) + "</d:href>"
+            i += 1
+        }
+        const doc = davRead(account, base, "1", "REPORT", request + "</a:addressbook-multiget>") else problem {
+            return .Err($problem)
+        }
+        var row = doc.First(doc.Root)
+        while row >= 0 {
+            const href = davItemPath(base, davHref(doc, row))
+            const data = davValue(doc, row, "address-data")
+            if href != "" && data != "" { items.Push(calendarReceived(href, davValue(doc, row, "getetag"), data)) }
+            row = doc.Next(row)
+        }
+    }
+    .Ok($items)
+}
+
+fn graphTexts(&row json.Object, key String) texts.List {
+    var values = texts.NewList()
+    var list = match sjson.TakeArray(&row, key) {
+        Some(found): found
+        None: { return values }
+    }
+    while true {
+        const item = match list.PopFront() {
+            Some(found): found
+            None: { break }
+        }
+        match $item {
+            Object(fields): {
+                var entry = fields
+                const address = sjson.TakeText(&entry, "address", "")
+                if address != "" { values.Append($address) }
+            }
+            Text(value): { if value != "" { values.Append($value) } }
+            _: {}
+        }
+    }
+    values
+}
+
+fn cardValues(&card Component, name String, kind String, values texts.List) void {
+    var i = 0
+    while i < values.Len() {
+        var line = NewContentLine(name, ContentLineEscapeText(values.At(i)))
+        line.SetParam("TYPE", kind)
+        card.Lines.Push($line)
+        i += 1
+    }
+}
+
+fn graphAddress(&card Component, &row json.Object, key String, kind String) void {
+    var place = match sjson.TakeObject(&row, key) {
+        Some(found): found
+        None: { return }
+    }
+    const street = sjson.TakeText(&place, "street", "")
+    const city = sjson.TakeText(&place, "city", "")
+    const code = sjson.TakeText(&place, "postalCode", "")
+    if street == "" && city == "" && code == "" return
+    var line = NewContentLine("ADR", ";;" + ContentLineEscapeText(street) + ";" + ContentLineEscapeText(city) + ";" +
+        ContentLineEscapeText(sjson.TakeText(&place, "state", "")) + ";" + ContentLineEscapeText(code) + ";" +
+        ContentLineEscapeText(sjson.TakeText(&place, "countryOrRegion", "")))
+    line.SetParam("TYPE", kind)
+    card.Lines.Push($line)
+}
+
+fn graphCard(&row json.Object, id String) String {
+    var card = NewComponent("VCARD")
+    card.AddValue("VERSION", "3.0")
+    card.SetText("UID", id)
+    const given = sjson.TakeText(&row, "givenName", "")
+    const family = sjson.TakeText(&row, "surname", "")
+    const middle = sjson.TakeText(&row, "middleName", "")
+    var name = sjson.TakeText(&row, "displayName", "")
+    if name == "" { name = texts.Trim(given + " " + family) }
+    card.SetText("FN", name)
+    card.SetValue("N", ContentLineEscapeText(family) + ";" + ContentLineEscapeText(given) + ";" +
+        ContentLineEscapeText(middle) + ";;")
+    const nick = sjson.TakeText(&row, "nickName", "")
+    if nick != "" { card.SetText("NICKNAME", nick) }
+    cardValues(&card, "EMAIL", "INTERNET", graphTexts(&row, "emailAddresses"))
+    const mobile = sjson.TakeText(&row, "mobilePhone", "")
+    if mobile != "" { cardValues(&card, "TEL", "CELL", texts.Split(mobile, 10)) }
+    cardValues(&card, "TEL", "WORK", graphTexts(&row, "businessPhones"))
+    cardValues(&card, "TEL", "HOME", graphTexts(&row, "homePhones"))
+    const company = sjson.TakeText(&row, "companyName", "")
+    if company != "" { card.SetText("ORG", company) }
+    const job = sjson.TakeText(&row, "jobTitle", "")
+    if job != "" { card.SetText("TITLE", job) }
+    const note = sjson.TakeText(&row, "personalNotes", "")
+    if note != "" { card.SetText("NOTE", note) }
+    const birthday = sjson.TakeText(&row, "birthday", "")
+    if text.ByteLen(birthday) >= 10 { card.SetValue("BDAY", texts.Slice(birthday, 0, 10)) }
+    graphAddress(&card, &row, "homeAddress", "HOME")
+    graphAddress(&card, &row, "businessAddress", "WORK")
+    card.ToText()
+}
+
+fn graphContacts(account sinty.Variant, base String) Result<col.Vec<CalendarItem>, CalendarSyncError> {
+    var items = col.NewVec<CalendarItem>()
+    const count = graphPages(account, base + "me/contacts?$top=100", fn(&row json.Object, id String) bool capture(&items) {
+        const tag = sjson.TakeText(&row, "@odata.etag", "")
+        items.Push(calendarReceived(id, tag, graphCard(&row, id)))
+        true
+    }) else problem { return .Err($problem) }
+    discard count
+    .Ok($items)
+}
+
+fn contactsBooks(account sinty.Variant) Result<col.Vec<CalendarRemote>, CalendarSyncError> {
+    const base = calendarBase(account)
+    if base == "" { return .Err(calendarError("The account has no address book")) }
+    if calendarApi(account) != "graph" { return bookDiscover(account, base) }
+    var books = col.NewVec<CalendarRemote>()
+    books.Push(CalendarRemote {
+        AccountId = account.LookupText("id", "") Kind = "graph-contacts" Url = text.Copy(base) RemoteId = "contacts"
+        Name = i18n.Tr("Contacts") Color = "" ReadOnly = false
+    })
+    .Ok($books)
+}
+
+// Edits waiting in the mirror belong to the app that made them and survive the refresh.
+fn contactsSync(account sinty.Variant) void {
+    if !calendarEnabled(account) return
+    const books = contactsBooks(account) else { return }
+    if !calendarWriteIndex(account.LookupText("id", ""), books) return
+    var i = 0
+    while i < books.Len() {
+        const book = col.At(books, i)
+        i += 1
+        const read = if book.Kind == "carddav" { bookFetch(account, book.Url) } else { graphContacts(account, book.Url) }
+        const items = read else { continue }
+        discard calendarEditMirror(book, fn(&mirror calendarMirror) void capture($items) { calendarMerge(&mirror, items) })
+    }
+}
+
+fn contactsMirrored(id String) texts.List {
+    var cards = texts.NewList()
+    const directory = contactsDirectory(id)
+    const index = calendarReadIndex(path.Join(directory, "collections.json"))
+    const books = calendarDescriptors(id, index)
+    var i = 0
+    while i < books.Len() {
+        var book = col.At(books, i)
+        i += 1
+        if book.Kind == "dav" { book.Kind = "carddav" }
+        AccountCalendarItems(book).Each(fn(index i32, item CalendarItem) void capture(&cards) {
+            discard index
+            cards.Append(text.Copy(item.Data))
+        })
+    }
+    cards
+}
+
+@threadlocal
+var contactsRefreshed i64 = 0
+
+fn contactsRefresh() void {
+    const now = gio.GetMonotonicTime()
+    const due = contactsRefreshed.Edit(fn(&last i64) bool capture(now) {
+        if last != 0 && now - last < 300000000 return false
+        last = now
+        true
+    })
+    if !due return
+    discard sinty.RunWithResult<bool>(fn() bool {
+        contactsAccounts().Each(fn(index i32, account sinty.Variant) void {
+            discard index
+            contactsSync(account)
+        })
+        true
+    }, fn(finished bool) void { discard finished })
+}
+
+/// Reads the vCards of every account that shares its contacts, then refreshes them from the servers.
+fn LoadAccountContacts($done fn(texts.List) void) void {
+    const started = sinty.RunWithResult<texts.List>(fn() texts.List {
+        var cards = texts.NewList()
+        contactsAccounts().Each(fn(index i32, account sinty.Variant) void capture(&cards) {
+            discard index
+            const found = contactsMirrored(account.LookupText("id", ""))
+            var i = 0
+            while i < found.Len() {
+                cards.Append(found.At(i))
+                i += 1
+            }
+        })
+        cards
+    }, fn(cards texts.List) void capture($done) {
+        done(cards)
+        contactsRefresh()
+    })
+    discard started
+}
