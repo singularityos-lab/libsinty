@@ -308,15 +308,64 @@ fn deferBusPacket(connection BusConnection, $packet busPacket) void {
     })
 }
 
+/// Milliseconds a blocking call without its own limit waits, so a stuck service cannot hold the interface.
+fn blockingBusLimit() i32 { 5000 }
+
+/// Milliseconds a service that left a blocking call unanswered is not asked again that way.
+fn stalledBusWindow() i64 { 30000 }
+
+@threadlocal
+var stalledBusNames col.Map<i64> = col.NewMap<i64>()
+
+fn stalledBusKey(connection BusConnection, name String) String {
+    format.U64(connection.id) + " " + name
+}
+
+fn busNameStalled(connection BusConnection, name String) bool {
+    const key = stalledBusKey(connection, name)
+    const now = monotonicMicros()
+    stalledBusNames.Edit(fn(&names col.Map<i64>) bool capture(key, now) {
+        var until i64 = 0
+        discard names.Visit(key, fn(value i64) void capture(&until) { until = value })
+        if until == 0 return false
+        if now < until return true
+        discard names.Remove(key)
+        false
+    })
+}
+
+fn markBusNameStalled(connection BusConnection, name String) void {
+    if name == "" || name == "org.freedesktop.DBus" return
+    const key = stalledBusKey(connection, name)
+    const until = monotonicMicros() + stalledBusWindow() * 1000
+    stalledBusNames.Edit(fn(&names col.Map<i64>) void capture(key, until) { names.Set(key, until) })
+}
+
+/// Blocks for the reply of name; a call with no limit gives up early and skips a name that just stalled.
+fn blockingBusCall(connection BusConnection, name String, $message own dbus.Message, limit i32) Result<Variant, String> {
+    if limit >= 0 return synchronousBusCall(connection, $message, limit)
+    if busNameStalled(connection, name) return .Err(busTimeoutText())
+    const reply = synchronousBusCall(connection, $message, blockingBusLimit())
+    match reply {
+        Ok(value): .Ok(value)
+        Err(problem): {
+            if problem == busTimeoutText() { markBusNameStalled(connection, name) }
+            .Err(problem)
+        }
+    }
+}
+
+fn busTimeoutText() String { "D-Bus call timed out" }
+
 fn synchronousBusCall(connection BusConnection, $message own dbus.Message, limit i32) Result<Variant, String> {
     const serial = sendBus(connection, $message) else problem { return .Err(problem) }
-    const delay = if limit < 0 { 25000 } else { limit }
+    const delay = limit
     const deadline = monotonicMicros() + i64.From(delay) * 1000
     while true {
         const left = deadline - monotonicMicros()
         const duration = u64.From(left) else { 0 }
         const packet = nextBusPacket(connection, duration * 1000) else {
-            return .Err("D-Bus call timed out")
+            return .Err(busTimeoutText())
         }
         match packet {
             Disconnected(problem): {
@@ -329,7 +378,7 @@ fn synchronousBusCall(connection BusConnection, $message own dbus.Message, limit
                     if reply.IsReturn() return .Ok(busArguments(reply))
                 }
                 deferBusPacket(connection, .Packet($reply))
-                if monotonicMicros() >= deadline return .Err("D-Bus call timed out")
+                if monotonicMicros() >= deadline return .Err(busTimeoutText())
             }
         }
     }
