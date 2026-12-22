@@ -2,7 +2,6 @@ package sinty.services
 
 import sinty
 import sinty.collections as col
-import std.collections
 import std.text
 import sit.gio as gio
 
@@ -37,15 +36,6 @@ fn homeDeviceCopy(d HomeDevice) HomeDevice {
 
 fn homeSceneCopy(sc HomeScene) HomeScene {
     HomeScene { Id = text.Copy(sc.Id) Name = text.Copy(sc.Name) Icon = text.Copy(sc.Icon) }
-}
-
-fn homeBridgeCopy(b HomeBridge) HomeBridge {
-    HomeBridge {
-        Id = text.Copy(b.Id)
-        Kind = text.Copy(b.Kind)
-        Address = text.Copy(b.Address)
-        Status = text.Copy(b.Status)
-    }
 }
 
 struct homeHubState {
@@ -102,49 +92,78 @@ fn homeHubDeviceLookup(id String) Option<HomeDevice> {
     found
 }
 
-fn homeHubReload(bus sinty.Bus) void {
-    match ReadHomeState(bus) {
-        Some(state): {
-            var source = state
-            var rooms = col.NewVec<HomeRoom>()
-            var devices = col.NewVec<HomeDevice>()
-            var scenes = col.NewVec<HomeScene>()
-            while true {
-                const item = source.Rooms.Dequeue() else { break }
-                rooms.Push(homeRoomCopy(item))
-            }
-            while true {
-                const item = source.Devices.Dequeue() else { break }
-                devices.Push(homeDeviceCopy(item))
-            }
-            while true {
-                const item = source.Scenes.Dequeue() else { break }
-                scenes.Push(homeSceneCopy(item))
-            }
-            var pendingRooms Option<col.Vec<HomeRoom>> = .Some($rooms)
-            var pendingDevices Option<col.Vec<HomeDevice>> = .Some($devices)
-            var pendingScenes Option<col.Vec<HomeScene>> = .Some($scenes)
-            homeHub.Edit(fn(&s homeHubState) void capture(&pendingRooms, &pendingDevices, &pendingScenes) {
-                const roomList = replace pendingRooms with .None else { col.NewVec<HomeRoom>() }
-                const deviceList = replace pendingDevices with .None else { col.NewVec<HomeDevice>() }
-                const sceneList = replace pendingScenes with .None else { col.NewVec<HomeScene>() }
-                s.rooms = roomList
-                s.devices = deviceList
-                s.scenes = sceneList
-                s.available = true
-            })
-            homeHubEmitChanged()
-        }
-        None: {
-            homeHub.Edit(fn(&s homeHubState) void {
-                s.rooms.Clear()
-                s.devices.Clear()
-                s.scenes.Clear()
-                s.available = false
-            })
-            homeHubEmitChanged()
-        }
+/// Calls the hub without waiting; done gets the reply, or nothing and the error.
+fn homeHubCall(method String, parameters sinty.Variant, flags u32, limit i32, $done fn(Option<sinty.Variant>, String) void) void {
+    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { if s.available { s.bus } else { .None } }) else {
+        done(.None, gio.Gettext("The home hub is not running"))
+        return
     }
+    const remote = HomeHubRemote()
+    bus.CallWith(remote.Name, remote.Path, remote.Interface, method, parameters, flags, limit,
+        fn(reply Option<sinty.Variant>, failure String) void capture($done) {
+            match reply {
+                Some(found): done(.Some(found.Copy()), "")
+                None: done(.None, StripRemoteError(failure))
+            }
+        })
+}
+
+fn homeHubDo(method String, parameters sinty.Variant, flags u32, limit i32, $done fn(String) void) void {
+    homeHubCall(method, parameters, flags, limit, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        discard reply
+        done(problem)
+    })
+}
+
+fn homeHubLoad() void {
+    homeHubCall("GetState", sinty.VariantTuple0(), 0, 10000, fn(reply Option<sinty.Variant>, problem String) void {
+        discard problem
+        match reply {
+            Some(found): homeHubApply(found)
+            None: {}
+        }
+    })
+}
+
+fn homeHubApply(reply sinty.Variant) void {
+    var source = HomeStateOf(reply)
+    var rooms = col.NewVec<HomeRoom>()
+    var devices = col.NewVec<HomeDevice>()
+    var scenes = col.NewVec<HomeScene>()
+    while true {
+        const item = source.Rooms.Dequeue() else { break }
+        rooms.Push(homeRoomCopy(item))
+    }
+    while true {
+        const item = source.Devices.Dequeue() else { break }
+        devices.Push(homeDeviceCopy(item))
+    }
+    while true {
+        const item = source.Scenes.Dequeue() else { break }
+        scenes.Push(homeSceneCopy(item))
+    }
+    var pendingRooms Option<col.Vec<HomeRoom>> = .Some($rooms)
+    var pendingDevices Option<col.Vec<HomeDevice>> = .Some($devices)
+    var pendingScenes Option<col.Vec<HomeScene>> = .Some($scenes)
+    homeHub.Edit(fn(&s homeHubState) void capture(&pendingRooms, &pendingDevices, &pendingScenes) {
+        const roomList = replace pendingRooms with .None else { col.NewVec<HomeRoom>() }
+        const deviceList = replace pendingDevices with .None else { col.NewVec<HomeDevice>() }
+        const sceneList = replace pendingScenes with .None else { col.NewVec<HomeScene>() }
+        s.rooms = roomList
+        s.devices = deviceList
+        s.scenes = sceneList
+    })
+    homeHubEmitChanged()
+}
+
+fn homeHubVanished() void {
+    homeHub.Edit(fn(&s homeHubState) void {
+        s.rooms.Clear()
+        s.devices.Clear()
+        s.scenes.Clear()
+        s.available = false
+    })
+    homeHubEmitChanged()
 }
 
 /// Singularity.Home.Hub.get_default.
@@ -158,13 +177,25 @@ fn HomeHubDefault() HomeHub {
         match sinty.SystemBus() {
             Some(bus): {
                 homeHub.Edit(fn(&s homeHubState) void capture(bus) { s.bus = .Some(bus) })
-                homeHubReload(bus)
-                discard WatchHomeHub(bus, fn(deviceId String, snapshot String) void capture(bus) {
-                    if deviceId == "" {
-                        homeHubReload(bus)
-                        return
-                    }
-                    homeHubEmitDoorbell(homeHubBell { Device = homeHubDeviceLookup(deviceId) Snapshot = text.Copy(snapshot) })
+                discard bus.WatchNameWith(HomeHubRemote().Name, fn(name String, owner String) void {
+                    discard name
+                    discard owner
+                    homeHub.Edit(fn(&s homeHubState) void { s.available = true })
+                    homeHubLoad()
+                }, fn(name String) void {
+                    discard name
+                    homeHubVanished()
+                })
+                discard WatchSignal(bus, HomeHubRemote(), "Changed", fn(parameters sinty.Variant) void {
+                    discard parameters
+                    homeHubLoad()
+                })
+                discard WatchSignal(bus, HomeHubRemote(), "Doorbell", fn(parameters sinty.Variant) void {
+                    const id = parameters.At(0).Text()
+                    homeHubEmitDoorbell(homeHubBell {
+                        Device = if id != "" { homeHubDeviceLookup(id) } else { .None }
+                        Snapshot = parameters.At(1).Text()
+                    })
                 })
             }
             None: {}
@@ -309,101 +340,82 @@ fn HomeHubDoorFor(self HomeHub, camera Option<HomeDevice>) Option<HomeDevice> {
     result
 }
 
-fn homeHubDone(bus sinty.Bus, method String, parameters sinty.Variant) String {
-    const remote = HomeHubRemote()
-    match bus.CallSync(remote.Name, remote.Path, remote.Interface, method, parameters, 10000) {
-        Ok(reply): {
-            discard reply
-            ""
-        }
-        Err(problem): { homeHubStripError(problem) }
-    }
+fn homeHubSet(id String, attrs sinty.Variant, $done fn(String) void) void {
+    homeHubDo("SetDevice", sinty.VariantTuple2(sinty.VariantText(id), attrs), 0, 10000, $done)
 }
-
-fn homeHubStripError(problem String) String { text.Copy(problem) }
 
 /// Singularity.Home.Hub.set_device.
 fn HomeHubSetDevice(self HomeHub, device HomeDevice, attrs sinty.Variant, $done fn(String) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(gio.Gettext("The home hub is not running"))
-        return
-    }
-    done(SetHomeDevice(bus, device.Id, attrs))
+    homeHubSet(device.Id, attrs, $done)
 }
 
 /// Singularity.Home.Hub.toggle.
 fn HomeHubToggle(self HomeHub, device HomeDevice, $done fn(String) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(gio.Gettext("The home hub is not running"))
-        return
-    }
-    done(ToggleHomeDevice(bus, device))
+    var attrs = sinty.NewVariantBuilder("a{sv}")
+    attrs.AddEntry("on", sinty.VariantBool(!device.On))
+    homeHubSet(device.Id, attrs.End(), $done)
 }
 
 /// Singularity.Home.Hub.move_device.
 fn HomeHubMoveDevice(self HomeHub, device HomeDevice, room String, $done fn(String) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(gio.Gettext("The home hub is not running"))
-        return
-    }
-    done(MoveHomeDevice(bus, device, room))
+    var attrs = sinty.NewVariantBuilder("a{sv}")
+    attrs.AddEntry("room", sinty.VariantText(room))
+    homeHubSet(device.Id, attrs.End(), $done)
 }
 
 /// Singularity.Home.Hub.activate_scene.
 fn HomeHubActivateScene(self HomeHub, scene HomeScene, $done fn(String) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(gio.Gettext("The home hub is not running"))
-        return
-    }
-    done(ActivateHomeScene(bus, scene.Id))
+    homeHubDo("ActivateScene", textTuple(scene.Id), 0, 10000, $done)
 }
+
+/// The D-Bus flag that lets the hub ask for an administrator.
+fn homeHubInteractive() u32 { 2 }
 
 /// Singularity.Home.Hub.list_bridges.
 fn HomeHubListBridges(self HomeHub, $done fn(Result<col.Vec<HomeBridge>, String>) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(.Err(gio.Gettext("The home hub is not running")))
-        return
-    }
-    var out = col.NewVec<HomeBridge>()
-    var bridges = HomeBridges(bus)
-    while true {
-        const item = bridges.Dequeue() else { break }
-        out.Push(homeBridgeCopy(item))
-    }
-    done(.Ok(out))
+    homeHubCall("ListBridges", sinty.VariantTuple0(), 0, 10000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+        match reply {
+            Some(found): {
+                var out = col.NewVec<HomeBridge>()
+                const rows = found.At(0)
+                var index = 0
+                while index < rows.Len() {
+                    const row = rows.At(index)
+                    index += 1
+                    out.Push(HomeBridge { Id = row.At(0).Text() Kind = row.At(1).Text() Address = row.At(2).Text() Status = row.At(3).Text() })
+                }
+                done(.Ok(out))
+            }
+            None: done(.Err(text.Copy(problem)))
+        }
+    })
 }
 
 /// Singularity.Home.Hub.add_bridge.
 fn HomeHubAddBridge(self HomeHub, kind String, address String, token String, $done fn(Result<String, String>) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(.Err(gio.Gettext("The home hub is not running")))
-        return
-    }
-    done(AddHomeBridge(bus, kind, address, token))
+    homeHubCall("AddBridge", sinty.VariantTuple3(sinty.VariantText(kind), sinty.VariantText(address), sinty.VariantText(token)),
+        homeHubInteractive(), 30000, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            match reply {
+                Some(found): done(.Ok(found.At(0).Text()))
+                None: done(.Err(text.Copy(problem)))
+            }
+        })
 }
 
 /// Singularity.Home.Hub.remove_bridge.
 fn HomeHubRemoveBridge(self HomeHub, id String, $done fn(String) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(gio.Gettext("The home hub is not running"))
-        return
-    }
-    done(RemoveHomeBridge(bus, id))
+    homeHubDo("RemoveBridge", textTuple(id), homeHubInteractive(), 30000, $done)
 }
 
 /// Singularity.Home.Hub.commission.
 fn HomeHubCommission(self HomeHub, bridge String, code String, $done fn(String) void) void {
     discard self
-    const bus = homeHub.Edit(fn(&s homeHubState) Option<sinty.Bus> { s.bus }) else {
-        done(gio.Gettext("The home hub is not running"))
-        return
-    }
-    done(CommissionHomeDevice(bus, bridge, code))
+    homeHubDo("Commission", sinty.VariantTuple2(sinty.VariantText(bridge), sinty.VariantText(code)), homeHubInteractive(), 300000, $done)
 }
