@@ -1,0 +1,197 @@
+package sinty.textrecognition
+
+import std.bytes
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import texts
+
+// Holds a live text view with its button and bar, and recognizes the text of
+// the shown image in the background while Live Text is on.
+struct LiveTextSession {
+    // The view to lay over the image.
+    View sit.CustomWidget
+    // The button and the bar.
+    Bar LiveTextBar
+
+    // Tells whether Live Text is on.
+    fn Active(self) bool {
+        self.Bar.Active()
+    }
+
+    // Turns Live Text on or off.
+    fn SetActive(self, active bool) void {
+        self.Bar.SetActive(active)
+    }
+
+    // Changes the image, or takes it away.
+    fn SetTexture(self, texture Option<sit.Texture>) void {
+        editSession(self.View, fn(&state sessionState) void capture(texture) {
+            state.texture = texture
+            state.generation += 1
+            state.recognized = false
+        })
+        showSessionResult(self.View, .None)
+        if self.Active() { runSession(self.View, self.Bar.Copy()) }
+    }
+
+    // Says where the image sits in the view.
+    fn SetGeometry(self, x f64, y f64, scale f64) void {
+        var fields = liveFieldsOf(self.View)
+        fields.x = x
+        fields.y = y
+        fields.scale = scale
+        fields.placed = true
+        setLiveFields(self.View, fields)
+        self.View.QueueDraw()
+    }
+
+    // Calls a handler with the text whenever text is copied.
+    fn OnCopied(self, $handler fn(String) void) void {
+        onLiveCopied(self.View, $handler)
+    }
+}
+
+struct sessionState {
+    live LiveTextView
+    recognizer Recognizer
+    texture Option<sit.Texture>
+    generation u64
+    recognized bool
+}
+
+@threadlocal
+var liveSessions col.Map<sessionState> = col.NewMap<sessionState>()
+
+fn editSession(widget sit.Widget, change fn(&sessionState) void) void {
+    const key = liveKey(widget)
+    liveSessions.Edit(fn(&sessions col.Map<sessionState>) void capture(key, change) {
+        discard sessions.Edit(key, change)
+    })
+}
+
+// Makes a session with no image.
+fn NewLiveTextSession() LiveTextSession {
+    const shown = NewLiveTextView()
+    const widget = shown.Widget
+    const bar = NewLiveTextBar(shown)
+    const key = liveKey(widget)
+    var pending Option<sessionState> = .Some(sessionState {
+        live = shown
+        recognizer = DefaultRecognizer()
+        texture = .None
+        generation = 0
+        recognized = false
+    })
+    liveSessions.Edit(fn(&sessions col.Map<sessionState>) void capture(key, &pending) {
+        const state = replace pending with .None else { return }
+        sessions.Set(key, $state)
+    })
+    discard widget.OnDestroy(fn() void capture($key) {
+        const removed = liveSessions.Edit(fn(&sessions col.Map<sessionState>) Option<sessionState> capture(key) {
+            sessions.Remove(key)
+        })
+        discard removed
+    })
+    const controls = bar.Copy()
+    bar.OnToggled(fn(active bool) void capture(widget, $controls) {
+        if !active return
+        var recognized = false
+        editSession(widget, fn(&state sessionState) void capture(&recognized) { recognized = state.recognized })
+        if !recognized { runSession(widget, controls) }
+    })
+    LiveTextSession { View = widget Bar = bar }
+}
+
+fn showSessionResult(widget sit.Widget, $result Option<RecognizedText>) void {
+    const key = liveKey(widget)
+    const taken = liveSessions.Edit(fn(&sessions col.Map<sessionState>) Option<sessionState> capture(key) {
+        sessions.Remove(key)
+    }) else { return }
+    var state = taken
+    state.live.SetResult($result)
+    var back Option<sessionState> = .Some($state)
+    liveSessions.Edit(fn(&sessions col.Map<sessionState>) void capture(key, &back) {
+        const restored = replace back with .None else { return }
+        sessions.Set(key, $restored)
+    })
+}
+
+fn sessionPixels(texture Option<sit.Texture>) own bytes.Bytes {
+    const found = texture else { return bytes.FromText("") }
+    const pixels = found.Download(.R8G8B8A8_PREMULTIPLIED) else { return bytes.FromText("") }
+    const copied = pixels.Data.Copy() else { return bytes.FromText("") }
+    copied
+}
+
+fn runSession(widget sit.Widget, bar LiveTextBar) void {
+    var available = false
+    var hint = ""
+    var chosen = texts.NewList()
+    var texture Option<sit.Texture> = .None
+    var generation u64 = 0
+    editSession(widget, fn(&state sessionState) void capture(&available, &hint, &chosen, &texture, &generation) {
+        available = state.recognizer.Available()
+        hint = state.recognizer.InstallHint()
+        chosen = state.recognizer.ChosenLanguages()
+        texture = state.texture
+        state.generation += 1
+        generation = state.generation
+    })
+    if !available {
+        bar.ShowUnavailable(hint)
+        return
+    }
+    var width = 0
+    var height = 0
+    match texture {
+        Some(found): {
+            width = found.GetWidth()
+            height = found.GetHeight()
+        }
+        None: {}
+    }
+    if width <= 0 || height <= 0 {
+        bar.ShowEmpty()
+        return
+    }
+    bar.ShowBusy()
+    const pixels = sessionPixels(texture)
+    const languages = chosen.Copy()
+    const shown = bar.Copy()
+    const surface = widget.AsWidget()
+    const queued = sinty.RunWithResult<Result<RecognizedText, RecognitionError>>(
+        fn() Result<RecognizedText, RecognitionError> capture($pixels, $languages, width, height) {
+            const stride = u64.From(width) else { 0 }
+            const image = sit.NewMemoryTexture(width, height, .R8G8B8A8_PREMULTIPLIED, pixels, stride * 4)
+            var recognizer = NewRecognizerWithEngine(LoadConfig().CreateEngine())
+            recognizer.recognizeChosen(image, languages)
+        },
+        fn(result Result<RecognizedText, RecognitionError>) void capture(surface, $shown, generation) {
+            match result {
+                Ok(found): finishSession(surface, shown, generation, .Some(found.Clone()), "")
+                Err(problem): finishSession(surface, shown, generation, .None, problem.Message)
+            }
+        }
+    )
+    if !queued { bar.ShowFailed(i18n.Tr("Could not prepare the image")) }
+}
+
+fn finishSession(widget sit.Widget, bar LiveTextBar, generation u64, $recognized Option<RecognizedText>, problem String) void {
+    var current = false
+    editSession(widget, fn(&state sessionState) void capture(generation, &current) {
+        current = state.generation == generation
+        if current { state.recognized = true }
+    })
+    if !current return
+    const found = $recognized else {
+        editSession(widget, fn(&state sessionState) void { state.recognized = false })
+        bar.ShowFailed(problem)
+        return
+    }
+    showSessionResult(widget, .Some($found))
+    var data = col.NewVec<DetectedData>()
+    editSession(widget, fn(&state sessionState) void capture(&data) { data = col.CloneVec(state.live.Detected) })
+    bar.showFound(data)
+}
