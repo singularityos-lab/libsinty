@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <poll.h>
 #include <math.h>
 #include <wayland-client.h>
 #include <stdbool.h>
@@ -1409,6 +1410,25 @@ int singularity_wayland_event_fd(void) {
     return ctx.display ? wl_display_get_fd(ctx.display) : -1;
 }
 
+/* An earlier handler of the same loop turn may have read the events already,
+ * so this only takes what the socket holds and never waits. */
+static int dispatch_ready_events(struct wl_display *display) {
+    while (wl_display_prepare_read(display) != 0) {
+        if (wl_display_dispatch_pending(display) < 0) return -1;
+    }
+    if (wl_display_flush(display) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(display);
+        return -1;
+    }
+    struct pollfd ready = { .fd = wl_display_get_fd(display), .events = POLLIN };
+    if (poll(&ready, 1, 0) > 0) {
+        if (wl_display_read_events(display) < 0) return -1;
+    } else {
+        wl_display_cancel_read(display);
+    }
+    return wl_display_dispatch_pending(display);
+}
+
 void singularity_wayland_handle_events(uint32_t condition) {
     struct wl_display *display = ctx.display;
     if (!display) return;
@@ -1416,7 +1436,7 @@ void singularity_wayland_handle_events(uint32_t condition) {
         log_wayland_dispatch_error(display, "Wayland connection lost");
         exit(1);
     }
-    if (wl_display_dispatch(display) < 0) {
+    if (dispatch_ready_events(display) < 0) {
         log_wayland_dispatch_error(display, "Wayland dispatch failed");
         exit(1);
     }

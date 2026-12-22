@@ -2,6 +2,7 @@ package sinty
 
 import sit
 
+import sinty.collections as col
 import reals
 import std.bytes
 import std.text
@@ -23,6 +24,24 @@ struct ScaledImage {
 struct scaledPixels {
     Data own bytes.Bytes
     Stride u64
+}
+
+struct sharedImageSource {
+    path String
+    texture Option<sit.Texture>
+}
+
+@threadlocal
+var sharedSources col.Vec<sharedImageSource> = col.NewVec<sharedImageSource>()
+
+// Runs load, decoding the image file at path at most once for every size
+// it is loaded at.
+fn WithDecodedImage(path String, load fn() void) void {
+    sharedSources.Edit(fn(&held col.Vec<sharedImageSource>) void capture(path) {
+        held.Push(sharedImageSource { path = text.Copy(path) texture = .None })
+    })
+    load()
+    sharedSources.Edit(fn(&held col.Vec<sharedImageSource>) void { discard held.Pop() })
 }
 
 // Loads an image from a file, scaled to fit a size in pixels while keeping
@@ -109,27 +128,15 @@ fn ShrinkTexture(
     const down = ratioOf(maxHeight, sourceHeight) else { return original }
     const factor = reals.Smaller(across, down)
     if factor >= 1.0 return original
-    const surface = textureSurface(texture) else { return original }
-    const target = sit.NewImageSurface(scaledSide(sourceWidth, factor),
-        scaledSide(sourceHeight, factor))
-    if target.Status() != 0 return original
-    const context = sit.NewCanvas(target)
-    context.Scale(factor, factor)
-    context.SetSourceSurface(surface, 0.0, 0.0)
-    context.Paint()
-    target.Texture()
+    const shrunk = texture.Scaled(scaledSide(sourceWidth, factor), scaledSide(sourceHeight, factor)) else {
+        return original
+    }
+    shrunk
 }
 
 fn scaledTexture(image ScaledImage) Result<sit.Texture, ImageLoadError> {
     .Ok(sit.NewMemoryTexture(image.Width, image.Height, scaledImageFormat(image),
         image.Pixels.Data, image.Pixels.Stride))
-}
-
-fn textureSurface(texture sit.Texture) Result<own sit.ImageSurface, sit.TextureError> {
-    const pixels = texture.Download(.B8G8R8A8_PREMULTIPLIED) else error { return .Err(error) }
-    const surface = sit.NewImageSurface(texture.GetWidth(), texture.GetHeight())
-    surface.SetPixels(pixels.Data, pixels.Stride)
-    .Ok(surface)
 }
 
 // Decodes an image and scales it with cairo.
@@ -139,10 +146,33 @@ fn decodeScaled(
     height i32,
     keepAspect bool
 ) Result<ScaledImage, ImageLoadError> {
-    const source = sit.NewTextureFromFilename(path) else error {
+    const source = decodedSource(path) else error { return .Err(error) }
+    scaleSource(source, path, width, height, keepAspect)
+}
+
+// Decodes an image file, once while WithDecodedImage runs for it.
+fn decodedSource(path String) Result<sit.Texture, ImageLoadError> {
+    var kept Option<sit.Texture> = .None
+    sharedSources.Edit(fn(&held col.Vec<sharedImageSource>) void capture(path, &kept) {
+        if held.IsEmpty() return
+        held.Visit(held.Len() - 1, fn(source sharedImageSource) void capture(path, &kept) {
+            if text.Equal(source.path, path) { kept = source.texture }
+        })
+    })
+    match kept {
+        Some(texture): { return .Ok(texture) }
+        None: {}
+    }
+    const texture = sit.NewTextureFromFilename(path) else error {
         return .Err(loadFailure(error.Message))
     }
-    scaleSource(source, path, width, height, keepAspect)
+    sharedSources.Edit(fn(&held col.Vec<sharedImageSource>) void capture(path, texture) {
+        if held.IsEmpty() return
+        held.Edit(held.Len() - 1, fn(&source sharedImageSource) void capture(path, texture) {
+            if text.Equal(source.path, path) { source.texture = .Some(texture) }
+        })
+    })
+    .Ok(texture)
 }
 
 fn scaleSource(
@@ -152,11 +182,8 @@ fn scaleSource(
     height i32,
     keepAspect bool
 ) Result<ScaledImage, ImageLoadError> {
-    const surface = textureSurface(source) else {
-        return .Err(loadFailure("cannot read " + path))
-    }
-    const sourceWidth = surface.Width()
-    const sourceHeight = surface.Height()
+    const sourceWidth = source.GetWidth()
+    const sourceHeight = source.GetHeight()
     if sourceWidth <= 0 || sourceHeight <= 0 {
         return .Err(loadFailure("cannot load " + path))
     }
@@ -173,19 +200,9 @@ fn scaleSource(
         targetWidth = scaledSide(sourceWidth, factor)
         targetHeight = scaledSide(sourceHeight, factor)
     }
-    const horizontal = ratioOf(targetWidth, sourceWidth) else {
-        return .Err(loadFailure("size out of range"))
+    const texture = source.Scaled(targetWidth, targetHeight) else {
+        return .Err(loadFailure("cannot read " + path))
     }
-    const vertical = ratioOf(targetHeight, sourceHeight) else {
-        return .Err(loadFailure("size out of range"))
-    }
-    const target = sit.NewImageSurface(targetWidth, targetHeight)
-    if target.Status() != 0 return .Err(loadFailure("cannot load " + path))
-    const context = sit.NewCanvas(target)
-    context.Scale(horizontal, vertical)
-    context.SetSourceSurface(surface, 0.0, 0.0)
-    context.Paint()
-    const texture = target.Texture()
     const pixels = texture.Download(.R8G8B8A8) else {
         return .Err(loadFailure("cannot read " + path))
     }

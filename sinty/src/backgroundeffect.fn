@@ -3,6 +3,7 @@ package sinty
 import sinty.collections as col
 import sit
 import sit.gio
+import reals
 import std.format
 
 @threadlocal
@@ -10,6 +11,10 @@ var effectSettings Option<gio.Settings> = .None
 
 @threadlocal
 var effectPaintHandlers col.Map<sit.Subscription> = col.NewMap<sit.Subscription>()
+
+// What the last effect of each window was built from.
+@threadlocal
+var appliedEffects col.Map<effectFacts> = col.NewMap<effectFacts>()
 
 // Picks what the compositor draws behind translucent surfaces.
 enum BackgroundEffectMode {
@@ -289,26 +294,118 @@ fn shapesRegion(&shapes col.Vec<sit.WidgetRef>) Option<own sit.Region> {
     .Some(region)
 }
 
+// Folds what the region of the shapes depends on: their places in the window
+// and their corners.
+struct effectFacts {
+    first u64
+    second u64
+
+    fn add(&self, value f64) void {
+        const bits = reals.Bits(value)
+        self.word(bits & 4294967295)
+        self.word(bits >> 32)
+    }
+
+    fn word(&self, value u64) void {
+        const first = ((self.first ^ value) * 16777619) & 4294967295
+        const second = ((self.second ^ value) * 2654435761) & 4294967295
+        self.first = first ^ (first >> 15)
+        self.second = second ^ (second >> 13)
+    }
+}
+
+fn effectFactsOf(
+    target sit.Widget,
+    &shapes col.Vec<sit.WidgetRef>,
+    mode BackgroundEffectMode,
+    strength u32
+) effectFacts {
+    var facts = effectFacts { first = 2166136261 second = 5381 }
+    facts.word(match mode {
+        Disabled: 0
+        Glass: 1
+        Blur: 2
+        Liquid: 3
+    })
+    facts.word(u64.From(strength))
+    var index = 0
+    while index < shapes.Len() {
+        const shape = shapes.Take(index)
+        const mapped = shape.GetMapped()
+        facts.word(if mapped { 1 } else { 0 })
+        if mapped {
+            match shape.ComputeBounds(target) {
+                Some(area): {
+                    facts.add(area.X)
+                    facts.add(area.Y)
+                    facts.add(area.Width)
+                    facts.add(area.Height)
+                }
+                None: { facts.word(2) }
+            }
+            match WidgetBorderBox(shape) {
+                Some(box): {
+                    facts.add(box.TopLeft)
+                    facts.add(box.TopRight)
+                    facts.add(box.BottomRight)
+                    facts.add(box.BottomLeft)
+                }
+                None: { facts.word(3) }
+            }
+        }
+        shapes.Put(index, $shape)
+        index += 1
+    }
+    facts
+}
+
+fn sameEffectFacts(target sit.Widget, facts effectFacts) bool {
+    var same = false
+    const key = widgetKey(target)
+    appliedEffects.Edit(fn(&applied col.Map<effectFacts>) void capture(key, facts, &same) {
+        discard applied.Visit(key, fn(held effectFacts) void capture(facts, &same) {
+            same = held.first == facts.first && held.second == facts.second
+        })
+    })
+    same
+}
+
+fn keepEffectFacts(target sit.Widget, facts effectFacts) void {
+    const key = widgetKey(target)
+    appliedEffects.Edit(fn(&applied col.Map<effectFacts>) void capture(key, facts) { applied.Set(key, facts) })
+}
+
+fn forgetEffectFacts(target sit.Widget) void {
+    const key = widgetKey(target)
+    appliedEffects.Edit(fn(&applied col.Map<effectFacts>) void capture(key) { discard applied.Remove(key) })
+}
+
 fn applyShapedEffect(
     target sit.Widget,
     &shapes col.Vec<sit.WidgetRef>,
     mode BackgroundEffectMode
 ) bool {
     const native = target.GetNative() else { return false }
-    const opened = shapesRegion(&shapes) else { return false }
-    var region = $opened
-    effectCornerRadius(native, &shapes)
     var strength = effectStrength()
     if strength > 100 {
         strength = 100
     }
+    const facts = effectFactsOf(target, &shapes, mode, strength)
+    if sameEffectFacts(target, facts) return true
+    const opened = shapesRegion(&shapes) else { return false }
+    var region = $opened
+    effectCornerRadius(native, &shapes)
     const key = regionKey(&region, mode, strength)
     const applied = widgetText(target, "singularity-card-effect")
-    if applied == key return true
+    if applied == key {
+        keepEffectFacts(target, facts)
+        return true
+    }
     if !native.SetBackgroundEffectRegion(nativeEffectOf(mode), &region, strength) {
         return false
     }
     setWidgetText(target, "singularity-card-effect", key)
+    keepEffectFacts(target, facts)
     true
 }
 
@@ -358,6 +455,7 @@ fn watchEffectPaint(target sit.WidgetRef) void {
 }
 
 fn forgetEffectPaint(target sit.WidgetRef) void {
+    forgetEffectFacts(target)
     const key = widgetKey(target)
     const previous = effectPaintHandlers.Edit(fn(&handlers col.Map<sit.Subscription>) Option<sit.Subscription> capture(key) {
         handlers.Remove(key)
