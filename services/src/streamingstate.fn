@@ -1,0 +1,207 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+
+// Tells how far the streaming catalog is.
+enum StreamingState {
+    // The first answer is still on its way.
+    Loading
+    // Featured titles are known.
+    Ready
+    // Nothing is cached and the service does not answer.
+    Offline
+}
+
+struct streamingCatalogState {
+    loaded bool
+    featured col.Vec<StreamingTitle>
+    history col.Vec<StreamingTitle>
+    state StreamingState
+    refreshing bool
+    refreshedAt i64
+    featuredChanged sinty.Handlers
+    historyChanged sinty.Handlers
+}
+
+@threadlocal
+var streamingCatalog streamingCatalogState = streamingCatalogState {
+    loaded = false
+    featured = col.NewVec<StreamingTitle>()
+    history = col.NewVec<StreamingTitle>()
+    state = .Loading
+    refreshing = false
+    refreshedAt = 0
+    featuredChanged = sinty.NewHandlers()
+    historyChanged = sinty.NewHandlers()
+}
+
+fn streamingRefreshAfter() i64 { 6 * 3600 * 1000000 }
+
+fn streamingEmit(history bool) void {
+    const handlers = streamingCatalog.Edit(fn(&catalog streamingCatalogState) sinty.HandlerBatch capture(history) {
+        if history { return catalog.historyChanged.Take() }
+        catalog.featuredChanged.Take()
+    })
+    handlers.Call()
+    var back Option<sinty.HandlerBatch> = .Some(handlers)
+    streamingCatalog.Edit(fn(&catalog streamingCatalogState) void capture(history, &back) {
+        const restored = replace back with .None else { return }
+        if history {
+            catalog.historyChanged.Restore($restored)
+            return
+        }
+        catalog.featuredChanged.Restore($restored)
+    })
+}
+
+fn streamingLoad(history bool) void {
+    var found Option<col.Vec<StreamingTitle>> = .Some(StreamingCached(history))
+    streamingCatalog.Edit(fn(&catalog streamingCatalogState) void capture(history, &found) {
+        const titles = replace found with .None else { return }
+        if history {
+            catalog.history = titles
+            return
+        }
+        if titles.Len() > 0 { catalog.state = .Ready }
+        catalog.featured = titles
+    })
+}
+
+// Returns the catalog of films and series shared by the application.
+fn StreamingCatalogDefault() StreamingCatalog {
+    const first = streamingCatalog.Edit(fn(&catalog streamingCatalogState) bool {
+        if catalog.loaded { return false }
+        catalog.loaded = true
+        true
+    })
+    if first {
+        streamingLoad(false)
+        streamingLoad(true)
+    }
+    StreamingCatalog {}
+}
+
+// Holds featured titles and what was watched last.
+struct StreamingCatalog {
+    // Returns the featured titles.
+    fn Featured(self) col.Vec<StreamingTitle> {
+        discard self
+        streamingCatalog.With(fn(catalog streamingCatalogState) col.Vec<StreamingTitle> { col.CloneVec(catalog.featured) })
+    }
+
+    // Returns the titles watched last, the newest first.
+    fn History(self) col.Vec<StreamingTitle> {
+        discard self
+        streamingCatalog.With(fn(catalog streamingCatalogState) col.Vec<StreamingTitle> { col.CloneVec(catalog.history) })
+    }
+
+    // Returns how far the catalog is.
+    fn State(self) StreamingState {
+        discard self
+        streamingCatalog.With(fn(catalog streamingCatalogState) StreamingState { catalog.state })
+    }
+
+    // Calls a handler when the featured titles or the state change.
+    fn OnFeaturedChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some($handler)
+        streamingCatalog.Edit(fn(&catalog streamingCatalogState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            catalog.featuredChanged.Add($callback)
+        })
+    }
+
+    // Stops a handler of the featured titles.
+    fn DisconnectFeaturedChanged(self, id i32) void {
+        discard self
+        streamingCatalog.Edit(fn(&catalog streamingCatalogState) void capture(id) { catalog.featuredChanged.Remove(id) })
+    }
+
+    // Calls a handler when the history changes.
+    fn OnHistoryChanged(self, $handler fn() void) i32 {
+        discard self
+        var pending Option<fn() void> = .Some($handler)
+        streamingCatalog.Edit(fn(&catalog streamingCatalogState) i32 capture(&pending) {
+            const callback = replace pending with .None else { return -1 }
+            catalog.historyChanged.Add($callback)
+        })
+    }
+
+    // Stops a handler of the history.
+    fn DisconnectHistoryChanged(self, id i32) void {
+        discard self
+        streamingCatalog.Edit(fn(&catalog streamingCatalogState) void capture(id) { catalog.historyChanged.Remove(id) })
+    }
+
+    // Asks for the featured titles again when the last answer is six hours old.
+    fn Refresh(self) void {
+        discard self
+        const wanted = streamingCatalog.Edit(fn(&catalog streamingCatalogState) bool {
+            if catalog.refreshing { return false }
+            if catalog.refreshedAt != 0 && gio.GetMonotonicTime() - catalog.refreshedAt < streamingRefreshAfter() { return false }
+            catalog.refreshing = true
+            true
+        })
+        if !wanted return
+        const queued = sinty.RunWithResult<bool>(fn() bool {
+            const running = spawn RefreshStreaming()
+            $running.wait()
+        }, fn(answered bool) void { streamingRefreshed(answered) })
+        if !queued { streamingRefreshed(false) }
+    }
+
+    // Notes that a title was opened on a platform.
+    fn Record(self, title StreamingTitle, platformId String) void {
+        discard self
+        RecordStreamingTitle(title, platformId)
+        streamingLoad(true)
+        streamingEmit(true)
+    }
+
+    // Fetches an image, scaled to fit a size in pixels; done gets nothing when it cannot be shown.
+    fn Image(self, url String, width i32, height i32, $done fn(Option<sit.Texture>) void) void {
+        discard self
+        const wanted = text.Copy(url)
+        discard sinty.RunWithResult<String>(fn() String capture($wanted) {
+            const source = text.Copy(wanted)
+            const running = spawn FetchStreamingImage($source)
+            $running.wait()
+        }, fn(path String) void capture(width, height, $done) {
+            if path == "" {
+                done(.None)
+                return
+            }
+            const file = text.Copy(path)
+            discard sinty.RunWithResult<Option<sinty.ScaledImage>>(fn() Option<sinty.ScaledImage> capture($file, width, height) {
+                match sinty.LoadScaledImage(file, width, height, true) {
+                    Ok(image): .Some(image)
+                    Err(_): .None
+                }
+            }, fn(loaded Option<sinty.ScaledImage>) void capture($done) {
+                match loaded {
+                    Some(image): {
+                        match sinty.ScaledImageTexture(image) {
+                            Ok(texture): done(.Some(texture))
+                            Err(_): done(.None)
+                        }
+                    }
+                    None: done(.None)
+                }
+            })
+        })
+    }
+}
+
+fn streamingRefreshed(answered bool) void {
+    streamingCatalog.Edit(fn(&catalog streamingCatalogState) void capture(answered) {
+        catalog.refreshing = false
+        if answered { catalog.refreshedAt = gio.GetMonotonicTime() }
+        if !answered && catalog.featured.Len() == 0 { catalog.state = .Offline }
+    })
+    if answered { streamingLoad(false) }
+    streamingEmit(false)
+}
