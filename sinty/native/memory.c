@@ -80,7 +80,8 @@ static int leave_standard_streams(int fd)
 	return copy;
 }
 
-int sinty_start_session_helper(char *const argv[], int *error)
+/* Starts a program that ends with this one. A negative output is /dev/null. */
+int sinty_start_bound_program(char *const argv[], int output, int *error)
 {
 	int pipe_fds[2];
 	int reader, writer;
@@ -117,8 +118,8 @@ int sinty_start_session_helper(char *const argv[], int *error)
 		if (quiet < 0)
 			goto failed;
 		if (dup2(quiet, STDIN_FILENO) < 0 ||
-		    dup2(quiet, STDOUT_FILENO) < 0 ||
-		    dup2(quiet, STDERR_FILENO) < 0)
+		    dup2(output < 0 ? quiet : output, STDOUT_FILENO) < 0 ||
+		    dup2(output < 0 ? quiet : output, STDERR_FILENO) < 0)
 			goto failed;
 		if (quiet > STDERR_FILENO)
 			close(quiet);
@@ -152,6 +153,11 @@ failed:
 	while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
 		;
 	return -1;
+}
+
+int sinty_start_session_helper(char *const argv[], int *error)
+{
+	return sinty_start_bound_program(argv, -1, error);
 }
 
 int sinty_file_stamp(const char *path, int64_t *size, int64_t *seconds,
