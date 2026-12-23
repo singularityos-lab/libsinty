@@ -108,6 +108,13 @@ void sinty_values_give(fdn_string *result, const char *data, size_t length)
     free(fixed);
 }
 
+/* Hands over the bytes as they are, also when they are only a part of a character. */
+static void give_raw(fdn_string *result, const char *data, size_t length)
+{
+    fdn_string source = fdn_string_static(data, length);
+    *result = foundation_runtime_string_copy(&source);
+}
+
 static char *text_of(const fdn_string *value)
 {
     return strndup(value->data ? value->data : "", value->length);
@@ -144,6 +151,25 @@ void sinty_values_case(const fdn_string *value, _Bool upper, fdn_string *result)
     }
     sinty_values_give(result, out, used);
     free(out);
+}
+
+void sinty_values_ascii_case(const fdn_string *value, _Bool upper, fdn_string *result)
+{
+    char *out = malloc(value->length + 1);
+    if (!out)
+        return;
+    for (size_t i = 0; i < value->length; i++) {
+        char c = value->data[i];
+        out[i] = upper ? (c >= 'a' && c <= 'z' ? c - 32 : c) : (c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    give_raw(result, out, value->length);
+    free(out);
+}
+
+void sinty_values_byte_text(uint8_t value, fdn_string *result)
+{
+    char one = (char)value;
+    give_raw(result, &one, 1);
 }
 
 void sinty_values_replace(const fdn_string *value, const fdn_string *old, const fdn_string *fresh, fdn_string *result)
