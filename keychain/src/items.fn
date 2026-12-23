@@ -1,0 +1,202 @@
+package sinty.keychain
+
+import sinty
+import std.text
+import texts
+
+/// What an item of a collection carries before its secret is read.
+struct StoredItem {
+    Path String
+    Attributes texts.List
+    Locked bool
+}
+
+fn readProperty(path String, iface String, name String, $done fn(Result<sinty.Variant, String>) void) void {
+    call(path, propertiesInterface(), "Get", sinty.VariantTuple2(sinty.VariantText(iface), sinty.VariantText(name)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            done(.Ok(answer.At(0).Unboxed()))
+        })
+}
+
+/// Finds the collection behind an alias such as "default"; none when there is none.
+fn FindCollection(alias String, $done fn(Result<Option<String>, String>) void) void {
+    call(servicePath(), serviceInterface(), "ReadAlias", sinty.VariantTuple1(sinty.VariantText(alias)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const path = answer.At(0).Text()
+            if path == "/" {
+                done(.Ok(.None))
+                return
+            }
+            done(.Ok(.Some(path)))
+        })
+}
+
+/// Makes a collection under an alias, asking the user for its password.
+fn MakeCollection(label String, alias String, $done fn(Result<Option<String>, String>) void) void {
+    const slot = keepReply(.Some(done))
+    var properties = sinty.NewVariantBuilder("a{sv}")
+    properties.AddEntry("org.freedesktop.Secret.Collection.Label", sinty.VariantText(label))
+    call(servicePath(), serviceInterface(), "CreateCollection", sinty.VariantTuple2(properties.End(), sinty.VariantText(alias)),
+        fn(reply Option<sinty.Variant>, problem String) void capture(slot) {
+            const answer = taken(reply) else {
+                answerReply(slot, .Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const made = answer.At(0).Text()
+            if made != "/" {
+                answerReply(slot, .Ok(.Some(made)))
+                return
+            }
+            answerPrompt(answer.At(1).Text(), slot)
+        })
+}
+
+fn answerPrompt(prompt String, slot u64) void {
+    runPrompt(prompt, fn(result Option<sinty.Variant>) void capture(slot) {
+        const path = taken(result) else {
+            answerReply(slot, .Ok(.None))
+            return
+        }
+        answerReply(slot, .Ok(.Some(path.Text())))
+    })
+}
+
+/// Tells whether a collection is locked now.
+fn CollectionLocked(path String, $done fn(Result<bool, String>) void) void { objectLocked(path, collectionInterface(), $done) }
+
+/// Tells whether an item is locked now.
+fn ItemLocked(path String, $done fn(Result<bool, String>) void) void { objectLocked(path, itemInterface(), $done) }
+
+fn objectLocked(path String, iface String, $done fn(Result<bool, String>) void) void {
+    readProperty(path, iface, "Locked", fn(result Result<sinty.Variant, String>) void capture($done) {
+        const value = takenAnswer(result) else problem {
+            done(.Err(text.Copy(problem)))
+            return
+        }
+        if !value.Is("b") {
+            done(.Err("The keychain returned an invalid lock state"))
+            return
+        }
+        done(.Ok(value.Bool()))
+    })
+}
+
+/// Unlocks a collection or an item, asking the user when needed; false when the prompt was dismissed.
+fn UnlockObject(path String, $done fn(Result<bool, String>) void) void {
+    const slot = keepReply(.Some(fn(result Result<Option<String>, String>) void capture($done) {
+        match result {
+            Ok(found): done(.Ok(found.IsSome()))
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    }))
+    const asked = text.Copy(path)
+    call(servicePath(), serviceInterface(), "Unlock", sinty.VariantTuple1(objectPaths(single(path))),
+        fn(reply Option<sinty.Variant>, problem String) void capture($asked, slot) {
+            const answer = taken(reply) else {
+                answerReply(slot, .Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const prompt = answer.At(1).Text()
+            if prompt == "/" {
+                answerReply(slot, .Ok(if pathsOf(answer.At(0)).Contains(asked) { .Some("") } else { .None }))
+                return
+            }
+            runPrompt(prompt, fn(result Option<sinty.Variant>) void capture(slot) {
+                const opened = taken(result) else {
+                    answerReply(slot, .Ok(.None))
+                    return
+                }
+                answerReply(slot, .Ok(if opened.Len() > 0 { .Some("") } else { .None }))
+            })
+        })
+}
+
+/// Lists the paths of the items of a collection that carry the attributes of a key, locked ones too.
+fn SearchCollection(collection String, key SecretKey, $done fn(Result<texts.List, String>) void) void {
+    call(collection, collectionInterface(), "SearchItems", sinty.VariantTuple1(attributesOf(key)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            done(.Ok(pathsOf(answer.At(0))))
+        })
+}
+
+/// Reads the attributes and the lock of an item.
+fn DescribeItem(path String, $done fn(Result<StoredItem, String>) void) void {
+    const asked = text.Copy(path)
+    call(path, propertiesInterface(), "GetAll", sinty.VariantTuple1(sinty.VariantText(itemInterface())),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done, $asked) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const properties = answer.At(0)
+            var attributes = texts.NewList()
+            match properties.Lookup("Attributes") {
+                Some(table): {
+                    var index = 0
+                    while index < table.Len() {
+                        const entry = table.At(index)
+                        attributes.Append(entry.At(0).Text())
+                        attributes.Append(entry.At(1).Text())
+                        index += 1
+                    }
+                }
+                None: {}
+            }
+            done(.Ok(StoredItem { Path = text.Copy(asked) Attributes = attributes Locked = properties.LookupBool("Locked", false) }))
+        })
+}
+
+/// Reads the secret of an item.
+fn ReadItem(path String, $done fn(Result<Option<String>, String>) void) void { readSecret(path, $done) }
+
+/// Gives an item another secret.
+fn ChangeItem(path String, secret String, $done fn(Result<bool, String>) void) void {
+    const slot = keepReply(.Some(fn(result Result<Option<String>, String>) void capture($done) {
+        match result {
+            Ok(_): done(.Ok(true))
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    }))
+    const target = text.Copy(path)
+    const content = text.Copy(secret)
+    withSession(fn(session String) void capture($target, $content, slot) {
+        const opened = text.Copy(session)
+        call(target, itemInterface(), "SetSecret", sinty.VariantTuple1(packedSecret(session, content)),
+            fn(reply Option<sinty.Variant>, problem String) void capture($opened, slot) {
+                closeSession(opened)
+                if reply.IsNone() {
+                    answerReply(slot, .Err(sinty.StripRemoteError(problem)))
+                    return
+                }
+                answerReply(slot, .Ok(.None))
+            })
+    }, fn(problem String) void capture(slot) { answerReply(slot, .Err(text.Copy(problem))) })
+}
+
+/// Removes an item; false when the user dismissed the prompt.
+fn DeleteItem(path String, $done fn(Result<bool, String>) void) void {
+    const slot = keepReply(.Some(fn(result Result<Option<String>, String>) void capture($done) {
+        match result {
+            Ok(found): done(.Ok(found.IsSome()))
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    }))
+    deletePaths(single(path), 0, slot)
+}
+
+/// Saves a secret in a collection in place of the one with the same attributes and tells the path of the item.
+fn CreateItem(collection String, key SecretKey, label String, secret String, $done fn(Result<Option<String>, String>) void) void {
+    createItem(collection, attributesOf(key), label, secret, keepReply(.Some(done)))
+}
