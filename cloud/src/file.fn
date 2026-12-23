@@ -1,0 +1,137 @@
+package sinty.cloud
+
+import sinty.cells
+import sinty.fibers
+import sinty.platform
+import sinty.services
+import sinty.streams
+import sinty.values
+import sit
+import std.concurrent
+import std.text
+import texts
+
+/// A file of an online account and its local working copy. Clones are the same file.
+struct CloudFile implements cells.Handle<CloudFile> {
+    cell cells.Cell<services.CloudFile>
+
+    fn Clone(self) CloudFile { CloudFile { cell = self.cell.Clone() } }
+
+    fn Same(self, other CloudFile) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn held(self) services.CloudFile { cells.Read(self.cell, fn(file services.CloudFile) services.CloudFile { file.Clone() }) }
+
+    /// Returns the identifier of the account.
+    fn AccountId(self) String { cells.Read(self.cell, fn(file services.CloudFile) String { text.Copy(file.AccountId) }) }
+
+    /// Returns the entry on the server.
+    fn Entry(self) CloudEntry { CloudEntryOf(self.held().Entry) }
+
+    fn SetEntry(self, entry CloudEntry) void {
+        const held = entry.Held()
+        self.cell.Edit(fn(&file services.CloudFile) void capture(held) { file.Entry = held.Clone() })
+    }
+
+    /// Returns the local working copy.
+    fn Local(self) platform.File { platform.FileForPath(self.held().Local) }
+
+    /// Returns the drive the file came from, or none when the account is gone.
+    fn GetDrive(self) CloudDrive { CloudDriveForAccount(self.AccountId()) }
+
+    /// Uploads the working copy over the file on the server.
+    fn SaveBack(self, cancellable streams.Cancellable) Result<bool, values.Fault> {
+        const saved = saveBack(self.held(), cancellable) else fault { return .Err(fault) }
+        self.cell.Edit(fn(&file services.CloudFile) void capture(saved) { file = saved.Clone() })
+        .Ok(true)
+    }
+}
+
+fn saveBack($file services.CloudFile, cancellable streams.Cancellable) Result<services.CloudFile, values.Fault> {
+    const checked = cancellable.Check() else fault { return .Err(fault) }
+    discard checked
+    const source = concurrent.NewCancellationSource()
+    const stop = source.Token()
+    const number = cancellable.OnCancelled(fn() void capture($source) { source.Cancel() })
+    const answer = fibers.InWorker<Result<services.CloudFile, services.CloudError>>(fn() Result<services.CloudFile, services.CloudError> capture($file, $stop) {
+        file.SaveBack(stop)
+    })
+    cancellable.Disconnect(number)
+    match answer {
+        Ok(saved): .Ok($saved)
+        Err(problem): .Err(FaultOfCloud(problem))
+    }
+}
+
+/// Keeps a plain file as a shared one.
+fn CloudFileOf(file services.CloudFile) CloudFile { CloudFile { cell = cells.NewCell<services.CloudFile>(file.Clone()) } }
+
+/// Returns the absence of a file.
+fn NoCloudFile() CloudFile { CloudFile { cell = cells.NullCell<services.CloudFile>() } }
+
+/// Ties an entry of an account to its local working copy.
+fn NewCloudFile(account String, entry CloudEntry, local platform.File) CloudFile {
+    CloudFileOf(services.CloudFile { AccountId = text.Copy(account) Entry = entry.Held() Local = cells.OrEmpty(local.GetPath()) })
+}
+
+/// Returns the directory of the working copies of an account.
+fn CloudFileCacheDirectory(account String) String { services.CloudCacheDirectory(account) }
+
+/// Returns the file a working copy came from, or none for an ordinary local file.
+fn CloudFileForLocal(local platform.File) CloudFile {
+    const path = local.GetPath() else { return NoCloudFile() }
+    const found = services.CloudFileFor(path) else { return NoCloudFile() }
+    CloudFileOf(found)
+}
+
+/// Downloads an entry into a fresh working copy.
+fn CloudFileDownload(drive CloudDrive, entry CloudEntry, cancellable streams.Cancellable) Result<CloudFile, values.Fault> {
+    const held = entry.Held()
+    const made = onDrive<services.CloudFile>(drive, cancellable, fn(&used services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudFile, services.CloudError> capture($held) {
+        services.DownloadCloudFile(&used, held, stop, quiet)
+    }) else fault { return .Err(fault) }
+    .Ok(CloudFileOf(made))
+}
+
+/// Uploads a working copy again when the file has an online origin; gives false for an ordinary file.
+fn CloudFileSyncBack(local platform.File, cancellable streams.Cancellable) Result<bool, values.Fault> {
+    const file = CloudFileForLocal(local)
+    if file.IsNull() return .Ok(false)
+    file.SaveBack(cancellable)
+}
+
+/// Asks for a file in an online account and returns its working copy, or none when the person cancels.
+fn CloudFileDialogOpen(parent sit.Window, kinds cells.List<String>) CloudFile {
+    var wanted = texts.NewList()
+    if !kinds.IsNull() { for index in range(0, kinds.Size(), 1) { wanted.Append(kinds.At(index)) } }
+    chosenFile(fibers.Await<Option<services.CloudFile>>(fn(answer fibers.Answer<Option<services.CloudFile>>) void capture(parent, wanted) {
+        const given = answer.Clone()
+        services.OpenCloudFile(parent, wanted, fn(file Option<services.CloudFile>) void capture($given) { given.Give(copiedFile(file)) })
+    }))
+}
+
+/// Asks where in an online account a local file goes, uploads it and returns it, or none when the person cancels.
+fn CloudFileDialogSave(parent sit.Window, source platform.File, suggested String) CloudFile {
+    const path = cells.OrEmpty(source.GetPath())
+    chosenFile(fibers.Await<Option<services.CloudFile>>(fn(answer fibers.Answer<Option<services.CloudFile>>) void capture(parent, path, suggested) {
+        const given = answer.Clone()
+        services.SaveCloudFile(parent, path, suggested, fn(file Option<services.CloudFile>) void capture($given) { given.Give(copiedFile(file)) })
+    }))
+}
+
+fn copiedFile(file Option<services.CloudFile>) Option<services.CloudFile> {
+    match file {
+        Some(held): .Some(held.Clone())
+        None: .None
+    }
+}
+
+fn chosenFile(file Option<services.CloudFile>) CloudFile {
+    match file {
+        Some(held): CloudFileOf(held)
+        None: NoCloudFile()
+    }
+}

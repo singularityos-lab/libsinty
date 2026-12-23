@@ -1,0 +1,103 @@
+package sinty.cloud
+
+import sinty.cells
+import sinty.fibers
+import sinty.platform
+import sinty.services
+import sinty.streams
+import sinty.values
+import std.text
+
+fn expect(cond bool, what String) void {
+    if !cond { panic(what) }
+}
+
+fn must<T>($answer Result<T, values.Fault>) T {
+    match answer {
+        Ok(value): $value
+        Err(fault): panic(fault.Code + ": " + fault.Message)
+    }
+}
+
+fn wrote($answer Result<bool, values.Fault>) void { expect(must<bool>($answer), "nothing written") }
+
+fn within(folder String, name String) String { values.JoinPath([folder, name]) }
+
+fn mounted(work fn(CloudDrive, String) void) void {
+    const folder = must<String>(platform.OpenTemporary("cloud-XXXXXX")) + ".d"
+    expect(values.MakeDirectories(folder) == 0, "no folder for the test")
+    wrote(values.WriteFile(within(folder, "one.txt"), values.OctetsOfText("first text")))
+    work(CloudDriveOf(services.CloudDriveForMount("account", folder)), folder)
+}
+
+test "a mounted drive lists, reads, replaces and removes files" {
+    mounted(fn(drive CloudDrive, folder String) void {
+        const none = streams.NoCancellable()
+        expect(drive.IsMounted() && drive.AccountId() == "account", "kind of drive")
+        const listed = must<cells.List<CloudEntry>>(drive.List(folder, none))
+        expect(listed.Size() == 1 && listed.At(0).Name() == "one.txt" && listed.At(0).Size() == 10, "listed entry")
+        const entry = must<CloudEntry>(drive.Stat(within(folder, "one.txt"), none))
+        expect(!entry.IsFolder() && !entry.Modified().IsNull(), "read entry")
+        const memory = streams.NewMemoryOutput()
+        wrote(drive.DownloadTo(entry, memory, none))
+        wrote(memory.Close(none))
+        expect(memory.StealData().Text() == "first text", "content of the entry")
+        const next = platform.FileForPath(within(folder, "next"))
+        wrote(values.WriteFile(within(folder, "next"), values.OctetsOfText("second")))
+        const replaced = must<CloudEntry>(drive.Replace(entry, next, none))
+        expect(replaced.Size() == 6, "size after the replacement")
+        const made = must<CloudEntry>(drive.CreateFolder(folder, "inside", none))
+        expect(made.IsFolder() && made.IconName() == "folder", "new folder")
+        const renamed = must<CloudEntry>(drive.Rename(replaced, "two.txt", none))
+        expect(renamed.Name() == "two.txt" && !values.FileExists(within(folder, "one.txt")), "renamed")
+        wrote(drive.Delete(renamed, none))
+        expect(!values.FileExists(within(folder, "two.txt")), "deleted")
+    })
+}
+
+test "failures keep the codes applications look for" {
+    mounted(fn(drive CloudDrive, folder String) void {
+        const none = streams.NoCancellable()
+        const entry = must<CloudEntry>(drive.Stat(within(folder, "one.txt"), none))
+        match drive.ReplaceIfMatch(entry, platform.FileForPath(within(folder, "one.txt")), "\"tag\"", none) {
+            Ok(_): panic("a mounted drive has no version tags")
+            Err(fault): expect(fault.Matches("GLib.IOError.NOT_SUPPORTED"), "code " + fault.Code)
+        }
+        const stopped = streams.NewCancellable()
+        stopped.Cancel()
+        match drive.Stat(within(folder, "one.txt"), stopped) {
+            Ok(_): panic("a stopped call went on")
+            Err(fault): expect(fault.Matches("GLib.IOError.CANCELLED"), "code " + fault.Code)
+        }
+    })
+}
+
+test "a call pauses the work that made it" {
+    mounted(fn(drive CloudDrive, folder String) void {
+        const used = drive.Clone()
+        const path = within(folder, "one.txt")
+        const seen = cells.NewCell<String>("")
+        const mark = seen.Clone()
+        fibers.Start(fn() void capture($used, $path, $mark) {
+            const entry = must<CloudEntry>(used.Stat(path, streams.NoCancellable()))
+            const name = entry.Name()
+            mark.Edit(fn(&held String) void capture(name) { held = text.Copy(name) })
+        })
+        expect(cells.Read(seen, fn(held String) String { text.Copy(held) }) == "", "the call did not pause")
+        for turn in range(0, 200, 1) {
+            discard turn
+            if cells.Read(seen, fn(held String) bool { held != "" }) break
+            fibers.Sleep(10)
+        }
+        expect(cells.Read(seen, fn(held String) String { text.Copy(held) }) == "one.txt", "the work did not go on")
+    })
+}
+
+test "an ordinary file has no online origin" {
+    mounted(fn(drive CloudDrive, folder String) void {
+        discard drive
+        const local = platform.FileForPath(within(folder, "one.txt"))
+        expect(CloudFileForLocal(local).IsNull(), "origin of a local file")
+        expect(!must<bool>(CloudFileSyncBack(local, streams.NoCancellable())), "a local file went up")
+    })
+}

@@ -1,0 +1,365 @@
+package sinty.cloud
+
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.fibers
+import sinty.platform
+import sinty.services
+import sinty.streams
+import sinty.values
+import std.bytes
+import std.concurrent
+import std.text
+
+/// The files of an online account: WebDAV, Google Drive, OneDrive, Sinty Cloud or a mounted folder. Clones are the
+/// same drive. Its operations pause the running work while a worker talks to the server.
+struct CloudDrive implements cells.Handle<CloudDrive> {
+    cell cells.Cell<services.CloudDrive>
+    maker cells.Cell<driveMaker>
+
+    fn Clone(self) CloudDrive { CloudDrive { cell = self.cell.Clone() maker = self.maker.Clone() } }
+
+    fn Same(self, other CloudDrive) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn held(self) services.CloudDrive { cells.Read(self.cell, fn(drive services.CloudDrive) services.CloudDrive { drive.Clone() }) }
+
+    fn keep(self, used services.CloudDrive) void { self.cell.Edit(fn(&drive services.CloudDrive) void capture(used) { drive = used.Clone() }) }
+
+    /// Returns the identifier of the account.
+    fn AccountId(self) String { cells.Read(self.cell, fn(drive services.CloudDrive) String { text.Copy(drive.AccountId) }) }
+
+    /// Returns the account, or nothing when it was removed.
+    fn Account(self) Option<sinty.Account> { sinty.AccountsManagerDefault().GetAccount(self.AccountId()) }
+
+    /// Returns the identifier of the top folder.
+    fn RootId(self) String { cells.Read(self.cell, fn(drive services.CloudDrive) String { drive.RootId() }) }
+
+    /// Tells whether the drive is a folder where the account is mounted.
+    fn IsMounted(self) bool { !self.custom() && cells.Read(self.cell, fn(drive services.CloudDrive) bool { drive.IsMounted() }) }
+
+    /// Lists a folder.
+    fn List(self, folder String, cancellable streams.Cancellable) Result<cells.List<CloudEntry>, values.Fault> {
+        if self.custom() return self.askList(folder, cancellable)
+        const wanted = text.Copy(folder)
+        const found = onDrive<col.Vec<services.CloudEntry>>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<col.Vec<services.CloudEntry>, services.CloudError> capture($wanted) {
+            drive.List(wanted, stop)
+        }) else fault { return .Err(fault) }
+        const listed = cells.Handles<CloudEntry>()
+        for index in range(0, found.Len(), 1) { listed.Add(CloudEntryOf(col.At(found, index))) }
+        .Ok(listed)
+    }
+
+    /// Reads one entry.
+    fn Stat(self, id String, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askEntry(requestOf(.Stat, entryNamed(id), cancellable))
+        const wanted = text.Copy(id)
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($wanted) {
+            drive.Stat(wanted, stop)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Writes the content of a file to a stream, without keeping it in memory.
+    fn DownloadTo(self, entry CloudEntry, output streams.OutputStream, cancellable streams.Cancellable) Result<bool, values.Fault> {
+        if self.custom() return self.askDownloadTo(entry, output, cancellable)
+        const held = entry.Held()
+        const sink = output.Clone()
+        const answer = onDrive<bool>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<bool, services.CloudError> capture($held, $sink) {
+            drive.DownloadTo(held, stop, quiet, fn(piece bytes.Bytes) Result<void, String> capture(sink) { sendPiece(sink, piece) }) else problem { return .Err($problem) }
+            .Ok(true)
+        })
+        answer
+    }
+
+    /// Does what DownloadTo does and tells how far it is.
+    fn DownloadToShowing(self, entry CloudEntry, output streams.OutputStream, cancellable streams.Cancellable, $show fn(i64, i64) void) Result<bool, values.Fault> {
+        if self.custom() return self.askDownloadTo(entry, output, cancellable)
+        const held = entry.Held()
+        const sink = output.Clone()
+        const progress = sinty.NewWorkerProgress($show)
+        const reporter = progress.Clone()
+        const answer = onDrive<bool>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<bool, services.CloudError> capture($held, $sink, $reporter) {
+            drive.DownloadTo(held, stop, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) }, fn(piece bytes.Bytes) Result<void, String> capture(sink) { sendPiece(sink, piece) }) else problem { return .Err($problem) }
+            .Ok(true)
+        })
+        progress.Close()
+        answer
+    }
+
+    /// Downloads a file to a local place; a file already there is only replaced once the download is complete.
+    fn Download(self, entry CloudEntry, destination platform.File, cancellable streams.Cancellable) Result<bool, values.Fault> {
+        if self.custom() return self.askDownload(entry, destination, cancellable)
+        const held = entry.Held()
+        const path = cells.OrEmpty(destination.GetPath())
+        const answer = onDrive<bool>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<bool, services.CloudError> capture($held, $path) {
+            drive.Download(held, path, stop, quiet) else problem { return .Err($problem) }
+            .Ok(true)
+        })
+        answer
+    }
+
+    /// Does what Download does and tells how far it is.
+    fn DownloadShowing(self, entry CloudEntry, destination platform.File, cancellable streams.Cancellable, $show fn(i64, i64) void) Result<bool, values.Fault> {
+        if self.custom() return self.askDownload(entry, destination, cancellable)
+        const held = entry.Held()
+        const path = cells.OrEmpty(destination.GetPath())
+        const progress = sinty.NewWorkerProgress($show)
+        const reporter = progress.Clone()
+        const answer = onDrive<bool>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<bool, services.CloudError> capture($held, $path, $reporter) {
+            drive.Download(held, path, stop, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) }) else problem { return .Err($problem) }
+            .Ok(true)
+        })
+        progress.Close()
+        answer
+    }
+
+    /// Uploads a local file into a folder, replacing a file with the same name.
+    fn Upload(self, folder String, name String, source platform.File, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askUpload(folder, name, source, cancellable)
+        const wanted = text.Copy(folder)
+        const title = text.Copy(name)
+        const path = cells.OrEmpty(source.GetPath())
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($wanted, $title, $path) {
+            drive.Upload(wanted, title, path, stop, quiet)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Does what Upload does and tells how far it is.
+    fn UploadShowing(self, folder String, name String, source platform.File, cancellable streams.Cancellable, $show fn(i64, i64) void) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askUpload(folder, name, source, cancellable)
+        const wanted = text.Copy(folder)
+        const title = text.Copy(name)
+        const path = cells.OrEmpty(source.GetPath())
+        const progress = sinty.NewWorkerProgress($show)
+        const reporter = progress.Clone()
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($wanted, $title, $path, $reporter) {
+            drive.Upload(wanted, title, path, stop, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+        })
+        progress.Close()
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Replaces the content of a file.
+    fn Replace(self, entry CloudEntry, source platform.File, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askWithFile(.Replace, entry, source, "", cancellable)
+        const held = entry.Held()
+        const path = cells.OrEmpty(source.GetPath())
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($held, $path) {
+            drive.Replace(held, path, stop, quiet)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Does what Replace does and tells how far it is.
+    fn ReplaceShowing(self, entry CloudEntry, source platform.File, cancellable streams.Cancellable, $show fn(i64, i64) void) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askWithFile(.Replace, entry, source, "", cancellable)
+        const held = entry.Held()
+        const path = cells.OrEmpty(source.GetPath())
+        const progress = sinty.NewWorkerProgress($show)
+        const reporter = progress.Clone()
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($held, $path, $reporter) {
+            drive.Replace(held, path, stop, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+        })
+        progress.Close()
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Replaces the content of a file only while the server still has the version tag expected.
+    fn ReplaceIfMatch(self, entry CloudEntry, source platform.File, expected String, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askWithFile(.ReplaceIfMatch, entry, source, expected, cancellable)
+        const held = entry.Held()
+        const path = cells.OrEmpty(source.GetPath())
+        const tag = text.Copy(expected)
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($held, $path, $tag) {
+            drive.ReplaceIfMatch(held, path, tag, stop, quiet)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Does what ReplaceIfMatch does and tells how far it is.
+    fn ReplaceIfMatchShowing(self, entry CloudEntry, source platform.File, expected String, cancellable streams.Cancellable, $show fn(i64, i64) void) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askWithFile(.ReplaceIfMatch, entry, source, expected, cancellable)
+        const held = entry.Held()
+        const path = cells.OrEmpty(source.GetPath())
+        const tag = text.Copy(expected)
+        const progress = sinty.NewWorkerProgress($show)
+        const reporter = progress.Clone()
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($held, $path, $tag, $reporter) {
+            drive.ReplaceIfMatch(held, path, tag, stop, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+        })
+        progress.Close()
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Renames a file or folder.
+    fn Rename(self, entry CloudEntry, name String, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askNamed(.Rename, entry, "", name, cancellable)
+        const held = entry.Held()
+        const title = text.Copy(name)
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($held, $title) {
+            whenGoing(stop) else problem { return .Err($problem) }
+            drive.Rename(held, title)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Moves a file or folder into another folder; without a name it keeps its own.
+    fn Move(self, entry CloudEntry, folder String, name Option<String>, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askNamed(.Move, entry, folder, cells.OrEmpty(name), cancellable)
+        const held = entry.Held()
+        const wanted = text.Copy(folder)
+        const title = cells.OrEmpty(name)
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($held, $wanted, $title) {
+            whenGoing(stop) else problem { return .Err($problem) }
+            drive.Move(held, wanted, title)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Deletes a file or folder.
+    fn Delete(self, entry CloudEntry, cancellable streams.Cancellable) Result<bool, values.Fault> {
+        if self.custom() return self.askDone(requestOf(.Delete, entry, cancellable))
+        const held = entry.Held()
+        const answer = onDrive<bool>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<bool, services.CloudError> capture($held) {
+            whenGoing(stop) else problem { return .Err($problem) }
+            drive.Delete(held) else problem { return .Err($problem) }
+            .Ok(true)
+        })
+        answer
+    }
+
+    /// Creates a folder.
+    fn CreateFolder(self, parent String, name String, cancellable streams.Cancellable) Result<CloudEntry, values.Fault> {
+        if self.custom() return self.askNamed(.CreateFolder, entryNamed(parent), "", name, cancellable)
+        const wanted = text.Copy(parent)
+        const title = text.Copy(name)
+        const answer = onDrive<services.CloudEntry>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<services.CloudEntry, services.CloudError> capture($wanted, $title) {
+            whenGoing(stop) else problem { return .Err($problem) }
+            drive.CreateFolder(wanted, title)
+        })
+        const made = answer else fault { return .Err(fault) }
+        .Ok(CloudEntryOf(made))
+    }
+
+    /// Returns the storage used, or nothing when the server does not tell.
+    fn Quota(self, cancellable streams.Cancellable) Result<Option<services.CloudQuota>, values.Fault> {
+        if self.custom() return .Ok(.None)
+        onDrive<Option<services.CloudQuota>>(self, cancellable, fn(&drive services.CloudDrive, stop concurrent.Cancellation) Result<Option<services.CloudQuota>, services.CloudError> {
+            whenGoing(stop) else problem { return .Err($problem) }
+            drive.Quota()
+        })
+    }
+}
+
+fn quiet(done i64, total i64) void {
+    discard done
+    discard total
+}
+
+fn whenGoing(stop concurrent.Cancellation) Result<void, services.CloudError> {
+    if stop.IsRequested() return .Err(services.CloudError { Kind = .Cancelled Message = "Operation was cancelled" })
+    .Ok
+}
+
+fn sendPiece(output streams.OutputStream, piece bytes.Bytes) Result<void, String> {
+    const sent = output.Send(values.OctetsOfBytes(piece), streams.NoCancellable()) else fault { return .Err(text.Copy(fault.Message)) }
+    discard sent
+    .Ok
+}
+
+/// Turns the failure of a service into the fault an application expects.
+fn FaultOfCloud(problem services.CloudError) values.Fault {
+    const code = match problem.Kind {
+        Other: "GLib.IOError.FAILED"
+        Network: "Singularity.Accounts.AccountsError.NETWORK"
+        Cancelled: "GLib.IOError.CANCELLED"
+        NeedsSignIn: "Singularity.Accounts.AccountsError.NEEDS_REAUTH"
+        NotAllowed: "GLib.IOError.PERMISSION_DENIED"
+        NotFound: "Singularity.Accounts.AccountsError.NOT_FOUND"
+        Conflict: "Singularity.Accounts.AccountsError.CONFLICT"
+        Exists: "GLib.IOError.EXISTS"
+        Invalid: "GLib.IOError.INVALID_ARGUMENT"
+        Protocol: "Singularity.Accounts.AccountsError.PROTOCOL"
+        Unsupported: "GLib.IOError.NOT_SUPPORTED"
+    }
+    values.NewFault(code, problem.Message)
+}
+
+struct cloudWork<T transferable> {
+    drive services.CloudDrive
+    answer Result<T, services.CloudError>
+}
+
+/// Runs work with a drive on another thread and keeps what the drive learned.
+fn onDrive<T transferable>(
+    drive CloudDrive,
+    cancellable streams.Cancellable,
+    $work transferable fn(&services.CloudDrive, concurrent.Cancellation) Result<T, services.CloudError>
+) Result<T, values.Fault> {
+    const checked = cancellable.Check() else fault { return .Err(fault) }
+    discard checked
+    const source = concurrent.NewCancellationSource()
+    const stop = source.Token()
+    const number = cancellable.OnCancelled(fn() void capture($source) { source.Cancel() })
+    const copy = drive.held()
+    const outcome = fibers.InWorker<cloudWork<T>>(fn() cloudWork<T> capture($copy, $stop, $work) {
+        var used = copy.Clone()
+        const answer = work(&used, stop)
+        cloudWork<T> { drive = $used answer = $answer }
+    })
+    cancellable.Disconnect(number)
+    const cloudWork { drive as used answer } = outcome
+    drive.keep(used)
+    match answer {
+        Ok(value): .Ok($value)
+        Err(problem): .Err(FaultOfCloud(problem))
+    }
+}
+
+/// Keeps a plain drive as a shared one.
+fn CloudDriveOf(drive services.CloudDrive) CloudDrive { CloudDrive { cell = cells.NewCell<services.CloudDrive>(drive.Clone()) maker = noDriveMaker() } }
+
+/// Returns the absence of a drive.
+fn NoCloudDrive() CloudDrive { CloudDrive { cell = cells.NullCell<services.CloudDrive>() maker = noDriveMaker() } }
+
+/// Returns the drive of an account, or none when it keeps no files.
+fn CloudDriveForAccount(account String) CloudDrive {
+    const found = services.CloudDriveForAccount(account) else { return NoCloudDrive() }
+    CloudDriveOf(found)
+}
+
+/// Returns the private storage of applications in an account, or none when it has none.
+fn CloudDriveForAppData(account String, cancellable streams.Cancellable) Result<CloudDrive, values.Fault> {
+    const checked = cancellable.Check() else fault { return .Err(fault) }
+    discard checked
+    const source = concurrent.NewCancellationSource()
+    const stop = source.Token()
+    const number = cancellable.OnCancelled(fn() void capture($source) { source.Cancel() })
+    const wanted = text.Copy(account)
+    const answer = fibers.InWorker<Result<Option<services.CloudDrive>, services.CloudError>>(fn() Result<Option<services.CloudDrive>, services.CloudError> capture($wanted, $stop) {
+        services.CloudDriveForAppData(wanted, stop)
+    })
+    cancellable.Disconnect(number)
+    match answer {
+        Ok(found): {
+            const drive = found else { return .Ok(NoCloudDrive()) }
+            .Ok(CloudDriveOf(drive))
+        }
+        Err(problem): .Err(FaultOfCloud(problem))
+    }
+}
