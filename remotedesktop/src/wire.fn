@@ -1,0 +1,203 @@
+package sinty.remotedesktop
+
+import sinty.i18n
+import sinty.streams
+import sinty.values
+
+extern c fn inflaterNew() u64 as sinty_remote_inflater_new
+extern c fn inflaterFree(handle u64) void as sinty_remote_inflater_free
+extern c fn inflaterStep(
+    handle u64,
+    source *const u8,
+    length u32,
+    target *u8,
+    room u32,
+    &used u32,
+    &written u32
+) i32 as sinty_remote_inflater_step
+
+fn done(result Result<bool, values.Fault>) Result<void, values.Fault> {
+    match result {
+        Ok(_): .Ok()
+        Err(fault): .Err(fault.Clone())
+    }
+}
+
+fn maxMessage() i64 { 67108864 }
+
+fn notUnderstood() values.Fault {
+    values.NewFault(SessionUnsupported(), i18n.Tr("The remote computer sent a message this app does not understand."))
+}
+
+fn damagedPicture() values.Fault {
+    values.NewFault(SessionFailed(), i18n.Tr("The picture data from the remote computer is damaged."))
+}
+
+fn put16(target values.Octets, value i32) void {
+    target.Add(values.ByteOfI32(value >> 8))
+    target.Add(values.ByteOfI32(value))
+}
+
+fn put32(target values.Octets, value u32) void {
+    target.Add(values.ByteOfU32(value >> 24))
+    target.Add(values.ByteOfU32(value >> 16))
+    target.Add(values.ByteOfU32(value >> 8))
+    target.Add(values.ByteOfU32(value))
+}
+
+fn read32(data values.Octets, at i32) u32 {
+    var word u32 = 0
+    for index in range(0, 4, 1) { word = (word << 8) | u32.From(data.At(at + index)) }
+    word
+}
+
+/// Returns bytes of Latin-1 as text.
+fn latinText(data values.Octets) String {
+    const wide = values.NewOctets(0)
+    for byte in data.Items() {
+        if byte < 128 {
+            wide.Add(byte)
+        } else {
+            wide.Add(192 | (byte >> 6))
+            wide.Add(128 | (byte & 63))
+        }
+    }
+    wide.Text()
+}
+
+/// Reads the messages of the remote computer, keeping what arrived beyond the last one.
+struct messageReader {
+    input streams.InputStream
+    kept values.Octets
+    at i32
+    cancel streams.Cancellable
+
+    fn left(self) i32 { self.kept.Size() - self.at }
+
+    /// Reads until so many bytes are kept.
+    fn need(&self, amount i32) Result<void, values.Fault> {
+        while self.left() < amount {
+            const rest = self.kept.Slice(self.at, self.kept.Size())
+            const size = rest.Size()
+            rest.Resize(size + 65536)
+            const got = self.input.ReadPart(rest, size, 65536, self.cancel) else fault { return .Err(fault) }
+            const arrived = i32.From(got) else { 0 }
+            rest.Resize(size + arrived)
+            self.kept = rest
+            self.at = 0
+            if arrived <= 0 return .Err(hangUp())
+        }
+        .Ok()
+    }
+
+    fn u8(&self) Result<i32, values.Fault> {
+        self.need(1) else fault { return .Err(fault) }
+        const byte = i32.From(self.kept.At(self.at))
+        self.at += 1
+        .Ok(byte)
+    }
+
+    fn u16(&self) Result<i32, values.Fault> {
+        self.need(2) else fault { return .Err(fault) }
+        const word = (i32.From(self.kept.At(self.at)) << 8) | i32.From(self.kept.At(self.at + 1))
+        self.at += 2
+        .Ok(word)
+    }
+
+    fn u32(&self) Result<u32, values.Fault> {
+        self.need(4) else fault { return .Err(fault) }
+        const word = read32(self.kept, self.at)
+        self.at += 4
+        .Ok(word)
+    }
+
+    fn take(&self, amount i64) Result<values.Octets, values.Fault> {
+        if amount > maxMessage() return .Err(notUnderstood())
+        const size = i32.From(amount) else { return .Err(notUnderstood()) }
+        if size <= 65536 {
+            self.need(size) else fault { return .Err(fault) }
+            const piece = self.kept.Slice(self.at, self.at + size)
+            self.at += size
+            return .Ok(piece)
+        }
+        const all = values.NewOctets(size)
+        var filled = self.left()
+        if filled > size { filled = size }
+        all.Write(0, self.kept, self.at, filled)
+        self.at += filled
+        while filled < size {
+            const got = self.input.ReadPart(all, filled, size - filled, self.cancel) else fault { return .Err(fault) }
+            const arrived = i32.From(got) else { 0 }
+            if arrived <= 0 return .Err(hangUp())
+            filled += arrived
+        }
+        .Ok(all)
+    }
+
+    fn skip(&self, amount i64) Result<void, values.Fault> {
+        var rest = amount
+        while rest > 0 {
+            const piece i64 = 1048576 if rest > 1048576 else rest
+            const passed = self.take(piece) else fault { return .Err(fault) }
+            discard passed
+            rest -= piece
+        }
+        .Ok()
+    }
+
+    fn text(&self, amount i64) Result<String, values.Fault> {
+        const raw = self.take(amount) else fault { return .Err(fault) }
+        .Ok(latinText(raw))
+    }
+}
+
+fn hangUp() values.Fault {
+    values.NewFault("GLib.IOError.CONNECTION_CLOSED", i18n.Tr("The remote computer closed the connection."))
+}
+
+/// Unpacks the compressed pictures of a session, which are one stream from the first to the last.
+struct inflater {
+    handle u64
+
+    fn unpack(self, data values.Octets, limit i64) Result<values.Octets, values.Fault> {
+        const result = values.NewOctets(0)
+        const room = values.NewOctets(65536)
+        const length = data.Size()
+        var at = 0
+        while true {
+            var used u32 = 0
+            var written u32 = 0
+            const step = self.step(data, at, length - at, room, &used, &written)
+            if step < 0 return .Err(values.NewFault("GLib.IOError.INVALID_DATA", "Invalid compressed data"))
+            at += values.IntOfU32(used)
+            const made = values.IntOfU32(written)
+            if made > 0 { result.AddRange(room, 0, made) }
+            if i64.From(result.Size()) > limit return .Err(damagedPicture())
+            if step == 1 break
+            if at >= length && made < room.Size() break
+            if used == 0 && made == 0 break
+        }
+        .Ok(result)
+    }
+
+    fn step(self, data values.Octets, at i32, count i32, room values.Octets, &used u32, &written u32) i32 {
+        // SAFETY: count bytes of data follow at, and room holds as many bytes as it says.
+        unsafe {
+            const source = pointerCast<*const u8>(data.Data()) + offsetOf(at)
+            const target = pointerCast<*u8>(room.Data())
+            return inflaterStep(
+                self.handle,
+                source,
+                values.UintOfI32(count),
+                target,
+                values.UintOfI32(room.Size()),
+                &used,
+                &written
+            )
+        }
+    }
+
+    fn drop(&self) void { inflaterFree(self.handle) }
+}
+
+fn newInflater() inflater { inflater { handle = inflaterNew() } }

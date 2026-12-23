@@ -1,0 +1,401 @@
+package sinty.remotedesktop
+
+import sinty.cells
+import sinty.values
+import sit
+
+struct displayData {
+    session RemoteSession
+    frameId u64
+    cursorId u64
+    fit bool
+    scale f64
+    offsetX f64
+    offsetY f64
+    buttons u32
+    lastX i32
+    lastY i32
+    resizeId u32
+    resizeRemote bool
+    held cells.Set<u32>
+    implied cells.Map<u32, u32>
+}
+
+/// Shows the screen of a remote session and gives it the pointer and the keyboard. Clones are the same widget.
+struct RemoteDisplay implements sit.Widget, cells.Handle<RemoteDisplay> {
+    Native sit.CustomWidget
+    cell cells.Cell<displayData>
+
+    fn Id(self) sit.WidgetId { self.Native.Id() }
+
+    fn Clone(self) RemoteDisplay { RemoteDisplay { Native = self.Native cell = self.cell.Clone() } }
+
+    fn Same(self, other RemoteDisplay) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Fit(self) bool { cells.Read(self.cell, fn(data displayData) bool { data.fit }) }
+
+    /// Chooses between the whole screen inside the widget and its own size.
+    fn SetFit(self, value bool) void {
+        self.cell.Edit(fn(&data displayData) void capture(value) { data.fit = value })
+        self.Native.QueueResize()
+    }
+
+    fn ResizeRemote(self) bool { cells.Read(self.cell, fn(data displayData) bool { data.resizeRemote }) }
+
+    /// Chooses whether the remote screen takes the size of the widget.
+    fn SetResizeRemote(self, value bool) void {
+        self.cell.Edit(fn(&data displayData) void capture(value) { data.resizeRemote = value })
+        self.scheduleRemoteResize()
+    }
+
+    fn Session(self) RemoteSession { cells.Read(self.cell, fn(data displayData) RemoteSession { data.session.Clone() }) }
+
+    /// Shows a session, or nothing with the null session.
+    fn SetSession(self, value RemoteSession) void {
+        const before = self.Session()
+        if !before.IsNull() {
+            before.ForgetFrame(cells.Read(self.cell, fn(data displayData) u64 { data.frameId }))
+            before.ForgetCursorChanged(cells.Read(self.cell, fn(data displayData) u64 { data.cursorId }))
+        }
+        self.cell.Edit(fn(&data displayData) void capture(value) {
+            data.session = value.Clone()
+            data.held.Clear()
+            data.implied.Clear()
+            data.buttons = 0
+        })
+        if value.IsNull() {
+            self.Native.UnsetCursor()
+        } else {
+            const native = self.Native
+            const frameId = value.OnFrame(fn() void capture(native) {
+                native.QueueResize()
+                native.QueueDraw()
+            })
+            const cursorId = value.OnCursorChanged(fn(cursor Option<sit.Cursor>) void capture(native) {
+                showCursor(native, cursor)
+            })
+            self.cell.Edit(fn(&data displayData) void capture(frameId, cursorId) {
+                data.frameId = frameId
+                data.cursorId = cursorId
+            })
+        }
+        self.Native.QueueResize()
+    }
+
+    fn held(self) cells.Set<u32> { cells.Read(self.cell, fn(data displayData) cells.Set<u32> { data.held.Clone() }) }
+
+    fn implied(self) cells.Map<u32, u32> {
+        cells.Read(self.cell, fn(data displayData) cells.Map<u32, u32> { data.implied.Clone() })
+    }
+
+    fn buttons(self) u32 { cells.Read(self.cell, fn(data displayData) u32 { data.buttons }) }
+
+    fn setButtons(self, value u32) void {
+        self.cell.Edit(fn(&data displayData) void capture(value) { data.buttons = value })
+    }
+
+    fn lastPlace(self) [2]i32 { cells.Read(self.cell, fn(data displayData) [2]i32 { [data.lastX, data.lastY] }) }
+
+    fn holding(self, left u32, right u32) bool { self.held().Has(left) || self.held().Has(right) }
+
+    fn impliedModifiers(self, keyval u32, state u32) u32 {
+        const isModifier = keyval == sit.KeyShift_L() || keyval == sit.KeyShift_R()
+            || keyval == sit.KeyControl_L() || keyval == sit.KeyControl_R()
+            || keyval == sit.KeyAlt_L() || keyval == sit.KeyAlt_R()
+        if isModifier return 0
+        var extra u32 = 0
+        if (state & sit.ModifierTypeControlMask()) != 0 && !self.holding(sit.KeyControl_L(), sit.KeyControl_R()) {
+            extra = extra | 1
+        }
+        if (state & sit.ModifierTypeAltMask()) != 0 && !self.holding(sit.KeyAlt_L(), sit.KeyAlt_R()) {
+            extra = extra | 2
+        }
+        if NeedsShift(keyval) && !self.holding(sit.KeyShift_L(), sit.KeyShift_R()) { extra = extra | 4 }
+        extra
+    }
+
+    fn releaseImplied(self, extra u32) void {
+        const session = self.Session()
+        if (extra & 4) != 0 { session.SendKey(sit.KeyShift_L(), 0, false) }
+        if (extra & 2) != 0 { session.SendKey(sit.KeyAlt_L(), 0, false) }
+        if (extra & 1) != 0 { session.SendKey(sit.KeyControl_L(), 0, false) }
+    }
+
+    /// Lets every key and button go on the remote computer.
+    fn ReleaseAll(self) void {
+        const session = self.Session()
+        if session.IsNull() return
+        const keys = self.held().Keys()
+        for key in keys.Items() { session.SendKey(key, 0, false) }
+        self.held().Clear()
+        const extras = self.implied().Values()
+        for extra in extras.Items() { self.releaseImplied(extra) }
+        self.implied().Clear()
+        if self.buttons() != 0 { self.releaseButtons() }
+    }
+
+    fn releaseButtons(self) void {
+        self.setButtons(0)
+        const session = self.Session()
+        if session.IsNull() return
+        const place = self.lastPlace()
+        session.SendPointer(place[0], place[1], 0)
+    }
+
+    fn pointer(self, x f64, y f64) void {
+        const session = self.Session()
+        const scale = cells.Read(self.cell, fn(data displayData) f64 { data.scale })
+        if session.IsNull() || session.Width() <= 0 || scale <= 0.0 return
+        const offsets = cells.Read(self.cell, fn(data displayData) [2]f64 { [data.offsetX, data.offsetY] })
+        const remoteX = values.IntOfF64(floorOf((x - offsets[0]) / scale))
+        const remoteY = values.IntOfF64(floorOf((y - offsets[1]) / scale))
+        self.cell.Edit(fn(&data displayData) void capture(remoteX, remoteY) {
+            data.lastX = remoteX
+            data.lastY = remoteY
+        })
+        session.SendPointer(remoteX, remoteY, self.buttons())
+    }
+
+    fn keyPressed(self, keyval u32, keycode u32, state u32) bool {
+        const session = self.Session()
+        if session.IsNull() return false
+        const extra = self.impliedModifiers(keyval, state)
+        if (extra & 1) != 0 { session.SendKey(sit.KeyControl_L(), 0, true) }
+        if (extra & 2) != 0 { session.SendKey(sit.KeyAlt_L(), 0, true) }
+        if (extra & 4) != 0 { session.SendKey(sit.KeyShift_L(), 0, true) }
+        if extra != 0 { self.implied().Set(keyval, extra) }
+        discard self.held().Add(keyval)
+        session.SendKey(keyval, keycode, true)
+        true
+    }
+
+    fn keyReleased(self, keyval u32, keycode u32) void {
+        const session = self.Session()
+        if session.IsNull() return
+        discard self.held().Remove(keyval)
+        session.SendKey(keyval, keycode, false)
+        const extra = self.implied().Take(keyval) else { return }
+        self.releaseImplied(extra)
+    }
+
+    fn scheduleRemoteResize(self) void {
+        if !self.ResizeRemote() || !self.Fit() return
+        const waiting = cells.Read(self.cell, fn(data displayData) u32 { data.resizeId })
+        if waiting != 0 { discard sit.RemoveSource(waiting) }
+        const mine = self.Clone()
+        const id = sit.AddTimeout(sit.PriorityDefault(), 400, fn() bool capture($mine) {
+            mine.cell.Edit(fn(&data displayData) void { data.resizeId = 0 })
+            mine.askRemoteSize()
+            false
+        })
+        self.cell.Edit(fn(&data displayData) void capture(id) { data.resizeId = id })
+    }
+
+    fn askRemoteSize(self) void {
+        const session = self.Session()
+        if session.IsNull() || !session.Active() || !session.CanResize() return
+        const factor = self.Native.GetScaleFactor()
+        const width = self.Native.GetWidth() * factor
+        session.RequestSize(width - width % 2, self.Native.GetHeight() * factor)
+    }
+
+    fn measure(self, orientation sit.Orientation) sit.CustomMeasure {
+        const session = self.Session()
+        var size = 0
+        if !session.IsNull() && !self.Fit() {
+            size = match orientation {
+                Horizontal: session.Width()
+                Vertical: session.Height()
+            }
+        }
+        sit.CustomMeasure { Minimum = size Natural = size MinimumBaseline = -1 NaturalBaseline = -1 }
+    }
+
+    fn place(self, width f64, height f64, pictureWidth f64, pictureHeight f64) [3]f64 {
+        var scale = 1.0
+        if self.Fit() {
+            const factor = values.RealOfI64(i64.From(self.Native.GetScaleFactor()))
+            const across = width / pictureWidth
+            const down = height / pictureHeight
+            scale = across if across < down else down
+            const apart = scale * factor - 1.0
+            if apart < 0.02 && apart > -0.02 { scale = 1.0 / factor }
+        }
+        var x = floorOf((width - pictureWidth * scale) / 2.0)
+        var y = floorOf((height - pictureHeight * scale) / 2.0)
+        if x < 0.0 { x = 0.0 }
+        if y < 0.0 { y = 0.0 }
+        const left = x
+        const top = y
+        const chosen = scale
+        self.cell.Edit(fn(&data displayData) void capture(left, top, chosen) {
+            data.scale = chosen
+            data.offsetX = left
+            data.offsetY = top
+        })
+        [chosen, left, top]
+    }
+
+    fn draw(self, snapshot sit.Snapshot, width i32, height i32) void {
+        const session = self.Session()
+        if session.IsNull() return
+        const across = values.RealOfI64(i64.From(width))
+        const down = values.RealOfI64(i64.From(height))
+        match session.Paintable() {
+            Some(paintable): {
+                const w = values.RealOfI64(i64.From(paintable.GetIntrinsicWidth()))
+                const h = values.RealOfI64(i64.From(paintable.GetIntrinsicHeight()))
+                if w <= 0.0 || h <= 0.0 return
+                const placed = self.place(across, down, w, h)
+                snapshot.Save()
+                snapshot.Translate(placed[1], placed[2])
+                snapshot.AppendPaintable(paintable, w * placed[0], h * placed[0])
+                snapshot.Restore()
+                return
+            }
+            None: {}
+        }
+        const texture = session.Texture() else { return }
+        const w = values.RealOfI64(i64.From(texture.GetWidth()))
+        const h = values.RealOfI64(i64.From(texture.GetHeight()))
+        if w <= 0.0 || h <= 0.0 return
+        const placed = self.place(across, down, w, h)
+        const scale = placed[0]
+        snapshot.AppendScaledTexture(texture, filterFor(scale), placed[1], placed[2], w * scale, h * scale)
+    }
+}
+
+fn floorOf(value f64) f64 {
+    const whole = values.RealOfI64(values.LongOfF64(value))
+    if whole > value return whole - 1.0
+    whole
+}
+
+fn showCursor(widget sit.CustomWidget, cursor Option<sit.Cursor>) void {
+    match cursor {
+        Some(known): { widget.SetCursor(known) }
+        None: { widget.UnsetCursor() }
+    }
+}
+
+/// Tells whether a key only comes out with Shift on a common keyboard.
+fn NeedsShift(keyval u32) bool {
+    if keyval >= 65 && keyval <= 90 return true
+    if keyval == 0 || keyval >= 128 return false
+    for sign in values.OctetsOfText("~!@#$%^&*()_+{}|:\"<>?").Items() {
+        if u32.From(sign) == keyval return true
+    }
+    false
+}
+
+fn buttonBit(button u32) u32 {
+    if button == 1 return 1
+    if button == 2 return 2
+    if button == 3 return 4
+    0
+}
+
+fn filterFor(scale f64) sit.CanvasFilter {
+    const apart = scale - 1.0
+    if apart < 0.001 && apart > -0.001 return .Nearest
+    if scale < 1.0 return .Good
+    .Bilinear
+}
+
+fn NewRemoteDisplay() RemoteDisplay {
+    const native = sit.NewCustomWidget("widget")
+    const display = RemoteDisplay {
+        Native = native
+        cell = cells.NewCell<displayData>(displayData {
+            session = NoRemoteSession()
+            frameId = 0
+            cursorId = 0
+            fit = true
+            scale = 1.0
+            offsetX = 0.0
+            offsetY = 0.0
+            buttons = 0
+            lastX = 0
+            lastY = 0
+            resizeId = 0
+            resizeRemote = false
+            held = cells.UintSet()
+            implied = cells.UintMap<u32>(fn(value u32) u32 { value })
+        })
+    }
+    native.SetFocusable(true)
+    native.SetCanFocus(true)
+    native.SetOverflow(.Hidden)
+    native.AddCssClass("remote-display")
+    native.SetRequestMode(.ConstantSize)
+    const measured = display.Clone()
+    native.OnMeasure(fn(orientation sit.Orientation, _size i32) sit.CustomMeasure capture($measured) {
+        measured.measure(orientation)
+    })
+    const allocated = display.Clone()
+    native.OnAllocate(fn(_width i32, _height i32, _baseline i32) void capture($allocated) {
+        allocated.scheduleRemoteResize()
+    })
+    const drawn = display.Clone()
+    native.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture($drawn) {
+        drawn.draw(snapshot, width, height)
+    })
+    connectPointer(display)
+    connectKeyboard(display)
+    display
+}
+
+fn connectPointer(display RemoteDisplay) void {
+    const motion = sit.NewEventControllerMotion()
+    const moved = display.Clone()
+    discard motion.OnMotion(fn(x f64, y f64) void capture($moved) { moved.pointer(x, y) })
+    display.Native.AddController(motion)
+
+    const click = sit.NewGestureClick()
+    click.SetButton(0)
+    const pressed = display.Clone()
+    discard click.OnPressed(fn(_count i32, x f64, y f64) void capture($pressed, click) {
+        discard pressed.Native.GrabFocus()
+        pressed.setButtons(pressed.buttons() | buttonBit(click.GetCurrentButton()))
+        pressed.pointer(x, y)
+    })
+    const released = display.Clone()
+    discard click.OnReleased(fn(_count i32, x f64, y f64) void capture($released, click) {
+        released.setButtons(released.buttons() & ~buttonBit(click.GetCurrentButton()))
+        released.pointer(x, y)
+    })
+    const stopped = display.Clone()
+    discard click.OnStopped(fn() void capture($stopped) {
+        if stopped.buttons() != 0 { stopped.releaseButtons() }
+    })
+    display.Native.AddController(click)
+
+    const scroll = sit.NewEventControllerScroll(sit.EventControllerScrollFlagsBothAxes() | sit.EventControllerScrollFlagsDiscrete())
+    const scrolled = display.Clone()
+    discard scroll.OnScroll(fn(dx f64, dy f64) bool capture($scrolled) {
+        const session = scrolled.Session()
+        const place = scrolled.lastPlace()
+        if !session.IsNull() { session.SendScroll(place[0], place[1], dx, dy) }
+        true
+    })
+    display.Native.AddController(scroll)
+}
+
+fn connectKeyboard(display RemoteDisplay) void {
+    const keys = sit.NewEventControllerKey()
+    const pressed = display.Clone()
+    discard keys.OnKeyPressed(fn(keyval u32, keycode u32, state u32) bool capture($pressed) {
+        pressed.keyPressed(keyval, keycode, state)
+    })
+    const released = display.Clone()
+    discard keys.OnKeyReleased(fn(keyval u32, keycode u32, _state u32) void capture($released) {
+        released.keyReleased(keyval, keycode)
+    })
+    display.Native.AddController(keys)
+    const focus = sit.NewEventControllerFocus()
+    const left = display.Clone()
+    discard focus.OnLeave(fn() void capture($left) { left.ReleaseAll() })
+    display.Native.AddController(focus)
+}

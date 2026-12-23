@@ -1,0 +1,368 @@
+package sinty.remotedesktop
+
+import sinty.cells
+import sinty.fibers
+import sinty.streams
+import sinty.values
+import sit
+
+fn packed(value String) values.Octets {
+    const made = PackClipboardText(value) else fault { panic(fault.Message) }
+    made
+}
+
+fn unpacked(data values.Octets) String {
+    const found = UnpackClipboardText(data) else fault { return "fault: " + fault.Code }
+    cells.Or(found, "<none>")
+}
+
+test "clipboard text comes back" { expect(unpacked(packed("héllo\nwörld ✓")) == "héllo\nwörld ✓") }
+
+test "clipboard lines lose their returns" {
+    const raw = values.OctetsOfInts([0, 0, 0, 6])
+    raw.AddText("a\r\nb")
+    raw.Add(0)
+    raw.Add(0)
+    const sink = streams.NewMemoryOutput()
+    const pack = streams.DeflateOutput(sink, .Zlib, -1)
+    done(pack.Send(raw, streams.NoCancellable())) else fault { panic(fault.Message) }
+    done(pack.Close(streams.NoCancellable())) else fault { panic(fault.Message) }
+    expect(unpacked(sink.StealData()) == "a\nb")
+}
+
+test "damaged clipboard data is a fault" {
+    expect(UnpackClipboardText(values.OctetsOfInts([1, 2, 3, 4])).IsErr())
+}
+
+test "some keys need Shift" {
+    for key in [65, 95, 124, 62] { expect(NeedsShift(values.UintOfI32(key))) }
+    expect(!NeedsShift(97))
+    expect(!NeedsShift(45))
+    expect(!NeedsShift(sit.KeyReturn()))
+}
+
+test "DES agrees with the known block" {
+    const des = NewDes(values.OctetsOfInts([0x13, 0x34, 0x57, 0x79, 0x9b, 0xbc, 0xdf, 0xf1]))
+    const block = des.EncryptBlock(values.OctetsOfInts([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]))
+    expect(block.Equal(values.OctetsOfInts([0x85, 0xe8, 0x13, 0x54, 0x0f, 0x0a, 0xb4, 0x05])))
+}
+
+test "a challenge is answered with the first eight bytes of the password" {
+    const challenge = values.OctetsOfInts([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    const answer = VncResponse("eightchars", challenge)
+    expect(answer.Size() == 16)
+    expect(answer.Equal(VncResponse("eightcha", challenge)))
+    expect(!answer.Equal(VncResponse("eightchx", challenge)))
+}
+
+test "a fingerprint is written as pairs" {
+    const digest = FingerprintOf(values.OctetsOfText("abc"))
+    expect(digest == "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD")
+}
+
+struct outcome {
+    codes cells.List<String>
+    notes cells.List<String>
+
+    fn Clone(self) outcome { outcome { codes = self.codes.Clone() notes = self.notes.Clone() } }
+}
+
+fn newOutcome() outcome { outcome { codes = cells.Texts() notes = cells.Texts() } }
+
+fn listen() streams.SocketListener {
+    const listener = streams.ListenOn("127.0.0.1", 0) else fault { panic(fault.Message) }
+    listener
+}
+
+fn watch(session VncSession) outcome {
+    const seen = newOutcome()
+    const ended = seen.Clone()
+    discard session.Session().OnClosed(fn(fault values.Fault) void capture($ended) {
+        ended.codes.Add(fault.Code + "")
+    })
+    const ready = seen.Clone()
+    discard session.Session().OnReady(fn() void capture($ready) { ready.notes.Add("ready") })
+    const rung = seen.Clone()
+    discard session.Session().OnBell(fn() void capture($rung) { rung.notes.Add("bell") })
+    const cut = seen.Clone()
+    discard session.Session().OnRemoteClipboard(fn(said String) void capture($cut) { cut.notes.Add("cut " + said) })
+    seen
+}
+
+fn waitForEnd(seen outcome) void {
+    var turns = 0
+    while seen.codes.IsEmpty() && turns < 1000 {
+        fibers.Sleep(10)
+        turns += 1
+    }
+    expect(turns < 1000)
+}
+
+fn say(connection streams.IOStream, data values.Octets) bool {
+    connection.Output().Send(data, streams.NoCancellable()) else { return false }
+    true
+}
+
+fn hear(connection streams.IOStream, amount i32) values.Octets {
+    const heard = connection.Input().ReadExactly(amount, streams.NoCancellable()) else { return values.NewOctets(amount) }
+    heard
+}
+
+/// Greets a client without a password and gives it a screen.
+fn greet(connection streams.IOStream, width i32, height i32) void {
+    discard say(connection, values.OctetsOfText("RFB 003.008\n"))
+    discard hear(connection, 12)
+    discard say(connection, values.OctetsOfInts([1, 1]))
+    discard hear(connection, 1)
+    discard say(connection, values.OctetsOfInts([0, 0, 0, 0]))
+    showScreen(connection, width, height)
+}
+
+fn showScreen(connection streams.IOStream, width i32, height i32) void {
+    discard hear(connection, 1)
+    const start = values.NewOctets(0)
+    put16(start, width)
+    put16(start, height)
+    start.AddAll(values.NewOctets(16))
+    put32(start, 4)
+    start.AddText("desk")
+    discard say(connection, start)
+}
+
+fn header(x i32, y i32, width i32, height i32, encoding i32) values.Octets {
+    const made = values.NewOctets(0)
+    put16(made, x)
+    put16(made, y)
+    put16(made, width)
+    put16(made, height)
+    put32(made, values.UintOfI32(encoding))
+    made
+}
+
+test "a hostile server cannot write outside the screen" {
+    const listener = listen()
+    listener.Serve(fn(connection streams.IOStream) void {
+        greet(connection, 65535, 64)
+        const update = values.OctetsOfInts([0, 0, 0, 2])
+        update.AddAll(header(60000, 0, 100, 2, 0))
+        update.AddAll(values.NewOctets(800))
+        update.AddAll(header(0, 0, 2, 2, 0))
+        update.AddAll(values.NewOctets(16))
+        update.AddAll(values.OctetsOfInts([3, 0, 0, 0, 128, 0, 0, 0]))
+        discard say(connection, update)
+        fibers.Sleep(500)
+        done(connection.Close(streams.NoCancellable())) else { return }
+    })
+    const session = NewVncSession("127.0.0.1", listener.Port())
+    const seen = watch(session)
+    session.Session().Start()
+    waitForEnd(seen)
+    expect(seen.codes.At(0) == SessionUnsupported())
+    expect(session.Session().Width() == FramebufferMaxSide())
+    expect(session.Session().Height() == 64)
+    listener.Stop()
+}
+
+fn pixel(session VncSession, x i32, y i32) i32 {
+    const screen = session.screen()
+    const at = screen.PixelAt(x, y)
+    const data = screen.Data()
+    const colour = i32.From(data.At(at)) * 65536 + i32.From(data.At(at + 1)) * 256 + i32.From(data.At(at + 2))
+    if data.At(at + 3) != 255 return -1
+    colour
+}
+
+fn compressed(data values.Octets) values.Octets {
+    const sink = streams.NewMemoryOutput()
+    const pack = streams.DeflateOutput(sink, .Zlib, -1)
+    done(pack.Send(data, streams.NoCancellable())) else fault { panic(fault.Message) }
+    done(pack.Close(streams.NoCancellable())) else fault { panic(fault.Message) }
+    sink.StealData()
+}
+
+fn pictureUpdate() values.Octets {
+    const update = values.OctetsOfInts([0, 0, 0, 5])
+    update.AddAll(header(0, 0, 2, 1, 0))
+    update.AddAll(values.OctetsOfInts([1, 2, 3, 0, 4, 5, 6, 0]))
+    update.AddAll(header(0, 1, 2, 1, 1))
+    update.AddAll(values.OctetsOfInts([0, 0, 0, 0]))
+    update.AddAll(header(16, 0, 16, 16, 5))
+    update.AddAll(values.OctetsOfInts([14, 9, 9, 9, 0, 7, 7, 7, 0, 1, 0x11, 0x10]))
+    const tiles = values.NewOctets(0)
+    tiles.AddAll(values.OctetsOfInts([2, 10, 10, 10, 20, 20, 20]))
+    for _row in range(0, 8, 1) { tiles.Add(0x55) }
+    update.AddAll(header(0, 16, 8, 8, 16))
+    const packed_ = compressed(tiles)
+    put32(update, values.UintOfI32(packed_.Size()))
+    update.AddAll(packed_)
+    update.AddAll(header(0, 0, 0, 0, -224))
+    update
+}
+
+test "every picture format lands on the screen" {
+    const listener = listen()
+    listener.Serve(fn(connection streams.IOStream) void {
+        greet(connection, 64, 32)
+        discard say(connection, pictureUpdate())
+        discard say(connection, values.OctetsOfInts([2]))
+        const cut = values.OctetsOfInts([3, 0, 0, 0, 0, 0, 0, 4])
+        cut.AddAll(values.OctetsOfInts([97, 233, 13, 10]))
+        discard say(connection, cut)
+        fibers.Sleep(300)
+        done(connection.Close(streams.NoCancellable())) else { return }
+    })
+    const session = NewVncSession("127.0.0.1", listener.Port())
+    const seen = watch(session)
+    session.Session().Start()
+    waitForEnd(seen)
+    expect(session.Session().DesktopName() == "desk")
+    expect(seen.notes.At(0) == "ready")
+    expect(seen.notes.At(1) == "bell")
+    expect(seen.notes.At(2) == "cut aé\n")
+    expect(pixel(session, 0, 0) == 66051)
+    expect(pixel(session, 1, 0) == 263430)
+    expect(pixel(session, 1, 1) == 263430)
+    expect(pixel(session, 16, 0) == 592137)
+    expect(pixel(session, 17, 1) == 460551)
+    expect(pixel(session, 18, 1) == 460551)
+    expect(pixel(session, 19, 1) == 592137)
+    expect(pixel(session, 0, 16) == 657930)
+    expect(pixel(session, 1, 16) == 1315860)
+    expect(session.Session().Texture().IsSome())
+    expect(seen.codes.At(0) == "GLib.IOError.CONNECTION_CLOSED")
+    listener.Stop()
+}
+
+fn runsOf(values_ [i32]) Result<Framebuffer, values.Fault> {
+    const screen = NewFramebuffer()
+    screen.Resize(4, 2)
+    const area = rectangle { x = 0 y = 0 width = 4 height = 2 }
+    drawZrle(values.OctetsOfInts(values_), screen, area) else fault { return .Err(fault) }
+    .Ok(screen)
+}
+
+test "runs of a compressed tile stay inside it" {
+    const screen = runsOf([130, 1, 1, 1, 2, 2, 2, 0, 129, 200]) else fault { panic(fault.Message) }
+    const data = screen.Data()
+    expect(data.At(0) == 1)
+    expect(data.At(4) == 2)
+    expect(data.At(28) == 2)
+    expect(data.Size() == 32)
+    expect(runsOf([130, 1, 1, 1, 2, 2, 2, 129, 255]).IsErr())
+    expect(runsOf([0, 1, 2, 3]).IsErr())
+    expect(runsOf([]).IsErr())
+}
+
+/// Asks for a password and tells whether the answer fits it.
+fn askPassword(connection streams.IOStream, password String) bool {
+    const challenge = values.OctetsOfInts([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6])
+    discard say(connection, challenge)
+    hear(connection, 16).Equal(VncResponse(password, challenge))
+}
+
+fn passwordServer(password String) streams.SocketListener {
+    const listener = listen()
+    const right = password + ""
+    listener.Serve(fn(connection streams.IOStream) void capture($right) {
+        discard say(connection, values.OctetsOfText("RFB 003.008\n"))
+        discard hear(connection, 12)
+        discard say(connection, values.OctetsOfInts([2, 1, 2]))
+        discard hear(connection, 1)
+        if askPassword(connection, right) {
+            discard say(connection, values.OctetsOfInts([0, 0, 0, 0]))
+            showScreen(connection, 8, 8)
+            fibers.Sleep(200)
+        } else {
+            discard say(connection, values.OctetsOfInts([0, 0, 0, 1, 0, 0, 0, 2, 110, 111]))
+            fibers.Sleep(200)
+        }
+        done(connection.Close(streams.NoCancellable())) else { return }
+    })
+    listener
+}
+
+test "the password is asked for and checked by the server" {
+    const listener = passwordServer("secret")
+    const session = NewVncSession("127.0.0.1", listener.Port())
+    const seen = watch(session)
+    const asked = session.Clone()
+    discard session.Session().OnCredentialsNeeded(fn(request CredentialsRequest) void capture($asked) {
+        if !request.WantUsername { asked.Session().ProvideCredentials("", "secret", "") }
+    })
+    session.Session().Start()
+    waitForEnd(seen)
+    expect(seen.notes.At(0) == "ready")
+    listener.Stop()
+}
+
+test "a wrong password is forgotten" {
+    const listener = passwordServer("secret")
+    const session = NewVncSession("127.0.0.1", listener.Port())
+    const seen = watch(session)
+    session.Session().SetPassword("wrong")
+    session.Session().Start()
+    waitForEnd(seen)
+    expect(seen.codes.At(0) == SessionAuthFailed())
+    expect(session.Session().Password() == "")
+    expect(seen.notes.IsEmpty())
+    listener.Stop()
+}
+
+test "stopping while the password is asked ends without a fault" {
+    const listener = passwordServer("secret")
+    const session = NewVncSession("127.0.0.1", listener.Port())
+    const seen = watch(session)
+    const asked = session.Clone()
+    discard session.Session().OnCredentialsNeeded(fn(_request CredentialsRequest) void capture($asked) {
+        asked.Session().Stop()
+    })
+    session.Session().Start()
+    waitForEnd(seen)
+    expect(seen.codes.At(0) == "")
+    expect(seen.notes.IsEmpty())
+    listener.Stop()
+}
+
+fn secureServer(certificate streams.Certificate) streams.SocketListener {
+    const listener = listen()
+    const shown = certificate.Clone()
+    listener.Serve(fn(connection streams.IOStream) void capture($shown) {
+        discard say(connection, values.OctetsOfText("RFB 003.008\n"))
+        discard hear(connection, 12)
+        discard say(connection, values.OctetsOfInts([1, 19]))
+        discard hear(connection, 1)
+        discard say(connection, values.OctetsOfInts([0, 2]))
+        discard hear(connection, 2)
+        discard say(connection, values.OctetsOfInts([0, 2, 0, 0, 0, 2, 0, 0, 1, 4]))
+        const chosen = hear(connection, 4)
+        if read32(chosen, 0) != 260 return
+        discard say(connection, values.OctetsOfInts([1]))
+        const safe = streams.SecureServer(connection, shown)
+        if !say(safe, values.OctetsOfInts([0, 0, 0, 0])) return
+        showScreen(safe, 8, 8)
+        fibers.Sleep(200)
+        done(safe.Close(streams.NoCancellable())) else { return }
+    })
+    listener
+}
+
+test "an unknown certificate is refused until the user trusts it" {
+    const certificate = streams.NewSelfSigned("127.0.0.1", 10)
+    const listener = secureServer(certificate)
+    const first = NewVncSession("127.0.0.1", listener.Port())
+    const refused = watch(first)
+    first.Session().Start()
+    waitForEnd(refused)
+    expect(refused.codes.At(0) == SessionUntrusted())
+    expect(refused.notes.IsEmpty())
+    const fingerprint = first.Session().PendingFingerprint()
+    expect(fingerprint == FingerprintOf(certificate.Data()))
+
+    const second = NewVncSession("127.0.0.1", listener.Port())
+    const trusted = watch(second)
+    second.Session().SetTrustedFingerprint(fingerprint)
+    second.Session().Start()
+    waitForEnd(trusted)
+    expect(trusted.notes.At(0) == "ready")
+    listener.Stop()
+}

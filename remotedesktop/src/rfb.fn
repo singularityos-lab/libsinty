@@ -1,0 +1,851 @@
+package sinty.remotedesktop
+
+import sinty.cells
+import sinty.fibers
+import sinty.i18n
+import sinty.streams
+import sinty.values
+import sit
+import std.format
+import std.text
+
+fn encodingRaw() i32 { 0 }
+
+fn encodingCopyRect() i32 { 1 }
+
+fn encodingHextile() i32 { 5 }
+
+fn encodingZrle() i32 { 16 }
+
+fn encodingDesktopSize() i32 { -223 }
+
+fn encodingLastRect() i32 { -224 }
+
+fn encodingCursor() i32 { -239 }
+
+fn encodingExtendedDesktopSize() i32 { -308 }
+
+fn encodingExtendedClipboard() i32 { -1063131698 }
+
+fn maxCursor() i32 { 512 }
+
+struct vncData {
+    tlsHost String
+    address Option<streams.Address>
+    stream streams.IOStream
+    output streams.OutputStream
+    cancel streams.Cancellable
+    screen Framebuffer
+    minor i32
+    buttonsDown u32
+    waiting Option<fibers.Fiber>
+    closing bool
+    reading bool
+    writing bool
+    outgoing values.Octets
+    screenId u32
+    screenFlags u32
+    background [3]u8
+    foreground [3]u8
+    framePending bool
+    extendedClipboard bool
+    localClipboard String
+    cursorTexture Option<sit.Texture>
+}
+
+/// A session with a VNC server. Clones are the same session.
+struct VncSession implements cells.Handle<VncSession> {
+    session RemoteSession
+    cell cells.Cell<vncData>
+
+    fn Clone(self) VncSession { VncSession { session = self.session.Clone() cell = self.cell.Clone() } }
+
+    fn Same(self, other VncSession) bool { self.session.Same(other.session) }
+
+    fn IsNull(self) bool { self.session.IsNull() }
+
+    fn Id(self) u64 { self.session.Id() }
+
+    /// Returns the part every kind of session has: the properties, the signals and what can be asked.
+    fn Session(self) RemoteSession { self.session.Clone() }
+
+    /// Tells whether the server takes part in the clipboard with text of every language.
+    fn ExtendedClipboard(self) bool { self.flag(fn(data vncData) bool { data.extendedClipboard }) }
+
+    fn flag(self, pick fn(vncData) bool) bool { cells.Read(self.cell, pick) }
+
+    fn screen(self) Framebuffer { cells.Read(self.cell, fn(data vncData) Framebuffer { data.screen.Clone() }) }
+
+    fn closing(self) bool { self.flag(fn(data vncData) bool { data.closing }) }
+
+    fn cancel(self) streams.Cancellable {
+        cells.Read(self.cell, fn(data vncData) streams.Cancellable { data.cancel.Clone() })
+    }
+
+    fn stream(self) streams.IOStream {
+        cells.Read(self.cell, fn(data vncData) streams.IOStream { data.stream.Clone() })
+    }
+
+    fn wake(self) void {
+        const waiting = cells.Change<vncData, Option<fibers.Fiber>>(
+            self.cell,
+            fn(&data vncData) Option<fibers.Fiber> { replace data.waiting with .None }
+        )
+        match waiting {
+            Some(fiber): { fiber.Resume() }
+            None: {}
+        }
+    }
+
+    fn start(self) void {
+        const mine = self.Clone()
+        fibers.Start(fn() void capture($mine) { mine.run() })
+    }
+
+    fn stop(self) void {
+        if self.closing() return
+        self.cell.Edit(fn(&data vncData) void { data.closing = true })
+        self.session.SetActive(false)
+        self.cancel().Cancel()
+        self.wake()
+        self.settle()
+    }
+
+    /// Closes the connection once nothing reads from it or writes to it any more.
+    fn settle(self) void {
+        const idle = self.flag(fn(data vncData) bool { data.closing && !data.reading && !data.writing })
+        if !idle return
+        const stream = self.stream()
+        if stream.IsNull() || stream.IsClosed() return
+        done(stream.Close(streams.NoCancellable())) else { return }
+    }
+
+    fn finish(self, fault values.Fault) void {
+        const before = self.closing()
+        self.stop()
+        if before {
+            self.session.EmitClosed(values.NoFault())
+            return
+        }
+        self.session.EmitClosed(fault)
+    }
+
+    fn provideCredentials(self, username String, password String, _domain String) void {
+        self.session.SetUsername(username)
+        self.session.SetPassword(password)
+        self.wake()
+    }
+
+    fn waitCredentials(self, wantUsername bool) Result<void, values.Fault> {
+        self.cell.Edit(fn(&data vncData) void { data.waiting = .Some(fibers.Current()) })
+        self.session.EmitCredentialsNeeded(wantUsername, "")
+        while self.flag(fn(data vncData) bool { data.waiting.IsSome() }) { fibers.Pause() }
+        if self.closing() return .Err(values.NewFault("GLib.IOError.CANCELLED", "cancelled"))
+        .Ok()
+    }
+
+    fn send(self, message values.Octets) void {
+        const quiet = self.closing() || self.flag(fn(data vncData) bool { data.output.IsNull() })
+        if quiet return
+        const busy = cells.Change<vncData, bool>(
+            self.cell,
+            fn(&data vncData) bool capture(message) {
+                data.outgoing.AddAll(message)
+                const before = data.writing
+                data.writing = true
+                before
+            }
+        )
+        if busy return
+        const mine = self.Clone()
+        fibers.Start(fn() void capture($mine) { mine.drain() })
+    }
+
+    /// Writes what was sent, in order, until nothing is left.
+    fn drain(self) void {
+        const output = cells.Read(self.cell, fn(data vncData) streams.OutputStream { data.output.Clone() })
+        const cancel = self.cancel()
+        var failure = values.NoFault()
+        while !self.closing() {
+            const batch = cells.Change<vncData, values.Octets>(
+                self.cell,
+                fn(&data vncData) values.Octets { replace data.outgoing with values.NewOctets(0) }
+            )
+            if batch.IsEmpty() break
+            done(output.Send(batch, cancel)) else fault {
+                failure = $fault
+                break
+            }
+        }
+        self.cell.Edit(fn(&data vncData) void { data.writing = false })
+        if !failure.IsNull() && !self.closing() { self.finish(failure) }
+        self.settle()
+    }
+
+    fn attach(self, stream streams.IOStream) void {
+        self.cell.Edit(fn(&data vncData) void capture(stream) {
+            data.stream = stream.Clone()
+            data.output = stream.Output()
+        })
+    }
+
+    fn run(self) void {
+        self.cell.Edit(fn(&data vncData) void { data.reading = true })
+        const outcome = self.converse()
+        self.cell.Edit(fn(&data vncData) void { data.reading = false })
+        self.finish(outcome)
+        self.settle()
+    }
+
+    /// Goes through the whole conversation and returns what ended it, null when it was only stopped.
+    fn converse(self) values.Fault {
+        self.talk() else fault {
+            if fault.Matches("GLib.IOError.CANCELLED") return values.NoFault()
+            return $fault
+        }
+        values.NoFault()
+    }
+
+    fn talk(self) Result<void, values.Fault> {
+        const client = streams.NewSocketClient()
+        client.SetTimeout(15)
+        const cancel = self.cancel()
+        const known = cells.Read(
+            self.cell,
+            fn(data vncData) streams.Address {
+                cells.Peek<streams.Address, streams.Address>(
+                    data.address,
+                    $streams.NoAddress(),
+                    fn(address streams.Address) streams.Address { address.Clone() }
+                )
+            }
+        )
+        const target = known.Clone() if !known.IsNull() else streams.HostAddress(
+            self.session.Host(),
+            values.UshortOfI32(self.session.Port())
+        )
+        const connection = client.Connect(target, cancel) else fault { return .Err(fault) }
+        connection.SetTimeout(0)
+        self.attach(connection)
+        var reader = messageReader { input = connection.Input() kept = values.NewOctets(0) at = 0 cancel = cancel.Clone() }
+        self.handshake(&reader) else fault { return .Err(fault) }
+        self.introduce(&reader) else fault { return .Err(fault) }
+        self.session.SetActive(true)
+        self.session.EmitReady()
+        self.requestUpdate(false)
+        const pictures = newInflater()
+        while !self.closing() {
+            self.message(&reader, pictures) else fault { return .Err(fault) }
+            fibers.Yield()
+        }
+        .Ok()
+    }
+
+    fn refusal(self, &reader messageReader) values.Fault {
+        const length = reader.u32() else fault { return $fault }
+        const reason = reader.text(i64.From(length)) else fault { return $fault }
+        values.NewFault(SessionFailed(), reason)
+    }
+
+    fn handshake(self, &reader messageReader) Result<void, values.Fault> {
+        const version = reader.text(12) else fault { return .Err(fault) }
+        if !text.StartsWith(version, "RFB ") {
+            return .Err(values.NewFault(SessionUnsupported(), i18n.Tr("This is not a VNC server.")))
+        }
+        const minor = minorOf(versionNumber(version, 4), versionNumber(version, 8))
+        self.cell.Edit(fn(&data vncData) void capture(minor) { data.minor = minor })
+        self.send(values.OctetsOfText("RFB 003.00" + format.I32(minor) + "\n"))
+
+        var types = values.NewOctets(0)
+        if minor == 3 {
+            const kind = reader.u32() else fault { return .Err(fault) }
+            if kind == 0 return .Err(self.refusal(&reader))
+            types.Add(values.ByteOfU32(kind))
+        } else {
+            const count = reader.u8() else fault { return .Err(fault) }
+            if count == 0 return .Err(self.refusal(&reader))
+            const offered = reader.take(i64.From(count)) else fault { return .Err(fault) }
+            types = offered
+        }
+        const chosen = chosenSecurity(types)
+        if chosen == 0 {
+            return .Err(values.NewFault(
+                SessionUnsupported(),
+                i18n.Tr("The remote computer asks for a kind of security this app does not support.")
+            ))
+        }
+        if minor != 3 { self.send(values.OctetsOfInts([chosen])) }
+
+        if chosen == 1 && minor != 8 return .Ok()
+        if chosen == 2 { self.answerChallenge(&reader) else fault { return .Err(fault) } }
+        if chosen == 19 { self.encrypt(&reader) else fault { return .Err(fault) } }
+        const result = reader.u32() else fault { return .Err(fault) }
+        if result == 0 return .Ok()
+        var reason = ""
+        if minor == 8 {
+            const length = reader.u32() else fault { return .Err(fault) }
+            const said = reader.text(i64.From(length)) else fault { return .Err(fault) }
+            reason = said
+        }
+        self.session.SetPassword("")
+        if reason == "" { reason = i18n.Tr("The password was not accepted.") }
+        .Err(values.NewFault(SessionAuthFailed(), reason))
+    }
+
+    fn answerChallenge(self, &reader messageReader) Result<void, values.Fault> {
+        const challenge = reader.take(16) else fault { return .Err(fault) }
+        if self.session.Password() == "" { self.waitCredentials(false) else fault { return .Err(fault) } }
+        self.send(VncResponse(self.session.Password(), challenge))
+        .Ok()
+    }
+
+    fn encrypt(self, &reader messageReader) Result<void, values.Fault> {
+        const major = reader.u8() else fault { return .Err(fault) }
+        const minor = reader.u8() else fault { return .Err(fault) }
+        if major != 0 || minor < 2 {
+            return .Err(values.NewFault(
+                SessionUnsupported(),
+                i18n.Tr("The remote computer uses an old kind of encryption.")
+            ))
+        }
+        self.send(values.OctetsOfInts([0, 2]))
+        const accepted = reader.u8() else fault { return .Err(fault) }
+        if accepted != 0 return .Err(refusedEncryption())
+        const count = reader.u8() else fault { return .Err(fault) }
+        const kinds = cells.NewList<u32>(fn(value u32) u32 { value }, fn(left u32, right u32) bool { left == right })
+        for _index in range(0, count, 1) {
+            const kind = reader.u32() else fault { return .Err(fault) }
+            kinds.Add(kind)
+        }
+        const chosen = chosenEncryption(kinds)
+        if chosen == 0 {
+            return .Err(values.NewFault(
+                SessionUnsupported(),
+                i18n.Tr("The remote computer only offers encryption without certificates, which this app does not support.")
+            ))
+        }
+        const answer = values.NewOctets(0)
+        put32(answer, chosen)
+        self.send(answer)
+        if chosen == 1 return .Ok()
+        if chosen == 2 return self.answerChallenge(&reader)
+        const ready = reader.u8() else fault { return .Err(fault) }
+        if ready != 1 return .Err(refusedEncryption())
+
+        self.secure(&reader) else fault { return .Err(fault) }
+        if chosen == 261 return self.answerChallenge(&reader)
+        if chosen == 262 {
+            if self.session.Password() == "" || self.session.Username() == "" {
+                self.waitCredentials(true) else fault { return .Err(fault) }
+            }
+            const username = values.OctetsOfText(self.session.Username())
+            const password = values.OctetsOfText(self.session.Password())
+            const said = values.NewOctets(0)
+            put32(said, values.UintOfI32(username.Size()))
+            put32(said, values.UintOfI32(password.Size()))
+            said.AddAll(username)
+            said.AddAll(password)
+            self.send(said)
+        }
+        .Ok()
+    }
+
+    /// Makes the connection a safe one. A certificate with something wrong passes only when the user trusts it already.
+    fn secure(self, &reader messageReader) Result<void, values.Fault> {
+        const host = cells.Read(self.cell, fn(data vncData) String { text.Copy(data.tlsHost) })
+        const safe = streams.SecureClient(self.stream(), host)
+        const asked = self.session.Weak()
+        safe.OnAcceptCertificate(fn(certificate streams.Certificate, _flags i32) bool capture($asked) {
+            const session = asked.Get()
+            if session.IsNull() return false
+            const fingerprint = FingerprintOf(certificate.Data())
+            if fingerprint == session.TrustedFingerprint() return true
+            session.SetPendingFingerprint(fingerprint)
+            false
+        })
+        done(safe.Handshake(self.cancel())) else fault {
+            const pending = self.session.PendingFingerprint()
+            if pending != "" && pending != self.session.TrustedFingerprint() {
+                return .Err(values.NewFault(
+                    SessionUntrusted(),
+                    i18n.Tr("The identity of the remote computer could not be verified.")
+                ))
+            }
+            return .Err(fault)
+        }
+        self.attach(safe)
+        reader.input = safe.Input()
+        reader.kept = values.NewOctets(0)
+        reader.at = 0
+        .Ok()
+    }
+
+    /// Learns the size and the name of the remote screen, then asks for the pixels and pictures this side reads.
+    fn introduce(self, &reader messageReader) Result<void, values.Fault> {
+        self.send(values.OctetsOfInts([1]))
+        const width = reader.u16() else fault { return .Err(fault) }
+        const height = reader.u16() else fault { return .Err(fault) }
+        reader.skip(16) else fault { return .Err(fault) }
+        const length = reader.u32() else fault { return .Err(fault) }
+        const name = reader.text(i64.From(length)) else fault { return .Err(fault) }
+        self.session.SetDesktopName(name)
+        self.resizeTo(width, height)
+
+        self.send(values.OctetsOfInts([0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]))
+        const encodings = [
+            encodingZrle(), encodingHextile(), encodingCopyRect(), encodingRaw(), encodingExtendedDesktopSize(),
+            encodingDesktopSize(), encodingLastRect(), encodingCursor(), encodingExtendedClipboard()
+        ]
+        const list = values.OctetsOfInts([2, 0])
+        put16(list, 9)
+        for encoding in encodings { put32(list, values.UintOfI32(encoding)) }
+        self.send(list)
+        self.publish()
+        .Ok()
+    }
+
+    fn requestUpdate(self, incremental bool) void {
+        const screen = self.screen()
+        const message = values.OctetsOfInts([3, 1 if incremental else 0, 0, 0, 0, 0])
+        put16(message, screen.Width())
+        put16(message, screen.Height())
+        self.send(message)
+    }
+
+    fn publish(self) void {
+        const screen = self.screen()
+        const texture = screen.Commit() else { return }
+        self.session.SetTexture(.Some(texture))
+        self.session.SetSize(screen.Width(), screen.Height())
+        const pending = cells.Change<vncData, bool>(
+            self.cell,
+            fn(&data vncData) bool {
+                const before = data.framePending
+                data.framePending = true
+                before
+            }
+        )
+        if pending return
+        const mine = self.Clone()
+        discard sit.AddIdle(
+            sit.PriorityHighIdle(),
+            fn() bool capture($mine) {
+                mine.cell.Edit(fn(&data vncData) void { data.framePending = false })
+                mine.session.EmitFrame()
+                false
+            }
+        )
+    }
+
+    fn message(self, &reader messageReader, pictures inflater) Result<void, values.Fault> {
+        const kind = reader.u8() else fault { return .Err(fault) }
+        if kind == 0 {
+            self.update(&reader, pictures) else fault { return .Err(fault) }
+            self.publish()
+            self.requestUpdate(true)
+            return .Ok()
+        }
+        if kind == 1 {
+            reader.skip(3) else fault { return .Err(fault) }
+            const count = reader.u16() else fault { return .Err(fault) }
+            return reader.skip(i64.From(count) * 6)
+        }
+        if kind == 2 {
+            self.session.EmitBell()
+            return .Ok()
+        }
+        if kind == 3 return self.cutText(&reader)
+        if kind == 150 return .Ok()
+        .Err(notUnderstood())
+    }
+
+    fn cutText(self, &reader messageReader) Result<void, values.Fault> {
+        reader.skip(3) else fault { return .Err(fault) }
+        const length = reader.u32() else fault { return .Err(fault) }
+        if (length & 2147483648) != 0 {
+            const payload = reader.take(4294967296 - i64.From(length)) else fault { return .Err(fault) }
+            self.clipboardMessage(payload)
+            return .Ok()
+        }
+        const said = reader.text(i64.From(length)) else fault { return .Err(fault) }
+        self.session.EmitRemoteClipboard(cells.Replace(said, "\r\n", "\n"))
+        .Ok()
+    }
+
+    fn update(self, &reader messageReader, pictures inflater) Result<void, values.Fault> {
+        reader.skip(1) else fault { return .Err(fault) }
+        const count = reader.u16() else fault { return .Err(fault) }
+        const screen = self.screen()
+        for _index in range(0, count, 1) {
+            const x = reader.u16() else fault { return .Err(fault) }
+            const y = reader.u16() else fault { return .Err(fault) }
+            const width = reader.u16() else fault { return .Err(fault) }
+            const height = reader.u16() else fault { return .Err(fault) }
+            const word = reader.u32() else fault { return .Err(fault) }
+            const encoding = values.IntOfU32(word)
+            if encoding == encodingLastRect() return .Ok()
+            const area = rectangle { x = x y = y width = width height = height }
+            self.picture(&reader, pictures, screen, encoding, area) else fault { return .Err(fault) }
+        }
+        .Ok()
+    }
+
+    fn picture(
+        self,
+        &reader messageReader,
+        pictures inflater,
+        screen Framebuffer,
+        encoding i32,
+        area rectangle
+    ) Result<void, values.Fault> {
+        if encoding == encodingRaw() return readRaw(&reader, screen, area)
+        if encoding == encodingCopyRect() {
+            const fromX = reader.u16() else fault { return .Err(fault) }
+            const fromY = reader.u16() else fault { return .Err(fault) }
+            screen.CopyRect(fromX, fromY, area.x, area.y, area.width, area.height)
+            screen.AddDamage(area.x, area.y, area.width, area.height)
+            return .Ok()
+        }
+        if encoding == encodingHextile() return self.readHextile(&reader, screen, area)
+        if encoding == encodingZrle() {
+            const length = reader.u32() else fault { return .Err(fault) }
+            const packed = reader.take(i64.From(length)) else fault { return .Err(fault) }
+            const plain = pictures.unpack(packed, zrleLimit(area)) else fault { return .Err(fault) }
+            return drawZrle(plain, screen, area)
+        }
+        if encoding == encodingDesktopSize() {
+            self.resizeTo(area.width, area.height)
+            return .Ok()
+        }
+        if encoding == encodingExtendedDesktopSize() return self.readScreens(&reader, screen, area)
+        if encoding == encodingCursor() return self.readCursor(&reader, area)
+        .Err(values.NewFault(
+            SessionUnsupported(),
+            i18n.Tr("The remote computer sent a picture format this app does not understand.")
+        ))
+    }
+
+    fn readScreens(self, &reader messageReader, screen Framebuffer, area rectangle) Result<void, values.Fault> {
+        const count = reader.u8() else fault { return .Err(fault) }
+        reader.skip(3) else fault { return .Err(fault) }
+        for index in range(0, count, 1) {
+            const id = reader.u32() else fault { return .Err(fault) }
+            reader.skip(8) else fault { return .Err(fault) }
+            const flags = reader.u32() else fault { return .Err(fault) }
+            if index == 0 {
+                self.cell.Edit(fn(&data vncData) void capture(id, flags) {
+                    data.screenId = id
+                    data.screenFlags = flags
+                })
+            }
+        }
+        self.session.SetCanResize(true)
+        if area.y == 0 && (area.width != screen.Width() || area.height != screen.Height()) {
+            self.resizeTo(area.width, area.height)
+        }
+        .Ok()
+    }
+
+    fn resizeTo(self, width i32, height i32) void {
+        const screen = self.screen()
+        screen.Resize(width, height)
+        self.session.SetSize(screen.Width(), screen.Height())
+    }
+
+    fn readHextile(self, &reader messageReader, screen Framebuffer, area rectangle) Result<void, values.Fault> {
+        const start = cells.Read(self.cell, fn(data vncData) hextileColours {
+            hextileColours { background = data.background foreground = data.foreground }
+        })
+        var colours = start
+        const drawn = drawHextile(&reader, screen, area, &colours)
+        const last = colours
+        self.cell.Edit(fn(&data vncData) void capture(last) {
+            data.background = last.background
+            data.foreground = last.foreground
+        })
+        drawn
+    }
+
+    fn readCursor(self, &reader messageReader, area rectangle) Result<void, values.Fault> {
+        const width = area.width
+        const height = area.height
+        const maskStride = (width + 7) / 8
+        const pixels = i64.From(width) * i64.From(height) * 4
+        const bits = i64.From(maskStride) * i64.From(height)
+        if width > maxCursor() || height > maxCursor() return reader.skip(pixels + bits)
+        const colours = reader.take(pixels) else fault { return .Err(fault) }
+        const mask = reader.take(bits) else fault { return .Err(fault) }
+        if width == 0 || height == 0 {
+            self.session.EmitCursorChanged(.Some(sit.NewCursorFromName("none")))
+            return .Ok()
+        }
+        const picture = values.NewOctets(width * height * 4)
+        for row in range(0, height, 1) {
+            for column in range(0, width, 1) {
+                const at = (row * width + column) * 4
+                const byte = i32.From(mask.At(row * maskStride + column / 8))
+                const shown = ((byte >> (7 - column % 8)) & 1) != 0
+                picture.Set(at, colours.At(at + 2))
+                picture.Set(at + 1, colours.At(at + 1))
+                picture.Set(at + 2, colours.At(at))
+                picture.Set(at + 3, 255 if shown else 0)
+            }
+        }
+        const stride = u64.From(width * 4) else { return .Ok() }
+        const texture = sit.NewMemoryTexture(width, height, .R8G8B8A8, picture.ToBytes(), stride)
+        const spotX = area.x if area.x < width else width - 1
+        const spotY = area.y if area.y < height else height - 1
+        self.session.EmitCursorChanged(.Some(sit.NewCursorFromTexture(texture, spotX, spotY, .None)))
+        const before = cells.Change<vncData, Option<sit.Texture>>(
+            self.cell,
+            fn(&data vncData) Option<sit.Texture> capture(texture) {
+                const old = data.cursorTexture
+                data.cursorTexture = .Some(texture)
+                old
+            }
+        )
+        giveBack(before)
+        .Ok()
+    }
+
+    fn takesInput(self) bool { self.session.Active() && !self.session.ViewOnly() }
+
+    fn sendPointer(self, x i32, y i32, buttons u32) void {
+        if !self.takesInput() return
+        self.cell.Edit(fn(&data vncData) void capture(buttons) { data.buttonsDown = buttons })
+        const screen = self.screen()
+        const message = values.OctetsOfInts([5])
+        message.Add(values.ByteOfU32(buttons))
+        put16(message, clamped(x, screen.Width() - 1))
+        put16(message, clamped(y, screen.Height() - 1))
+        self.send(message)
+    }
+
+    fn sendScroll(self, x i32, y i32, dx f64, dy f64) void {
+        if !self.takesInput() return
+        const bit = scrollBit(dx, dy)
+        if bit == 0 return
+        const saved = cells.Read(self.cell, fn(data vncData) u32 { data.buttonsDown })
+        self.sendPointer(x, y, saved | bit)
+        self.sendPointer(x, y, saved)
+    }
+
+    fn sendKey(self, keyval u32, pressed bool) void {
+        if !self.takesInput() return
+        const message = values.OctetsOfInts([4, 1 if pressed else 0, 0, 0])
+        put32(message, keyval)
+        self.send(message)
+    }
+
+    fn sendExtended(self, flags u32, body values.Octets) void {
+        const message = values.OctetsOfInts([6, 0, 0, 0])
+        put32(message, values.UintOfI32(0 - 4 - body.Size()))
+        put32(message, flags)
+        message.AddAll(body)
+        self.send(message)
+    }
+
+    fn clipboardMessage(self, payload values.Octets) void {
+        if payload.Size() < 4 return
+        const flags = read32(payload, 0)
+        const none = values.NewOctets(0)
+        if (flags & clipCaps()) != 0 {
+            self.cell.Edit(fn(&data vncData) void { data.extendedClipboard = true })
+            const sizes = values.NewOctets(0)
+            put32(sizes, values.UintOfI32(clipMax()))
+            const all = clipCaps() | clipRequest() | clipPeek() | clipNotify() | clipProvide() | clipText()
+            self.sendExtended(all, sizes)
+            return
+        }
+        const hasText = (flags & clipText()) != 0
+        const local = cells.Read(self.cell, fn(data vncData) String { text.Copy(data.localClipboard) })
+        if (flags & clipRequest()) != 0 && hasText {
+            match PackClipboardText(local) {
+                Ok(packed): { self.sendExtended(clipProvide() | clipText(), packed) }
+                Err(_fault): {}
+            }
+        }
+        if (flags & clipPeek()) != 0 {
+            self.sendExtended(clipNotify() | (clipText() if local != "" else 0), none)
+        }
+        if (flags & clipNotify()) != 0 && hasText && !self.session.ViewOnly() {
+            self.sendExtended(clipRequest() | clipText(), none)
+        }
+        if (flags & clipProvide()) != 0 && hasText {
+            const found = UnpackClipboardText(payload.Slice(4, payload.Size())) else { return }
+            match found {
+                Some(said): { self.session.EmitRemoteClipboard(said) }
+                None: {}
+            }
+        }
+    }
+
+    fn sendClipboard(self, value String) void {
+        if !self.takesInput() return
+        self.cell.Edit(fn(&data vncData) void capture(value) { data.localClipboard = text.Copy(value) })
+        if self.ExtendedClipboard() {
+            self.sendExtended(clipNotify() | clipText(), values.NewOctets(0))
+            return
+        }
+        const latin = latinBytes(value)
+        const message = values.OctetsOfInts([6, 0, 0, 0])
+        put32(message, values.UintOfI32(latin.Size()))
+        message.AddAll(latin)
+        self.send(message)
+    }
+
+    fn requestSize(self, width i32, height i32) void {
+        if !self.session.Active() || !self.session.CanResize() || width < 64 || height < 64 return
+        const screen = self.screen()
+        if width == screen.Width() && height == screen.Height() return
+        const message = values.OctetsOfInts([251, 0])
+        put16(message, width)
+        put16(message, height)
+        message.Add(1)
+        message.Add(0)
+        put32(message, cells.Read(self.cell, fn(data vncData) u32 { data.screenId }))
+        put16(message, 0)
+        put16(message, 0)
+        put16(message, width)
+        put16(message, height)
+        put32(message, cells.Read(self.cell, fn(data vncData) u32 { data.screenFlags }))
+        self.send(message)
+    }
+}
+
+/// Returns the number of three digits at a place of the version line.
+fn versionNumber(version String, from i32) i32 {
+    const line = values.OctetsOfText(version)
+    var number = 0
+    for index in range(from, from + 3, 1) {
+        const digit = i32.From(line.At(index)) - 48
+        if digit < 0 || digit > 9 return number
+        number = number * 10 + digit
+    }
+    number
+}
+
+fn minorOf(major i32, minor i32) i32 {
+    if major > 3 || minor >= 8 return 8
+    if minor == 7 return 7
+    3
+}
+
+/// Chooses encryption first, then a password, then nothing.
+fn chosenSecurity(types values.Octets) i32 {
+    var chosen = 0
+    for kind in types.Items() {
+        if kind == 19 return 19
+        if kind == 2 { chosen = 2 }
+        if kind == 1 && chosen == 0 { chosen = 1 }
+    }
+    chosen
+}
+
+/// Chooses a certificate with a user name, with a password or alone, then no encryption with or without a password.
+fn chosenEncryption(kinds cells.List<u32>) u32 {
+    if kinds.Contains(262) return 262
+    if kinds.Contains(261) return 261
+    if kinds.Contains(260) return 260
+    if kinds.Contains(1) return 1
+    if kinds.Contains(2) return 2
+    0
+}
+
+fn refusedEncryption() values.Fault {
+    values.NewFault(SessionUnsupported(), i18n.Tr("The remote computer refused the encryption setup."))
+}
+
+fn clamped(value i32, highest i32) i32 {
+    if value < 0 return 0
+    if value > highest return highest
+    value
+}
+
+fn scrollBit(dx f64, dy f64) u32 {
+    if dy < 0.0 return 8
+    if dy > 0.0 return 16
+    if dx < 0.0 return 32
+    if dx > 0.0 return 64
+    0
+}
+
+/// Returns text as Latin-1, with a question mark for every character it lacks.
+fn latinBytes(value String) values.Octets {
+    const result = values.NewOctets(0)
+    var at = 0
+    var found u32 = 0
+    while cells.NextChar(value, &at, &found) { result.Add(values.ByteOfU32(found) if found < 256 else 63) }
+    result
+}
+
+fn vncOf(session WeakRemoteSession, cell cells.Cell<vncData>) VncSession {
+    VncSession { session = session.Get() cell = cell.Clone() }
+}
+
+fn makeVncSession(label String, port i32, $address Option<streams.Address>) VncSession {
+    const session = NewRemoteSession(label, port)
+    const cell = cells.NewCell<vncData>(vncData {
+        tlsHost = text.Copy(label)
+        address = address
+        stream = streams.NoIOStream()
+        output = streams.NoOutputStream()
+        cancel = streams.NewCancellable()
+        screen = NewFramebuffer()
+        minor = 8
+        buttonsDown = 0
+        waiting = .None
+        closing = false
+        reading = false
+        writing = false
+        outgoing = values.NewOctets(0)
+        screenId = 0
+        screenFlags = 0
+        background = [0, 0, 0]
+        foreground = [0, 0, 0]
+        framePending = false
+        extendedClipboard = false
+        localClipboard = ""
+        cursorTexture = .None
+    })
+    const s1 = session.Weak()
+    const c1 = cell.Clone()
+    const s2 = session.Weak()
+    const c2 = cell.Clone()
+    const s3 = session.Weak()
+    const c3 = cell.Clone()
+    const s4 = session.Weak()
+    const c4 = cell.Clone()
+    const s5 = session.Weak()
+    const c5 = cell.Clone()
+    const s6 = session.Weak()
+    const c6 = cell.Clone()
+    const s7 = session.Weak()
+    const c7 = cell.Clone()
+    const s8 = session.Weak()
+    const c8 = cell.Clone()
+    session.SetMethods(SessionMethods {
+        Start = fn() void capture($s1, $c1) { vncOf(s1, c1).start() }
+        Stop = fn() void capture($s2, $c2) { vncOf(s2, c2).stop() }
+        ProvideCredentials = fn(username String, password String, domain String) void capture($s3, $c3) {
+            vncOf(s3, c3).provideCredentials(username, password, domain)
+        }
+        SendPointer = fn(x i32, y i32, buttons u32) void capture($s4, $c4) { vncOf(s4, c4).sendPointer(x, y, buttons) }
+        SendScroll = fn(x i32, y i32, dx f64, dy f64) void capture($s5, $c5) { vncOf(s5, c5).sendScroll(x, y, dx, dy) }
+        SendKey = fn(keyval u32, _keycode u32, pressed bool) void capture($s6, $c6) { vncOf(s6, c6).sendKey(keyval, pressed) }
+        SendClipboard = fn(value String) void capture($s7, $c7) { vncOf(s7, c7).sendClipboard(value) }
+        RequestSize = fn(width i32, height i32) void capture($s8, $c8) { vncOf(s8, c8).requestSize(width, height) }
+    })
+    VncSession { session = session cell = cell }
+}
+
+/// Makes a session with the VNC server at a host and port.
+fn NewVncSession(host String, port i32) VncSession { makeVncSession(host, port, .None) }
+
+/// Makes a session with the VNC server at an address, such as the path of a socket, shown under a label.
+fn NewVncSessionAt(address streams.Address, label String) VncSession {
+    makeVncSession(label, 0, .Some(address.Clone()))
+}
+
+/// Returns the absence of a session.
+fn NoVncSession() VncSession { VncSession { session = NoRemoteSession() cell = cells.NullCell<vncData>() } }

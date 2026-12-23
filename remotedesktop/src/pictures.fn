@@ -1,0 +1,240 @@
+package sinty.remotedesktop
+
+import sinty.values
+
+struct rectangle {
+    x i32
+    y i32
+    width i32
+    height i32
+}
+
+struct hextileColours {
+    background [3]u8
+    foreground [3]u8
+}
+
+fn smaller(left i32, right i32) i32 {
+    if left < right return left
+    right
+}
+
+fn readRaw(&reader messageReader, screen Framebuffer, area rectangle) Result<void, values.Fault> {
+    const fits = screen.Fits(area.x, area.y, area.width, area.height)
+    const data = screen.Data()
+    for row in range(0, area.height, 1) {
+        const line = reader.take(i64.From(area.width) * 4) else fault { return .Err(fault) }
+        if fits { copyRun(data, screen.PixelAt(area.x, area.y + row), line, 0, area.width, 4) }
+    }
+    if fits { screen.AddDamage(area.x, area.y, area.width, area.height) }
+    .Ok()
+}
+
+fn colourOf(data values.Octets, at i32) [3]u8 { [data.At(at), data.At(at + 1), data.At(at + 2)] }
+
+fn drawHextile(
+    &reader messageReader,
+    screen Framebuffer,
+    area rectangle,
+    &colours hextileColours
+) Result<void, values.Fault> {
+    const fits = screen.Fits(area.x, area.y, area.width, area.height)
+    const bottom = area.y + area.height
+    const right = area.x + area.width
+    var y = area.y
+    while y < bottom {
+        const height = smaller(16, bottom - y)
+        var x = area.x
+        while x < right {
+            const tile = rectangle { x = x y = y width = smaller(16, right - x) height = height }
+            drawTile(&reader, screen, tile, fits, &colours) else fault { return .Err(fault) }
+            x += 16
+        }
+        y += 16
+    }
+    if fits { screen.AddDamage(area.x, area.y, area.width, area.height) }
+    .Ok()
+}
+
+fn drawTile(
+    &reader messageReader,
+    screen Framebuffer,
+    tile rectangle,
+    fits bool,
+    &colours hextileColours
+) Result<void, values.Fault> {
+    const mask = reader.u8() else fault { return .Err(fault) }
+    if (mask & 1) != 0 {
+        const pixels = reader.take(i64.From(tile.width * tile.height * 4)) else fault { return .Err(fault) }
+        if !fits return .Ok()
+        const data = screen.Data()
+        for row in range(0, tile.height, 1) {
+            copyRun(data, screen.PixelAt(tile.x, tile.y + row), pixels, row * tile.width * 4, tile.width, 4)
+        }
+        return .Ok()
+    }
+    if (mask & 2) != 0 {
+        const pixel = reader.take(4) else fault { return .Err(fault) }
+        colours.background = colourOf(pixel, 0)
+    }
+    if (mask & 4) != 0 {
+        const pixel = reader.take(4) else fault { return .Err(fault) }
+        colours.foreground = colourOf(pixel, 0)
+    }
+    if fits {
+        const back = colours.background
+        screen.Fill(tile.x, tile.y, tile.width, tile.height, back[0], back[1], back[2])
+    }
+    if (mask & 8) == 0 return .Ok()
+    const count = reader.u8() else fault { return .Err(fault) }
+    const coloured = (mask & 16) != 0
+    const step = 6 if coloured else 2
+    const parts = reader.take(i64.From(count * step)) else fault { return .Err(fault) }
+    for index in range(0, count, 1) {
+        var at = index * step
+        var colour = colours.foreground
+        if coloured {
+            colour = colourOf(parts, at)
+            at += 4
+        }
+        const place = i32.From(parts.At(at))
+        const size = i32.From(parts.At(at + 1))
+        const x = tile.x + (place >> 4)
+        const y = tile.y + (place & 15)
+        const width = (size >> 4) + 1
+        const height = (size & 15) + 1
+        const inside = x + width <= tile.x + tile.width && y + height <= tile.y + tile.height
+        if fits && inside { screen.Fill(x, y, width, height, colour[0], colour[1], colour[2]) }
+    }
+    .Ok()
+}
+
+/// Returns how many bytes a compressed picture may unpack to.
+fn zrleLimit(area rectangle) i64 {
+    const pixels = i64.From(area.width) * i64.From(area.height) * 4
+    const tiles = i64.From(area.width / 64 + 1) * i64.From(area.height / 64 + 1)
+    const limit = pixels + tiles * 400 + 4096
+    if limit > 2000000000 return 2000000000
+    limit
+}
+
+fn drawZrle(plain values.Octets, screen Framebuffer, area rectangle) Result<void, values.Fault> {
+    if !screen.Fits(area.x, area.y, area.width, area.height) return .Ok()
+    const bottom = area.y + area.height
+    const right = area.x + area.width
+    var at = 0
+    var y = area.y
+    while y < bottom {
+        const height = smaller(64, bottom - y)
+        var x = area.x
+        while x < right {
+            const tile = rectangle { x = x y = y width = smaller(64, right - x) height = height }
+            drawPackedTile(plain, &at, screen, tile) else fault { return .Err(fault) }
+            x += 64
+        }
+        y += 64
+    }
+    screen.AddDamage(area.x, area.y, area.width, area.height)
+    .Ok()
+}
+
+fn drawPackedTile(
+    plain values.Octets,
+    &at i32,
+    screen Framebuffer,
+    tile rectangle
+) Result<void, values.Fault> {
+    if at >= plain.Size() return .Err(damagedPicture())
+    const kind = i32.From(plain.At(at))
+    at += 1
+    const colours = kind & 127
+    if at + colours * 3 > plain.Size() return .Err(damagedPicture())
+    const palette = plain.Slice(at, at + colours * 3)
+    at += colours * 3
+    if kind == 1 {
+        screen.Fill(tile.x, tile.y, tile.width, tile.height, palette.At(0), palette.At(1), palette.At(2))
+        return .Ok()
+    }
+    if (kind & 128) != 0 return drawRuns(plain, &at, screen, tile, palette)
+    const data = screen.Data()
+    if kind == 0 {
+        if at + tile.width * tile.height * 3 > plain.Size() return .Err(damagedPicture())
+        for row in range(0, tile.height, 1) {
+            copyRun(data, screen.PixelAt(tile.x, tile.y + row), plain, at, tile.width, 3)
+            at += tile.width * 3
+        }
+        return .Ok()
+    }
+    const bits = paletteBits(colours)
+    const length = (tile.width * bits + 7) / 8
+    if at + length * tile.height > plain.Size() return .Err(damagedPicture())
+    for row in range(0, tile.height, 1) {
+        paletteRun(data, screen.PixelAt(tile.x, tile.y + row), plain, at, tile.width, bits, palette)
+        at += length
+    }
+    .Ok()
+}
+
+fn paletteBits(colours i32) i32 {
+    if colours == 2 return 1
+    if colours <= 4 return 2
+    4
+}
+
+/// Reads the length of a run, which goes on while its bytes are 255.
+fn runLength(plain values.Octets, &at i32) Result<i32, values.Fault> {
+    var length = 1
+    while true {
+        if at >= plain.Size() return .Err(damagedPicture())
+        const more = i32.From(plain.At(at))
+        at += 1
+        length += more
+        if more != 255 break
+    }
+    .Ok(length)
+}
+
+fn drawRuns(
+    plain values.Octets,
+    &at i32,
+    screen Framebuffer,
+    tile rectangle,
+    palette values.Octets
+) Result<void, values.Fault> {
+    const data = screen.Data()
+    const colours = palette.Size() / 3
+    const total = tile.width * tile.height
+    var done = 0
+    while done < total {
+        var colour [3]u8 = [0, 0, 0]
+        var length = 1
+        if colours == 0 {
+            if at + 3 > plain.Size() return .Err(damagedPicture())
+            colour = colourOf(plain, at)
+            at += 3
+            const counted = runLength(plain, &at) else fault { return .Err(fault) }
+            length = counted
+        } else {
+            if at >= plain.Size() return .Err(damagedPicture())
+            const entry = i32.From(plain.At(at))
+            at += 1
+            if (entry & 128) != 0 {
+                const counted = runLength(plain, &at) else fault { return .Err(fault) }
+                length = counted
+            }
+            var index = entry & 127
+            if index >= colours { index = 0 }
+            colour = colourOf(palette, index * 3)
+        }
+        if length > total - done { length = total - done }
+        while length > 0 {
+            const column = done % tile.width
+            const count = smaller(length, tile.width - column)
+            const place = screen.PixelAt(tile.x + column, tile.y + done / tile.width)
+            paintRun(data, place, count, colour[0], colour[1], colour[2])
+            done += count
+            length -= count
+        }
+    }
+    .Ok()
+}

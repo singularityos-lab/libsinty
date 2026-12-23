@@ -1,0 +1,525 @@
+package sinty.remotedesktop
+
+import sinty.cells
+import sinty.platform
+import sinty.values
+import sit
+import std.shared
+import std.text
+
+/// The code of a session that failed.
+fn SessionFailed() String { "Singularity.Remote.SessionError.FAILED" }
+
+/// The code of a refused user name or password.
+fn SessionAuthFailed() String { "Singularity.Remote.SessionError.AUTH_FAILED" }
+
+/// The code of something this side or the other does not support.
+fn SessionUnsupported() String { "Singularity.Remote.SessionError.UNSUPPORTED" }
+
+/// The code of a remote computer whose identity is not trusted.
+fn SessionUntrusted() String { "Singularity.Remote.SessionError.UNTRUSTED" }
+
+/// The longest side of a remote screen.
+fn FramebufferMaxSide() i32 { 16384 }
+
+struct framebufferData {
+    width i32
+    height i32
+    stride i32
+    data values.Octets
+    shown shownTextures
+    damaged bool
+}
+
+struct shownTextures {
+    last Option<sit.Texture>
+    older Option<sit.Texture>
+
+    fn drop(&self) void {
+        giveBack(self.older)
+        giveBack(self.last)
+        self.older = .None
+        self.last = .None
+    }
+}
+
+fn giveBack(texture Option<sit.Texture>) void {
+    match texture {
+        Some(found): { sit.ReleasePaintable(found) }
+        None: {}
+    }
+}
+
+/// The picture of a remote screen, four bytes for each pixel: blue, green, red and one more.
+struct Framebuffer implements cells.Handle<Framebuffer> {
+    cell cells.Cell<framebufferData>
+
+    fn Clone(self) Framebuffer { Framebuffer { cell = self.cell.Clone() } }
+
+    fn Same(self, other Framebuffer) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Width(self) i32 { cells.Read(self.cell, fn(data framebufferData) i32 { data.width }) }
+
+    fn Height(self) i32 { cells.Read(self.cell, fn(data framebufferData) i32 { data.height }) }
+
+    fn Stride(self) i32 { cells.Read(self.cell, fn(data framebufferData) i32 { data.stride }) }
+
+    fn Data(self) values.Octets { cells.Read(self.cell, fn(data framebufferData) values.Octets { data.data.Clone() }) }
+
+    /// Gives the screen a size, at most FramebufferMaxSide on each side, and clears it.
+    fn Resize(self, width i32, height i32) void {
+        const chosenWidth = clampSide(width)
+        const chosenHeight = clampSide(height)
+        const fresh = values.NewOctets(chosenWidth * 4 * chosenHeight)
+        self.cell.Edit(fn(&data framebufferData) void capture(chosenWidth, chosenHeight, fresh) {
+            data.width = chosenWidth
+            data.height = chosenHeight
+            data.stride = chosenWidth * 4
+            data.data = fresh.Clone()
+            data.damaged = true
+        })
+    }
+
+    /// Marks a part of the screen as changed.
+    fn AddDamage(self, _x i32, _y i32, width i32, height i32) void {
+        if width <= 0 || height <= 0 return
+        self.cell.Edit(fn(&data framebufferData) void { data.damaged = true })
+    }
+
+    /// Tells whether a rectangle lies inside the screen.
+    fn Fits(self, x i32, y i32, width i32, height i32) bool {
+        x >= 0 && y >= 0 && x + width <= self.Width() && y + height <= self.Height()
+    }
+
+    /// Returns the byte where a pixel starts.
+    fn PixelAt(self, x i32, y i32) i32 { y * self.Stride() + x * 4 }
+
+    fn Fill(self, x i32, y i32, width i32, height i32, blue u8, green u8, red u8) void {
+        if !self.Fits(x, y, width, height) return
+        const data = self.Data()
+        const stride = self.Stride()
+        for row in range(y, y + height, 1) { paintRun(data, row * stride + x * 4, width, blue, green, red) }
+    }
+
+    fn CopyRect(self, fromX i32, fromY i32, toX i32, toY i32, width i32, height i32) void {
+        if !self.Fits(fromX, fromY, width, height) || !self.Fits(toX, toY, width, height) return
+        const data = self.Data()
+        const stride = self.Stride()
+        const length = width * 4
+        const moved = values.NewOctets(0)
+        for row in range(0, height, 1) { moved.AddRange(data, (fromY + row) * stride + fromX * 4, length) }
+        for row in range(0, height, 1) { data.Write((toY + row) * stride + toX * 4, moved, row * length, length) }
+    }
+
+    /// Returns the screen as a new texture, or none when nothing changed. The texture before the last one is given
+    /// back, so a caller that keeps a picture saves it.
+    fn Commit(self) Option<sit.Texture> {
+        const idle = cells.Read(self.cell, fn(data framebufferData) bool { data.shown.last.IsSome() && !data.damaged })
+        if idle return .None
+        const stride = u64.From(self.Stride()) else { return .None }
+        const picture = self.Data().ToBytes()
+        const texture = sit.NewMemoryTexture(self.Width(), self.Height(), .B8G8R8X8, picture, stride)
+        const unused = cells.Change<framebufferData, Option<sit.Texture>>(
+            self.cell,
+            fn(&data framebufferData) Option<sit.Texture> capture(texture) {
+                const oldest = data.shown.older
+                data.shown.older = data.shown.last
+                data.shown.last = .Some(texture)
+                data.damaged = false
+                oldest
+            }
+        )
+        giveBack(unused)
+        .Some(texture)
+    }
+
+    fn Current(self) Option<sit.Texture> {
+        cells.Read(self.cell, fn(data framebufferData) Option<sit.Texture> { data.shown.last })
+    }
+}
+
+fn clampSide(value i32) i32 {
+    if value < 1 return 1
+    if value > FramebufferMaxSide() return FramebufferMaxSide()
+    value
+}
+
+fn NewFramebuffer() Framebuffer {
+    Framebuffer {
+        cell = cells.NewCell<framebufferData>(framebufferData {
+            width = 0
+            height = 0
+            stride = 0
+            data = values.NewOctets(0)
+            shown = shownTextures { last = .None older = .None }
+            damaged = false
+        })
+    }
+}
+
+/// What a kind of session does when its user asks.
+struct SessionMethods {
+    Start fn() void
+    Stop fn() void
+    ProvideCredentials fn(String, String, String) void
+    SendPointer fn(i32, i32, u32) void
+    SendScroll fn(i32, i32, f64, f64) void
+    SendKey fn(u32, u32, bool) void
+    SendClipboard fn(String) void
+    RequestSize fn(i32, i32) void
+}
+
+struct sharedMethods {
+    held Option<shared.Shared<SessionMethods>>
+
+    fn Clone(self) sharedMethods { sharedMethods { held = shareMethods(self.held) } }
+}
+
+fn shareMethods(held Option<shared.Shared<SessionMethods>>) Option<shared.Shared<SessionMethods>> {
+    match held {
+        Some(known): .Some(known.Clone())
+        None: .None
+    }
+}
+
+/// Asks for a password, and for a user name when WantUsername is set.
+struct CredentialsRequest {
+    WantUsername bool
+    Reason String
+}
+
+struct sessionData {
+    host String
+    port i32
+    username String
+    password String
+    domain String
+    trustedFingerprint String
+    pendingFingerprint String
+    viewOnly bool
+    desktopName String
+    canResize bool
+    active bool
+    texture Option<sit.Texture>
+    paintable Option<sit.Paintable>
+    width i32
+    height i32
+    credentialsNeeded cells.Signal<CredentialsRequest>
+    ready cells.Signal0
+    frame cells.Signal0
+    closed cells.Signal<values.Fault>
+    cursorChanged cells.Signal<Option<sit.Cursor>>
+    remoteClipboard cells.Signal<String>
+    bell cells.Signal0
+}
+
+/// A connection to the screen of another computer, whatever its protocol. Clones are the same session.
+struct RemoteSession implements cells.Handle<RemoteSession> {
+    cell cells.Cell<sessionData>
+    calls cells.Cell<sharedMethods>
+
+    fn Clone(self) RemoteSession { RemoteSession { cell = self.cell.Clone() calls = self.calls.Clone() } }
+
+    fn Same(self, other RemoteSession) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Weak(self) WeakRemoteSession { WeakRemoteSession { cell = self.cell.Weak() calls = self.calls.Weak() } }
+
+    /// Says what this session does. A protocol calls it once, right after making the session.
+    fn SetMethods(self, $given SessionMethods) void {
+        var pending = sharedMethods { held = .Some(shared.New<SessionMethods>($given)) }
+        self.calls.Edit(fn(&calls sharedMethods) void capture(&pending) {
+            calls = replace pending with sharedMethods { held = .None }
+        })
+    }
+
+    fn call(self, use fn(SessionMethods) void) void {
+        const calls = cells.Read(self.calls, fn(calls sharedMethods) sharedMethods { calls.Clone() })
+        cells.Look<shared.Shared<SessionMethods>>(
+            calls.held,
+            fn(held shared.Shared<SessionMethods>) void capture(use) { held.With(use) }
+        )
+    }
+
+    fn text(self, pick fn(sessionData) String) String { cells.Read(self.cell, pick) }
+
+    fn flag(self, pick fn(sessionData) bool) bool { cells.Read(self.cell, pick) }
+
+    fn Host(self) String { self.text(fn(data sessionData) String { text.Copy(data.host) }) }
+
+    fn Port(self) i32 { cells.Read(self.cell, fn(data sessionData) i32 { data.port }) }
+
+    fn Username(self) String { self.text(fn(data sessionData) String { text.Copy(data.username) }) }
+
+    fn SetUsername(self, value String) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.username = text.Copy(value) })
+    }
+
+    fn Password(self) String { self.text(fn(data sessionData) String { text.Copy(data.password) }) }
+
+    fn SetPassword(self, value String) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.password = text.Copy(value) })
+    }
+
+    fn Domain(self) String { self.text(fn(data sessionData) String { text.Copy(data.domain) }) }
+
+    fn SetDomain(self, value String) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.domain = text.Copy(value) })
+    }
+
+    /// Returns the fingerprint of the certificate the user already accepted.
+    fn TrustedFingerprint(self) String { self.text(fn(data sessionData) String { text.Copy(data.trustedFingerprint) }) }
+
+    fn SetTrustedFingerprint(self, value String) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.trustedFingerprint = text.Copy(value) })
+    }
+
+    /// Returns the fingerprint of a certificate that was refused because the user did not accept it yet.
+    fn PendingFingerprint(self) String { self.text(fn(data sessionData) String { text.Copy(data.pendingFingerprint) }) }
+
+    fn SetPendingFingerprint(self, value String) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.pendingFingerprint = text.Copy(value) })
+    }
+
+    fn ViewOnly(self) bool { self.flag(fn(data sessionData) bool { data.viewOnly }) }
+
+    fn SetViewOnly(self, value bool) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.viewOnly = value })
+    }
+
+    fn DesktopName(self) String { self.text(fn(data sessionData) String { text.Copy(data.desktopName) }) }
+
+    fn SetDesktopName(self, value String) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.desktopName = text.Copy(value) })
+    }
+
+    fn CanResize(self) bool { self.flag(fn(data sessionData) bool { data.canResize }) }
+
+    fn SetCanResize(self, value bool) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.canResize = value })
+    }
+
+    fn Active(self) bool { self.flag(fn(data sessionData) bool { data.active }) }
+
+    fn SetActive(self, value bool) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.active = value })
+    }
+
+    /// Returns the last picture of the remote screen. It stays valid until the picture after the next one.
+    fn Texture(self) Option<sit.Texture> {
+        cells.Read(self.cell, fn(data sessionData) Option<sit.Texture> { data.texture })
+    }
+
+    fn SetTexture(self, value Option<sit.Texture>) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.texture = value })
+    }
+
+    /// Returns what draws the remote screen when it is not a texture.
+    fn Paintable(self) Option<sit.Paintable> {
+        cells.Read(self.cell, fn(data sessionData) Option<sit.Paintable> { data.paintable })
+    }
+
+    fn SetPaintable(self, value Option<sit.Paintable>) void {
+        self.cell.Edit(fn(&data sessionData) void capture(value) { data.paintable = value })
+    }
+
+    fn Width(self) i32 { cells.Read(self.cell, fn(data sessionData) i32 { data.width }) }
+
+    fn Height(self) i32 { cells.Read(self.cell, fn(data sessionData) i32 { data.height }) }
+
+    fn SetSize(self, width i32, height i32) void {
+        self.cell.Edit(fn(&data sessionData) void capture(width, height) {
+            data.width = width
+            data.height = height
+        })
+    }
+
+    fn credentialsSignal(self) cells.Signal<CredentialsRequest> {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal<CredentialsRequest> { data.credentialsNeeded.Clone() })
+    }
+
+    fn readySignal(self) cells.Signal0 {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal0 { data.ready.Clone() })
+    }
+
+    fn frameSignal(self) cells.Signal0 {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal0 { data.frame.Clone() })
+    }
+
+    fn closedSignal(self) cells.Signal<values.Fault> {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal<values.Fault> { data.closed.Clone() })
+    }
+
+    fn cursorSignal(self) cells.Signal<Option<sit.Cursor>> {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal<Option<sit.Cursor>> { data.cursorChanged.Clone() })
+    }
+
+    fn clipboardSignal(self) cells.Signal<String> {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal<String> { data.remoteClipboard.Clone() })
+    }
+
+    fn bellSignal(self) cells.Signal0 {
+        cells.Read(self.cell, fn(data sessionData) cells.Signal0 { data.bell.Clone() })
+    }
+
+    /// Calls a handler when the remote computer wants a password. ProvideCredentials answers.
+    fn OnCredentialsNeeded(self, $handler fn(CredentialsRequest) void) u64 { self.credentialsSignal().Connect($handler) }
+
+    fn EmitCredentialsNeeded(self, wantUsername bool, reason String) void {
+        self.credentialsSignal().Emit(CredentialsRequest { WantUsername = wantUsername Reason = text.Copy(reason) })
+    }
+
+    fn OnReady(self, $handler fn() void) u64 { self.readySignal().Connect($handler) }
+
+    fn EmitReady(self) void { self.readySignal().Emit() }
+
+    fn OnFrame(self, $handler fn() void) u64 { self.frameSignal().Connect($handler) }
+
+    fn EmitFrame(self) void { self.frameSignal().Emit() }
+
+    fn ForgetFrame(self, id u64) void { self.frameSignal().Disconnect(id) }
+
+    /// Calls a handler when the session ends, with a null fault when nothing went wrong.
+    fn OnClosed(self, $handler fn(values.Fault) void) u64 { self.closedSignal().Connect($handler) }
+
+    fn EmitClosed(self, fault values.Fault) void { self.closedSignal().Emit(fault) }
+
+    fn OnCursorChanged(self, $handler fn(Option<sit.Cursor>) void) u64 { self.cursorSignal().Connect($handler) }
+
+    fn EmitCursorChanged(self, cursor Option<sit.Cursor>) void { self.cursorSignal().Emit(cursor) }
+
+    fn ForgetCursorChanged(self, id u64) void { self.cursorSignal().Disconnect(id) }
+
+    fn OnRemoteClipboard(self, $handler fn(String) void) u64 { self.clipboardSignal().Connect($handler) }
+
+    fn EmitRemoteClipboard(self, value String) void { self.clipboardSignal().Emit(value) }
+
+    fn OnBell(self, $handler fn() void) u64 { self.bellSignal().Connect($handler) }
+
+    fn EmitBell(self) void { self.bellSignal().Emit() }
+
+    fn Start(self) void { self.call(fn(calls SessionMethods) void { runPlain(calls.Start) }) }
+
+    fn Stop(self) void { self.call(fn(calls SessionMethods) void { runPlain(calls.Stop) }) }
+
+    fn ProvideCredentials(self, username String, password String, domain String) void {
+        self.call(fn(calls SessionMethods) void capture(username, password, domain) {
+            runCredentials(calls.ProvideCredentials, username, password, domain)
+        })
+    }
+
+    /// Moves the remote pointer, with a bit for each button that is down.
+    fn SendPointer(self, x i32, y i32, buttons u32) void {
+        self.call(fn(calls SessionMethods) void capture(x, y, buttons) { runPointer(calls.SendPointer, x, y, buttons) })
+    }
+
+    fn SendScroll(self, x i32, y i32, dx f64, dy f64) void {
+        self.call(fn(calls SessionMethods) void capture(x, y, dx, dy) { runScroll(calls.SendScroll, x, y, dx, dy) })
+    }
+
+    fn SendKey(self, keyval u32, keycode u32, pressed bool) void {
+        self.call(fn(calls SessionMethods) void capture(keyval, keycode, pressed) {
+            runKey(calls.SendKey, keyval, keycode, pressed)
+        })
+    }
+
+    fn SendClipboard(self, value String) void {
+        self.call(fn(calls SessionMethods) void capture(value) { runText(calls.SendClipboard, value) })
+    }
+
+    /// Asks the remote computer for a screen of another size.
+    fn RequestSize(self, width i32, height i32) void {
+        self.call(fn(calls SessionMethods) void capture(width, height) { runSize(calls.RequestSize, width, height) })
+    }
+
+    /// Presses the keys one after the other and lets them go in the opposite order.
+    fn SendCombo(self, keyvals [u32]) void {
+        var last usize = 0
+        for key in keyvals {
+            self.SendKey(key, 0, true)
+            last += 1
+        }
+        while last > 0 {
+            last -= 1
+            self.SendKey(keyvals[last], 0, false)
+        }
+    }
+}
+
+fn runPlain(call fn() void) void { call() }
+
+fn runCredentials(call fn(String, String, String) void, username String, password String, domain String) void {
+    call(username, password, domain)
+}
+
+fn runPointer(call fn(i32, i32, u32) void, x i32, y i32, buttons u32) void { call(x, y, buttons) }
+
+fn runScroll(call fn(i32, i32, f64, f64) void, x i32, y i32, dx f64, dy f64) void { call(x, y, dx, dy) }
+
+fn runKey(call fn(u32, u32, bool) void, keyval u32, keycode u32, pressed bool) void { call(keyval, keycode, pressed) }
+
+fn runText(call fn(String) void, value String) void { call(value) }
+
+fn runSize(call fn(i32, i32) void, width i32, height i32) void { call(width, height) }
+
+/// Reaches a session without keeping it.
+struct WeakRemoteSession {
+    cell cells.Weak<sessionData>
+    calls cells.Weak<sharedMethods>
+
+    fn Clone(self) WeakRemoteSession { WeakRemoteSession { cell = self.cell.Clone() calls = self.calls.Clone() } }
+
+    fn Get(self) RemoteSession { RemoteSession { cell = self.cell.Get() calls = self.calls.Get() } }
+}
+
+/// Returns the absence of a session.
+fn NoRemoteSession() RemoteSession {
+    RemoteSession { cell = cells.NullCell<sessionData>() calls = cells.NullCell<sharedMethods>() }
+}
+
+/// Makes a session for a protocol, which then says with SetMethods what it does.
+fn NewRemoteSession(host String, port i32) RemoteSession {
+    RemoteSession {
+        cell = cells.NewCell<sessionData>(sessionData {
+            host = text.Copy(host)
+            port = port
+            username = ""
+            password = ""
+            domain = ""
+            trustedFingerprint = ""
+            pendingFingerprint = ""
+            viewOnly = false
+            desktopName = ""
+            canResize = false
+            active = false
+            texture = .None
+            paintable = .None
+            width = 0
+            height = 0
+            credentialsNeeded = cells.NewSignal<CredentialsRequest>()
+            ready = cells.NewSignal0()
+            frame = cells.NewSignal0()
+            closed = cells.NewSignal<values.Fault>()
+            cursorChanged = cells.NewSignal<Option<sit.Cursor>>()
+            remoteClipboard = cells.NewSignal<String>()
+            bell = cells.NewSignal0()
+        })
+        calls = cells.NewCell<sharedMethods>(sharedMethods { held = .None })
+    }
+}
+
+/// Returns the SHA-256 digest of a certificate as pairs of digits with colons between them.
+fn FingerprintOf(certificate values.Octets) String {
+    const digest = platform.DigestOf(.Sha256, certificate)
+    var result = ""
+    for index in range(0, digest.Size(), 1) {
+        if index > 0 { result = result + ":" }
+        result = result + values.HexUpper(u64.From(digest.At(index)), 2)
+    }
+    result
+}
