@@ -56,7 +56,7 @@ void sinty_values_person(int32_t part, fdn_string *result)
     char room[4096];
     if (getpwuid_r(getuid(), &entry, room, sizeof room, &found) != 0 || !found)
         return;
-    const char *value = part == 0 ? found->pw_name : part == 1 ? found->pw_dir : found->pw_gecos;
+    const char *value = part == 0 ? found->pw_name : part == 1 ? found->pw_dir : part == 3 ? found->pw_shell : found->pw_gecos;
     if (!value)
         return;
     size_t size = part == 2 ? strcspn(value, ",") : strlen(value);
