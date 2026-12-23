@@ -1,0 +1,210 @@
+package sinty
+
+import sinty.collections as col
+import sit
+import sit.gio
+import texts
+
+/// How a program without windows presents itself on the session bus.
+struct DaemonOptions {
+    // Holds the bus name, which gives the object path too.
+    Identifier String
+    // Holds how long the program stays with nothing held, in milliseconds.
+    IdleMs u32
+    // Lets another copy started with --gapplication-replace take the name over.
+    Replaceable bool
+}
+
+struct daemonRecord {
+    held i32
+    idle u32
+    idleMs u32
+    ended bool
+}
+
+@threadlocal
+var daemon daemonRecord = daemonRecord { held = 0 idle = 0 idleMs = 0 ended = false }
+
+/// Keeps the running program alive until DaemonRelease.
+fn DaemonHold() void {
+    const waiting = daemon.Edit(fn(&record daemonRecord) u32 {
+        record.held += 1
+        const source = record.idle
+        record.idle = 0
+        source
+    })
+    if waiting != 0 { discard sit.RemoveSource(waiting) }
+}
+
+/// Ends one DaemonHold; the program ends when nothing holds it for the idle time.
+fn DaemonRelease() void {
+    const free = daemon.Edit(fn(&record daemonRecord) bool {
+        if record.held > 0 { record.held -= 1 }
+        record.held == 0
+    })
+    if free { waitDaemonIdle() }
+}
+
+/// Ends the running program after the current event.
+fn DaemonQuit() void { daemon.Edit(fn(&record daemonRecord) void { record.ended = true }) }
+
+fn waitDaemonIdle() void {
+    const span = daemon.With(fn(record daemonRecord) u32 { record.idleMs })
+    const source = sit.AddTimeout(sit.PriorityDefault(), span, fn() bool {
+        daemon.Edit(fn(&record daemonRecord) void {
+            record.idle = 0
+            if record.held == 0 { record.ended = true }
+        })
+        false
+    })
+    const before = daemon.Edit(fn(&record daemonRecord) u32 capture(source) {
+        const old = record.idle
+        record.idle = source
+        old
+    })
+    if before != 0 { discard sit.RemoveSource(before) }
+}
+
+fn daemonEnded() bool { daemon.With(fn(record daemonRecord) bool { record.ended }) }
+
+fn daemonPath(identifier String) String { "/" + texts.Replace(texts.Replace(identifier, ".", "/"), "-", "_") }
+
+fn activationXml(iface String) String {
+    "<node><interface name='" + iface + "'><method name='Activate'><arg type='a{sv}' name='platform_data' direction='in'/></method></interface></node>"
+}
+
+fn exportActivation(bus Bus, path String, iface String, $activate Action) Option<own Export> {
+    const exported = bus.Export(path, activationXml(iface), iface,
+        fn(call Invocation, args Variant) void capture($activate) {
+            discard args
+            if call.Method != "Activate" {
+                call.FailUnknownMethod()
+                return
+            }
+            activate.Call()
+            call.ReturnEmpty()
+        }) else problem {
+        sit.Warning("sinty", "daemon: " + problem)
+        return .None
+    }
+    .Some($exported)
+}
+
+struct contextWatch {
+    sources col.Vec<u32>
+}
+
+@threadlocal
+var contextSources contextWatch = contextWatch { sources = col.NewVec<u32>() }
+
+fn keepContextSource(source u32) void { contextSources.Edit(fn(&watch contextWatch) void capture(source) { watch.sources.Push(source) }) }
+
+fn takeContextSources() col.Vec<u32> {
+    contextSources.Edit(fn(&watch contextWatch) col.Vec<u32> {
+        const taken = replace watch.sources with col.NewVec<u32>()
+        taken
+    })
+}
+
+/// Lets the loop answer setting changes and file monitors, which the display loop does by itself.
+fn watchContext() void {
+    const descriptors = gio.ContextDescriptors()
+    for descriptor in descriptors {
+        if descriptor < 0 continue
+        keepContextSource(sit.AddFd(sit.PriorityDefault(), descriptor, 1, fn(condition u32) bool {
+            discard condition
+            answerContextSoon()
+            false
+        }))
+    }
+    const wait = gio.ContextWait()
+    const span = u32.From(wait) else { return }
+    keepContextSource(sit.AddTimeout(sit.PriorityDefault(), span, fn() bool {
+        answerContextSoon()
+        false
+    }))
+}
+
+fn answerContextSoon() void {
+    const old = takeContextSources()
+    if old.Len() == 0 return
+    old.Each(fn(index i32, source u32) void {
+        discard index
+        discard sit.RemoveSource(source)
+    })
+    discard sit.AddIdle(sit.PriorityDefault(), fn() bool {
+        gio.ContextDispatch()
+        watchContext()
+        false
+    })
+}
+
+fn requestDaemonName(bus Bus, identifier String, flags u32) Result<bool, String> {
+    const reply = bus.CallSync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+        VariantTuple2(VariantText(identifier), VariantUint32(flags)), 25000) else problem { return .Err(problem) }
+    const code = reply.At(0).Uint32()
+    .Ok(code == 1 || code == 4)
+}
+
+fn activateOther(bus Bus, identifier String) i32 {
+    var data = NewVariantBuilder("a{sv}")
+    match bus.CallSync(identifier, daemonPath(identifier), "org.gtk.Application", "Activate", VariantTuple1(data.End()), 25000) {
+        Ok(_): 0
+        Err(problem): {
+            sit.Warning("sinty", "daemon: " + problem)
+            1
+        }
+    }
+}
+
+/// Runs a program without windows on the session bus: register exports its objects before the name is taken, activate
+/// answers each activation. The options are those of an application service: --gapplication-service and
+/// --gapplication-replace. A second copy activates the first and ends. The program ends when it is idle.
+fn RunDaemon(options DaemonOptions, arguments texts.List, register fn(Bus) void, $activate fn() void) i32 {
+    const unattended = arguments.Contains("--gapplication-service")
+    const bus = SessionBusResult() else problem {
+        sit.Warning("sinty", "daemon: " + problem)
+        return 1
+    }
+    const idleMs = options.IdleMs
+    daemon.Edit(fn(&record daemonRecord) void capture(idleMs) {
+        record.idleMs = idleMs
+        record.held = 1
+    })
+    const path = daemonPath(options.Identifier)
+    const activated = NewAction($activate)
+    const portable = exportActivation(bus, path, "org.freedesktop.Application", activated.Clone())
+    const native = exportActivation(bus, path, "org.gtk.Application", activated.Clone())
+    register(bus)
+    var flags u32 = 4
+    if options.Replaceable { flags += 1 }
+    if arguments.Contains("--gapplication-replace") { flags += 2 }
+    const first = requestDaemonName(bus, options.Identifier, flags) else problem {
+        sit.Warning("sinty", "daemon: " + problem)
+        return 1
+    }
+    if !first {
+        if !unattended return activateOther(bus, options.Identifier)
+        sit.Warning("sinty", "Unable to acquire bus name '" + options.Identifier + "'")
+        return 1
+    }
+    discard bus.Subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameLost", "/org/freedesktop/DBus", options.Identifier,
+        fn(sender String, parameters Variant) void {
+            discard sender
+            discard parameters
+            DaemonQuit()
+        })
+    discard bus.OnClosed(fn() void { DaemonQuit() })
+    if !unattended { activated.Call() }
+    watchContext()
+    DaemonRelease()
+    while !daemonEnded() { discard sit.Iterate(true) }
+    match bus.CallSync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReleaseName",
+        VariantTuple1(VariantText(options.Identifier)), 2000) {
+        Ok(_): {}
+        Err(problem): sit.Warning("sinty", "daemon: " + problem)
+    }
+    discard portable
+    discard native
+    0
+}
