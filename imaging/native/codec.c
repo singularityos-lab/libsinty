@@ -310,6 +310,10 @@ const uint8_t *sinty_codec_pixels(uint64_t handle) {
 
 void sinty_codec_free(uint64_t handle) { codec_raster_free(codec_of(handle)); }
 
+uint64_t sinty_codec_orient(uint64_t handle, int32_t orientation) {
+    return (uint64_t)(uintptr_t)codec_oriented(codec_of(handle), orientation);
+}
+
 uint64_t sinty_codec_scale(uint64_t handle, int32_t width, int32_t height) {
     codec_raster *source = codec_of(handle);
     int32_t channels = source->channels;
