@@ -28,6 +28,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.fibercore` | `fibercore` | Work with a stack of its own that pauses and goes on, without a main loop |
 | `sinty.fibers` | `fibers` | Pausable work on the interface thread: waits, sleeps, answers and worker jobs |
 | `sinty.streams` | `streams` | Files, sockets, TLS, compression and processes that pause a fiber while they wait |
+| `sinty.live` | `live` | Live editing sessions between people on a network, through a cloud folder or nearby |
 | `sinty.printing` | `printing` | Print dialog and jobs that a program draws page by page |
 | `sinty.cloud` | `cloud` | Cloud drives for apps: provider drives and drives made by the program |
 | `sinty.websocket` | `websocket` | WebSocket client and server connections that pause a fiber while they wait |
