@@ -155,7 +155,7 @@ uint64_t sinty_values_read_file(const fdn_string *path, fdn_string *fault)
     return handle;
 }
 
-_Bool sinty_values_write_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
+static _Bool write_whole(const fdn_string *path, uint64_t handle, _Bool secret, fdn_string *fault)
 {
     char *name = path_of(path), *draft = NULL, *target = name ? realpath(name, NULL) : NULL;
     const char *goal = target ? target : name;
@@ -179,7 +179,7 @@ _Bool sinty_values_write_file(const fdn_string *path, uint64_t handle, fdn_strin
     if (good) {
         mode_t mask = umask(0);
         umask(mask);
-        good = fchmod(file, known ? info.st_mode & 07777 : 0666 & ~mask) == 0 && fsync(file) == 0;
+        good = fchmod(file, secret ? 0600 : known ? info.st_mode & 07777 : 0666 & ~mask) == 0 && fsync(file) == 0;
     }
     int error = errno;
     if (file >= 0)
@@ -198,6 +198,16 @@ _Bool sinty_values_write_file(const fdn_string *path, uint64_t handle, fdn_strin
     free(target);
     free(name);
     return good;
+}
+
+_Bool sinty_values_write_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
+{
+    return write_whole(path, handle, 0, fault);
+}
+
+_Bool sinty_values_write_private_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
+{
+    return write_whole(path, handle, 1, fault);
 }
 
 int64_t sinty_values_long_of_ulong(uint64_t value)
