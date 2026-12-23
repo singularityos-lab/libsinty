@@ -36,6 +36,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.pdfengine` | `pdfengine` | PDF documents, pages, forms, annotations and signatures as shared handles over `sinty.pdf` |
 | `sinty.poppler` | `poppler` | PDF pages drawn, searched and selected with poppler-glib |
 | `sinty.pdfpreview` | `pdfpreview` | The first page of a PDF document as an icon |
+| `sinty.collab` | `collab` | Shared documents, texts, records and sessions with other people as shared handles |
 | `sinty.print` | `print` | Printing over IPP: printers, options, media sizes and jobs |
 | `sinty.markup` | `markup` | Image markup editor: shapes, text, redaction and crop |
 | `sinty.media` | `media` | Audio and video playback through GStreamer, with a player view |

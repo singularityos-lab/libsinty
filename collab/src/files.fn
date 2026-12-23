@@ -1,0 +1,143 @@
+package sinty.collab
+
+import sinty.cells
+import sinty.fibers
+import sinty.platform
+import sinty.services
+import sinty.streams
+import sinty.values
+import std.text as strings
+
+fn copyProblem(problem Option<services.CollabFileProblem>) Option<services.CollabFileProblem> {
+    match problem {
+        Some(known): .Some(services.CollabFileProblem { Cancelled = known.Cancelled Refused = known.Refused Message = strings.Copy(known.Message) })
+        None: .None
+    }
+}
+
+/// Waits for a transfer, which the token can stop.
+fn carry(share services.CollabFileShare, cancellable streams.Cancellable, begin fn(fibers.Answer<Option<services.CollabFileProblem>>) String) Result<bool, values.Fault> {
+    if !cancellable.IsNull() {
+        const checked = cancellable.Check() else fault { return .Err(fault) }
+        discard checked
+    }
+    const watch = cells.NewCell<u64>(0)
+    const problem = fibers.Await<Option<services.CollabFileProblem>>(fn(answer fibers.Answer<Option<services.CollabFileProblem>>) void capture(share, cancellable, begin, watch) {
+        const given = answer.Clone()
+        const id = begin(answer)
+        if id == "" || cancellable.IsNull() return
+        const kept = services.CollabFileShare { Id = share.Id }
+        watch.Edit(fn(&number u64) void capture(cancellable, kept, id) {
+            const stopped = services.CollabFileShare { Id = kept.Id }
+            const running = strings.Copy(id)
+            number = cancellable.OnCancelled(fn() void capture($stopped, $running) { stopped.Cancel(running) })
+        })
+    })
+    const number = cells.Read(watch, fn(number u64) u64 { number })
+    if number != 0 { cancellable.Disconnect(number) }
+    transferred(problem)
+}
+
+/// Files that go between the people of a session.
+struct FileShare implements cells.Handle<FileShare> {
+    cell cells.Cell<services.CollabFileShare>
+
+    /// Returns another owner of the same object.
+    fn Clone(self) FileShare { FileShare { cell = self.cell.Clone() } }
+
+    /// Tells whether both are the same object.
+    fn Same(self, other FileShare) bool {
+        if self.IsNull() || other.IsNull() return self.IsNull() && other.IsNull()
+        self.Id() == other.Id()
+    }
+
+    /// Tells whether there is no object.
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    /// Returns a number of its own for every object.
+    fn Id(self) u64 { cells.Read(self.cell, fn(data services.CollabFileShare) u64 { data.Id }) }
+
+    fn inner(self) services.CollabFileShare { cells.Read(self.cell, fn(data services.CollabFileShare) services.CollabFileShare { services.CollabFileShare { Id = data.Id } }) }
+
+    /// Returns the shared folder, or the missing file.
+    fn Root(self) platform.File {
+        const path = self.inner().Root()
+        if path == "" { platform.NoFile() } else { platform.FileForPath(path) }
+    }
+
+    /// Lets the others send files here.
+    fn SetAcceptUploads(self, accept bool) void { self.inner().SetAcceptUploads(accept) }
+
+    /// Shares a folder.
+    fn Serve(self, folder platform.File) void { self.inner().Serve(cells.OrEmpty(folder.GetPath())) }
+
+    /// Shares one file under a name.
+    fn ServeFile(self, file platform.File, name String) void { self.inner().ServeFile(cells.OrEmpty(file.GetPath()), name) }
+
+    /// Returns the shared file at a path, or the missing one.
+    fn Resolve(self, path String) platform.File {
+        const found = self.inner().Resolve(path) else { return platform.NoFile() }
+        platform.FileForPath(found)
+    }
+
+    /// Brings a file of the others here.
+    fn Fetch(self, path String, destination platform.File, cancellable streams.Cancellable) Result<bool, values.Fault> {
+        const share = self.inner()
+        const target = cells.OrEmpty(destination.GetPath())
+        carry(share, cancellable, fn(done fibers.Answer<Option<services.CollabFileProblem>>) String capture(share, path, target) {
+            const given = done.Clone()
+            share.Fetch(path, target, fn(problem Option<services.CollabFileProblem>) void capture($given) { given.Give(copyProblem(problem)) })
+        })
+    }
+
+    /// Sends a file to the others.
+    fn Upload(self, source platform.File, path String, replaceExisting bool, cancellable streams.Cancellable) Result<bool, values.Fault> {
+        const share = self.inner()
+        const from = cells.OrEmpty(source.GetPath())
+        carry(share, cancellable, fn(done fibers.Answer<Option<services.CollabFileProblem>>) String capture(share, path, from, replaceExisting) {
+            const given = done.Clone()
+            share.Upload(from, path, replaceExisting, fn(problem Option<services.CollabFileProblem>) void capture($given) { given.Give(copyProblem(problem)) })
+        })
+    }
+
+    /// Reads a message about files.
+    fn Handle(self, author String, data String) void { self.inner().Handle(author, data) }
+
+    /// Adds a handler for how far a file is.
+    fn OnProgress(self, $handler fn(String, i64, i64) void) u64 { handlerNumber(1, self.inner().ConnectProgress(fn(progress services.CollabFileProgress) void capture($handler) { handler(progress.Path, progress.Done, progress.Total) })) }
+
+    /// Removes a handler.
+    fn ForgetProgress(self, id u64) void { self.DisconnectHandler(id) }
+
+    /// Adds a handler for a file that arrived.
+    fn OnUploaded(self, $handler fn(String, String) void) u64 { handlerNumber(2, self.inner().ConnectUploaded(fn(arrival services.CollabFileArrival) void capture($handler) { handler(arrival.Path, arrival.Author) })) }
+
+    /// Removes a handler.
+    fn ForgetUploaded(self, id u64) void { self.DisconnectHandler(id) }
+
+    /// Removes a handler.
+    fn DisconnectHandler(self, id u64) void {
+        const place = handlerPlace(id)
+        const kind = handlerKind(id)
+        if kind == 1 { self.inner().DisconnectProgress(place) }
+        if kind == 2 { self.inner().DisconnectUploaded(place) }
+    }
+}
+
+/// Returns the missing object.
+fn NoFileShare() FileShare { FileShare { cell = cells.NullCell<services.CollabFileShare>() } }
+
+/// Shares files with messages sent by a function.
+fn NewFileShare(whisper Whisper) FileShare {
+    const kept = whisper.Clone()
+    FileShare { cell = cells.NewCell(services.NewCollabFileShare(fn(data String) void capture($kept) { kept.Call(data) })) }
+}
+
+/// Returns how many bytes of a file travel in one message.
+fn FileShareChunk() i32 { 196608 }
+
+/// Returns the largest size of a file.
+fn FileShareMaxSize() i64 { services.CollabFileMaxSize() }
+
+/// Tells whether a path stays inside the shared folder.
+fn FileShareValidPath(path String) bool { services.CollabValidPath(path) }
