@@ -1,0 +1,364 @@
+package sinty.accountweb
+
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.i18n
+import sinty.jsondoc
+import sinty.platform
+import sinty.streams
+import sinty.values
+import std.format
+import std.text as strings
+
+struct httpResponseData {
+    status u32
+    body values.Octets
+    headers appcore.MessageHeaders
+    url String
+}
+
+struct HttpResponse implements cells.Handle<HttpResponse> {
+    cell cells.Cell<httpResponseData>
+
+    fn Clone(self) HttpResponse { HttpResponse { cell = self.cell.Clone() } }
+
+    fn Same(self, other HttpResponse) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Status(self) u32 { cells.Read(self.cell, fn(data httpResponseData) u32 { data.status }) }
+
+    fn SetStatus(self, value u32) void { self.cell.Edit(fn(&data httpResponseData) void capture(value) { data.status = value }) }
+
+    fn Body(self) values.Octets { cells.Read(self.cell, fn(data httpResponseData) values.Octets { data.body.Clone() }) }
+
+    fn SetBody(self, value values.Octets) void { self.cell.Edit(fn(&data httpResponseData) void capture(value) { data.body = value.Clone() }) }
+
+    fn Headers(self) appcore.MessageHeaders { cells.Read(self.cell, fn(data httpResponseData) appcore.MessageHeaders { data.headers.Clone() }) }
+
+    fn SetHeaders(self, value appcore.MessageHeaders) void { self.cell.Edit(fn(&data httpResponseData) void capture(value) { data.headers = value.Clone() }) }
+
+    fn Url(self) String { cells.Read(self.cell, fn(data httpResponseData) String { strings.Copy(data.url) }) }
+
+    fn SetUrl(self, value String) void { self.cell.Edit(fn(&data httpResponseData) void capture(value) { data.url = strings.Copy(value) }) }
+
+    fn Ok(self) bool {
+        return self.Status() >= 200 && self.Status() < 300
+    }
+
+    fn Text(self) String {
+        return HttpResponseBytesToString(self.Body())
+    }
+
+    fn Header(self, name String) Option<String> {
+        return self.Headers().GetOne(name)
+    }
+
+    fn StepUpAcr(self) Option<String> {
+        const challenge = self.Header("WWW-Authenticate") if self.Status() == 403 else .None
+        if challenge.IsNone() || !strings.Contains(cells.OrEmpty(challenge), "insufficient_user_authentication") return .None
+        var matchValue = platform.NoMatchInfo()
+        const found = platform.KnownRegex("acr_values=\"([^\"]*)\"", 0).Match(cells.OrEmpty(challenge))
+        matchValue = found.Clone()
+        if found.Matches() return matchValue.Fetch(1)
+        return .Some("")
+    }
+
+    fn JsonObject(self) Result<jsondoc.Object, values.Fault> {
+        const parser = jsondoc.NewParser()
+        const got = parser.LoadFromData(self.Text()) else fault { return .Err(fault) }
+        const root = parser.GetRoot()
+        if root.IsNull() || root.GetNodeType() != jsondoc.NodeType.Object {
+            return .Err(values.NewFault("Singularity.Accounts.AccountsError.PROTOCOL", i18n.Tr("The server sent an unexpected answer")))
+        }
+        return .Ok(root.GetObject())
+    }
+}
+
+fn NoHttpResponse() HttpResponse { HttpResponse { cell = cells.NullCell<httpResponseData>() } }
+
+fn httpResponseFields() httpResponseData {
+
+    httpResponseData {
+        status = 0
+        body = values.NoOctets()
+        headers = appcore.NoMessageHeaders()
+        url = ""
+    }
+}
+
+fn freshHttpResponse() HttpResponse {
+
+    HttpResponse { cell = cells.NewCell(httpResponseFields()) }
+}
+
+fn NewHttpResponse(status u32, body values.Octets, headers appcore.MessageHeaders, url String) HttpResponse {
+    const made = freshHttpResponse()
+    made.SetStatus(status)
+    made.SetBody(body.Clone())
+    made.SetHeaders(headers.Clone())
+    made.SetUrl(strings.Copy(url))
+    made
+}
+
+fn HttpResponseBytesToString(bytes values.Octets) String {
+    if bytes.Size() == 0 return ""
+    const sb = cells.NewWriter()
+    sb.Append(cells.Substring(bytes.Text(), 0, values.IntOfI64(i64.From(bytes.Size()))))
+    return sb.Text()
+}
+
+struct exchanged {
+    status u32
+    headers appcore.MessageHeaders
+    data values.Octets
+}
+
+struct httpClientData {
+    account Option<sinty.Account>
+    capability sinty.AccountsCapability
+    session appcore.HttpSession
+}
+
+struct HttpClient implements cells.Handle<HttpClient> {
+    cell cells.Cell<httpClientData>
+
+    fn Clone(self) HttpClient { HttpClient { cell = self.cell.Clone() } }
+
+    fn Same(self, other HttpClient) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Account(self) sinty.Account { cells.Read(self.cell, fn(data httpClientData) sinty.Account { values.Must(cells.Kept(data.account)) }) }
+
+    fn SetAccount(self, value sinty.Account) void { self.cell.Edit(fn(&data httpClientData) void capture(value) { data.account = .Some(value.Clone()) }) }
+
+    fn Capability(self) sinty.AccountsCapability { cells.Read(self.cell, fn(data httpClientData) sinty.AccountsCapability { data.capability }) }
+
+    fn SetCapability(self, value sinty.AccountsCapability) void { self.cell.Edit(fn(&data httpClientData) void capture(value) { data.capability = value }) }
+
+    fn Session(self) appcore.HttpSession { cells.Read(self.cell, fn(data httpClientData) appcore.HttpSession { data.session.Clone() }) }
+
+    fn SetSession(self, value appcore.HttpSession) void { self.cell.Edit(fn(&data httpClientData) void capture(value) { data.session = value.Clone() }) }
+
+    fn Send(self, method String, url String, contentType Option<String>, body values.Octets, headers cells.Map<String, String>, cancellable streams.Cancellable) Result<HttpResponse, values.Fault> {
+        const first = CredentialsOf(self.Account(), self.Capability(), false) else fault { return .Err(fault) }
+        var creds = first.Clone()
+        const got = self.SendOnce(method, url, contentType, body, headers, creds, cancellable) else fault { return .Err(fault) }
+        var response = got.Clone()
+        if response.Status() == 401 && creds.IsToken() {
+            const fresh = CredentialsOf(self.Account(), self.Capability(), true) else fault { return .Err(fault) }
+            creds = fresh.Clone()
+            const got2 = self.SendOnce(method, url, contentType, body, headers, creds, cancellable) else fault { return .Err(fault) }
+            response = got2.Clone()
+        }
+        if response.Status() == 401 {
+            ReportProblem(self.Account(), self.Capability(), "reauth")
+            return .Err(values.NewFault("Singularity.Accounts.AccountsError.NEEDS_REAUTH", i18n.Fill1(i18n.Tr("%s rejected the saved credentials. Sign in again in Settings."), self.Account().DisplayName())))
+        }
+        return .Ok(response)
+    }
+
+    fn exchange(self, message appcore.HttpMessage, creds Credentials, ntlm bool, body values.Octets, cancellable streams.Cancellable) Result<exchanged, values.Fault> {
+        if !ntlm {
+            const data = self.Session().SendAndRead(message, cancellable) else fault { return .Err(fault) }
+            return .Ok(exchanged { status = message.StatusCode() headers = message.GetResponseHeaders() data = data })
+        }
+        exchangeNtlm(message, creds, body)
+    }
+
+    fn AcceptInvalidTls(self) bool {
+        return cells.IsText(self.Account().GetEndpoint("tls-accept-invalid"), "true")
+    }
+
+    fn SendOnce(self, method String, url String, contentType Option<String>, body values.Octets, headers cells.Map<String, String>, creds Credentials, cancellable streams.Cancellable) Result<HttpResponse, values.Fault> {
+        var current = strings.Copy(url)
+        var currentMethod = strings.Copy(method)
+        const origin = HttpClientOriginOf(url)
+        for hop in range(0, 6, 1) {
+            const msg = values.NewVar<appcore.HttpMessage>(appcore.NoHttpMessage(), fn(value appcore.HttpMessage) appcore.HttpMessage { value.Clone() })
+            var failure Option<values.Fault> = .None
+            while true {
+                const got = appcore.ParseUri(current) else fault {
+                    failure = .Some(fault)
+                    break
+                }
+                var parsed = got.Clone()
+                if parsed.GetPath() == "" {
+                    parsed = appcore.BuildUri(parsed.GetScheme(), parsed.GetUserinfo(), parsed.GetHost(), parsed.GetPort(), "/", parsed.GetQuery(), parsed.GetFragment())
+                }
+                msg.Set(appcore.NewHttpMessageFromUri(currentMethod, parsed))
+                break
+            }
+            match failure {
+                Some(raised): {
+                    if raised.Matches("GLib.UriError") {
+                        return .Err(values.NewFault("Singularity.Accounts.AccountsError.INVALID", i18n.Fill1(i18n.Tr("The address %s is not valid"), current)))
+                    } else {
+                        return .Err(raised.Clone())
+                    }
+                }
+                None: {}
+            }
+            msg.Get().SetFollowsRedirects(false)
+            var ntlm = false
+            if !creds.IsNull() && HttpClientOriginOf(current) == origin {
+                const auth = creds.AuthorizationHeader()
+                if auth.IsNone() { ntlm = true } else { msg.Get().GetRequestHeaders().Replace("Authorization", cells.OrEmpty(auth)) }
+            }
+            if !headers.IsNull() {
+                for name in headers.Keys().Items() { msg.Get().GetRequestHeaders().Replace(name, cells.OrEmpty(headers.Get(name))) }
+            }
+            if !body.IsNull() {
+                msg.Get().SetRequestBodyFromBytes(cells.OrEmpty(contentType), body)
+            }
+            if self.AcceptInvalidTls() {
+                msg.Get().SetTrustsAny(true)
+            }
+            var data = exchanged { status = 0 headers = appcore.NoMessageHeaders() data = values.NoOctets() }
+            var failure2 Option<values.Fault> = .None
+            while true {
+                const got = self.exchange(msg.Get(), creds, ntlm, body, cancellable) else fault {
+                    failure2 = .Some(fault)
+                    break
+                }
+                data = got
+                break
+            }
+            match failure2 {
+                Some(raised): {
+                    if raised.Matches("GLib.IOError.CANCELLED") {
+                        const e = raised.Clone()
+                        return .Err(values.NewFault("Singularity.Accounts.AccountsError.CANCELLED", e.Message))
+                    } else {
+                        const e = raised.Clone()
+                        return .Err(values.NewFault("Singularity.Accounts.AccountsError.NETWORK", i18n.Fill2(i18n.Tr("Could not reach %s: %s"), HttpClientHostOf(current), e.Message)))
+                    }
+                }
+                None: {}
+            }
+            const status = data.status
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                const location = data.headers.GetOne("Location")
+                if location.IsNone() return .Ok(NewHttpResponse(status, data.data, data.headers, current))
+                current = HttpClientResolve(current, cells.OrEmpty(location))
+                if status == 303 {
+                    currentMethod = "GET"
+                }
+                continue
+            }
+            return .Ok(NewHttpResponse(status, data.data, data.headers, current))
+        }
+        return .Err(values.NewFault("Singularity.Accounts.AccountsError.PROTOCOL", i18n.Fill1(i18n.Tr("Too many redirects from %s"), HttpClientHostOf(url))))
+    }
+
+    fn SendOk(self, method String, url String, contentType Option<String>, body values.Octets, headers cells.Map<String, String>, cancellable streams.Cancellable) Result<HttpResponse, values.Fault> {
+        const got = self.Send(method, url, contentType, body, headers, cancellable) else fault { return .Err(fault) }
+        const response = got.Clone()
+        const done = HttpClientCheck(response, method) else fault { return .Err(fault) }
+        discard done
+        return .Ok(response)
+    }
+}
+
+fn NoHttpClient() HttpClient { HttpClient { cell = cells.NullCell<httpClientData>() } }
+
+fn httpClientFields() httpClientData {
+
+    httpClientData {
+        account = .None
+        capability = sinty.AccountsCapability.Mail
+        session = appcore.NoHttpSession()
+    }
+}
+
+fn freshHttpClient() HttpClient {
+
+    HttpClient { cell = cells.NewCell(httpClientFields()) }
+}
+
+fn NewHttpClient(account sinty.Account, capability sinty.AccountsCapability) HttpClient {
+    const made = freshHttpClient()
+    made.SetAccount(account)
+    made.SetCapability(capability)
+    made.SetSession(appcore.NewHttpSession())
+    made.Session().SetUserAgent("Singularity/1.0")
+    made.Session().SetTimeout(60)
+    made
+}
+
+fn HttpClientCheck(response HttpResponse, what String) Result<bool, values.Fault> {
+    if response.Ok() return .Ok(true)
+    const subject = response.Status()
+    if subject == 404 || subject == 410 {
+        return .Err(values.NewFault("Singularity.Accounts.AccountsError.NOT_FOUND", i18n.Fill1(i18n.Tr("%s: not found on the server"), what)))
+    }
+    if subject == 409 || subject == 412 {
+        return .Err(values.NewFault("Singularity.Accounts.AccountsError.CONFLICT", i18n.Fill1(i18n.Tr("%s: the item changed on the server"), what)))
+    }
+    if subject == 403 {
+        return .Err(values.NewFault("Singularity.Accounts.AccountsError.AUTH_FAILED", i18n.Fill1(i18n.Tr("%s: the server does not allow this"), what)))
+    }
+    return .Err(values.NewFault("Singularity.Accounts.AccountsError.PROTOCOL", i18n.Fill2(i18n.Tr("%s failed with HTTP %u"), what, format.U32(response.Status()))))
+}
+
+fn HttpClientResolve(baseUrl String, reference String) String {
+    if strings.StartsWith(reference, "http://") || strings.StartsWith(reference, "https://") return strings.Copy(reference)
+    var failure Option<values.Fault> = .None
+    while true {
+        const got = appcore.ResolveUri(.Some(strings.Copy(baseUrl)), reference) else fault {
+            failure = .Some(fault)
+            break
+        }
+        return strings.Copy(got)
+    }
+    match failure {
+        Some(raised): {
+                            return strings.Copy(reference)
+        }
+        None: {}
+    }
+    strings.Copy(reference)
+}
+
+fn HttpClientOriginOf(url String) String {
+    var failure Option<values.Fault> = .None
+    while true {
+        const got = appcore.ParseUri(url) else fault {
+            failure = .Some(fault)
+            break
+        }
+        const u = got.Clone()
+        return u.GetScheme() + "://" + values.Down(cells.Or(u.GetHost(), "")) + ":" + format.I32(u.GetPort())
+    }
+    match failure {
+        Some(raised): {
+                            return strings.Copy(url)
+        }
+        None: {}
+    }
+    strings.Copy(url)
+}
+
+fn HttpClientHostOf(url String) String {
+    var failure Option<values.Fault> = .None
+    while true {
+        const got = appcore.ParseUri(url) else fault {
+            failure = .Some(fault)
+            break
+        }
+        return cells.Or(got.GetHost(), url)
+    }
+    match failure {
+        Some(raised): {
+                            return strings.Copy(url)
+        }
+        None: {}
+    }
+    strings.Copy(url)
+}

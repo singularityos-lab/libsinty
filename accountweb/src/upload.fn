@@ -1,0 +1,90 @@
+package sinty.accountweb
+
+import sinty.cells
+import sinty.i18n
+import sinty.platform
+import sinty.streams
+import sinty.values
+
+struct uploadSourceData {
+    file platform.File
+    offset i64
+    length i64
+}
+
+/// A range of a file that a request sends as its body, so an interrupted upload can start over from the same bytes.
+struct UploadSource implements cells.Handle<UploadSource> {
+    cell cells.Cell<uploadSourceData>
+
+    fn Clone(self) UploadSource { UploadSource { cell = self.cell.Clone() } }
+
+    fn Same(self, other UploadSource) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn File(self) platform.File { cells.Read(self.cell, fn(data uploadSourceData) platform.File { data.file.Clone() }) }
+
+    fn Offset(self) i64 { cells.Read(self.cell, fn(data uploadSourceData) i64 { data.offset }) }
+
+    fn Length(self) i64 { cells.Read(self.cell, fn(data uploadSourceData) i64 { data.length }) }
+
+    /// Opens a stream at the first byte of the range.
+    fn Open(self) Result<streams.InputStream, values.Fault> {
+        const stream = streams.OpenFile(cells.OrEmpty(self.File().GetPath())) else fault { return .Err(fault) }
+        if self.Offset() > 0 {
+            const at = stream.Seek(self.Offset(), streams.SeekType.Set) else fault { return .Err(fault) }
+            discard at
+        }
+        .Ok(stream)
+    }
+
+    /// Reads the bytes of the range.
+    fn Read(self, cancellable streams.Cancellable) Result<values.Octets, values.Fault> {
+        const stream = self.Open() else fault { return .Err(fault) }
+        const whole = values.NewOctets(0)
+        var remaining = self.Length()
+        while remaining > 0 {
+            const want = if remaining > 65536 { 65536 } else { values.IntOfI64(remaining) }
+            const part = stream.ReadBytes(want, cancellable) else fault { return .Err(fault) }
+            if part.Size() == 0 break
+            whole.AddAll(part)
+            remaining -= i64.From(part.Size())
+        }
+        const closed = stream.Close(streams.NoCancellable()) else fault { return .Err(fault) }
+        discard closed
+        .Ok(whole)
+    }
+}
+
+fn NoUploadSource() UploadSource { UploadSource { cell = cells.NullCell<uploadSourceData>() } }
+
+fn NewUploadSource(file platform.File, offset i64, length i64) UploadSource {
+    UploadSource { cell = cells.NewCell(uploadSourceData { file = file.Clone() offset = offset length = length }) }
+}
+
+/// Sends a range of a file and returns the answer whatever its status, like Send. Addresses that carry their own
+/// permission must not get the credentials of the account: authorize is false for them. Progress hears the bytes sent
+/// and the bytes of the range.
+fn SendFile(
+    client HttpClient, method String, url String, contentType Option<String>, body UploadSource,
+    headers cells.Map<String, String>, authorize bool, progress fn(i64, i64) void, cancellable streams.Cancellable
+) Result<HttpResponse, values.Fault> {
+    const data = body.Read(cancellable) else fault { return .Err(uploadFault(fault, url)) }
+    progress(0, body.Length())
+    const answered = if authorize {
+        client.Send(method, url, contentType, data, headers, cancellable)
+    } else {
+        client.SendOnce(method, url, contentType, data, headers, NoCredentials(), cancellable)
+    }
+    const response = answered else fault { return .Err(fault) }
+    progress(body.Length(), body.Length())
+    .Ok(response)
+}
+
+fn uploadFault(fault values.Fault, url String) values.Fault {
+    if fault.Matches("GLib.IOError.CANCELLED") return values.NewFault("Singularity.Accounts.AccountsError.CANCELLED", fault.Message)
+    values.NewFault(
+        "Singularity.Accounts.AccountsError.NETWORK",
+        i18n.Fill2(i18n.Tr("Could not reach %s: %s"), HttpClientHostOf(url), fault.Message)
+    )
+}
