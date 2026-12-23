@@ -1,0 +1,210 @@
+package sinty
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// Why an account request did not get an answer.
+enum AccountProblemKind {
+    /// The saved credentials were rejected.
+    NeedsReauth
+    /// The server could not be reached.
+    Network
+    /// The address is not valid.
+    Invalid
+    /// The server broke the protocol.
+    Protocol
+    /// The accounts service answered with an error.
+    Service
+}
+
+/// The failure of an account request.
+struct AccountProblem {
+    Kind AccountProblemKind
+    Message String
+}
+
+/// The answer to an account request, whatever its status.
+struct AccountAnswer {
+    Answer HttpAnswer
+    /// Address that answered, after redirects.
+    Url String
+
+    /// Returns the assurance level the server asks a new confirmation for: none when it asks nothing, empty when it names no level.
+    fn StepUpAcr(self) Option<String> {
+        if self.Answer.Status != 403 return .None
+        const challenge = self.Answer.Header("WWW-Authenticate") else { return .None }
+        if !text.Contains(challenge, "insufficient_user_authentication") return .None
+        const halves = texts.Cut(challenge, "acr_values=\"")
+        if !halves.Found return .Some("")
+        const value = texts.Cut(halves.After, "\"")
+        if !value.Found return .Some("")
+        .Some(text.Copy(value.Before))
+    }
+}
+
+/// Sends requests on behalf of one capability of an account: adds its credentials, retries once with a
+/// fresh token, follows redirects for every method and keeps credentials on the original host only.
+struct AccountClient implements col.Cloner<AccountClient> {
+    account Account
+    capability AccountsCapability
+
+    fn Clone(self) AccountClient { AccountClient { account = self.account.Clone() capability = self.capability } }
+
+    /// Sends a request and hands over the answer whatever its status; rejected credentials are a problem.
+    fn Send(self, $call HttpCall, $done fn(Result<AccountAnswer, AccountProblem>) void) void {
+        accountClientAttempt(self.Clone(), $call, false, $done)
+    }
+}
+
+/// Makes a client for a capability of an account.
+fn NewAccountClient(account Account, capability AccountsCapability) AccountClient {
+    AccountClient { account = account.Clone() capability = capability }
+}
+
+fn accountClientAttempt(
+    $client AccountClient,
+    $call HttpCall,
+    refreshed bool,
+    $done fn(Result<AccountAnswer, AccountProblem>) void
+) void {
+    const account = client.account.Clone()
+    const capability = client.capability
+    account.GetCredentials(capability, refreshed, fn(result Result<AccountsCredentials, String>) void capture($client, $call, refreshed, var $done) {
+        const credentials = match result {
+            Ok(found): AccountsCredentials {
+                Username = text.Copy(found.Username) Secret = text.Copy(found.Secret) Mechanism = text.Copy(found.Mechanism)
+            }
+            Err(problem): {
+                const kind = if AccountsErrorNeedsReauth(problem) { AccountProblemKind.NeedsReauth } else { AccountProblemKind.Service }
+                done(.Err(AccountProblem { Kind = kind Message = text.Copy(problem) }))
+                return
+            }
+        }
+        const token = credentials.IsToken()
+        const answered = replace done with fn(result Result<AccountAnswer, AccountProblem>) void { discard result }
+        const again = accountClientCopy(call)
+        const next = client.Clone()
+        const origin = accountOrigin(call.Url)
+        accountClientHop(client.Clone(), accountClientCopy(call), $credentials, $origin, 0, fn(outcome Result<AccountAnswer, AccountProblem>) void capture(var $next, var $again, var $answered, token, refreshed) {
+            const rejected = match outcome {
+                Ok(answer): answer.Answer.Status == 401
+                Err(_): false
+            }
+            if !rejected {
+                answered(outcome)
+                return
+            }
+            const waiting = replace answered with fn(result Result<AccountAnswer, AccountProblem>) void { discard result }
+            if token && !refreshed {
+                const retry = replace again with NewHttpCall("GET", "")
+                accountClientAttempt(next.Clone(), $retry, true, $waiting)
+                return
+            }
+            const name = next.account.DisplayName()
+            next.account.ReportProblem(next.capability, "reauth", fn() void capture($waiting, $name) {
+                waiting(.Err(AccountProblem {
+                    Kind = .NeedsReauth
+                    Message = i18n.Fill1(i18n.Tr("%s rejected the saved credentials. Sign in again in Settings."), name)
+                }))
+            })
+        })
+    })
+}
+
+fn accountClientCopy(call HttpCall) HttpCall {
+    HttpCall {
+        Method = text.Copy(call.Method) Url = text.Copy(call.Url) Headers = col.CloneVec(call.Headers) Body = text.Copy(call.Body)
+        TimeoutSeconds = call.TimeoutSeconds Limit = call.Limit FollowRedirects = call.FollowRedirects TrustAny = call.TrustAny
+        NtlmUser = text.Copy(call.NtlmUser) NtlmSecret = text.Copy(call.NtlmSecret)
+    }
+}
+
+fn accountClientHop(
+    $client AccountClient,
+    $call HttpCall,
+    $credentials AccountsCredentials,
+    $origin String,
+    hop i32,
+    $done fn(Result<AccountAnswer, AccountProblem>) void
+) void {
+    if hop >= 6 {
+        done(.Err(AccountProblem {
+            Kind = .Protocol Message = i18n.Fill1(i18n.Tr("Too many redirects from %s"), accountHost(origin))
+        }))
+        return
+    }
+    const current = accountAddress(call.Url)
+    if gio.UriIsValid(current).IsSome() {
+        done(.Err(AccountProblem { Kind = .Invalid Message = i18n.Fill1(i18n.Tr("The address %s is not valid"), current) }))
+        return
+    }
+    var outgoing = accountClientCopy(call)
+    outgoing.Url = text.Copy(current)
+    outgoing.FollowRedirects = false
+    outgoing.TrustAny = textOr(client.account.GetEndpoint("tls-accept-invalid"), "") == "true"
+    outgoing.SetHeader("User-Agent", "Singularity/1.0")
+    if accountOrigin(current) == origin {
+        match credentials.AuthorizationHeader() {
+            Some(value): outgoing.SetHeader("Authorization", value)
+            None: {
+                outgoing.NtlmUser = text.Copy(credentials.Username)
+                outgoing.NtlmSecret = text.Copy(credentials.Secret)
+            }
+        }
+    }
+    SendHttp($outgoing, fn(result Result<HttpAnswer, String>) void capture($client, $call, $credentials, $origin, $current, hop, var $done) {
+        match result {
+            Err(problem): done(.Err(AccountProblem {
+                Kind = .Network Message = i18n.Fill2(i18n.Tr("Could not reach %s: %s"), accountHost(current), problem)
+            }))
+            Ok(answer): {
+                const location = textOr(answer.Header("Location"), "")
+                if location == "" || !accountRedirects(answer.Status) {
+                    done(.Ok(AccountAnswer { Answer = answer.Clone() Url = text.Copy(current) }))
+                    return
+                }
+                var following = accountClientCopy(call)
+                following.Url = accountResolve(current, location)
+                if answer.Status == 303 { following.Method = "GET" }
+                const waiting = replace done with fn(result Result<AccountAnswer, AccountProblem>) void { discard result }
+                accountClientHop(client.Clone(), $following, AccountsCredentials {
+                    Username = text.Copy(credentials.Username) Secret = text.Copy(credentials.Secret)
+                    Mechanism = text.Copy(credentials.Mechanism)
+                }, text.Copy(origin), hop + 1, $waiting)
+            }
+        }
+    })
+}
+
+fn accountRedirects(status i32) bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Gives an address without a path the root path.
+fn accountAddress(url String) String {
+    const parts = gio.ParseUriEncoded(url) else { return text.Copy(url) }
+    if parts.Path != "" return text.Copy(url)
+    const cut = texts.Cut(url, "?")
+    if !cut.Found return url + "/"
+    cut.Before + "/?" + cut.After
+}
+
+fn accountResolve(base String, reference String) String {
+    if text.StartsWith(reference, "http://") || text.StartsWith(reference, "https://") return text.Copy(reference)
+    const resolved = gio.UriResolveRelativeEncoded(base, reference) else { return text.Copy(reference) }
+    resolved
+}
+
+fn accountOrigin(url String) String {
+    const parts = gio.ParseUriEncoded(url) else { return text.Copy(url) }
+    parts.Scheme + "://" + texts.Lower(textOr(parts.Host, "")) + ":" + format.I64(i64.From(parts.Port))
+}
+
+fn accountHost(url String) String {
+    const parts = gio.ParseUriEncoded(url) else { return text.Copy(url) }
+    textOr(parts.Host, url)
+}

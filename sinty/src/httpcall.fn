@@ -1,0 +1,141 @@
+package sinty
+
+import foundation.httpx
+import sinty.collections as col
+import std.bytes
+import std.text
+import texts
+
+/// A header of an HttpCall or of its answer.
+struct HttpHeader implements col.Cloner<HttpHeader> {
+    Name String
+    Value String
+
+    fn Clone(self) HttpHeader { HttpHeader { Name = text.Copy(self.Name) Value = text.Copy(self.Value) } }
+}
+
+/// A request sent from the interface thread with SendHttp.
+struct HttpCall {
+    Method String
+    Url String
+    Headers col.Vec<HttpHeader>
+    Body String
+    TimeoutSeconds u32
+    /// Largest accepted answer in bytes.
+    Limit u64
+    FollowRedirects bool
+    /// Accepts any certificate of the server.
+    TrustAny bool
+    /// User of an NTLM server, empty without NTLM.
+    NtlmUser String
+    NtlmSecret String
+
+    /// Adds a header, replacing one with the same name.
+    fn SetHeader(&self, name String, value String) void {
+        var kept = col.NewVec<HttpHeader>()
+        const wanted = lowerAscii(name)
+        self.Headers.Each(fn(index i32, header HttpHeader) void capture(&kept, wanted) {
+            discard index
+            if lowerAscii(header.Name) != wanted { kept.Push(header.Clone()) }
+        })
+        kept.Push(HttpHeader { Name = text.Copy(name) Value = text.Copy(value) })
+        self.Headers = kept
+    }
+}
+
+/// The answer to an HttpCall, whatever its status.
+struct HttpAnswer implements col.Cloner<HttpAnswer> {
+    Status i32
+    Headers col.Vec<HttpHeader>
+    Data own bytes.Bytes
+
+    fn Clone(self) HttpAnswer {
+        HttpAnswer { Status = self.Status Headers = col.CloneVec(self.Headers) Data = httpDataCopy(self.Data) }
+    }
+
+    /// Tells whether the status is 2xx.
+    fn Ok(self) bool { self.Status >= 200 && self.Status < 300 }
+
+    /// Returns the first header with a name, whatever its case.
+    fn Header(self, name String) Option<String> {
+        const wanted = lowerAscii(name)
+        var index = 0
+        while index < self.Headers.Len() {
+            const header = col.At(self.Headers, index)
+            if lowerAscii(header.Name) == wanted return .Some(text.Copy(header.Value))
+            index += 1
+        }
+        .None
+    }
+
+    /// Returns the body as text, or an empty text when it is not UTF-8.
+    fn Text(self) String {
+        const found = self.Data.Text() else { return "" }
+        found
+    }
+}
+
+fn httpDataCopy(data bytes.Bytes) own bytes.Bytes {
+    const size = data.Len() else { return bytes.FromText("") }
+    const copied = data.Slice(0, size) else { return bytes.FromText("") }
+    copied
+}
+
+fn lowerAscii(value String) String { texts.Lower(value) }
+
+/// Makes a call with an empty body, a minute of patience and redirects followed.
+fn NewHttpCall(method String, url String) HttpCall {
+    HttpCall {
+        Method = text.Copy(method) Url = text.Copy(url) Headers = col.NewVec<HttpHeader>() Body = ""
+        TimeoutSeconds = 60 Limit = 268435456 FollowRedirects = true TrustAny = false NtlmUser = "" NtlmSecret = ""
+    }
+}
+
+/// Sends a call and hands the answer, or the failure as text, to done on the interface thread.
+fn SendHttp($call HttpCall, $done fn(Result<HttpAnswer, String>) void) void {
+    discard RunWithResult<Result<HttpAnswer, String>>(
+        fn() Result<HttpAnswer, String> capture($call) { ExchangeHttp(call) },
+        $done
+    )
+}
+
+/// Sends a call and returns the answer. Blocks: call it from a worker.
+fn ExchangeHttp(call HttpCall) Result<HttpAnswer, String> {
+    const created = NewHttpRequest(call.Method, call.Url, bytes.FromText(call.Body), call.TimeoutSeconds, call.Limit) else problem {
+        return .Err(problem)
+    }
+    var request = created
+    request.FollowRedirects = call.FollowRedirects
+    var index = 0
+    while index < call.Headers.Len() {
+        const header = col.At(call.Headers, index)
+        request.SetHeader(header.Name, header.Value) else { return .Err("The request is not valid") }
+        index += 1
+    }
+    const sent = exchangeHttpWith($request, call) else problem { return .Err(problem) }
+    var response = sent
+    var headers = col.NewVec<HttpHeader>()
+    var at = 0
+    while true {
+        const header = httpHeaderOf(&response.Headers, at) else { break }
+        headers.Push(HttpHeader { Name = text.Copy(header.Name) Value = text.Copy(header.Value) })
+        at += 1
+    }
+    .Ok(HttpAnswer { Status = response.Status Headers = headers Data = httpDataCopy(response.Body) })
+}
+
+fn exchangeHttpWith($request httpx.Request, call HttpCall) Result<httpx.Response, String> {
+    if call.NtlmUser != "" return HttpExchangeNtlm($request, call.NtlmUser, call.NtlmSecret)
+    if !call.TrustAny return HttpExchange($request)
+    var outgoing = request
+    const opened = OpenUnverifiedHttpConnection(outgoing.URL, call.TimeoutSeconds) else problem { return .Err(problem) }
+    var connection = opened
+    connection.Exchange(&outgoing)
+}
+
+fn textOr(value Option<String>, fallback String) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: text.Copy(fallback)
+    }
+}
