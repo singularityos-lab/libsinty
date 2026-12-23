@@ -1,0 +1,269 @@
+package sinty.mediasources
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.text
+
+struct answered {
+    page Option<MediaPage>
+    problem Option<MediaProblem>
+    playback Option<Playback>
+    calls i32
+    changes i32
+    added i32
+    removed i32
+}
+
+@threadlocal
+var answer answered = answered { page = .None problem = .None playback = .None calls = 0 changes = 0 added = 0 removed = 0 }
+
+fn keepPage(result Result<MediaPage, MediaProblem>) void {
+    answer.Edit(fn(&kept answered) void capture(result) {
+        kept.calls += 1
+        kept.page = .None
+        kept.problem = .None
+        match result {
+            Ok(page): { kept.page = .Some(page.Clone()) }
+            Err(problem): { kept.problem = .Some(problem.Clone()) }
+        }
+    })
+}
+
+fn takePage() MediaPage {
+    const page = answer.Edit(fn(&kept answered) Option<MediaPage> { replace kept.page with .None })
+    match page {
+        Some(value): $value
+        None: NewMediaPage("missing")
+    }
+}
+
+fn problemIs(wanted String) bool {
+    answer.With(fn(kept answered) bool capture(wanted) {
+        text.Equal(kindOf(kept.problem), wanted)
+    })
+}
+
+fn kindOf(problem Option<MediaProblem>) String {
+    match problem {
+        Some(found): {
+            match found.Kind {
+                Network: "network"
+                Cancelled: "cancelled"
+                NotFound: "missing"
+                _: "other"
+            }
+        }
+        None: ""
+    }
+}
+
+fn never() concurrent.Cancellation { concurrent.NewCancellationSource().Token() }
+
+fn browsePage(source MediaSource, node String, token String) MediaPage {
+    source.Browse(node, token, never(), keepPage)
+    takePage()
+}
+
+fn testHost() MediaHost { NewAppMediaHost("dev.sinty.test.mediasources", KindAudio(), "Singularity-Music-Test/1") }
+
+fn pluginFolder() String {
+    const base = gio.BuildFilename(gio.GetTmpDir(), "media-sources-test-plugins")
+    const folder = gio.BuildFilename(base, "music/fake")
+    discard gio.MkdirWithParents(folder, 448)
+    const description = "[Plugin]\nModule=media-fake-source\nName=Test Source\nDescription=Ten sample items\n" +
+        "X-Singularity-App=dev.sinty.music\nX-Singularity-Host=dev.sinty.music;dev.sinty.videos\n"
+    gio.FileSetContents(gio.BuildFilename(folder, "fake-source.plugin"), bytes.FromText(description)) else { panic("the plugin was not written") }
+    base
+}
+
+test "a plugin gives its source to the app and takes it back" {
+    sit.Init()
+    discard gio.Setenv("SINGULARITY_APP_PLUGIN_PATH", pluginFolder(), true)
+    const plugins = sinty.NewAppPluginHost("dev.sinty.music", "music", .None)
+    plugins.AddLinked("media-fake-source", registerFakeSource)
+    const host = testHost()
+    const registry = NewSourceRegistry(host, .Some(plugins.Clone()))
+    registry.OnSourceAdded(fn(source MediaSource) void {
+        discard source
+        answer.Edit(fn(&kept answered) void { kept.added += 1 })
+    })
+    registry.OnSourceRemoved(fn(source MediaSource) void {
+        discard source
+        answer.Edit(fn(&kept answered) void { kept.removed += 1 })
+    })
+    plugins.Load()
+    expect(plugins.Plugins().Len() == 1)
+    expect(answer.With(fn(kept answered) i32 { kept.added }) == 1)
+    const plugin = col.At(plugins.Plugins(), 0)
+    expect(plugin.IsHostedBy("dev.sinty.videos"))
+    expect(!plugin.IsHostedBy("dev.sinty.photos"))
+    expect(plugins.IsActive("media-fake-source"))
+    exerciseSource(registry, host)
+    registry.Shutdown()
+    expect(answer.With(fn(kept answered) i32 { kept.removed }) == 1)
+    expect(registry.Find("fake").IsNone())
+    const photos = sinty.NewAppPluginHost("dev.sinty.photos", "music", .None)
+    photos.Load()
+    expect(photos.Plugins().Len() == 0)
+    var seen = false
+    sinty.AppPluginCatalog().Each(fn(at i32, listed sinty.AppPlugin) void capture(&seen) {
+        discard at
+        if listed.Module == "media-fake-source" { seen = true }
+    })
+    expect(seen)
+}
+
+fn exerciseSource(registry SourceRegistry, host MediaHost) void {
+    const source = registry.Find("fake") else { panic("the source is missing") }
+    const activated = host.GetValue("fake", "activated") else { "" }
+    expect(activated == "yes")
+    expect(source.CanBrowse() && source.CanSearch() && source.CanResolve() && source.Has(FeatureBrowse()))
+    const root = browsePage(source, "", "")
+    expect(root.Items.Len() == 3)
+    expect(col.At(root.Items, 0).Browsable && !col.At(root.Items, 0).Playable)
+    var token = ""
+    var pages = 0
+    var count = 0
+    while pages == 0 || token != "" {
+        const page = browsePage(source, "all", token)
+        expect(page.Total == 10)
+        if pages == 0 { expect(col.At(page.Items, 0).Id == "item-1") }
+        pages += 1
+        count += page.Items.Len()
+        token = text.Copy(page.NextToken)
+    }
+    expect(pages == 3 && count == 10)
+    discard browsePage(source, "error", "")
+    expect(problemIs("network"))
+    const found = searchPage(source, "odd", "")
+    expect(found.Total == 5 && found.Items.Len() == 4 && found.HasMore())
+    const rest = searchPage(source, "odd", found.NextToken)
+    expect(rest.Items.Len() == 1 && !rest.HasMore())
+    discard searchPage(source, "fail", "")
+    expect(problemIs("network"))
+    checkCancel(source)
+    checkPlayback(source, host)
+    expect(registry.Scrobblers().Len() == 1)
+    expect(registry.MetadataProviders().Len() == 1)
+    source.Listened(makeFakeItem(1), 5000, 0, never(), fn(result Result<bool, MediaProblem>) void { discard result })
+    expect(fakeListens.With(fn(counts fakeCounts) i32 { counts.listened }) == 1)
+    source.FetchLyrics(makeFakeItem(1), never(), fn(result Result<Option<Lyrics>, MediaProblem>) void {
+        match result {
+            Ok(words): {
+                match words {
+                    Some(lyrics): {
+                        expect(lyrics.Synced && lyrics.Lines.Len() == 3)
+                        expect(lyrics.IndexAt(0) == -1)
+                        expect(lyrics.IndexAt(1600) == 1)
+                    }
+                    None: { expect(false) }
+                }
+            }
+            Err(problem): {
+                discard problem
+                expect(false)
+            }
+        }
+    })
+}
+
+fn searchPage(source MediaSource, query String, token String) MediaPage {
+    source.Search(query, KindAudio(), token, never(), keepPage)
+    takePage()
+}
+
+fn checkCancel(source MediaSource) void {
+    const cancel = concurrent.NewCancellationSource()
+    const token = cancel.Token()
+    const before = answer.With(fn(kept answered) i32 { kept.calls })
+    source.Browse("slow", "", token, keepPage)
+    cancel.Cancel()
+    while answer.With(fn(kept answered) i32 { kept.calls }) == before { discard sit.Iterate(true) }
+    expect(problemIs("cancelled"))
+}
+
+fn playbackOf(source MediaSource, number i32) Playback {
+    source.Resolve(makeFakeItem(number), never(), fn(result Result<Playback, MediaProblem>) void {
+        answer.Edit(fn(&kept answered) void capture(result) {
+            match result {
+                Ok(playback): { kept.playback = .Some(playback.Clone()) }
+                Err(problem): { discard problem }
+            }
+        })
+    })
+    const playback = answer.Edit(fn(&kept answered) Option<Playback> { replace kept.playback with .None })
+    match playback {
+        Some(value): $value
+        None: NewPlayback(.External)
+    }
+}
+
+fn checkPlayback(source MediaSource, host MediaHost) void {
+    const stream = playbackOf(source, 1)
+    const agent = stream.GetHeader("User-Agent") else { "" }
+    expect(stream.Uri != "" && agent == host.UserAgent())
+    const remote = playbackOf(source, 3).RemotePlayer else { panic("no remote player") }
+    discard remote.OnStateChanged(fn() void { answer.Edit(fn(&kept answered) void { kept.changes += 1 }) })
+    remote.Perform(.PlayItem(RemotePlay { Item = makeFakeItem(3) Context = .None }), fn(result Result<col.Vec<RemoteDevice>, MediaProblem>) void {
+        discard result
+    })
+    expect(SamePlaybackState(remote.State().State, .Playing))
+    remote.Perform(.Pause, fn(result Result<col.Vec<RemoteDevice>, MediaProblem>) void { discard result })
+    expect(SamePlaybackState(remote.State().State, .Paused))
+    expect(answer.With(fn(kept answered) i32 { kept.changes }) == 2)
+    expect(text.StartsWith(playbackOf(source, 4).Uri, "https://"))
+}
+
+test "synced lyrics keep their times and their offset" {
+    const lyrics = ParseLrc("[ti:Song]\n[offset:500]\n[00:01.00][00:03.00]Chorus\n[00:02.25]Verse\nnot a line")
+    expect(lyrics.Synced && lyrics.Lines.Len() == 3)
+    expect(col.At(lyrics.Lines, 0).TimeMs == 500 && col.At(lyrics.Lines, 0).Text == "Chorus")
+    expect(col.At(lyrics.Lines, 1).TimeMs == 1750 && col.At(lyrics.Lines, 1).Text == "Verse")
+    expect(col.At(lyrics.Lines, 2).TimeMs == 2500)
+    expect(lyrics.IndexAt(1800) == 1)
+    const plain = LyricsFromPlain("a\nb")
+    expect(!plain.Synced && plain.Lines.Len() == 2 && plain.IndexAt(5000) == -1)
+}
+
+test "listens, kinds, pages and items follow their rules" {
+    expect(!CountsAsListen(20000, 20000))
+    expect(CountsAsListen(600000, 240000))
+    expect(CountsAsListen(200000, 100000))
+    expect(!CountsAsListen(200000, 99000))
+    expect(ParseMediaKinds("audio;video") == 3)
+    expect(ParseItemKind("playlist").IsSome() && ParseItemKind("nothing").IsNone())
+    expect(!IsContainer(.Track) && IsContainer(.Album))
+    expect(PageOffset("") == 0 && PageOffset("20") == 20)
+    expect(NextPageToken(0, 10, 25) == "10")
+    expect(NextPageToken(20, 5, 25) == "")
+    expect(NextPageToken(0, 10, -1) == "10")
+    var item = NewMediaItem("s", "1", .Track, "T")
+    item.DurationMs = 3725000
+    item.SetExtra("isrc", "X")
+    const copied = item.Clone()
+    expect(copied.Extra("isrc") == "X" && copied.DisplayDuration() == "1:02:05" && copied.Key() == "s:1")
+}
+
+test "answers of a web service become values or problems" {
+    var reply = WebReply { Status = 200 Body = "{\"name\":\"x\",\"n\":3,\"list\":[{},{}]}" RetryAfter = -1 Headers = col.NewVec<sinty.HttpHeader>() }
+    const value = reply.Json() else { panic("the answer is not JSON") }
+    var fields = MembersOfValue($value)
+    expect(WebText(&fields, "name", "") == "x" && WebNumber(&fields, "n", 0) == 3 && WebObjects(&fields, "list").Len() == 2)
+    reply.Status = 429
+    reply.RetryAfter = 7
+    match CheckReply(reply, "Test") {
+        Ok(good): {
+            discard good
+            expect(false)
+        }
+        Err(problem): { expect(text.Contains(problem.Message, "7")) }
+    }
+    var parameters = col.NewMap<String>()
+    parameters.Set("q", "a b&c")
+    parameters.Set("limit", "10")
+    expect(WebQuery(parameters) == "limit=10&q=a%20b%26c")
+}

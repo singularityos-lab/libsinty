@@ -1,0 +1,322 @@
+package sinty.mediasources
+
+import sinty.collections as col
+import sit
+import std.format
+import std.text
+import texts
+
+struct fakeRemoteState {
+    state PlaybackState
+    current Option<MediaItem>
+    position i64
+    volume f64
+}
+
+@threadlocal
+var fakeRemote fakeRemoteState = fakeRemoteState { state = .Stopped current = .None position = 0 volume = 0.5 }
+
+struct fakeEmbedState {
+    state PlaybackState
+    position i64
+    duration i64
+    volume f64
+}
+
+@threadlocal
+var fakeEmbed fakeEmbedState = fakeEmbedState { state = .Stopped position = 0 duration = 0 volume = 1.0 }
+
+struct fakeCounts {
+    nowPlaying i32
+    listened i32
+}
+
+@threadlocal
+var fakeListens fakeCounts = fakeCounts { nowPlaying = 0 listened = 0 }
+
+fn fakePage() i32 { 4 }
+
+fn clonedItem(kept Option<MediaItem>) Option<MediaItem> {
+    match kept {
+        Some(item): .Some(item.Clone())
+        None: .None
+    }
+}
+
+fn lengthOf(kept Option<MediaItem>) i64 {
+    match kept {
+        Some(item): item.DurationMs
+        None: 0
+    }
+}
+
+fn isSilent(command RemoteCommand) bool {
+    match command {
+        Devices: true
+        SetActive(_): true
+        _: false
+    }
+}
+
+/// Follows a command and answers false when the device is not known.
+fn follow(command RemoteCommand) bool {
+    match command {
+        Transfer(target): {
+            if target.DeviceId != "speaker" return false
+            if target.Play { setFakeRemote(.Playing) }
+        }
+        PlayItem(play): {
+            const item = play.Item.Clone()
+            fakeRemote.Edit(fn(&kept fakeRemoteState) void capture(item) {
+                kept.current = .Some(item.Clone())
+                kept.position = 0
+                kept.state = .Playing
+            })
+        }
+        Resume: { setFakeRemote(.Playing) }
+        Pause: { setFakeRemote(.Paused) }
+        Seek(position): {
+            const place = position + 0
+            fakeRemote.Edit(fn(&kept fakeRemoteState) void capture(place) { kept.position = place })
+        }
+        _: {}
+    }
+    true
+}
+
+fn wantsDevices(command RemoteCommand) bool {
+    match command {
+        Devices: true
+        _: false
+    }
+}
+
+fn readFakeRemote() RemoteState {
+    fakeRemote.With(fn(kept fakeRemoteState) RemoteState {
+        var device = NewRemoteDevice("speaker", "Kitchen Speaker")
+        device.Active = true
+        RemoteState {
+            State = kept.state Current = clonedItem(kept.current) PositionMs = kept.position DurationMs = lengthOf(kept.current) Volume = kept.volume
+            Device = .Some(device)
+        }
+    })
+}
+
+fn setFakeRemote(state PlaybackState) void { fakeRemote.Edit(fn(&kept fakeRemoteState) void capture(state) { kept.state = state }) }
+
+struct fakePlayerSlot {
+    player Option<RemotePlayer>
+}
+
+@threadlocal
+var fakePlayer fakePlayerSlot = fakePlayerSlot { player = .None }
+
+fn newFakeRemote() RemotePlayer {
+    const player = NewRemotePlayer(readFakeRemote, fn(request RemoteRequest) void {
+        var devices = col.NewVec<RemoteDevice>()
+        if wantsDevices(request.Command) { devices.Push(NewRemoteDevice("speaker", "Kitchen Speaker")) }
+        if !follow(request.Command) {
+            request.Done.Call(.Err(NewProblem(.NotFound, "The device is not known")))
+            return
+        }
+        const silent = isSilent(request.Command)
+        if !silent { tellFakeRemote() }
+        request.Done.Call(.Ok($devices))
+    })
+    fakePlayer.Edit(fn(&slot fakePlayerSlot) void capture(player) { slot.player = .Some(player.Clone()) })
+    player
+}
+
+fn tellFakeRemote() void {
+    const player = fakePlayer.With(fn(slot fakePlayerSlot) Option<RemotePlayer> {
+        match slot.player {
+            Some(kept): .Some(kept.Clone())
+            None: .None
+        }
+    })
+    const known = player else { return }
+    known.StateChanged()
+}
+
+fn newFakeEmbed() EmbeddedPlayer {
+    const label = sit.NewLabel("Embedded player").AsWidget()
+    NewEmbeddedPlayer(fn() Option<sit.WidgetRef> capture(label) { .Some(label) }, 200, 200, fn() EmbedState {
+        fakeEmbed.With(fn(kept fakeEmbedState) EmbedState {
+            EmbedState { State = kept.state PositionMs = kept.position DurationMs = kept.duration Volume = kept.volume }
+        })
+    }, fn(command EmbedCommand) void {
+        match command {
+            Load(load): {
+                const length = load.Item.DurationMs
+                const start = load.StartMs
+                fakeEmbed.Edit(fn(&kept fakeEmbedState) void capture(length, start) {
+                    kept.duration = length
+                    kept.position = start
+                    kept.state = .Paused
+                })
+            }
+            Play: { fakeEmbed.Edit(fn(&kept fakeEmbedState) void { kept.state = .Playing }) }
+            Pause: { fakeEmbed.Edit(fn(&kept fakeEmbedState) void { kept.state = .Paused }) }
+            Seek(position): {
+                const place = position + 0
+                fakeEmbed.Edit(fn(&kept fakeEmbedState) void capture(place) {
+                    kept.position = place
+                    if kept.duration > 0 && place >= kept.duration { kept.state = .Stopped }
+                })
+            }
+            SetVolume(_): {}
+            Close: {}
+            Stop: { fakeEmbed.Edit(fn(&kept fakeEmbedState) void { kept.state = .Stopped }) }
+        }
+    })
+}
+
+fn makeFakeItem(number i32) MediaItem {
+    var item = NewMediaItem("fake", "item-" + format.I32(number), .Track, "Sample " + format.I32(number))
+    item.Artist = if number % 2 == 0 { "Even Band" } else { "Odd Band" }
+    item.Album = "Test Album"
+    item.Subtitle = text.Copy(item.Artist)
+    item.TrackNumber = number
+    item.DurationMs = 3000 + i64.From(number) * 1000
+    item.Attribution = "Test Source"
+    item.ExternalUrl = "https://example.invalid/item/" + format.I32(number)
+    item.ExternalLabel = "Open on Example"
+    item
+}
+
+fn browseFake(request PageRequest) void {
+    if request.Node == "" {
+        var root = NewMediaPage("Test Source")
+        root.Add(NewMediaItem("fake", "all", .Folder, "All Items"))
+        root.Add(NewMediaItem("fake", "error", .Folder, "Broken Folder"))
+        root.Add(NewMediaItem("fake", "slow", .Folder, "Slow Folder"))
+        request.Done.Call(.Ok($root))
+        return
+    }
+    if request.Node == "error" {
+        request.Done.Call(.Err(NewProblem(.Network, "The test server is not answering")))
+        return
+    }
+    if request.Node == "slow" {
+        const stop = request.Stop.Clone()
+        const done = request.Done.Clone()
+        var turns = 0
+        discard sit.AddTimeout(sit.PriorityDefault(), 20, fn() bool capture($stop, $done, var turns) {
+            turns += 1
+            if stop.IsRequested() {
+                done.Call(.Err(NewProblem(.Cancelled, "Cancelled")))
+                return false
+            }
+            if turns < 100 return true
+            done.Call(.Ok(NewMediaPage("Slow Folder")))
+            false
+        })
+        return
+    }
+    if request.Node != "all" {
+        request.Done.Call(.Err(NewProblem(.NotFound, "No folder " + request.Node)))
+        return
+    }
+    var all = col.NewVec<MediaItem>()
+    var number = 1
+    while number <= 10 {
+        all.Push(makeFakeItem(number))
+        number += 1
+    }
+    request.Done.Call(.Ok(fakePageOf("All Items", all, request.Token)))
+}
+
+fn fakePageOf(title String, all col.Vec<MediaItem>, token String) MediaPage {
+    var page = NewMediaPage(title)
+    page.Total = all.Len()
+    const offset = PageOffset(token)
+    var at = offset
+    while at < offset + fakePage() && at < all.Len() {
+        page.Add(col.At(all, at))
+        at += 1
+    }
+    page.NextToken = NextPageToken(offset, page.Items.Len(), all.Len())
+    page
+}
+
+fn searchFake(request PageRequest) void {
+    if request.Query == "fail" {
+        request.Done.Call(.Err(NewProblem(.Network, "Search is down")))
+        return
+    }
+    var matches = col.NewVec<MediaItem>()
+    const wanted = texts.Lower(request.Query)
+    var number = 1
+    while number <= 10 {
+        const item = makeFakeItem(number)
+        number += 1
+        if text.Contains(texts.Lower(item.Title), wanted) || text.Contains(texts.Lower(item.Artist), wanted) { matches.Push($item) }
+    }
+    request.Done.Call(.Ok(fakePageOf("Results", matches, request.Token)))
+}
+
+fn fakePlayback(item MediaItem, remote RemotePlayer, agent String) Playback {
+    const turn = item.TrackNumber % 4
+    if turn == 1 {
+        var playback = StreamPlayback("file:///nonexistent/sample.wav")
+        playback.SetHeader("User-Agent", agent)
+        return playback
+    }
+    if turn == 2 return EmbeddedPlayback(newFakeEmbed())
+    if turn == 3 return RemotePlayback(remote)
+    ExternalPlayback(item.ExternalUrl)
+}
+
+struct fakeHostSlot {
+    host Option<MediaHost>
+}
+
+@threadlocal
+var fakeHost fakeHostSlot = fakeHostSlot { host = .None }
+
+fn fakeAgent() String {
+    fakeHost.With(fn(slot fakeHostSlot) String {
+        match slot.host {
+            Some(host): host.UserAgent()
+            None: "test"
+        }
+    })
+}
+
+/// The entry of the test plugin.
+fn registerFakeSource() void {
+    const source = NewMediaSource(SourceInfo {
+        Id = "fake" Title = "Test Source" IconName = "folder-music-symbolic" Kinds = KindAudio() | KindVideo()
+        Features = FeatureBrowse() | FeatureSearch() | FeaturePlay() | FeatureRemote() | FeatureEmbed() | FeatureScrobble() |
+            FeatureLyrics()
+        AccountCapability = ""
+    })
+    const remote = newFakeRemote()
+    source.SetStart(fn(host MediaHost) void {
+        host.SetValue("fake", "activated", .Some("yes"))
+        fakeHost.Edit(fn(&slot fakeHostSlot) void capture(host) { slot.host = .Some(host.Clone()) })
+    })
+    source.SetStop(fn() void { fakeHost.Edit(fn(&slot fakeHostSlot) void { slot.host = .None }) })
+    source.SetBrowse(browseFake)
+    source.SetSearch(searchFake)
+    source.SetResolve(fn(request PlayRequest) void capture(remote) {
+        request.Done.Call(.Ok(fakePlayback(request.Item, remote, fakeAgent())))
+    })
+    source.SetScrobbler(fn() bool { fakeHost.With(fn(slot fakeHostSlot) bool { slot.host.IsSome() }) }, fn(request ListenRequest) void {
+        const heard = request.PlayedMs >= 0
+        fakeListens.Edit(fn(&counts fakeCounts) void capture(heard) {
+            if heard { counts.listened += 1 } else { counts.nowPlaying += 1 }
+        })
+        request.Done.Call(.Ok(true))
+    })
+    source.SetMetadata(fn(request LyricsRequest) void {
+        if request.Item.SourceId != "fake" {
+            request.Done.Call(.Ok(.None))
+            return
+        }
+        var lyrics = ParseLrc("[00:00.50]First line\n[00:01.50]Second line\n[00:02.50]Third line")
+        lyrics.Attribution = "Test Source"
+        request.Done.Call(.Ok(.Some($lyrics)))
+    }, fn(request EnrichRequest) void { request.Done.Call(.Ok(.None)) })
+    OfferSource(source)
+}

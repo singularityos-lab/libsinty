@@ -1,0 +1,76 @@
+package sinty
+
+import sinty.collections as col
+import sit
+
+extern c fn networkHasDefaultRoute() i32 as sinty_network_has_default_route
+extern c fn networkWatchOpen() i32 as sinty_network_watch_open
+extern c fn networkWatchDrain(fd i32) void as sinty_network_watch_drain
+
+struct networkWatchState {
+    source u32
+    available bool
+    listeners col.Vec<Callback<bool>>
+}
+
+@threadlocal
+var networkWatch networkWatchState = networkWatchState { source = 0 available = false listeners = col.NewVec<Callback<bool>>() }
+
+/// Tells whether a default route exists, which is what GLib.NetworkMonitor calls an available network. Any thread may ask.
+fn NetworkAvailable() bool {
+    // SAFETY: the call only reads the kernel's route tables.
+    unsafe { return networkHasDefaultRoute() != 0 }
+}
+
+/// Calls a handler each time the network becomes available or unavailable.
+fn OnNetworkChanged($handler fn(bool) void) void {
+    var pending Option<Callback<bool>> = .Some(NewCallback<bool>($handler))
+    networkWatch.Edit(fn(&state networkWatchState) void capture(&pending) {
+        const callback = replace pending with .None else { return }
+        state.listeners.Push($callback)
+    })
+    if networkWatch.With(fn(state networkWatchState) bool { state.source != 0 }) return
+    const available = NetworkAvailable()
+    const source = startNetworkWatch()
+    networkWatch.Edit(fn(&state networkWatchState) void capture(available, source) {
+        state.available = available
+        state.source = source
+    })
+}
+
+fn startNetworkWatch() u32 {
+    // SAFETY: the socket stays open for the life of the process; -1 is checked.
+    unsafe {
+        const fd = networkWatchOpen()
+        if fd < 0 return 0
+        return sit.AddFd(0, fd, 1, fn(flags u32) bool capture(fd) {
+            discard flags
+            drainNetworkWatch(fd)
+            routesChanged()
+            true
+        })
+    }
+}
+
+fn drainNetworkWatch(fd i32) void {
+    // SAFETY: fd is the live netlink socket of the watch.
+    unsafe { networkWatchDrain(fd) }
+}
+
+fn routesChanged() void {
+    const available = NetworkAvailable()
+    if networkWatch.With(fn(state networkWatchState) bool { state.available }) == available return
+    networkWatch.Edit(fn(&state networkWatchState) void capture(available) { state.available = available })
+    const handlers = networkWatch.With(fn(state networkWatchState) col.Vec<Callback<bool>> {
+        var copies = col.NewVec<Callback<bool>>()
+        state.listeners.Each(fn(at i32, item Callback<bool>) void capture(&copies) {
+            discard at
+            copies.Push(item.Clone())
+        })
+        copies
+    })
+    handlers.Each(fn(at i32, item Callback<bool>) void capture(available) {
+        discard at
+        item.Call(available)
+    })
+}

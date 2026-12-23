@@ -1,0 +1,229 @@
+package sinty.mediasources
+
+import sinty
+import sinty.collections as col
+import std.text
+
+struct offeredSource {
+    module String
+    source MediaSource
+}
+
+@threadlocal
+var offered col.Vec<offeredSource> = col.NewVec<offeredSource>()
+
+/// Gives a source of a plugin to its host; called by the entry of the plugin.
+fn OfferSource(source MediaSource) void {
+    const module = sinty.OfferingPlugin()
+    offered.Edit(fn(&all col.Vec<offeredSource>) void capture(module, source) {
+        all.Push(offeredSource { module = text.Copy(module) source = source.Clone() })
+    })
+}
+
+fn offeredBy(module String) col.Vec<MediaSource> {
+    offered.With(fn(all col.Vec<offeredSource>) col.Vec<MediaSource> capture(module) {
+        var found = col.NewVec<MediaSource>()
+        all.Each(fn(at i32, entry offeredSource) void capture(&found, module) {
+            discard at
+            if text.Equal(entry.module, module) { found.Push(entry.source.Clone()) }
+        })
+        found
+    })
+}
+
+fn forgetOffers(module String) void {
+    offered.Edit(fn(&all col.Vec<offeredSource>) void capture(module) {
+        var at = all.Len() - 1
+        while at >= 0 {
+            var same = false
+            discard all.Visit(at, fn(entry offeredSource) void capture(&same, module) { same = text.Equal(entry.module, module) })
+            if same { discard all.RemoveAt(at) }
+            at -= 1
+        }
+    })
+}
+
+struct registryRecord {
+    host MediaHost
+    sources col.Vec<MediaSource>
+    builtin col.Vec<MediaSource>
+    added sinty.HandlersOf<MediaSource>
+    removed sinty.HandlersOf<MediaSource>
+}
+
+@threadlocal
+var registries col.Map<registryRecord> = col.NewMap<registryRecord>()
+
+/// The sources an app can use: its own ones and those of its plugins.
+struct SourceRegistry implements col.Cloner<SourceRegistry> {
+    id u64
+
+    fn Clone(self) SourceRegistry { SourceRegistry { id = self.id } }
+
+    fn change(self, apply fn(&registryRecord) void) void {
+        registries.Edit(fn(&all col.Map<registryRecord>) void capture(self, apply) {
+            discard all.Edit(handleKey(self.id), fn(&record registryRecord) void capture(apply) { apply(&record) })
+        })
+    }
+
+    fn read(self, look fn(registryRecord) void) void {
+        registries.With(fn(all col.Map<registryRecord>) void capture(self, look) {
+            discard all.Visit(handleKey(self.id), fn(record registryRecord) void capture(look) { look(record) })
+        })
+    }
+
+    fn OnSourceAdded(self, $handler fn(MediaSource) void) void {
+        var pending Option<fn(MediaSource) void> = .Some($handler)
+        self.change(fn(&record registryRecord) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard record.added.Add($taken)
+        })
+    }
+
+    fn OnSourceRemoved(self, $handler fn(MediaSource) void) void {
+        var pending Option<fn(MediaSource) void> = .Some($handler)
+        self.change(fn(&record registryRecord) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard record.removed.Add($taken)
+        })
+    }
+
+    fn AddBuiltin(self, source MediaSource) void {
+        self.change(fn(&record registryRecord) void capture(source) { record.builtin.Push(source.Clone()) })
+        self.attach(source)
+    }
+
+    fn RemoveBuiltin(self, source MediaSource) void {
+        self.change(fn(&record registryRecord) void capture(source) { dropSource(&record.builtin, source) })
+        self.detach(source)
+    }
+
+    fn IsBuiltin(self, source MediaSource) bool {
+        var found = false
+        self.read(fn(record registryRecord) void capture(&found, source) { found = holdsSource(record.builtin, source) })
+        found
+    }
+
+    fn host(self) Option<MediaHost> {
+        var found Option<MediaHost> = .None
+        self.read(fn(record registryRecord) void capture(&found) { found = .Some(record.host.Clone()) })
+        found
+    }
+
+    fn attach(self, source MediaSource) void {
+        const host = self.host() else { return }
+        const known = self.Find(source.Id())
+        if known.IsSome() || (source.Kinds() & host.Kinds()) == 0 return
+        self.change(fn(&record registryRecord) void capture(source) { record.sources.Push(source.Clone()) })
+        source.Start(host)
+        var batch Option<sinty.HandlerBatchOf<MediaSource>> = .None
+        self.change(fn(&record registryRecord) void capture(&batch) { batch = .Some(record.added.Take()) })
+        const listeners = batch else { return }
+        listeners.Call(source)
+    }
+
+    fn detach(self, source MediaSource) void {
+        var held = false
+        self.read(fn(record registryRecord) void capture(&held, source) { held = holdsSource(record.sources, source) })
+        if !held return
+        self.change(fn(&record registryRecord) void capture(source) { dropSource(&record.sources, source) })
+        source.Stop()
+        var batch Option<sinty.HandlerBatchOf<MediaSource>> = .None
+        self.change(fn(&record registryRecord) void capture(&batch) { batch = .Some(record.removed.Take()) })
+        const listeners = batch else { return }
+        listeners.Call(source)
+    }
+
+    fn Sources(self) col.Vec<MediaSource> {
+        var found = col.NewVec<MediaSource>()
+        self.read(fn(record registryRecord) void capture(&found) { found = col.CloneVec(record.sources) })
+        found
+    }
+
+    fn Find(self, id String) Option<MediaSource> {
+        const all = self.Sources()
+        var at = 0
+        while at < all.Len() {
+            const source = col.At(all, at)
+            at += 1
+            if source.Id() == id return .Some(source)
+        }
+        .None
+    }
+
+    /// Lists the sources that keep a listening history.
+    fn Scrobblers(self) col.Vec<MediaSource> {
+        var found = col.NewVec<MediaSource>()
+        self.Sources().Each(fn(at i32, source MediaSource) void capture(&found) {
+            discard at
+            if source.IsScrobbler() { found.Push(source.Clone()) }
+        })
+        found
+    }
+
+    /// Lists the sources that know lyrics and details of songs.
+    fn MetadataProviders(self) col.Vec<MediaSource> {
+        var found = col.NewVec<MediaSource>()
+        self.Sources().Each(fn(at i32, source MediaSource) void capture(&found) {
+            discard at
+            if source.IsMetadataProvider() { found.Push(source.Clone()) }
+        })
+        found
+    }
+
+    fn Shutdown(self) void {
+        const all = self.Sources()
+        var at = 0
+        while at < all.Len() {
+            self.detach(col.At(all, at))
+            at += 1
+        }
+    }
+}
+
+fn holdsSource(list col.Vec<MediaSource>, source MediaSource) bool {
+    var found = false
+    list.Each(fn(at i32, other MediaSource) void capture(&found, source) {
+        discard at
+        if other.Same(source) { found = true }
+    })
+    found
+}
+
+fn dropSource(&list col.Vec<MediaSource>, source MediaSource) void {
+    var at = list.Len() - 1
+    while at >= 0 {
+        var same = false
+        discard list.Visit(at, fn(other MediaSource) void capture(&same, source) { same = other.Same(source) })
+        if same { discard list.RemoveAt(at) }
+        at -= 1
+    }
+}
+
+/// Makes the registry of an app; the sources of its plugins come and go with them.
+fn NewSourceRegistry(host MediaHost, plugins Option<sinty.AppPluginHost>) SourceRegistry {
+    const registry = SourceRegistry { id = sinty.NewStateId() }
+    var pending Option<registryRecord> = .Some(registryRecord {
+        host = host.Clone() sources = col.NewVec<MediaSource>() builtin = col.NewVec<MediaSource>()
+        added = sinty.NewHandlersOf<MediaSource>() removed = sinty.NewHandlersOf<MediaSource>()
+    })
+    registries.Edit(fn(&all col.Map<registryRecord>) void capture(registry, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(handleKey(registry.id), $record)
+    })
+    const found = plugins else { return registry }
+    found.OnPluginAdded(fn(plugin sinty.AppPlugin) void capture(registry) {
+        offeredBy(plugin.Module).Each(fn(at i32, source MediaSource) void capture(registry) {
+            discard at
+            registry.attach(source)
+        })
+    })
+    found.OnPluginRemoved(fn(plugin sinty.AppPlugin) void capture(registry) {
+        offeredBy(plugin.Module).Each(fn(at i32, source MediaSource) void capture(registry) {
+            discard at
+            registry.detach(source)
+        })
+        forgetOffers(plugin.Module)
+    })
+    registry
+}

@@ -1,0 +1,216 @@
+package sinty.mediasources
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+/// The answer of a web service.
+struct WebReply implements col.Cloner<WebReply> {
+    Status i32
+    Body String
+    RetryAfter i32
+    Headers col.Vec<sinty.HttpHeader>
+
+    fn Clone(self) WebReply {
+        WebReply {
+            Status = self.Status Body = text.Copy(self.Body) RetryAfter = self.RetryAfter Headers = col.CloneVec(self.Headers)
+        }
+    }
+
+    /// Gives a header of the answer, or an empty text when it is missing.
+    fn Header(self, name String) String {
+        const wanted = texts.Lower(name)
+        var found = ""
+        self.Headers.Each(fn(at i32, header sinty.HttpHeader) void capture(&found, wanted) {
+            discard at
+            if found == "" && texts.Lower(header.Name) == wanted { found = text.Copy(header.Value) }
+        })
+        found
+    }
+
+    fn Json(self) Result<tree.Value, MediaProblem> {
+        if texts.Trim(self.Body) == "" return .Err(NewProblem(.Protocol, "Empty answer"))
+        const value = tree.Parse(self.Body) else problem {
+            return .Err(NewProblem(.Protocol, json.ErrorText(self.Body, problem)))
+        }
+        .Ok($value)
+    }
+}
+
+/// A request to a web service.
+struct WebCall implements col.Cloner<WebCall> {
+    Method String
+    Url String
+    UserAgent String
+    ContentType String
+    Body String
+    Headers col.Vec<sinty.HttpHeader>
+
+    fn SetHeader(&self, name String, value String) void {
+        self.Headers.Push(sinty.HttpHeader { Name = text.Copy(name) Value = text.Copy(value) })
+    }
+
+    fn Clone(self) WebCall {
+        WebCall {
+            Method = text.Copy(self.Method) Url = text.Copy(self.Url) UserAgent = text.Copy(self.UserAgent)
+            ContentType = text.Copy(self.ContentType) Body = text.Copy(self.Body) Headers = col.CloneVec(self.Headers)
+        }
+    }
+}
+
+fn NewWebCall(method String, url String, userAgent String) WebCall {
+    WebCall {
+        Method = text.Copy(method) Url = text.Copy(url) UserAgent = text.Copy(userAgent) ContentType = "" Body = ""
+        Headers = col.NewVec<sinty.HttpHeader>()
+    }
+}
+
+/// Sends a request and waits for the answer: call it from a worker.
+fn SendWeb(call WebCall, stop concurrent.Cancellation) Result<WebReply, MediaProblem> {
+    if stop.IsRequested() return .Err(NewProblem(.Cancelled, "Operation was cancelled"))
+    if !text.Contains(call.Url, "://") return .Err(NewProblem(.Protocol, "Invalid address " + call.Url))
+    var request = sinty.NewHttpCall(call.Method, call.Url)
+    request.TimeoutSeconds = 30
+    request.Limit = 67108864
+    request.Body = text.Copy(call.Body)
+    request.SetHeader("Accept", "application/json")
+    if call.UserAgent != "" { request.SetHeader("User-Agent", call.UserAgent) }
+    if call.Body != "" {
+        const kind = if call.ContentType != "" { text.Copy(call.ContentType) } else { "application/octet-stream" }
+        request.SetHeader("Content-Type", kind)
+    }
+    var at = 0
+    while at < call.Headers.Len() {
+        const header = col.At(call.Headers, at)
+        request.SetHeader(header.Name, header.Value)
+        at += 1
+    }
+    const answer = sinty.ExchangeHttp(request) else problem { return .Err(NewProblem(.Network, problem)) }
+    if stop.IsRequested() return .Err(NewProblem(.Cancelled, "Operation was cancelled"))
+    const waited = answer.Header("Retry-After") else { "" }
+    const seconds = sinty.TryParseInt64(texts.Trim(waited)) else { -1 }
+    const wait = i32.From(seconds) else { -1 }
+    .Ok(WebReply { Status = answer.Status Body = answer.Text() RetryAfter = wait Headers = col.CloneVec(answer.Headers) })
+}
+
+/// Sends a request and calls done with the answer, on the thread that asked.
+fn RequestWeb(call WebCall, stop concurrent.Cancellation, $done fn(Result<WebReply, MediaProblem>) void) void {
+    const sent = call.Clone()
+    discard sinty.RunCancellable<Result<WebReply, MediaProblem>>(
+        stop,
+        fn(request concurrent.Cancellation) Result<WebReply, MediaProblem> capture($sent) { SendWeb(sent, request) },
+        $done
+    )
+}
+
+/// Turns the status of an answer into a problem; what names the service.
+fn CheckReply(reply WebReply, what String) Result<bool, MediaProblem> {
+    const status = reply.Status
+    if status >= 200 && status < 300 return .Ok(true)
+    if status == 401 || status == 403 {
+        return .Err(NewProblem(.AuthFailed, what + " refused the request (HTTP " + format.I32(status) + ")"))
+    }
+    if status == 404 return .Err(NewProblem(.NotFound, what + " has no such item"))
+    if status == 429 && reply.RetryAfter >= 0 {
+        return .Err(NewProblem(.RateLimited, what + " asks to wait " + format.I32(reply.RetryAfter) + " seconds"))
+    }
+    if status == 429 return .Err(NewProblem(.RateLimited, what + " asks to wait before the next request"))
+    if status >= 500 return .Err(NewProblem(.Network, what + " is not answering (HTTP " + format.I32(status) + ")"))
+    .Err(NewProblem(.Protocol, what + " answered HTTP " + format.I32(status)))
+}
+
+/// Fetches JSON and waits for it: call it from a worker.
+fn FetchJson(call WebCall, what String, stop concurrent.Cancellation) Result<tree.Value, MediaProblem> {
+    const reply = SendWeb(call, stop) else problem { return .Err(problem) }
+    const good = CheckReply(reply, what) else problem { return .Err(problem) }
+    discard good
+    reply.Json()
+}
+
+/// Writes the parameters of an address, in the order of their names.
+fn WebQuery(parameters col.Map<String>) String {
+    var query = ""
+    parameters.Each(fn(name String, value String) void capture(&query) {
+        if query != "" { query += "&" }
+        query += gio.UriEscapeString(name, "", false) + "=" + gio.UriEscapeString(value, "", false)
+    })
+    query
+}
+
+/// Takes a member as text, also when it is a number or a flag.
+fn WebText(&fields json.Members, key String, fallback String) String {
+    const value = fields.Take(key) else { return text.Copy(fallback) }
+    match value {
+        Text(content): text.Copy(content)
+        Number(spelling): text.Copy(spelling)
+        Bool(flag): if flag { "true" } else { "false" }
+        _: text.Copy(fallback)
+    }
+}
+
+/// Takes a member as a whole number, also when it is written as text.
+fn WebNumber(&fields json.Members, key String, fallback i64) i64 {
+    const value = fields.Take(key) else { return fallback }
+    const whole = json.IntOf(value)
+    match value {
+        Text(content): {
+            const number = sinty.TryParseInt64(content) else { fallback }
+            number
+        }
+        Number(spelling): {
+            discard spelling
+            whole
+        }
+        _: fallback
+    }
+}
+
+fn WebFlag(&fields json.Members, key String, fallback bool) bool {
+    const value = fields.Take(key) else { return fallback }
+    match value {
+        Bool(flag): flag
+        _: fallback
+    }
+}
+
+/// Takes a member that is an object, or no members.
+fn WebObject(&fields json.Members, key String) json.Members {
+    const value = fields.Take(key) else { return json.NewMembers() }
+    MembersOfValue($value)
+}
+
+fn MembersOfValue($value tree.Value) json.Members {
+    match value {
+        Object(found): json.MembersOf($found)
+        _: json.NewMembers()
+    }
+}
+
+/// Takes the objects of a member that is a list.
+fn WebObjects(&fields json.Members, key String) col.Vec<json.Members> {
+    const value = fields.Take(key) else { return col.NewVec<json.Members>() }
+    ObjectsOf($value)
+}
+
+/// Gives the objects of a list.
+fn ObjectsOf($value tree.Value) col.Vec<json.Members> {
+    var found = col.NewVec<json.Members>()
+    var entries = match value {
+        Array(list): list
+        _: { return found }
+    }
+    while true {
+        const entry = entries.PopFront() else { break }
+        match entry {
+            Object(object): { found.Push(json.MembersOf($object)) }
+            _: {}
+        }
+    }
+    found
+}

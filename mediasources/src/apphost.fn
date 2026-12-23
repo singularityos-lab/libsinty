@@ -1,0 +1,269 @@
+package sinty.mediasources
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+
+struct sourceMessage {
+    source String
+    message String
+}
+
+struct hostRecord {
+    appId String
+    kinds i32
+    userAgent String
+    values Option<keyfile.KeyFile>
+    path String
+    window Option<sit.Window>
+    loading bool
+    messages sinty.HandlersOf<sourceMessage>
+    accounts sinty.Handlers
+    visibility sinty.Handlers
+}
+
+@threadlocal
+var mediaHosts col.Map<hostRecord> = col.NewMap<hostRecord>()
+
+/// What an app gives to its media sources: settings, accounts, folders and messages.
+struct MediaHost implements col.Cloner<MediaHost> {
+    id u64
+
+    fn Clone(self) MediaHost { MediaHost { id = self.id } }
+
+    fn change(self, apply fn(&hostRecord) void) void {
+        mediaHosts.Edit(fn(&all col.Map<hostRecord>) void capture(self, apply) {
+            discard all.Edit(handleKey(self.id), fn(&record hostRecord) void capture(apply) { apply(&record) })
+        })
+    }
+
+    fn read(self, look fn(hostRecord) void) void {
+        mediaHosts.With(fn(all col.Map<hostRecord>) void capture(self, look) {
+            discard all.Visit(handleKey(self.id), fn(record hostRecord) void capture(look) { look(record) })
+        })
+    }
+
+    fn AppId(self) String {
+        var value = ""
+        self.read(fn(record hostRecord) void capture(&value) { value = text.Copy(record.appId) })
+        value
+    }
+
+    fn Kinds(self) i32 {
+        var value = 0
+        self.read(fn(record hostRecord) void capture(&value) { value = record.kinds })
+        value
+    }
+
+    fn UserAgent(self) String {
+        var value = ""
+        self.read(fn(record hostRecord) void capture(&value) { value = text.Copy(record.userAgent) })
+        value
+    }
+
+    fn NetworkAvailable(self) bool {
+        discard self
+        sinty.NetworkAvailable()
+    }
+
+    /// Tells whether the window of the app is on show.
+    fn WindowVisible(self) bool {
+        const window = self.window() else { return false }
+        window.IsAlive() && window.GetVisible() && !window.IsSuspended()
+    }
+
+    fn window(self) Option<sit.Window> {
+        var found Option<sit.Window> = .None
+        self.read(fn(record hostRecord) void capture(&found) { found = record.window })
+        found
+    }
+
+    fn AttachWindow(self, window sit.Window) void {
+        self.change(fn(&record hostRecord) void capture(window) { record.window = .Some(window) })
+        const shown = self.Clone()
+        discard window.OnNotify("visible", fn() void capture($shown) { shown.tellVisibility() })
+        const suspended = self.Clone()
+        discard window.OnNotify("suspended", fn() void capture($suspended) { suspended.tellVisibility() })
+    }
+
+    fn tellVisibility(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&record hostRecord) void capture(&batch) { batch = .Some(record.visibility.Take()) })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+
+    fn tellAccounts(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&record hostRecord) void capture(&batch) { batch = .Some(record.accounts.Take()) })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+
+    /// Calls a handler after the accounts or the network changed.
+    fn OnAccountsChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&record hostRecord) void capture(&pending, &id) {
+            const taken = replace pending with .None else { return }
+            id = record.accounts.Add($taken)
+        })
+        id
+    }
+
+    fn DisconnectAccountsChanged(self, id i32) void {
+        self.change(fn(&record hostRecord) void capture(id) { record.accounts.Remove(id) })
+    }
+
+    fn OnVisibilityChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&record hostRecord) void capture(&pending, &id) {
+            const taken = replace pending with .None else { return }
+            id = record.visibility.Add($taken)
+        })
+        id
+    }
+
+    fn DisconnectVisibilityChanged(self, id i32) void {
+        self.change(fn(&record hostRecord) void capture(id) { record.visibility.Remove(id) })
+    }
+
+    /// Calls a handler with the id of a source and what it has to say.
+    fn OnMessage(self, $handler fn(String, String) void) void {
+        var pending Option<fn(sourceMessage) void> = .Some(fn(item sourceMessage) void capture($handler) {
+            handler(item.source, item.message)
+        })
+        self.change(fn(&record hostRecord) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard record.messages.Add($taken)
+        })
+    }
+
+    fn ShowMessage(self, sourceId String, message String) void {
+        var batch Option<sinty.HandlerBatchOf<sourceMessage>> = .None
+        self.change(fn(&record hostRecord) void capture(&batch) { batch = .Some(record.messages.Take()) })
+        const listeners = batch else { return }
+        listeners.Call(sourceMessage { source = text.Copy(sourceId) message = text.Copy(message) })
+    }
+
+    /// Reads the accounts of the desktop.
+    fn LoadAccounts(self) void {
+        var busy = false
+        self.change(fn(&record hostRecord) void capture(&busy) {
+            busy = record.loading
+            record.loading = true
+        })
+        if busy return
+        const host = self.Clone()
+        sinty.AccountsManagerDefault().Load(fn() void capture($host) {
+            host.change(fn(&record hostRecord) void { record.loading = false })
+            host.tellAccounts()
+        })
+    }
+
+    fn Accounts(self, capability sinty.AccountsCapability) col.Vec<sinty.Account> {
+        discard self
+        sinty.AccountsManagerDefault().GetAccountsFor(capability)
+    }
+
+    /// Gives the folder where a source keeps files that can be fetched again.
+    fn CacheFolder(self, sourceId String) String {
+        const folder = gio.BuildFilename(gio.XdgUserCacheDir(), self.AppId() + "/sources/" + sourceId)
+        discard gio.MkdirWithParents(folder, 448)
+        folder
+    }
+
+    fn GetValue(self, sourceId String, key String) Option<String> {
+        var found Option<String> = .None
+        self.read(fn(record hostRecord) void capture(&found, sourceId, key) {
+            found = storedValue(record.values, sourceId, key)
+        })
+        found
+    }
+
+    /// Keeps a value of a source, or forgets it when there is none.
+    fn SetValue(self, sourceId String, key String, value Option<String>) void {
+        var written = ""
+        var path = ""
+        self.change(fn(&record hostRecord) void capture(&written, &path, sourceId, key, value) {
+            const held = replace record.values with .None else { return }
+            var values = held
+            match value {
+                Some(kept): { discard values.SetString(sourceId, key, kept) }
+                None: { discard values.RemoveKey(sourceId, key) }
+            }
+            written = values.Text()
+            path = text.Copy(record.path)
+            record.values = .Some($values)
+        })
+        if path == "" return
+        discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+        match gio.FileSetContentsFull(path, bytes.FromText(written), 1, 384) {
+            Ok: {}
+            Err(problem): { gio.Warning("Singularity", self.AppId() + ": " + problem.Message) }
+        }
+    }
+
+    fn OpenExternal(self, uri String) void {
+        const window = self.window() else {
+            match gio.AppInfoLaunchDefaultForUri(uri, gio.NewAppLaunchContext()) {
+                Ok: {}
+                Err(problem): { gio.Warning("Singularity", self.AppId() + ": " + problem.Message) }
+            }
+            return
+        }
+        sinty.Launch(window, uri)
+    }
+}
+
+fn storedValue(file Option<keyfile.KeyFile>, group String, key String) Option<String> {
+    match file {
+        Some(values): {
+            match values.String(group, key) {
+                Ok(value): .Some(value)
+                Err(_): .None
+            }
+        }
+        None: .None
+    }
+}
+
+/// Makes the host of an app and reads what its sources kept.
+fn NewAppMediaHost(appId String, kinds i32, userAgent String) MediaHost {
+    const host = MediaHost { id = sinty.NewStateId() }
+    const path = gio.BuildFilename(gio.XdgUserConfigDir(), appId + "/sources.ini")
+    const values = keyfile.Open(path, keyfile.NoFlags()) else { keyfile.New() }
+    var pending Option<hostRecord> = .Some(hostRecord {
+        appId = text.Copy(appId) kinds = kinds userAgent = text.Copy(userAgent) values = .Some($values) path = path
+        window = .None loading = false messages = sinty.NewHandlersOf<sourceMessage>() accounts = sinty.NewHandlers()
+        visibility = sinty.NewHandlers()
+    })
+    mediaHosts.Edit(fn(&all col.Map<hostRecord>) void capture(host, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(handleKey(host.id), $record)
+    })
+    const manager = sinty.AccountsManagerDefault()
+    discard manager.OnAccountAdded(fn(account sinty.Account) void capture(host) {
+        discard account
+        host.tellAccounts()
+    })
+    discard manager.OnAccountRemoved(fn(account sinty.Account) void capture(host) {
+        discard account
+        host.tellAccounts()
+    })
+    discard manager.OnAccountChanged(fn(account sinty.Account) void capture(host) {
+        discard account
+        host.tellAccounts()
+    })
+    discard manager.OnReloaded(fn() void capture(host) { host.tellAccounts() })
+    sinty.OnNetworkChanged(fn(available bool) void capture(host) {
+        discard available
+        host.tellAccounts()
+    })
+    host
+}

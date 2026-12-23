@@ -1,0 +1,619 @@
+package sinty
+
+import keyfile
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.env
+import std.format
+import std.fs
+import std.text
+import texts
+
+/// The key of a .plugin file that names the app shipping it.
+fn PluginAppKey() String { "X-Singularity-App" }
+
+/// The key of a .plugin file that names the translations of its texts.
+fn PluginGettextDomainKey() String { "X-Singularity-Gettext-Domain" }
+
+/// The key of a .plugin file that names the apps hosting it.
+fn PluginHostKey() String { "X-Singularity-Host" }
+
+/// A plugin of an app, as its .plugin file describes it.
+struct AppPlugin implements col.Cloner<AppPlugin> {
+    /// The name of its module, without lib and .so.
+    Module String
+    Name String
+    Description String
+    IconName String
+    Version String
+    Website String
+    /// The app that ships it, empty for none.
+    App String
+    GettextDomain String
+    Hosts texts.List
+    /// The folder of the .plugin file and of the module.
+    Folder String
+
+    fn Clone(self) AppPlugin {
+        AppPlugin {
+            Module = text.Copy(self.Module) Name = text.Copy(self.Name) Description = text.Copy(self.Description)
+            IconName = text.Copy(self.IconName) Version = text.Copy(self.Version) Website = text.Copy(self.Website)
+            App = text.Copy(self.App) GettextDomain = text.Copy(self.GettextDomain) Hosts = copiedNames(self.Hosts)
+            Folder = text.Copy(self.Folder)
+        }
+    }
+
+    fn IsAppPlugin(self) bool { self.Hosts.Len() > 0 }
+
+    fn IsHostedBy(self, appId String) bool { self.Hosts.Contains(appId) }
+
+    /// Tells whether an app ships it, which turns it on by default.
+    fn IsAppShipped(self) bool { self.App != "" }
+
+    /// Tells whether settings turn it on.
+    fn IsEnabled(self, settings gio.Settings) bool {
+        if settings.GetStrv("enabled-plugins").Contains(self.Module) return true
+        if !self.IsAppShipped() return false
+        if !gio.SettingsHasKey(settings, "disabled-plugins") return true
+        !settings.GetStrv("disabled-plugins").Contains(self.Module)
+    }
+
+    /// Records the choice of a person. A plugin shipped by an app that is turned off is listed as disabled, so it stays off.
+    fn SetEnabled(self, settings gio.Settings, enabled bool) void {
+        var on = namesWithout(settings.GetStrv("enabled-plugins"), self.Module)
+        if enabled && !self.IsAppShipped() { on.Append(text.Copy(self.Module)) }
+        discard settings.SetStrv("enabled-plugins", on)
+        if !gio.SettingsHasKey(settings, "disabled-plugins") return
+        var off = namesWithout(settings.GetStrv("disabled-plugins"), self.Module)
+        if !enabled && self.IsAppShipped() { off.Append(text.Copy(self.Module)) }
+        discard settings.SetStrv("disabled-plugins", off)
+    }
+}
+
+fn copiedNames(names texts.List) texts.List {
+    var copied = texts.NewList()
+    var at = 0
+    while at < names.Len() {
+        copied.Append(text.Copy(names.At(at)))
+        at += 1
+    }
+    copied
+}
+
+fn namesWithout(names texts.List, module String) texts.List {
+    var kept = texts.NewList()
+    var at = 0
+    while at < names.Len() {
+        const name = names.At(at)
+        at += 1
+        if name != "" && name != module { kept.Append(text.Copy(name)) }
+    }
+    kept
+}
+
+fn languageList() texts.List {
+    var list = texts.NewList()
+    var names = gio.LanguageNames()
+    while true {
+        const name = names.PopFront() else { break }
+        list.Append($name)
+    }
+    list
+}
+
+/// Reads a .plugin file.
+fn ReadAppPlugin(path String) Option<AppPlugin> {
+    const opened = keyfile.Open(path, keyfile.NoFlags()) else { return .None }
+    const module = pluginField(opened, "Module")
+    if module == "" return .None
+    var name = module + ""
+    var languages = gio.LanguageNames()
+    var described = pluginField(opened, "Description")
+    if pluginField(opened, "Name") != "" { name = pluginField(opened, "Name") }
+    while true {
+        const language = languages.PopFront() else { break }
+        const suffix = "[" + language + "]"
+        const local = pluginField(opened, "Name" + suffix)
+        const about = pluginField(opened, "Description" + suffix)
+        if local == "" && about == "" { continue }
+        if local != "" { name = local }
+        if about != "" { described = about }
+        break
+    }
+    var hosts = texts.NewList()
+    const named = texts.Split(pluginField(opened, PluginHostKey()), 59)
+    var index = 0
+    while index < named.Len() {
+        const host = texts.Trim(named.At(index))
+        if host != "" { hosts.Append($host) }
+        index += 1
+    }
+    const app = texts.Trim(pluginField(opened, PluginAppKey()))
+    .Some(AppPlugin {
+        Module = module Name = name Description = described IconName = pluginField(opened, "Icon")
+        Version = pluginField(opened, "Version") Website = pluginField(opened, "Website") App = app
+        GettextDomain = texts.Trim(pluginField(opened, PluginGettextDomainKey())) Hosts = hosts Folder = gio.PathDirname(path)
+    })
+}
+
+fn pluginField(file keyfile.KeyFile, key String) String {
+    const value = file.String("Plugin", key) else { "" }
+    value
+}
+
+/// The variable that adds plugin folders for an app, such as SINGULARITY_MUSIC_PLUGIN_PATH.
+fn AppPluginVariable(name String) String { "SINGULARITY_" + texts.Replace(gio.AsciiStrup(name), "-", "_") + "_PLUGIN_PATH" }
+
+fn addFolder(&folders texts.List, folder String) void {
+    if folder != "" && !folders.Contains(folder) { folders.Append(text.Copy(folder)) }
+}
+
+fn addFoldersOf(&folders texts.List, variable String) void {
+    const read = env.Get(variable) else { return }
+    const value = read else { return }
+    const parts = texts.Split(value, 58)
+    var at = 0
+    while at < parts.Len() {
+        addFolder(&folders, parts.At(at))
+        at += 1
+    }
+}
+
+/// The folders that hold the plugins of every app.
+fn AppPluginBaseFolders() texts.List {
+    var folders = texts.NewList()
+    addFoldersOf(&folders, "SINGULARITY_APP_PLUGIN_PATH")
+    var prefixes = texts.NewList()
+    const program = executableDirectory()
+    if program != "" { prefixes.Append(gio.PathDirname(program)) }
+    if !prefixes.Contains("/usr") { prefixes.Append("/usr") }
+    var at = 0
+    while at < prefixes.Len() {
+        const prefix = prefixes.At(at)
+        at += 1
+        addFolder(&folders, gio.BuildFilename(prefix, "lib/singularity/app-plugins"))
+        addFolder(&folders, gio.BuildFilename(prefix, "lib64/singularity/app-plugins"))
+        addFolder(&folders, gio.BuildFilename(prefix, "lib/x86_64-linux-gnu/singularity/app-plugins"))
+        addFolder(&folders, gio.BuildFilename(prefix, "lib/aarch64-linux-gnu/singularity/app-plugins"))
+    }
+    addFolder(&folders, "/opt/local/lib/singularity/app-plugins")
+    addFolder(&folders, gio.BuildFilename(gio.XdgUserDataDir(), "singularity/app-plugins"))
+    folders
+}
+
+/// The folders searched for the plugins of one app.
+fn AppPluginFolders(name String) texts.List {
+    var folders = texts.NewList()
+    addFoldersOf(&folders, AppPluginVariable(name))
+    const bases = AppPluginBaseFolders()
+    var at = 0
+    while at < bases.Len() {
+        addFolder(&folders, gio.BuildFilename(bases.At(at), name))
+        addFolder(&folders, gio.BuildFilename(bases.At(at), "common"))
+        at += 1
+    }
+    folders
+}
+
+fn folderEntries(folder String) texts.List {
+    var names = texts.NewList()
+    const opened = fs.OpenDir(folder) else { return names }
+    var reader = opened
+    while true {
+        const next = reader.Next() else { break }
+        const name = next else { break }
+        names.Append(text.Copy(name))
+    }
+    names.Sorted()
+}
+
+fn pluginsIn(folder String, &found col.Vec<AppPlugin>) void {
+    const names = folderEntries(folder)
+    var at = 0
+    while at < names.Len() {
+        const path = gio.BuildFilename(folder, names.At(at))
+        at += 1
+        if gio.FileTest(path, gio.FileTestIsDir()) {
+            pluginFilesIn(path, &found)
+            continue
+        }
+        if text.EndsWith(path, ".plugin") { keepPlugin(path, &found) }
+    }
+}
+
+fn pluginFilesIn(folder String, &found col.Vec<AppPlugin>) void {
+    const names = folderEntries(folder)
+    var at = 0
+    while at < names.Len() {
+        if text.EndsWith(names.At(at), ".plugin") { keepPlugin(gio.BuildFilename(folder, names.At(at)), &found) }
+        at += 1
+    }
+}
+
+fn keepPlugin(path String, &found col.Vec<AppPlugin>) void {
+    const plugin = ReadAppPlugin(path) else { return }
+    var known = false
+    found.Each(fn(at i32, other AppPlugin) void capture(&known, plugin) {
+        discard at
+        if text.Equal(other.Module, plugin.Module) { known = true }
+    })
+    if !known { found.Push($plugin) }
+}
+
+/// Lists the plugins of every app.
+fn AppPluginCatalog() col.Vec<AppPlugin> {
+    var found = col.NewVec<AppPlugin>()
+    const bases = AppPluginBaseFolders()
+    var at = 0
+    while at < bases.Len() {
+        const names = folderEntries(bases.At(at))
+        var index = 0
+        while index < names.Len() {
+            pluginsIn(gio.BuildFilename(bases.At(at), names.At(index)), &found)
+            index += 1
+        }
+        at += 1
+    }
+    var listed = col.NewVec<AppPlugin>()
+    found.Each(fn(index i32, plugin AppPlugin) void capture(&listed) {
+        discard index
+        if plugin.IsAppPlugin() { listed.Push(plugin.Clone()) }
+    })
+    listed
+}
+
+/// Tells whether settings turn a plugin on; without settings only those shipped by apps are on.
+fn AppPluginEnabled(settings Option<gio.Settings>, plugin AppPlugin) bool {
+    match settings {
+        Some(found): plugin.IsEnabled(found)
+        None: plugin.IsAppShipped()
+    }
+}
+
+/// The settings of the desktop that hold the choices about plugins.
+fn PluginSettings() Option<gio.Settings> {
+    const schema = gio.SettingsSchemaLookup("dev.sinty.desktop") else { return .None }
+    if !schema.HasKey("enabled-plugins") return .None
+    .Some(gio.NewSettings("dev.sinty.desktop"))
+}
+
+/// The translations an app uses: the name of its program, or singularity- and the last part of its id.
+fn GettextDomainForApp(appId String, program String) String {
+    if texts.Trim(program) != "" return gio.PathBasename(texts.Trim(program))
+    const id = if text.EndsWith(appId, ".desktop") { texts.Slice(appId, 0, text.ByteLen(appId) - 8) } else { text.Copy(appId) }
+    const parts = texts.Split(id, 46)
+    "singularity-" + texts.Lower(parts.At(parts.Len() - 1))
+}
+
+/// The translations a plugin uses, or an empty text for a plugin that names none.
+fn PluginGettextDomain(plugin AppPlugin) String {
+    if plugin.GettextDomain != "" return text.Copy(plugin.GettextDomain)
+    if plugin.App == "" return ""
+    const name = if text.EndsWith(plugin.App, ".desktop") { text.Copy(plugin.App) } else { plugin.App + ".desktop" }
+    GettextDomainForApp(plugin.App, desktopProgram(name))
+}
+
+fn desktopProgram(name String) String {
+    var folders = texts.NewList()
+    folders.Append(gio.XdgUserDataDir())
+    const system = gio.XdgSystemDataDirs()
+    var at = 0
+    while at < system.Len() {
+        discard system.Visit(at, fn(folder String) void capture(&folders) { folders.Append(text.Copy(folder)) })
+        at += 1
+    }
+    at = 0
+    while at < folders.Len() {
+        const path = gio.BuildFilename(folders.At(at), "applications/" + name)
+        at += 1
+        const file = keyfile.Open(path, keyfile.NoFlags()) else { continue }
+        const command = file.String("Desktop Entry", "Exec") else { "" }
+        const words = texts.Split(texts.Trim(command), 32)
+        return if words.Len() > 0 { text.Copy(words.At(0)) } else { "" }
+    }
+    ""
+}
+
+/// Gives the first folder that holds a catalog of a domain for one of the languages.
+fn FindLocaleFolder(domain String, folders texts.List, languages texts.List) Option<String> {
+    var at = 0
+    while at < folders.Len() {
+        var index = 0
+        while index < languages.Len() {
+            const path = gio.BuildFilename(folders.At(at), languages.At(index) + "/LC_MESSAGES/" + domain + ".mo")
+            if gio.FileTest(path, gio.FileTestExists()) return .Some(text.Copy(folders.At(at)))
+            index += 1
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Points the translations of a plugin at the folder that holds them and gives their domain.
+fn BindPluginTranslations(plugin AppPlugin) String {
+    const domain = PluginGettextDomain(plugin)
+    if domain == "" return ""
+    var folders = texts.NewList()
+    const place = text.Find(plugin.Folder, "/singularity/") else { 0 }
+    if place > 0 {
+        const base = texts.Slice(plugin.Folder, 0, place)
+        folders.Append(gio.BuildFilename(base, "locale"))
+        const lib = text.Find(base, "/lib") else { text.ByteLen(base) }
+        const root = if lib < text.ByteLen(base) { texts.Slice(base, 0, lib) } else { gio.PathDirname(base) }
+        folders.Append(gio.BuildFilename(root, "share/locale"))
+    }
+    const program = executableDirectory()
+    if program != "" { folders.Append(gio.BuildFilename(gio.PathDirname(program), "share/locale")) }
+    folders.Append("/opt/local/share/locale")
+    folders.Append(gio.BuildFilename(gio.XdgUserDataDir(), "locale"))
+    const system = gio.XdgSystemDataDirs()
+    var at = 0
+    while at < system.Len() {
+        discard system.Visit(at, fn(folder String) void capture(&folders) { folders.Append(gio.BuildFilename(folder, "locale")) })
+        at += 1
+    }
+    const found = FindLocaleFolder(domain, folders, languageList()) else { return domain }
+    i18n.BindDomain(domain, found)
+    domain
+}
+
+struct pluginHostRecord {
+    appId String
+    name String
+    settings Option<gio.Settings>
+    known col.Vec<AppPlugin>
+    active texts.List
+    modules col.Map<FnModule>
+    builtin col.Map<Action>
+    loaded bool
+    added HandlersOf<AppPlugin>
+    removed HandlersOf<AppPlugin>
+    changed Handlers
+}
+
+@threadlocal
+var pluginHosts col.Map<pluginHostRecord> = col.NewMap<pluginHostRecord>()
+
+struct offeringPlugin {
+    module String
+}
+
+@threadlocal
+var offering offeringPlugin = offeringPlugin { module = "" }
+
+/// Names the plugin whose entry runs now, for the registries that keep what a plugin offers.
+fn OfferingPlugin() String { offering.With(fn(state offeringPlugin) String { text.Copy(state.module) }) }
+
+/// Finds, loads and unloads the plugins of an app.
+struct AppPluginHost implements col.Cloner<AppPluginHost> {
+    id u64
+
+    fn Clone(self) AppPluginHost { AppPluginHost { id = self.id } }
+
+    fn change(self, apply fn(&pluginHostRecord) void) void {
+        pluginHosts.Edit(fn(&all col.Map<pluginHostRecord>) void capture(self, apply) {
+            discard all.Edit(format.U64(self.id), fn(&record pluginHostRecord) void capture(apply) { apply(&record) })
+        })
+    }
+
+    fn read(self, look fn(pluginHostRecord) void) void {
+        pluginHosts.With(fn(all col.Map<pluginHostRecord>) void capture(self, look) {
+            discard all.Visit(format.U64(self.id), fn(record pluginHostRecord) void capture(look) { look(record) })
+        })
+    }
+
+    /// Calls a handler after the entry of a plugin ran.
+    fn OnPluginAdded(self, $handler fn(AppPlugin) void) void {
+        var pending Option<fn(AppPlugin) void> = .Some($handler)
+        self.change(fn(&record pluginHostRecord) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard record.added.Add($taken)
+        })
+    }
+
+    fn OnPluginRemoved(self, $handler fn(AppPlugin) void) void {
+        var pending Option<fn(AppPlugin) void> = .Some($handler)
+        self.change(fn(&record pluginHostRecord) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard record.removed.Add($taken)
+        })
+    }
+
+    fn OnPluginsChanged(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some($handler)
+        self.change(fn(&record pluginHostRecord) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            discard record.changed.Add($taken)
+        })
+    }
+
+    /// Gives the entry of a plugin that is linked in the program, used in place of its module file.
+    fn AddLinked(self, module String, $entry fn() void) void {
+        var pending Option<Action> = .Some(NewAction($entry))
+        self.change(fn(&record pluginHostRecord) void capture(module, &pending) {
+            const taken = replace pending with .None else { return }
+            record.builtin.Set(module, $taken)
+        })
+    }
+
+    /// Lists the plugins made for this app.
+    fn Plugins(self) col.Vec<AppPlugin> {
+        var found = col.NewVec<AppPlugin>()
+        self.read(fn(record pluginHostRecord) void capture(&found) {
+            record.known.Each(fn(at i32, plugin AppPlugin) void capture(&found, record) {
+                discard at
+                if plugin.IsHostedBy(record.appId) { found.Push(plugin.Clone()) }
+            })
+        })
+        found
+    }
+
+    fn settings(self) Option<gio.Settings> {
+        var found Option<gio.Settings> = .None
+        self.read(fn(record pluginHostRecord) void capture(&found) {
+            match record.settings {
+                Some(kept): { found = .Some(kept.Share()) }
+                None: {}
+            }
+        })
+        found
+    }
+
+    fn IsEnabled(self, plugin AppPlugin) bool { AppPluginEnabled(self.settings(), plugin) }
+
+    fn SetEnabled(self, plugin AppPlugin, enabled bool) void {
+        match self.settings() {
+            Some(settings): { plugin.SetEnabled(settings, enabled) }
+            None: {}
+        }
+        self.Refresh()
+    }
+
+    fn IsActive(self, module String) bool {
+        var active = false
+        self.read(fn(record pluginHostRecord) void capture(&active, module) { active = record.active.Contains(module) })
+        active
+    }
+
+    /// Reads the .plugin files and loads the plugins that are on.
+    fn Load(self) void {
+        var name = ""
+        self.read(fn(record pluginHostRecord) void capture(&name) { name = text.Copy(record.name) })
+        var found = col.NewVec<AppPlugin>()
+        const folders = AppPluginFolders(name)
+        var at = 0
+        while at < folders.Len() {
+            pluginsIn(folders.At(at), &found)
+            at += 1
+        }
+        self.change(fn(&record pluginHostRecord) void capture(found) {
+            record.known = col.CloneVec(found)
+            record.loaded = true
+        })
+        self.Refresh()
+    }
+
+    /// Loads and unloads plugins after their settings changed.
+    fn Refresh(self) void {
+        var loaded = false
+        self.read(fn(record pluginHostRecord) void capture(&loaded) { loaded = record.loaded })
+        if !loaded return
+        var changed = false
+        const plugins = self.Plugins()
+        var at = 0
+        while at < plugins.Len() {
+            const plugin = col.At(plugins, at)
+            at += 1
+            const wanted = self.IsEnabled(plugin)
+            const active = self.IsActive(plugin.Module)
+            if wanted && !active && self.activate(plugin) { changed = true }
+            if !wanted && active {
+                self.deactivate(plugin)
+                changed = true
+            }
+        }
+        if changed { self.tellChanged() }
+    }
+
+    fn tellChanged(self) void {
+        var batch Option<HandlerBatch> = .None
+        self.change(fn(&record pluginHostRecord) void capture(&batch) { batch = .Some(record.changed.Take()) })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+
+    fn activate(self, plugin AppPlugin) bool {
+        discard BindPluginTranslations(plugin)
+        offering.Edit(fn(&state offeringPlugin) void capture(plugin) { state.module = text.Copy(plugin.Module) })
+        const problem = self.enter(plugin)
+        offering.Edit(fn(&state offeringPlugin) void { state.module = "" })
+        if problem != "" {
+            var appId = ""
+            self.read(fn(record pluginHostRecord) void capture(&appId) { appId = text.Copy(record.appId) })
+            gio.Warning("Singularity", appId + ": cannot load plugin " + plugin.Module + ": " + problem)
+            return false
+        }
+        var batch Option<HandlerBatchOf<AppPlugin>> = .None
+        self.change(fn(&record pluginHostRecord) void capture(plugin, &batch) {
+            record.active.Append(text.Copy(plugin.Module))
+            batch = .Some(record.added.Take())
+        })
+        const listeners = batch else { return true }
+        listeners.Call(plugin)
+        true
+    }
+
+    fn enter(self, plugin AppPlugin) String {
+        var linked Option<Action> = .None
+        var opened Option<FnModule> = .None
+        self.read(fn(record pluginHostRecord) void capture(plugin, &linked, &opened) {
+            discard record.builtin.Visit(plugin.Module, fn(entry Action) void capture(&linked) { linked = .Some(entry.Clone()) })
+            discard record.modules.Visit(plugin.Module, fn(kept FnModule) void capture(&opened) {
+                opened = .Some(FnModule { Handle = kept.Handle })
+            })
+        })
+        match linked {
+            Some(entry): {
+                entry.Call()
+                return ""
+            }
+            None: {}
+        }
+        match opened {
+            Some(module): { return enterModule(module) }
+            None: {}
+        }
+        const module = ModuleOpen(gio.BuildFilename(plugin.Folder, "lib" + plugin.Module + ".so")) else problem { return problem }
+        const compatible = moduleCheckAbi(module) else problem { return problem }
+        if !compatible return "unsupported module ABI"
+        const kept = module.Handle
+        self.change(fn(&record pluginHostRecord) void capture(plugin, kept) {
+            record.modules.Set(plugin.Module, FnModule { Handle = kept })
+        })
+        enterModule(module)
+    }
+
+    fn deactivate(self, plugin AppPlugin) void {
+        var batch Option<HandlerBatchOf<AppPlugin>> = .None
+        self.change(fn(&record pluginHostRecord) void capture(plugin, &batch) {
+            record.active = namesWithout(record.active, plugin.Module)
+            batch = .Some(record.removed.Take())
+        })
+        const listeners = batch else { return }
+        listeners.Call(plugin)
+    }
+}
+
+fn enterModule(module FnModule) String {
+    const address = ModuleSymbol(module, "sinty_plugin_register") else problem { return problem }
+    // SAFETY: a module of ABI 1 exports this entry with no parameters and no result.
+    unsafe {
+        const entry = pointerFromAddress<extern c fn() void>(address)
+        entry()
+    }
+    ""
+}
+
+/// Makes the plugin host of an app; name is its folder under app-plugins.
+fn NewAppPluginHost(appId String, name String, $settings Option<gio.Settings>) AppPluginHost {
+    const host = AppPluginHost { id = NewStateId() }
+    match settings {
+        Some(found): {
+            discard OnSettingsChanged(found, fn(key String) void capture(host) {
+                if key == "enabled-plugins" || key == "disabled-plugins" { host.Refresh() }
+            })
+        }
+        None: {}
+    }
+    var pending Option<pluginHostRecord> = .Some(pluginHostRecord {
+        appId = text.Copy(appId) name = text.Copy(name) settings = $settings known = col.NewVec<AppPlugin>()
+        active = texts.NewList() modules = col.NewMap<FnModule>() builtin = col.NewMap<Action>() loaded = false
+        added = NewHandlersOf<AppPlugin>() removed = NewHandlersOf<AppPlugin>() changed = NewHandlers()
+    })
+    pluginHosts.Edit(fn(&all col.Map<pluginHostRecord>) void capture(host, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(format.U64(host.id), $record)
+    })
+    host
+}

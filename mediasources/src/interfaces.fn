@@ -1,0 +1,1105 @@
+package sinty.mediasources
+
+import sinty
+import sinty.collections as col
+import sit
+import std.concurrent
+import std.format
+import std.shared as shared
+import std.text
+import texts
+
+/// Asks a source for a page of items and takes the answer.
+struct PageRequest {
+    /// The container to open, empty for the root.
+    Node String
+    /// The words to look for, empty when browsing.
+    Query String
+    /// The kinds wanted by a search.
+    Kinds i32
+    /// The page to go on with, empty for the first one.
+    Token String
+    Stop concurrent.Cancellation
+    Done sinty.Callback<Result<MediaPage, MediaProblem>>
+}
+
+/// Asks a source how an item plays.
+struct PlayRequest {
+    Item MediaItem
+    Stop concurrent.Cancellation
+    Done sinty.Callback<Result<Playback, MediaProblem>>
+}
+
+/// Asks a provider for the words of a song.
+struct LyricsRequest {
+    Item MediaItem
+    Stop concurrent.Cancellation
+    Done sinty.Callback<Result<Option<Lyrics>, MediaProblem>>
+}
+
+/// Asks a provider for a better described item.
+struct EnrichRequest {
+    Item MediaItem
+    Stop concurrent.Cancellation
+    Done sinty.Callback<Result<Option<MediaItem>, MediaProblem>>
+}
+
+/// Tells a scrobbler what plays or what was heard.
+struct ListenRequest {
+    Item MediaItem
+    /// How long it was heard, in milliseconds, or -1 when it has just started.
+    PlayedMs i64
+    /// When it started, in seconds since 1970.
+    Started i64
+    Stop concurrent.Cancellation
+    Done sinty.Callback<Result<bool, MediaProblem>>
+}
+
+/// What a source is, as it was when it was made.
+struct SourceInfo implements col.Cloner<SourceInfo> {
+    Id String
+    Title String
+    IconName String
+    Kinds i32
+    Features i32
+    /// The account the source needs, empty for none.
+    AccountCapability String
+
+    fn Clone(self) SourceInfo {
+        SourceInfo {
+            Id = text.Copy(self.Id) Title = text.Copy(self.Title) IconName = text.Copy(self.IconName) Kinds = self.Kinds
+            Features = self.Features AccountCapability = text.Copy(self.AccountCapability)
+        }
+    }
+}
+
+struct sourceRecord {
+    info SourceInfo
+    changed sinty.Handlers
+    start Option<sinty.Callback<MediaHost>>
+    stop Option<sinty.Action>
+    trouble Option<shared.Shared<fn() String>>
+    browse Option<sinty.Callback<PageRequest>>
+    search Option<sinty.Callback<PageRequest>>
+    resolve Option<sinty.Callback<PlayRequest>>
+    enqueue Option<sinty.Callback<PlayRequest>>
+    remote Option<RemotePlayer>
+    receiver Option<LocalReceiver>
+    scrobbling Option<shared.Shared<fn() bool>>
+    listen Option<sinty.Callback<ListenRequest>>
+    lyrics Option<sinty.Callback<LyricsRequest>>
+    enrich Option<sinty.Callback<EnrichRequest>>
+}
+
+@threadlocal
+var sources col.Map<sourceRecord> = col.NewMap<sourceRecord>()
+
+fn handleKey(id u64) String { format.U64(id) }
+
+/// A provider of music or videos.
+struct MediaSource implements col.Cloner<MediaSource> {
+    id u64
+
+    fn Clone(self) MediaSource { MediaSource { id = self.id } }
+
+    fn Same(self, other MediaSource) bool { self.id == other.id }
+
+    fn Info(self) SourceInfo {
+        sources.With(fn(all col.Map<sourceRecord>) SourceInfo capture(self) {
+            var info = SourceInfo { Id = "" Title = "" IconName = "" Kinds = 0 Features = 0 AccountCapability = "" }
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&info) { info = record.info.Clone() })
+            info
+        })
+    }
+
+    fn Id(self) String {
+        const info = self.Info()
+        text.Copy(info.Id)
+    }
+
+    fn Title(self) String {
+        const info = self.Info()
+        text.Copy(info.Title)
+    }
+
+    fn IconName(self) String {
+        const info = self.Info()
+        text.Copy(info.IconName)
+    }
+
+    /// Names the kind of account the source needs, when it depends on the app.
+    fn SetAccountCapability(self, capability String) void {
+        self.change(fn(&record sourceRecord) void capture(capability) { record.info.AccountCapability = text.Copy(capability) })
+    }
+
+    fn Kinds(self) i32 { self.Info().Kinds }
+
+    fn Features(self) i32 { self.Info().Features }
+
+    fn Has(self, feature i32) bool { (self.Features() & feature) != 0 }
+
+    fn change(self, apply fn(&sourceRecord) void) void {
+        sources.Edit(fn(&all col.Map<sourceRecord>) void capture(self, apply) {
+            discard all.Edit(handleKey(self.id), fn(&record sourceRecord) void capture(apply) { apply(&record) })
+        })
+    }
+
+    /// Calls a handler each time the contents of the source change, and gives the id to disconnect it with.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        self.change(fn(&record sourceRecord) void capture(&pending, &id) {
+            const taken = replace pending with .None else { return }
+            id = record.changed.Add($taken)
+        })
+        id
+    }
+
+    fn DisconnectChanged(self, id i32) void {
+        self.change(fn(&record sourceRecord) void capture(id) { record.changed.Remove(id) })
+    }
+
+    /// Tells the hosts that the contents changed.
+    fn Changed(self) void {
+        var batch Option<sinty.HandlerBatch> = .None
+        self.change(fn(&record sourceRecord) void capture(&batch) { batch = .Some(record.changed.Take()) })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+
+    /// Sets what runs when an app starts to use the source.
+    fn SetStart(self, $handler fn(MediaHost) void) void {
+        var pending Option<sinty.Callback<MediaHost>> = .Some(sinty.NewCallback<MediaHost>($handler))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.start = replace pending with .None })
+    }
+
+    /// Sets what runs when an app stops using the source.
+    fn SetStop(self, $handler fn() void) void {
+        var pending Option<sinty.Action> = .Some(sinty.NewAction($handler))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.stop = replace pending with .None })
+    }
+
+    /// Sets what tells why the source cannot be used now; an empty text means that it can.
+    fn SetTrouble(self, $reason fn() String) void {
+        var pending Option<shared.Shared<fn() String>> = .Some(shared.New<fn() String>($reason))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.trouble = replace pending with .None })
+    }
+
+    fn SetBrowse(self, $handler fn(PageRequest) void) void {
+        var pending Option<sinty.Callback<PageRequest>> = .Some(sinty.NewCallback<PageRequest>($handler))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.browse = replace pending with .None })
+    }
+
+    fn SetSearch(self, $handler fn(PageRequest) void) void {
+        var pending Option<sinty.Callback<PageRequest>> = .Some(sinty.NewCallback<PageRequest>($handler))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.search = replace pending with .None })
+    }
+
+    fn SetResolve(self, $handler fn(PlayRequest) void) void {
+        var pending Option<sinty.Callback<PlayRequest>> = .Some(sinty.NewCallback<PlayRequest>($handler))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.resolve = replace pending with .None })
+    }
+
+    /// Sets what adds an item to the queue of the service.
+    fn SetEnqueue(self, $handler fn(PlayRequest) void) void {
+        var pending Option<sinty.Callback<PlayRequest>> = .Some(sinty.NewCallback<PlayRequest>($handler))
+        self.change(fn(&record sourceRecord) void capture(&pending) { record.enqueue = replace pending with .None })
+    }
+
+    fn SetRemote(self, player RemotePlayer) void {
+        self.change(fn(&record sourceRecord) void capture(player) { record.remote = .Some(player.Clone()) })
+    }
+
+    fn SetReceiver(self, receiver LocalReceiver) void {
+        self.change(fn(&record sourceRecord) void capture(receiver) { record.receiver = .Some(receiver.Clone()) })
+    }
+
+    /// Makes the source a scrobbler: enabled tells whether it takes listens now.
+    fn SetScrobbler(self, $enabled fn() bool, $listen fn(ListenRequest) void) void {
+        var asked Option<shared.Shared<fn() bool>> = .Some(shared.New<fn() bool>($enabled))
+        var pending Option<sinty.Callback<ListenRequest>> = .Some(sinty.NewCallback<ListenRequest>($listen))
+        self.change(fn(&record sourceRecord) void capture(&asked, &pending) {
+            record.scrobbling = replace asked with .None
+            record.listen = replace pending with .None
+        })
+    }
+
+    /// Makes the source a provider of lyrics and details.
+    fn SetMetadata(self, $lyrics fn(LyricsRequest) void, $enrich fn(EnrichRequest) void) void {
+        var words Option<sinty.Callback<LyricsRequest>> = .Some(sinty.NewCallback<LyricsRequest>($lyrics))
+        var details Option<sinty.Callback<EnrichRequest>> = .Some(sinty.NewCallback<EnrichRequest>($enrich))
+        self.change(fn(&record sourceRecord) void capture(&words, &details) {
+            record.lyrics = replace words with .None
+            record.enrich = replace details with .None
+        })
+    }
+
+    fn CanBrowse(self) bool { pageHandler(self.Clone(), false).IsSome() }
+
+    fn CanSearch(self) bool { pageHandler(self.Clone(), true).IsSome() }
+
+    fn CanResolve(self) bool { playHandler(self.Clone(), false).IsSome() }
+
+    fn CanEnqueue(self) bool { playHandler(self.Clone(), true).IsSome() }
+
+    fn IsScrobbler(self) bool { listenHandler(self.Clone()).IsSome() }
+
+    fn IsMetadataProvider(self) bool { lyricsHandler(self.Clone()).IsSome() }
+
+    /// Tells why the source cannot be used now, or gives an empty text.
+    fn UnavailableReason(self) String {
+        const asked = sources.With(fn(all col.Map<sourceRecord>) Option<shared.Shared<fn() String>> capture(self) {
+            var found Option<shared.Shared<fn() String>> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&found) {
+                found = keptShared(record.trouble)
+            })
+            found
+        })
+        const reason = asked else { return "" }
+        answered<String>(reason)
+    }
+
+    fn IsAvailable(self) bool { self.UnavailableReason() == "" }
+
+    fn Start(self, host MediaHost) void {
+        const found = sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Callback<MediaHost>> capture(self) {
+            var handler Option<sinty.Callback<MediaHost>> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&handler) {
+                handler = keptCallback(record.start)
+            })
+            handler
+        })
+        const run = found else { return }
+        run.Call(host)
+    }
+
+    fn Stop(self) void {
+        const found = sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Action> capture(self) {
+            var handler Option<sinty.Action> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&handler) {
+                handler = keptAction(record.stop)
+            })
+            handler
+        })
+        const run = found else { return }
+        run.Call()
+    }
+
+    /// Opens a container, or the root when node is empty.
+    fn Browse(self, node String, token String, stop concurrent.Cancellation, $done fn(Result<MediaPage, MediaProblem>) void) void {
+        const answer = sinty.NewCallback<Result<MediaPage, MediaProblem>>($done)
+        const handler = pageHandler(self.Clone(), false) else {
+            answer.Call(.Err(NewProblem(.Unsupported, "")))
+            return
+        }
+        handler.Call(PageRequest {
+            Node = text.Copy(node) Query = "" Kinds = 0 Token = text.Copy(token) Stop = stop.Clone() Done = answer
+        })
+    }
+
+    fn Search(
+        self,
+        query String,
+        kinds i32,
+        token String,
+        stop concurrent.Cancellation,
+        $done fn(Result<MediaPage, MediaProblem>) void
+    ) void {
+        const answer = sinty.NewCallback<Result<MediaPage, MediaProblem>>($done)
+        const handler = pageHandler(self.Clone(), true) else {
+            answer.Call(.Err(NewProblem(.Unsupported, "")))
+            return
+        }
+        handler.Call(PageRequest {
+            Node = "" Query = text.Copy(query) Kinds = kinds Token = text.Copy(token) Stop = stop.Clone() Done = answer
+        })
+    }
+
+    /// Finds how an item plays.
+    fn Resolve(self, item MediaItem, stop concurrent.Cancellation, $done fn(Result<Playback, MediaProblem>) void) void {
+        self.ask(false, item, stop, $done)
+    }
+
+    /// Adds an item to the queue of the service.
+    fn Enqueue(self, item MediaItem, $done fn(Result<Playback, MediaProblem>) void) void {
+        const source = concurrent.NewCancellationSource()
+        self.ask(true, item, source.Token(), $done)
+    }
+
+    fn ask(self, queue bool, item MediaItem, stop concurrent.Cancellation, $done fn(Result<Playback, MediaProblem>) void) void {
+        const answer = sinty.NewCallback<Result<Playback, MediaProblem>>($done)
+        const handler = playHandler(self.Clone(), queue) else {
+            answer.Call(.Err(NewProblem(.Unsupported, "")))
+            return
+        }
+        handler.Call(PlayRequest { Item = item.Clone() Stop = stop.Clone() Done = answer })
+    }
+
+    fn Remote(self) Option<RemotePlayer> {
+        sources.With(fn(all col.Map<sourceRecord>) Option<RemotePlayer> capture(self) {
+            var found Option<RemotePlayer> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&found) {
+                found = keptRemote(record.remote)
+            })
+            found
+        })
+    }
+
+    fn Receiver(self) Option<LocalReceiver> {
+        sources.With(fn(all col.Map<sourceRecord>) Option<LocalReceiver> capture(self) {
+            var found Option<LocalReceiver> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&found) {
+                found = keptReceiver(record.receiver)
+            })
+            found
+        })
+    }
+
+    /// Tells whether the scrobbler takes listens now.
+    fn ScrobblerEnabled(self) bool {
+        const asked = sources.With(fn(all col.Map<sourceRecord>) Option<shared.Shared<fn() bool>> capture(self) {
+            var found Option<shared.Shared<fn() bool>> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&found) {
+                found = keptShared(record.scrobbling)
+            })
+            found
+        })
+        const enabled = asked else { return false }
+        answered<bool>(enabled)
+    }
+
+    fn NowPlaying(self, item MediaItem, stop concurrent.Cancellation, $done fn(Result<bool, MediaProblem>) void) void {
+        self.tell(item, -1, 0, stop, $done)
+    }
+
+    fn Listened(
+        self,
+        item MediaItem,
+        playedMs i64,
+        started i64,
+        stop concurrent.Cancellation,
+        $done fn(Result<bool, MediaProblem>) void
+    ) void {
+        self.tell(item, if playedMs > 0 { playedMs } else { 0 }, started, stop, $done)
+    }
+
+    fn tell(
+        self,
+        item MediaItem,
+        playedMs i64,
+        started i64,
+        stop concurrent.Cancellation,
+        $done fn(Result<bool, MediaProblem>) void
+    ) void {
+        const answer = sinty.NewCallback<Result<bool, MediaProblem>>($done)
+        const handler = listenHandler(self.Clone()) else {
+            answer.Call(.Err(NewProblem(.Unsupported, "")))
+            return
+        }
+        handler.Call(ListenRequest { Item = item.Clone() PlayedMs = playedMs Started = started Stop = stop.Clone() Done = answer })
+    }
+
+    fn FetchLyrics(self, item MediaItem, stop concurrent.Cancellation, $done fn(Result<Option<Lyrics>, MediaProblem>) void) void {
+        const answer = sinty.NewCallback<Result<Option<Lyrics>, MediaProblem>>($done)
+        const handler = lyricsHandler(self.Clone()) else {
+            answer.Call(.Ok(.None))
+            return
+        }
+        handler.Call(LyricsRequest { Item = item.Clone() Stop = stop.Clone() Done = answer })
+    }
+
+    fn Enrich(self, item MediaItem, stop concurrent.Cancellation, $done fn(Result<Option<MediaItem>, MediaProblem>) void) void {
+        const answer = sinty.NewCallback<Result<Option<MediaItem>, MediaProblem>>($done)
+        const found = sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Callback<EnrichRequest>> capture(self) {
+            var handler Option<sinty.Callback<EnrichRequest>> = .None
+            discard all.Visit(handleKey(self.id), fn(record sourceRecord) void capture(&handler) {
+                handler = keptCallback(record.enrich)
+            })
+            handler
+        })
+        const handler = found else {
+            answer.Call(.Ok(.None))
+            return
+        }
+        handler.Call(EnrichRequest { Item = item.Clone() Stop = stop.Clone() Done = answer })
+    }
+}
+
+fn keptCallback<T>(kept Option<sinty.Callback<T>>) Option<sinty.Callback<T>> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn keptAction(kept Option<sinty.Action>) Option<sinty.Action> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn keptShared<T>(kept Option<shared.Shared<T>>) Option<shared.Shared<T>> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn kept<T col.Cloner<T>>(held Option<T>) Option<T> {
+    match held {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn keptRemote(kept Option<RemotePlayer>) Option<RemotePlayer> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn keptReceiver(kept Option<LocalReceiver>) Option<LocalReceiver> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// Calls a function kept for later and gives what it answers.
+fn answered<T>(asked shared.Shared<fn() T>) T {
+    var answer Option<T> = .None
+    asked.With(fn(read fn() T) void capture(&answer) { answer = .Some(read()) })
+    const taken = replace answer with .None
+    match taken {
+        Some(value): value
+        None: panic("no answer")
+    }
+}
+
+fn pageHandler(source MediaSource, searching bool) Option<sinty.Callback<PageRequest>> {
+    sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Callback<PageRequest>> capture(source, searching) {
+        var handler Option<sinty.Callback<PageRequest>> = .None
+        discard all.Visit(handleKey(source.id), fn(record sourceRecord) void capture(&handler, searching) {
+            if searching {
+                handler = keptCallback(record.search)
+                return
+            }
+            handler = keptCallback(record.browse)
+        })
+        handler
+    })
+}
+
+fn playHandler(source MediaSource, queue bool) Option<sinty.Callback<PlayRequest>> {
+    sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Callback<PlayRequest>> capture(source, queue) {
+        var handler Option<sinty.Callback<PlayRequest>> = .None
+        discard all.Visit(handleKey(source.id), fn(record sourceRecord) void capture(&handler, queue) {
+            if queue {
+                handler = keptCallback(record.enqueue)
+                return
+            }
+            handler = keptCallback(record.resolve)
+        })
+        handler
+    })
+}
+
+fn listenHandler(source MediaSource) Option<sinty.Callback<ListenRequest>> {
+    sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Callback<ListenRequest>> capture(source) {
+        var handler Option<sinty.Callback<ListenRequest>> = .None
+        discard all.Visit(handleKey(source.id), fn(record sourceRecord) void capture(&handler) {
+            handler = keptCallback(record.listen)
+        })
+        handler
+    })
+}
+
+fn lyricsHandler(source MediaSource) Option<sinty.Callback<LyricsRequest>> {
+    sources.With(fn(all col.Map<sourceRecord>) Option<sinty.Callback<LyricsRequest>> capture(source) {
+        var handler Option<sinty.Callback<LyricsRequest>> = .None
+        discard all.Visit(handleKey(source.id), fn(record sourceRecord) void capture(&handler) {
+            handler = keptCallback(record.lyrics)
+        })
+        handler
+    })
+}
+
+/// Makes a source that can do nothing yet; the Set methods give it its abilities.
+fn NewMediaSource(info SourceInfo) MediaSource {
+    const source = MediaSource { id = sinty.NewStateId() }
+    var pending Option<sourceRecord> = .Some(sourceRecord {
+        info = info.Clone() changed = sinty.NewHandlers() start = .None stop = .None trouble = .None browse = .None search = .None
+        resolve = .None enqueue = .None remote = .None receiver = .None scrobbling = .None listen = .None lyrics = .None
+        enrich = .None
+    })
+    sources.Edit(fn(&all col.Map<sourceRecord>) void capture(source, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(handleKey(source.id), $record)
+    })
+    source
+}
+
+/// How an item plays.
+enum PlaybackKind {
+    Stream
+    Embed
+    Remote
+    External
+}
+
+/// The way to play an item that a source found.
+struct Playback implements col.Cloner<Playback> {
+    Kind PlaybackKind
+    Uri String
+    MimeType String
+    StartMs i64
+    EmbedPlayer Option<EmbeddedPlayer>
+    RemotePlayer Option<RemotePlayer>
+    headers col.Map<String>
+
+    fn SetHeader(&self, name String, value String) void { self.headers.Set(name, text.Copy(value)) }
+
+    fn GetHeader(self, name String) Option<String> {
+        var found Option<String> = .None
+        discard self.headers.Visit(name, fn(value String) void capture(&found) { found = .Some(text.Copy(value)) })
+        found
+    }
+
+    fn GetHeaderNames(self) texts.List {
+        var names = texts.NewList()
+        self.headers.Each(fn(name String, value String) void capture(&names) {
+            discard value
+            names.Append(text.Copy(name))
+        })
+        names
+    }
+
+    fn Clone(self) Playback {
+        var copied = NewPlayback(self.Kind)
+        copied.Uri = text.Copy(self.Uri)
+        copied.MimeType = text.Copy(self.MimeType)
+        copied.StartMs = self.StartMs
+        copied.EmbedPlayer = kept<EmbeddedPlayer>(self.EmbedPlayer)
+        copied.RemotePlayer = kept<RemotePlayer>(self.RemotePlayer)
+        self.headers.Each(fn(name String, value String) void capture(&copied) { copied.SetHeader(name, value) })
+        copied
+    }
+}
+
+fn NewPlayback(kind PlaybackKind) Playback {
+    Playback {
+        Kind = kind Uri = "" MimeType = "" StartMs = 0 EmbedPlayer = .None RemotePlayer = .None headers = col.NewMap<String>()
+    }
+}
+
+/// Plays an address.
+fn StreamPlayback(uri String) Playback {
+    var playback = NewPlayback(.Stream)
+    playback.Uri = text.Copy(uri)
+    playback
+}
+
+/// Opens an address in another app.
+fn ExternalPlayback(uri String) Playback {
+    var playback = NewPlayback(.External)
+    playback.Uri = text.Copy(uri)
+    playback
+}
+
+fn EmbeddedPlayback(player EmbeddedPlayer) Playback {
+    var playback = NewPlayback(.Embed)
+    playback.EmbedPlayer = .Some(player.Clone())
+    playback
+}
+
+fn RemotePlayback(player RemotePlayer) Playback {
+    var playback = NewPlayback(.Remote)
+    playback.RemotePlayer = .Some(player.Clone())
+    playback
+}
+
+/// A speaker, phone or computer a service can play on.
+struct RemoteDevice implements col.Cloner<RemoteDevice> {
+    Id String
+    Name String
+    Kind String
+    Active bool
+    Restricted bool
+    /// The volume in percent, or -1.
+    Volume i32
+
+    fn Clone(self) RemoteDevice {
+        RemoteDevice {
+            Id = text.Copy(self.Id) Name = text.Copy(self.Name) Kind = text.Copy(self.Kind) Active = self.Active
+            Restricted = self.Restricted Volume = self.Volume
+        }
+    }
+}
+
+fn NewRemoteDevice(id String, name String) RemoteDevice {
+    RemoteDevice { Id = text.Copy(id) Name = text.Copy(name) Kind = "computer" Active = false Restricted = false Volume = -1 }
+}
+
+/// What a remote player says of itself.
+struct RemoteState {
+    State PlaybackState
+    Current Option<MediaItem>
+    PositionMs i64
+    DurationMs i64
+    Volume f64
+    Device Option<RemoteDevice>
+}
+
+/// What a remote player can be told.
+enum RemoteCommand {
+    /// Lists the devices.
+    Devices
+    Transfer(RemoteTransfer)
+    PlayItem(RemotePlay)
+    Resume
+    Pause
+    Next
+    Previous
+    Seek(i64)
+    SetVolume(f64)
+    SetActive(bool)
+}
+
+struct RemoteTransfer {
+    DeviceId String
+    Play bool
+}
+
+struct RemotePlay {
+    Item MediaItem
+    Context Option<MediaItem>
+}
+
+/// A command for a remote player and who waits for it.
+struct RemoteRequest {
+    Command RemoteCommand
+    /// Takes the devices after Devices, and an empty list after the other commands.
+    Done sinty.Callback<Result<col.Vec<RemoteDevice>, MediaProblem>>
+}
+
+struct remoteRecord {
+    changed sinty.Handlers
+    read shared.Shared<fn() RemoteState>
+    perform sinty.Callback<RemoteRequest>
+}
+
+@threadlocal
+var remotes col.Map<remoteRecord> = col.NewMap<remoteRecord>()
+
+/// A player of a service that runs on some device.
+struct RemotePlayer implements col.Cloner<RemotePlayer> {
+    id u64
+
+    fn Clone(self) RemotePlayer { RemotePlayer { id = self.id } }
+
+    fn Same(self, other RemotePlayer) bool { self.id == other.id }
+
+    fn State(self) RemoteState {
+        const found = remotes.With(fn(all col.Map<remoteRecord>) Option<shared.Shared<fn() RemoteState>> capture(self) {
+            var reader Option<shared.Shared<fn() RemoteState>> = .None
+            discard all.Visit(handleKey(self.id), fn(record remoteRecord) void capture(&reader) { reader = .Some(record.read.Clone()) })
+            reader
+        })
+        const reader = found else {
+            return RemoteState { State = .Stopped Current = .None PositionMs = 0 DurationMs = 0 Volume = 1.0 Device = .None }
+        }
+        answered<RemoteState>(reader)
+    }
+
+    /// Sends a command; done takes the outcome.
+    fn Perform(self, $command RemoteCommand, $done fn(Result<col.Vec<RemoteDevice>, MediaProblem>) void) void {
+        const found = remotes.With(fn(all col.Map<remoteRecord>) Option<sinty.Callback<RemoteRequest>> capture(self) {
+            var handler Option<sinty.Callback<RemoteRequest>> = .None
+            discard all.Visit(handleKey(self.id), fn(record remoteRecord) void capture(&handler) {
+                handler = .Some(record.perform.Clone())
+            })
+            handler
+        })
+        const answer = sinty.NewCallback<Result<col.Vec<RemoteDevice>, MediaProblem>>($done)
+        const handler = found else {
+            answer.Call(.Err(NewProblem(.Unsupported, "")))
+            return
+        }
+        handler.Call(RemoteRequest { Command = $command Done = answer })
+    }
+
+    /// Tells the player that its state is on show, so it keeps it fresh.
+    fn SetActive(self, active bool) void {
+        self.Perform(.SetActive(active), fn(answer Result<col.Vec<RemoteDevice>, MediaProblem>) void { discard answer })
+    }
+
+    fn OnStateChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        remotes.Edit(fn(&all col.Map<remoteRecord>) i32 capture(self, &pending) {
+            var id = -1
+            discard all.Edit(handleKey(self.id), fn(&record remoteRecord) void capture(&pending, &id) {
+                const taken = replace pending with .None else { return }
+                id = record.changed.Add($taken)
+            })
+            id
+        })
+    }
+
+    fn DisconnectStateChanged(self, id i32) void {
+        remotes.Edit(fn(&all col.Map<remoteRecord>) void capture(self, id) {
+            discard all.Edit(handleKey(self.id), fn(&record remoteRecord) void capture(id) { record.changed.Remove(id) })
+        })
+    }
+
+    /// Tells the listeners that the state changed.
+    fn StateChanged(self) void {
+        const batch = remotes.Edit(fn(&all col.Map<remoteRecord>) Option<sinty.HandlerBatch> capture(self) {
+            var taken Option<sinty.HandlerBatch> = .None
+            discard all.Edit(handleKey(self.id), fn(&record remoteRecord) void capture(&taken) { taken = .Some(record.changed.Take()) })
+            taken
+        })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+}
+
+/// Makes a remote player from what reads its state and what runs its commands.
+fn NewRemotePlayer($read fn() RemoteState, $perform fn(RemoteRequest) void) RemotePlayer {
+    const player = RemotePlayer { id = sinty.NewStateId() }
+    var pending Option<remoteRecord> = .Some(remoteRecord {
+        changed = sinty.NewHandlers() read = shared.New<fn() RemoteState>($read) perform = sinty.NewCallback<RemoteRequest>($perform)
+    })
+    remotes.Edit(fn(&all col.Map<remoteRecord>) void capture(player, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(handleKey(player.id), $record)
+    })
+    player
+}
+
+/// What a receiver on this computer says of itself.
+struct ReceiverState {
+    Installed bool
+    Running bool
+    SignedIn bool
+    DeviceName String
+    PcmPath String
+    SampleRate i32
+    Channels i32
+    StatusText String
+}
+
+struct receiverRecord {
+    changed sinty.Handlers
+    signIn sinty.HandlersOf<String>
+    read shared.Shared<fn() ReceiverState>
+    run sinty.Callback<bool>
+}
+
+@threadlocal
+var receivers col.Map<receiverRecord> = col.NewMap<receiverRecord>()
+
+/// A program that lets this computer play what a service sends.
+struct LocalReceiver implements col.Cloner<LocalReceiver> {
+    id u64
+
+    fn Clone(self) LocalReceiver { LocalReceiver { id = self.id } }
+
+    fn Same(self, other LocalReceiver) bool { self.id == other.id }
+
+    fn State(self) ReceiverState {
+        const found = receivers.With(fn(all col.Map<receiverRecord>) Option<shared.Shared<fn() ReceiverState>> capture(self) {
+            var reader Option<shared.Shared<fn() ReceiverState>> = .None
+            discard all.Visit(handleKey(self.id), fn(record receiverRecord) void capture(&reader) {
+                reader = .Some(record.read.Clone())
+            })
+            reader
+        })
+        const reader = found else {
+            return ReceiverState {
+                Installed = false Running = false SignedIn = false DeviceName = "" PcmPath = "" SampleRate = 44100 Channels = 2
+                StatusText = ""
+            }
+        }
+        answered<ReceiverState>(reader)
+    }
+
+    fn Start(self) void { self.run(true) }
+
+    fn Stop(self) void { self.run(false) }
+
+    fn run(self, on bool) void {
+        const found = receivers.With(fn(all col.Map<receiverRecord>) Option<sinty.Callback<bool>> capture(self) {
+            var handler Option<sinty.Callback<bool>> = .None
+            discard all.Visit(handleKey(self.id), fn(record receiverRecord) void capture(&handler) { handler = .Some(record.run.Clone()) })
+            handler
+        })
+        const handler = found else { return }
+        handler.Call(on)
+    }
+
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        receivers.Edit(fn(&all col.Map<receiverRecord>) i32 capture(self, &pending) {
+            var id = -1
+            discard all.Edit(handleKey(self.id), fn(&record receiverRecord) void capture(&pending, &id) {
+                const taken = replace pending with .None else { return }
+                id = record.changed.Add($taken)
+            })
+            id
+        })
+    }
+
+    /// Calls a handler with the address where a person signs in.
+    fn OnSignInNeeded(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        receivers.Edit(fn(&all col.Map<receiverRecord>) i32 capture(self, &pending) {
+            var id = -1
+            discard all.Edit(handleKey(self.id), fn(&record receiverRecord) void capture(&pending, &id) {
+                const taken = replace pending with .None else { return }
+                id = record.signIn.Add($taken)
+            })
+            id
+        })
+    }
+
+    fn Changed(self) void {
+        const batch = receivers.Edit(fn(&all col.Map<receiverRecord>) Option<sinty.HandlerBatch> capture(self) {
+            var taken Option<sinty.HandlerBatch> = .None
+            discard all.Edit(handleKey(self.id), fn(&record receiverRecord) void capture(&taken) {
+                taken = .Some(record.changed.Take())
+            })
+            taken
+        })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+
+    fn SignInNeeded(self, url String) void {
+        const batch = receivers.Edit(fn(&all col.Map<receiverRecord>) Option<sinty.HandlerBatchOf<String>> capture(self) {
+            var taken Option<sinty.HandlerBatchOf<String>> = .None
+            discard all.Edit(handleKey(self.id), fn(&record receiverRecord) void capture(&taken) {
+                taken = .Some(record.signIn.Take())
+            })
+            taken
+        })
+        const listeners = batch else { return }
+        listeners.Call(url)
+    }
+}
+
+/// Makes a receiver from what reads its state and what starts it with true or stops it with false.
+fn NewLocalReceiver($read fn() ReceiverState, $run fn(bool) void) LocalReceiver {
+    const receiver = LocalReceiver { id = sinty.NewStateId() }
+    var pending Option<receiverRecord> = .Some(receiverRecord {
+        changed = sinty.NewHandlers() signIn = sinty.NewHandlersOf<String>() read = shared.New<fn() ReceiverState>($read)
+        run = sinty.NewCallback<bool>($run)
+    })
+    receivers.Edit(fn(&all col.Map<receiverRecord>) void capture(receiver, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(handleKey(receiver.id), $record)
+    })
+    receiver
+}
+
+/// What an embedded player says of itself.
+struct EmbedState {
+    State PlaybackState
+    PositionMs i64
+    DurationMs i64
+    Volume f64
+}
+
+/// What an embedded player can be told.
+enum EmbedCommand {
+    Load(EmbedLoad)
+    Play
+    Pause
+    Seek(i64)
+    SetVolume(f64)
+    Stop
+    /// The player is not needed any more.
+    Close
+}
+
+struct EmbedLoad {
+    Item MediaItem
+    StartMs i64
+}
+
+struct embedRecord {
+    widget shared.Shared<fn() Option<sit.WidgetRef>>
+    minWidth i32
+    minHeight i32
+    changed sinty.Handlers
+    ended sinty.Handlers
+    failed sinty.HandlersOf<String>
+    read shared.Shared<fn() EmbedState>
+    perform sinty.Callback<EmbedCommand>
+}
+
+@threadlocal
+var embeds col.Map<embedRecord> = col.NewMap<embedRecord>()
+
+/// A player of a service that shows its own surface inside the app.
+struct EmbeddedPlayer implements col.Cloner<EmbeddedPlayer> {
+    id u64
+
+    fn Clone(self) EmbeddedPlayer { EmbeddedPlayer { id = self.id } }
+
+    fn Same(self, other EmbeddedPlayer) bool { self.id == other.id }
+
+    fn Widget(self) Option<sit.WidgetRef> {
+        const found = embeds.With(fn(all col.Map<embedRecord>) Option<shared.Shared<fn() Option<sit.WidgetRef>>> capture(self) {
+            var maker Option<shared.Shared<fn() Option<sit.WidgetRef>>> = .None
+            discard all.Visit(handleKey(self.id), fn(record embedRecord) void capture(&maker) { maker = .Some(record.widget.Clone()) })
+            maker
+        })
+        const maker = found else { return .None }
+        answered<Option<sit.WidgetRef>>(maker)
+    }
+
+    fn MinWidth(self) i32 { self.least(true) }
+
+    fn MinHeight(self) i32 { self.least(false) }
+
+    fn least(self, wide bool) i32 {
+        embeds.With(fn(all col.Map<embedRecord>) i32 capture(self, wide) {
+            var size = 0
+            discard all.Visit(handleKey(self.id), fn(record embedRecord) void capture(&size, wide) {
+                size = if wide { record.minWidth } else { record.minHeight }
+            })
+            size
+        })
+    }
+
+    fn State(self) EmbedState {
+        const found = embeds.With(fn(all col.Map<embedRecord>) Option<shared.Shared<fn() EmbedState>> capture(self) {
+            var reader Option<shared.Shared<fn() EmbedState>> = .None
+            discard all.Visit(handleKey(self.id), fn(record embedRecord) void capture(&reader) { reader = .Some(record.read.Clone()) })
+            reader
+        })
+        const reader = found else { return EmbedState { State = .Stopped PositionMs = 0 DurationMs = 0 Volume = 1.0 } }
+        answered<EmbedState>(reader)
+    }
+
+    fn Perform(self, $command EmbedCommand) void {
+        const found = embeds.With(fn(all col.Map<embedRecord>) Option<sinty.Callback<EmbedCommand>> capture(self) {
+            var handler Option<sinty.Callback<EmbedCommand>> = .None
+            discard all.Visit(handleKey(self.id), fn(record embedRecord) void capture(&handler) { handler = .Some(record.perform.Clone()) })
+            handler
+        })
+        const handler = found else { return }
+        handler.Call(command)
+    }
+
+    fn Load(self, item MediaItem, startMs i64) void { self.Perform(.Load(EmbedLoad { Item = item.Clone() StartMs = startMs })) }
+
+    fn OnStateChanged(self, $handler fn() void) i32 { self.listen(false, $handler) }
+
+    fn OnEnded(self, $handler fn() void) i32 { self.listen(true, $handler) }
+
+    fn listen(self, ended bool, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        embeds.Edit(fn(&all col.Map<embedRecord>) i32 capture(self, ended, &pending) {
+            var id = -1
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(ended, &pending, &id) {
+                const taken = replace pending with .None else { return }
+                id = if ended { record.ended.Add($taken) } else { record.changed.Add($taken) }
+            })
+            id
+        })
+    }
+
+    fn OnFailed(self, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some($handler)
+        embeds.Edit(fn(&all col.Map<embedRecord>) i32 capture(self, &pending) {
+            var id = -1
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(&pending, &id) {
+                const taken = replace pending with .None else { return }
+                id = record.failed.Add($taken)
+            })
+            id
+        })
+    }
+
+    fn DisconnectStateChanged(self, id i32) void {
+        embeds.Edit(fn(&all col.Map<embedRecord>) void capture(self, id) {
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(id) { record.changed.Remove(id) })
+        })
+    }
+
+    fn DisconnectEnded(self, id i32) void {
+        embeds.Edit(fn(&all col.Map<embedRecord>) void capture(self, id) {
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(id) { record.ended.Remove(id) })
+        })
+    }
+
+    fn DisconnectFailed(self, id i32) void {
+        embeds.Edit(fn(&all col.Map<embedRecord>) void capture(self, id) {
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(id) { record.failed.Remove(id) })
+        })
+    }
+
+    fn StateChanged(self) void { self.emit(false) }
+
+    fn Ended(self) void { self.emit(true) }
+
+    fn emit(self, ended bool) void {
+        const batch = embeds.Edit(fn(&all col.Map<embedRecord>) Option<sinty.HandlerBatch> capture(self, ended) {
+            var taken Option<sinty.HandlerBatch> = .None
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(ended, &taken) {
+                taken = .Some(if ended { record.ended.Take() } else { record.changed.Take() })
+            })
+            taken
+        })
+        const listeners = batch else { return }
+        listeners.Call()
+    }
+
+    fn Failed(self, message String) void {
+        const batch = embeds.Edit(fn(&all col.Map<embedRecord>) Option<sinty.HandlerBatchOf<String>> capture(self) {
+            var taken Option<sinty.HandlerBatchOf<String>> = .None
+            discard all.Edit(handleKey(self.id), fn(&record embedRecord) void capture(&taken) { taken = .Some(record.failed.Take()) })
+            taken
+        })
+        const listeners = batch else { return }
+        listeners.Call(message)
+    }
+
+    /// Closes the player and forgets it; its widget goes with its parent.
+    fn Release(self) void {
+        self.Perform(.Close)
+        embeds.Edit(fn(&all col.Map<embedRecord>) void capture(self) { discard all.Remove(handleKey(self.id)) })
+    }
+}
+
+/// Makes an embedded player from its widget, its least size, what reads its state and what runs its commands.
+/// The widget is made when it is first asked for and has to stay the same one.
+fn NewEmbeddedPlayer(
+    $widget fn() Option<sit.WidgetRef>,
+    minWidth i32,
+    minHeight i32,
+    $read fn() EmbedState,
+    $perform fn(EmbedCommand) void
+) EmbeddedPlayer {
+    const player = EmbeddedPlayer { id = sinty.NewStateId() }
+    var pending Option<embedRecord> = .Some(embedRecord {
+        widget = shared.New<fn() Option<sit.WidgetRef>>($widget) minWidth = minWidth minHeight = minHeight changed = sinty.NewHandlers() ended = sinty.NewHandlers()
+        failed = sinty.NewHandlersOf<String>() read = shared.New<fn() EmbedState>($read)
+        perform = sinty.NewCallback<EmbedCommand>($perform)
+    })
+    embeds.Edit(fn(&all col.Map<embedRecord>) void capture(player, &pending) {
+        const record = replace pending with .None else { return }
+        all.Set(handleKey(player.id), $record)
+    })
+    player
+}
+
+/// Tells whether an item was heard for long enough to count: half of it or four minutes, and never under thirty seconds.
+fn CountsAsListen(durationMs i64, playedMs i64) bool {
+    if durationMs > 0 && durationMs < 30000 return false
+    if playedMs >= 240000 return true
+    durationMs > 0 && playedMs * 2 >= durationMs
+}
