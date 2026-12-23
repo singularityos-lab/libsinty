@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -204,7 +205,24 @@ static void open_wide(int fd) {
     }
 }
 
+/* A broken peer must give an error, not end the program: TLS and plain descriptors write without MSG_NOSIGNAL. */
+static void ignore_broken_pipes(void) {
+    struct sigaction now;
+    if (sigaction(SIGPIPE, NULL, &now) == 0 && now.sa_handler == SIG_DFL) {
+        signal(SIGPIPE, SIG_IGN);
+    }
+}
+
+static int is_socket(int fd) {
+    struct stat found;
+    return fd >= 0 && fstat(fd, &found) == 0 && S_ISSOCK(found.st_mode);
+}
+
 uint64_t sinty_streams_adopt(int input, int output, int kind) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (is_socket(output)) {
+        pthread_once(&once, ignore_broken_pipes);
+    }
     stream *s = blank(kind);
     if (s == NULL) {
         return 0;
