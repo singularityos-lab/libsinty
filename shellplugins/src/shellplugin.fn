@@ -1,0 +1,161 @@
+package sinty.shellplugins
+
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import std.text
+import texts
+
+/// What a plugin does when the shell turns it on and off, and the widget of its settings page.
+struct ShellPluginActions {
+    Activate fn(PluginContext) void
+    Deactivate fn(PluginContext) void
+    SettingsWidget fn() Option<sit.WidgetRef>
+}
+
+struct shellPluginState {
+    actions Option<ShellPluginActions>
+    active bool
+}
+
+@threadlocal
+var shellPlugins col.Map<shellPluginState> = col.NewMap<shellPluginState>()
+
+/// A plugin of the shell, made by its module.
+struct ShellPlugin {
+    key String
+
+    fn Clone(self) ShellPlugin { ShellPlugin { key = text.Copy(self.key) } }
+
+    /// The text a module returns from its entry.
+    fn Handle(self) String { text.Copy(self.key) }
+
+    fn change(self, apply fn(&shellPluginState) void) void {
+        const key = text.Copy(self.key)
+        shellPlugins.Edit(fn(&table col.Map<shellPluginState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn run(self, use fn(ShellPluginActions) void) void {
+        var held Option<ShellPluginActions> = .None
+        self.change(fn(&state shellPluginState) void capture(&held) { held = replace state.actions with .None })
+        const actions = replace held with .None else { return }
+        use(actions)
+        var back Option<ShellPluginActions> = .Some(actions)
+        self.change(fn(&state shellPluginState) void capture(&back) { state.actions = replace back with .None })
+    }
+
+    fn IsActive(self) bool {
+        var active = false
+        self.change(fn(&state shellPluginState) void capture(&active) { active = state.active })
+        active
+    }
+
+    fn setActive(self, active bool) bool {
+        var changed = false
+        self.change(fn(&state shellPluginState) void capture(active, &changed) {
+            changed = state.active != active
+            state.active = active
+        })
+        changed
+    }
+
+    /// Turns the plugin on, once.
+    fn Activate(self, context PluginContext) void {
+        if !self.setActive(true) return
+        self.run(fn(actions ShellPluginActions) void capture(context) { tellPlugin(actions.Activate, context) })
+    }
+
+    /// Turns the plugin off, so it takes back what it added.
+    fn Deactivate(self, context PluginContext) void {
+        if !self.setActive(false) return
+        self.run(fn(actions ShellPluginActions) void capture(context) { tellPlugin(actions.Deactivate, context) })
+    }
+
+    /// The widget the plugin shows in its settings page.
+    fn SettingsWidget(self) Option<sit.WidgetRef> {
+        var made Option<sit.WidgetRef> = .None
+        self.run(fn(actions ShellPluginActions) void capture(&made) { made = askSettings(actions.SettingsWidget) })
+        made
+    }
+}
+
+fn tellPlugin(tell fn(PluginContext) void, context PluginContext) void { tell(context) }
+
+fn askSettings(ask fn() Option<sit.WidgetRef>) Option<sit.WidgetRef> { ask() }
+
+/// Creates the plugin of a module.
+fn NewShellPlugin($actions ShellPluginActions) ShellPlugin {
+    const key = format.U64(sinty.NewStateId())
+    var pending Option<ShellPluginActions> = .Some(actions)
+    shellPlugins.Edit(fn(&table col.Map<shellPluginState>) void capture(key, &pending) {
+        const given = replace pending with .None
+        table.Set(text.Copy(key), shellPluginState { actions = given active = false })
+    })
+    ShellPlugin { key = key }
+}
+
+/// Answers for a plugin that has no settings of its own.
+fn NoSettings() Option<sit.WidgetRef> { .None }
+
+/// The plugin with the handle a module returned.
+fn ShellPluginOf(handle String) Option<ShellPlugin> {
+    const known = shellPlugins.With(fn(table col.Map<shellPluginState>) bool capture(handle) { table.Has(handle) })
+    if !known return .None
+    .Some(ShellPlugin { key = text.Copy(handle) })
+}
+
+/// The name of an entry of the module with a plugin name, as "translate-tile" and "plugin".
+fn PluginSymbol(module String, entry String) String { "singularity_" + texts.Replace(module, "-", "_") + "_" + entry }
+
+fn callAddress(address usize) void {
+    // SAFETY: the activate and deactivate entries of a module take nothing and return nothing.
+    unsafe {
+        const entry = pointerFromAddress<extern c fn() void>(address)
+        entry()
+    }
+}
+
+fn pairedPlugin(module sinty.FnModule, name String) Option<ShellPlugin> {
+    const start = sinty.ModuleSymbol(module, PluginSymbol(name, "activate")) else { return .None }
+    const stop = sinty.ModuleSymbol(module, PluginSymbol(name, "deactivate")) else { return .None }
+    .Some(NewShellPlugin(ShellPluginActions {
+        Activate = fn(context PluginContext) void capture(start) {
+            discard context
+            callAddress(start)
+        }
+        Deactivate = fn(context PluginContext) void capture(stop) {
+            discard context
+            callAddress(stop)
+        }
+        SettingsWidget = NoSettings
+    }))
+}
+
+/// Opens the module of a plugin. Its entry returns the handle of a ShellPlugin; a module with only
+/// an activate and a deactivate entry works too.
+fn LoadShellPlugin(path String, name String) Result<ShellPlugin, String> {
+    const module = sinty.ModuleOpen(path) else problem { return .Err($problem) }
+    sinty.CheckModuleAbi(module) else problem {
+        discard sinty.ModuleClose(module)
+        return .Err($problem)
+    }
+    const address = sinty.ModuleSymbol(module, PluginSymbol(name, "plugin")) else problem {
+        const paired = pairedPlugin(module, name) else {
+            discard sinty.ModuleClose(module)
+            return .Err($problem)
+        }
+        return .Ok(paired)
+    }
+    var handle = ""
+    // SAFETY: the plugin entry returns the transferred handle of a shell plugin.
+    unsafe {
+        const entry = pointerFromAddress<extern c fn() String>(address)
+        handle = entry()
+    }
+    const found = ShellPluginOf(handle) else {
+        discard sinty.ModuleClose(module)
+        return .Err("the module returned no plugin")
+    }
+    .Ok(found)
+}
