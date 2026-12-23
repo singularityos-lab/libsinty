@@ -1,0 +1,168 @@
+package sinty.zip
+
+import sinty.collections as col
+import sinty.numeric as num
+import std.bytes
+import std.format
+import std.text
+import texts
+
+struct entry {
+    method i32
+    flags i32
+    compressed i64
+    offset i64
+}
+
+/// Reads the files of a ZIP archive kept in memory.
+struct Reader {
+    data num.Octets
+    entries col.Map<entry>
+    order texts.List
+
+    /// Returns the names in the order of the directory.
+    fn Names(self) texts.List {
+        var names = texts.NewList()
+        var at = 0
+        while at < self.order.Len() {
+            names.Append(self.order.At(at))
+            at += 1
+        }
+        names
+    }
+
+    /// Reports whether a file has exactly this name.
+    fn Has(self, name String) bool {
+        self.entries.Has(name)
+    }
+
+    /// Returns the exact name of a file, whatever the case of the wanted one.
+    fn Find(self, name String) Option<String> {
+        if self.entries.Has(name) return .Some(text.Copy(name))
+        const wanted = texts.Lower(name)
+        var at = 0
+        while at < self.order.Len() {
+            const each = self.order.At(at)
+            if texts.Lower(each) == wanted return .Some(each)
+            at += 1
+        }
+        .None
+    }
+
+    /// Reports whether a file needs a password.
+    fn IsEncrypted(self, name String) bool {
+        const found = self.Find(name) else { return false }
+        var locked = false
+        discard self.entries.Visit(found, fn(value entry) void capture(&locked) { locked = (value.flags & 1) != 0 })
+        locked
+    }
+
+    /// Returns the bytes of a file, or nothing when the archive does not have it.
+    fn Read(self, name String) Result<Option<num.Octets>, ZipError> {
+        const missing Option<num.Octets> = .None
+        const found = self.Find(name) else { return .Ok(missing) }
+        var method = 0
+        var compressed i64 = 0
+        var offset i64 = 0
+        discard self.entries.Visit(found, fn(value entry) void capture(&method, &compressed, &offset) {
+            method = value.method
+            compressed = value.compressed
+            offset = value.offset
+        })
+        const size = i64.From(self.data.Len())
+        if offset + 30 > size return .Err(problem(.Format, "bad local header"))
+        const at = position(offset)
+        if wide(self.data, at) != 67324752 return .Err(problem(.Format, "bad local header"))
+        const first = offset + 30 + i64.From(short(self.data, at + 26)) + i64.From(short(self.data, at + 28))
+        if first + compressed > size return .Err(problem(.Format, "truncated entry"))
+        const raw = self.data.Slice(position(first), position(compressed))
+        if method == 0 {
+            const stored Option<num.Octets> = .Some(raw)
+            return .Ok(stored)
+        }
+        if method != 8 return .Err(problem(.Unsupported, "compression method " + format.I32(method)))
+        const made = Inflate(raw) else error { return .Err(error) }
+        const whole Option<num.Octets> = .Some(made)
+        .Ok(whole)
+    }
+
+    /// Returns the text of a file, or nothing when the archive does not have it.
+    fn ReadText(self, name String) Result<Option<String>, ZipError> {
+        const read = self.Read(name) else error { return .Err(error) }
+        const missing Option<String> = .None
+        const found = read else { return .Ok(missing) }
+        const value Option<String> = .Some(textOf(found))
+        .Ok(value)
+    }
+}
+
+fn textOf(data num.Octets) String {
+    const raw = data.ToBytes() else { return "" }
+    texts.MadeValid(raw)
+}
+
+fn position(value i64) i32 {
+    const narrow = i32.From(value) else { panic("archive position out of range") }
+    narrow
+}
+
+fn short(data num.Octets, at i32) i32 {
+    data.At(at) | (data.At(at + 1) << 8)
+}
+
+fn wide(data num.Octets, at i32) i64 {
+    i64.From(short(data, at)) + i64.From(short(data, at + 2)) * 65536
+}
+
+fn endOfDirectory(data num.Octets) i32 {
+    var at = data.Len() - 22
+    const last = data.Len() - 65557
+    while at >= 0 && at >= last {
+        if data.At(at) == 80 && wide(data, at) == 101010256 return at
+        at -= 1
+    }
+    -1
+}
+
+/// Reports whether bytes start like a ZIP archive.
+fn IsZip(data num.Octets) bool {
+    data.Len() > 4 && wide(data, 0) == 67324752
+}
+
+/// Reads the directory of an archive.
+fn NewReader($data num.Octets) Result<Reader, ZipError> {
+    const end = endOfDirectory(data)
+    if end < 0 return .Err(problem(.Format, "not a zip file"))
+    const size = i64.From(data.Len())
+    const count = short(data, end + 10)
+    const directory = wide(data, end + 16)
+    if directory > size return .Err(problem(.Format, "bad central directory"))
+    var entries = col.NewMap<entry>()
+    var order = texts.NewList()
+    var at = directory
+    var number = 0
+    while number < count {
+        if at + 46 > size return .Err(problem(.Format, "bad central directory"))
+        const from = position(at)
+        if wide(data, from) != 33639248 return .Err(problem(.Format, "bad central directory"))
+        const nameLength = short(data, from + 28)
+        if at + 46 + i64.From(nameLength) > size return .Err(problem(.Format, "bad central directory"))
+        const name = textOf(data.Slice(from + 46, nameLength))
+        if !entries.Has(name) { order.Append(text.Copy(name)) }
+        entries.Set(name, entry {
+            method = short(data, from + 10)
+            flags = short(data, from + 8)
+            compressed = wide(data, from + 20)
+            offset = wide(data, from + 42)
+        })
+        at += i64.From(46 + nameLength + short(data, from + 30) + short(data, from + 32))
+        number += 1
+    }
+    .Ok(Reader { data = data entries = entries order = order })
+}
+
+/// Reads the directory of an archive from immutable bytes.
+fn ReaderOf(data bytes.Bytes) Result<Reader, ZipError> {
+    const copied = octetsFrom(data) else error { return .Err(error) }
+    NewReader($copied)
+}
