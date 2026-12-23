@@ -1,0 +1,622 @@
+package sinty.services
+
+import linux
+import sinty
+import sinty.collections as col
+import std.format
+import std.text
+import texts
+
+/// Names the UDisks2 partition table interface.
+fn UDisksTable() String { "org.freedesktop.UDisks2.PartitionTable" }
+
+/// Names the UDisks2 swap space interface.
+fn UDisksSwap() String { "org.freedesktop.UDisks2.Swapspace" }
+
+/// Names the UDisks2 job interface.
+fn UDisksJob() String { "org.freedesktop.UDisks2.Job" }
+
+/// Names the UDisks2 manager interface.
+fn UDisksManager() String { "org.freedesktop.UDisks2.Manager" }
+
+/// Names the UDisks2 interface of ATA drives.
+fn UDisksAta() String { "org.freedesktop.UDisks2.Drive.Ata" }
+
+/// Names the UDisks2 interface of NVMe controllers.
+fn UDisksNvme() String { "org.freedesktop.UDisks2.NVMe.Controller" }
+
+/// Names the object that carries the UDisks2 manager.
+fn UDisksManagerPath() String { "/org/freedesktop/UDisks2/Manager" }
+
+/// The space partitions are aligned to.
+fn UDisksAlignment() u64 { 1048576 }
+
+/// How long a call that works on a whole device may take.
+fn UDisksNoLimit() i32 { 2147483647 }
+
+struct udisksClientState {
+    bus sinty.Bus
+    objects UDisksObjects
+    available bool
+    serial u64
+    changed sinty.Handlers
+}
+
+@threadlocal
+var udisksClients col.Map<udisksClientState> = col.NewMap<udisksClientState>()
+
+fn udisksNothing() UDisksObjects {
+    var empty = sinty.NewVariantBuilder("a{oa{sa{sv}}}")
+    UDisksObjects { root = empty.End() index = col.NewMap<i32>() }
+}
+
+/// An options dictionary with nothing in it.
+fn UDisksNoOptions() sinty.Variant {
+    var options = sinty.NewVariantBuilder("a{sv}")
+    options.End()
+}
+
+/// An options dictionary with one entry.
+fn UDisksOption(key String, value sinty.Variant) sinty.Variant {
+    var options = sinty.NewVariantBuilder("a{sv}")
+    options.AddEntry(key, value)
+    options.End()
+}
+
+fn udisksUnsigned(value i64) u64 {
+    const found = u64.From(value) else { return 0 }
+    found
+}
+
+fn udisksSigned(value u64) i64 {
+    const found = i64.From(value) else { return 9223372036854775807 }
+    found
+}
+
+/// Text of a byte string, a string or an object path.
+fn UDisksWords(value sinty.Variant) String { udisksByteString(value) }
+
+/// One object of UDisks2, such as a drive or a block device; its properties come from the last reading.
+struct UDisksObject implements col.Cloner<UDisksObject> {
+    client u64
+    Path String
+
+    fn Clone(self) UDisksObject { UDisksObject { client = self.client Path = text.Copy(self.Path) } }
+
+    fn Same(self, other UDisksObject) bool { text.Equal(self.Path, other.Path) }
+
+    /// Tells whether the object has an interface.
+    fn Has(self, iface String) bool {
+        const path = text.Copy(self.Path)
+        var found = false
+        udisksLook(self.client, fn(objects UDisksObjects) void capture(&found, path, iface) { found = objects.Has(path, iface) })
+        found
+    }
+
+    fn Property(self, iface String, name String) Option<sinty.Variant> {
+        const path = text.Copy(self.Path)
+        var found Option<sinty.Variant> = .None
+        udisksLook(self.client, fn(objects UDisksObjects) void capture(&found, path, iface, name) { found = objects.Property(path, iface, name) })
+        found
+    }
+
+    /// A string, object path or byte string property, or "".
+    fn Text(self, iface String, name String) String {
+        const value = self.Property(iface, name) else { return "" }
+        if value.Is("s") || value.Is("o") || value.Is("ay") { return udisksByteString(value) }
+        ""
+    }
+
+    fn Unsigned(self, iface String, name String) u64 {
+        const value = self.Property(iface, name) else { return 0 }
+        if value.Is("t") { return value.Uint64() }
+        if value.Is("x") { return udisksUnsigned(value.Int64()) }
+        if value.Is("u") { return u64.From(value.Uint32()) }
+        if value.Is("i") { return udisksUnsigned(i64.From(value.Int32())) }
+        0
+    }
+
+    fn Signed(self, iface String, name String) i64 {
+        const value = self.Property(iface, name) else { return 0 }
+        if value.Is("x") { return value.Int64() }
+        if value.Is("t") { return udisksSigned(value.Uint64()) }
+        if value.Is("i") { return i64.From(value.Int32()) }
+        if value.Is("u") { return i64.From(value.Uint32()) }
+        0
+    }
+
+    fn Real(self, iface String, name String) f64 {
+        const value = self.Property(iface, name) else { return 0.0 }
+        if value.Is("d") { value.Double() } else { 0.0 }
+    }
+
+    fn Flag(self, iface String, name String) bool {
+        const value = self.Property(iface, name) else { return false }
+        value.Is("b") && value.Bool()
+    }
+
+    /// Where the filesystem of the object is mounted.
+    fn MountPoints(self) texts.List {
+        var found = texts.NewList()
+        const points = self.Property(UDisksFilesystem(), "MountPoints") else { return found }
+        var index = 0
+        while index < points.Len() {
+            found.Append(udisksByteString(points.At(index)))
+            index += 1
+        }
+        found
+    }
+
+    fn Mounted(self) bool { self.MountPoints().Len() > 0 }
+
+    /// The device file, preferring its stable name.
+    fn Device(self) String {
+        const preferred = self.Text(UDisksBlock(), "PreferredDevice")
+        if preferred != "" { return preferred }
+        self.Text(UDisksBlock(), "Device")
+    }
+
+    /// Calls a method; limit is in milliseconds, or -1 for the usual one. Done gets the reply, or the problem.
+    fn Call(self, iface String, method String, parameters sinty.Variant, limit i32, $done fn(Option<sinty.Variant>, String) void) void {
+        if !self.Has(iface) {
+            done(.None, iface + " is not available")
+            return
+        }
+        const bus = udisksBus(self.client) else {
+            done(.None, "UDisks is not available")
+            return
+        }
+        bus.CallWith(UDisksService(), self.Path, iface, method, parameters, 2, limit, $done)
+    }
+
+    /// Calls a method that takes only options and answers nothing; done gets "" or the problem.
+    fn Run(self, iface String, method String, $done fn(String) void) void {
+        self.Call(iface, method, sinty.VariantTuple1(UDisksNoOptions()), UDisksNoLimit(), fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            discard reply
+            done(problem)
+        })
+    }
+
+    /// Calls a method that opens the device; done gets the descriptor, which it must close, or -1 and the problem.
+    fn Open(self, method String, parameters sinty.Variant, $done fn(i32, String) void) void {
+        if !self.Has(UDisksBlock()) {
+            done(-1, UDisksBlock() + " is not available")
+            return
+        }
+        const bus = udisksBus(self.client) else {
+            done(-1, "UDisks is not available")
+            return
+        }
+        bus.CallTakingFile(UDisksService(), self.Path, UDisksBlock(), method, parameters, UDisksNoLimit(),
+            fn(reply Option<sinty.Variant>, descriptor i32, problem String) void capture($done) {
+                discard reply
+                done(descriptor, problem)
+            })
+    }
+}
+
+fn udisksLook(client u64, look fn(UDisksObjects) void) void {
+    const key = format.U64(client)
+    udisksClients.With(fn(table col.Map<udisksClientState>) void capture(key, look) {
+        discard table.Visit(key, fn(state udisksClientState) void capture(look) { look(state.objects) })
+    })
+}
+
+fn udisksBus(client u64) Option<sinty.Bus> {
+    const key = format.U64(client)
+    udisksClients.With(fn(table col.Map<udisksClientState>) Option<sinty.Bus> capture(key) {
+        var found Option<sinty.Bus> = .None
+        discard table.Visit(key, fn(state udisksClientState) void capture(&found) { found = .Some(state.bus) })
+        found
+    })
+}
+
+/// A stretch of a disk: a partition, or free space when it has no block device.
+struct UDisksSegment implements col.Cloner<UDisksSegment> {
+    Block Option<UDisksObject>
+    Offset u64
+    Size u64
+    Free bool
+    /// The partition that holds the logical ones.
+    Extended bool
+    Logical bool
+
+    fn Clone(self) UDisksSegment {
+        UDisksSegment {
+            Block = udisksCopy(self.Block) Offset = self.Offset Size = self.Size Free = self.Free Extended = self.Extended Logical = self.Logical
+        }
+    }
+
+    /// Tells whether the stretch is a given block device.
+    fn Holds(self, path String) bool { udisksPathOf(self.Block) == path && path != "" }
+}
+
+fn udisksCopy(value Option<UDisksObject>) Option<UDisksObject> {
+    match value {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn udisksPathOf(value Option<UDisksObject>) String {
+    match value {
+        Some(found): text.Copy(found.Path)
+        None: ""
+    }
+}
+
+fn udisksSegment(block Option<UDisksObject>, offset u64, size u64) UDisksSegment {
+    UDisksSegment { Block = udisksCopy(block) Offset = offset Size = size Free = block.IsNone() Extended = false Logical = false }
+}
+
+/// A live view of UDisks2 that reads the objects again after they change.
+struct UDisksClient {
+    id u64
+
+    fn Clone(self) UDisksClient { UDisksClient { id = self.id } }
+
+    /// Tells whether the service answered.
+    fn Available(self) bool {
+        const key = format.U64(self.id)
+        udisksClients.With(fn(table col.Map<udisksClientState>) bool capture(key) {
+            var found = false
+            discard table.Visit(key, fn(state udisksClientState) void capture(&found) { found = state.available })
+            found
+        })
+    }
+
+    /// Runs handler after the objects changed; the id is for Disconnect.
+    fn OnChanged(self, $handler fn() void) i32 {
+        const key = format.U64(self.id)
+        var pending Option<fn() void> = .Some(handler)
+        udisksClients.Edit(fn(&table col.Map<udisksClientState>) i32 capture(key, &pending) {
+            var id = -1
+            discard table.Edit(key, fn(&state udisksClientState) void capture(&id, &pending) {
+                const added = replace pending with .None
+                match added {
+                    Some(found): { id = state.changed.Add($found) }
+                    None: {}
+                }
+            })
+            id
+        })
+    }
+
+    fn Disconnect(self, handler i32) void {
+        const key = format.U64(self.id)
+        udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, handler) {
+            discard table.Edit(key, fn(&state udisksClientState) void capture(handler) { state.changed.Remove(handler) })
+        })
+    }
+
+    fn object(self, path String) UDisksObject { UDisksObject { client = self.id Path = text.Copy(path) } }
+
+    fn Lookup(self, path String) Option<UDisksObject> {
+        if path == "" || path == "/" { return .None }
+        var known = false
+        udisksLook(self.id, fn(objects UDisksObjects) void capture(&known, path) { known = objects.index.Has(path) })
+        if known { .Some(self.object(path)) } else { .None }
+    }
+
+    fn All(self) col.Vec<UDisksObject> {
+        var paths = texts.NewList()
+        udisksLook(self.id, fn(objects UDisksObjects) void capture(&paths) { paths = objects.Paths() })
+        var found = col.NewVec<UDisksObject>()
+        var index = 0
+        while index < paths.Len() {
+            found.Push(self.object(paths.At(index)))
+            index += 1
+        }
+        found
+    }
+
+    fn having(self, iface String) col.Vec<UDisksObject> {
+        var found = col.NewVec<UDisksObject>()
+        self.All().Each(fn(index i32, entry UDisksObject) void capture(&found, iface) {
+            discard index
+            if entry.Has(iface) { found.Push(entry.Clone()) }
+        })
+        found
+    }
+
+    /// The drives in their sort order.
+    fn Drives(self) col.Vec<UDisksObject> {
+        var paths = texts.NewList()
+        udisksLook(self.id, fn(objects UDisksObjects) void capture(&paths) { paths = objects.Drives() })
+        var found = col.NewVec<UDisksObject>()
+        var index = 0
+        while index < paths.Len() {
+            found.Push(self.object(paths.At(index)))
+            index += 1
+        }
+        found
+    }
+
+    /// The attached disk images.
+    fn LoopDevices(self) col.Vec<UDisksObject> {
+        var found = col.NewVec<UDisksObject>()
+        self.having(UDisksLoop()).Each(fn(index i32, entry UDisksObject) void capture(&found) {
+            discard index
+            if !entry.Has(UDisksBlock()) || entry.Unsigned(UDisksBlock(), "Size") == 0 { return }
+            if entry.Has(UDisksPartition()) || entry.Flag(UDisksBlock(), "HintIgnore") { return }
+            found.Push(entry.Clone())
+        })
+        found.Sort(fn(left UDisksObject, right UDisksObject) i32 { text.Compare(left.Device(), right.Device()) })
+        found
+    }
+
+    /// The block device of a whole drive.
+    fn BlockForDrive(self, drive UDisksObject) Option<UDisksObject> {
+        const wanted = text.Copy(drive.Path)
+        var path = ""
+        udisksLook(self.id, fn(objects UDisksObjects) void capture(&path, wanted) { path = objects.BlockForDrive(wanted) })
+        self.Lookup(path)
+    }
+
+    fn DriveForBlock(self, block UDisksObject) Option<UDisksObject> { self.Lookup(block.Text(UDisksBlock(), "Drive")) }
+
+    /// The drive of a block device, also when it is the unlocked side of an encrypted one.
+    fn DriveBehind(self, block UDisksObject) Option<UDisksObject> {
+        match self.DriveForBlock(block) {
+            Some(direct): { return .Some(direct.Clone()) }
+            None: {}
+        }
+        const backing = self.Lookup(block.Text(UDisksBlock(), "CryptoBackingDevice")) else { return .None }
+        self.DriveForBlock(backing)
+    }
+
+    /// The partitions of a table, in the order they have on the disk.
+    fn Partitions(self, table UDisksObject) col.Vec<UDisksObject> {
+        const wanted = text.Copy(table.Path)
+        var found = col.NewVec<UDisksObject>()
+        self.having(UDisksPartition()).Each(fn(index i32, entry UDisksObject) void capture(&found, wanted) {
+            discard index
+            if entry.Text(UDisksPartition(), "Table") == wanted { found.Push(entry.Clone()) }
+        })
+        found.Sort(fn(left UDisksObject, right UDisksObject) i32 {
+            const first = left.Unsigned(UDisksPartition(), "Offset")
+            const second = right.Unsigned(UDisksPartition(), "Offset")
+            if first < second { return -1 }
+            if first > second { 1 } else { 0 }
+        })
+        found
+    }
+
+    /// The unlocked side of an encrypted device.
+    fn Cleartext(self, encrypted UDisksObject) Option<UDisksObject> {
+        const wanted = text.Copy(encrypted.Path)
+        var path = ""
+        udisksLook(self.id, fn(objects UDisksObjects) void capture(&path, wanted) { path = objects.Cleartext(wanted) })
+        self.Lookup(path)
+    }
+
+    /// The jobs that work on an object.
+    fn JobsFor(self, target UDisksObject) col.Vec<UDisksObject> {
+        const wanted = text.Copy(target.Path)
+        var found = col.NewVec<UDisksObject>()
+        self.having(UDisksJob()).Each(fn(index i32, entry UDisksObject) void capture(&found, wanted) {
+            discard index
+            const objects = entry.Property(UDisksJob(), "Objects") else { return }
+            var at = 0
+            while at < objects.Len() {
+                if objects.At(at).Text() == wanted {
+                    found.Push(entry.Clone())
+                    return
+                }
+                at += 1
+            }
+        })
+        found
+    }
+
+    /// The partitions and the free space of a disk; the logical partitions follow the extended one that holds them.
+    fn Layout(self, disk UDisksObject) col.Vec<UDisksSegment> {
+        var segments = col.NewVec<UDisksSegment>()
+        const size = disk.Unsigned(UDisksBlock(), "Size")
+        if !disk.Has(UDisksTable()) {
+            segments.Push(udisksSegment(.Some(disk.Clone()), 0, size))
+            return segments
+        }
+        const spare = if disk.Text(UDisksTable(), "Type") == "gpt" { UDisksAlignment() } else { u64.From(0) }
+        const end = if size > UDisksAlignment() { size - spare } else { size }
+        const parts = self.Partitions(disk)
+        var cursor = UDisksAlignment()
+        var holder = ""
+        parts.Each(fn(index i32, part UDisksObject) void capture(&segments, &cursor, &holder) {
+            discard index
+            if part.Flag(UDisksPartition(), "IsContained") { return }
+            const offset = part.Unsigned(UDisksPartition(), "Offset")
+            const length = part.Unsigned(UDisksPartition(), "Size")
+            if offset > cursor && offset - cursor >= UDisksAlignment() { segments.Push(udisksSegment(.None, cursor, offset - cursor)) }
+            var segment = udisksSegment(.Some(part.Clone()), offset, length)
+            segment.Extended = part.Flag(UDisksPartition(), "IsContainer")
+            if segment.Extended { holder = text.Copy(part.Path) }
+            segments.Push($segment)
+            if offset + length > cursor { cursor = offset + length }
+        })
+        if end > cursor && end - cursor >= UDisksAlignment() { segments.Push(udisksSegment(.None, cursor, end - cursor)) }
+        const extended = self.Lookup(holder) else { return segments }
+        udisksInsertLogical(&segments, udisksLogical(extended, parts), holder)
+        segments
+    }
+
+    /// Asks whether a kind of filesystem can be made. Done gets the answer, the program that is missing and the problem.
+    fn CanFormat(self, kind String, $done fn(bool, String, String) void) void {
+        const manager = self.Lookup(UDisksManagerPath()) else {
+            done(true, "", "")
+            return
+        }
+        manager.Call(UDisksManager(), "CanFormat", sinty.VariantTuple1(sinty.VariantText(kind)), -1, fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            match reply {
+                Some(answer): {
+                    const facts = answer.At(0)
+                    done(facts.At(0).Bool(), facts.At(1).Text(), "")
+                }
+                None: done(false, "", problem)
+            }
+        })
+    }
+
+    /// Attaches a disk image as a drive. Done gets the path of the new object, or "" and the problem.
+    fn LoopSetup(self, file String, readOnly bool, $done fn(String, String) void) void {
+        const manager = self.Lookup(UDisksManagerPath()) else {
+            done("", "UDisks is not available")
+            return
+        }
+        const bus = udisksBus(self.id) else {
+            done("", "UDisks is not available")
+            return
+        }
+        const flags = if readOnly { linux.ReadOnlyFlag() } else { linux.ReadWriteFlag() }
+        const image = linux.OpenFile(file, flags, 0) else problem {
+            done("", linux.Describe(problem))
+            return
+        }
+        const parameters = sinty.VariantTuple2(sinty.VariantHandle(0), UDisksOption("read-only", sinty.VariantBool(readOnly)))
+        bus.CallPassingDescriptor(UDisksService(), manager.Path, UDisksManager(), "LoopSetup", parameters, image, 2, -1, .None,
+            fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+                match reply {
+                    Some(answer): done(answer.At(0).Text(), "")
+                    None: done("", problem)
+                }
+            })
+        linux.CloseDescriptor(image)
+    }
+}
+
+fn udisksLogical(extended UDisksObject, parts col.Vec<UDisksObject>) col.Vec<UDisksSegment> {
+    const start = extended.Unsigned(UDisksPartition(), "Offset")
+    const end = start + extended.Unsigned(UDisksPartition(), "Size")
+    var inner = start + UDisksAlignment()
+    var found = col.NewVec<UDisksSegment>()
+    parts.Each(fn(index i32, part UDisksObject) void capture(&found, &inner) {
+        discard index
+        if !part.Flag(UDisksPartition(), "IsContained") { return }
+        const offset = part.Unsigned(UDisksPartition(), "Offset")
+        const length = part.Unsigned(UDisksPartition(), "Size")
+        if offset > inner + UDisksAlignment() {
+            var gap = udisksSegment(.None, inner, offset - inner)
+            gap.Logical = true
+            found.Push($gap)
+        }
+        var segment = udisksSegment(.Some(part.Clone()), offset, length)
+        segment.Logical = true
+        found.Push($segment)
+        inner = offset + length
+    })
+    if end > inner + UDisksAlignment() {
+        var gap = udisksSegment(.None, inner, end - inner)
+        gap.Logical = true
+        found.Push($gap)
+    }
+    found
+}
+
+fn udisksInsertLogical(&segments col.Vec<UDisksSegment>, inner col.Vec<UDisksSegment>, holder String) void {
+    var place = 0
+    segments.Each(fn(index i32, segment UDisksSegment) void capture(&place, holder) {
+        if segment.Holds(holder) { place = index }
+    })
+    var index = 0
+    while index < inner.Len() {
+        segments.Insert(place + 1 + index, col.At(inner, index))
+        index += 1
+    }
+}
+
+fn udisksStore(client u64, serial u64, $read Option<UDisksObjects>) bool {
+    const key = format.U64(client)
+    var pending = read
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) bool capture(key, serial, &pending) {
+        var current = false
+        discard table.Edit(key, fn(&state udisksClientState) void capture(&current, serial, &pending) {
+            if state.serial != serial { return }
+            current = true
+            const taken = replace pending with .None
+            match taken {
+                Some(objects): {
+                    state.objects = $objects
+                    state.available = true
+                }
+                None: {
+                    state.objects = udisksNothing()
+                    state.available = false
+                }
+            }
+        })
+        current
+    })
+}
+
+fn udisksEmit(client u64) void {
+    const key = format.U64(client)
+    const taken = udisksClients.Edit(fn(&table col.Map<udisksClientState>) Option<sinty.HandlerBatch> capture(key) {
+        var batch Option<sinty.HandlerBatch> = .None
+        discard table.Edit(key, fn(&state udisksClientState) void capture(&batch) { batch = .Some(state.changed.Take()) })
+        batch
+    })
+    const batch = taken else { return }
+    batch.Call()
+    var restored Option<sinty.HandlerBatch> = .Some($batch)
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, &restored) {
+        discard table.Edit(key, fn(&state udisksClientState) void capture(&restored) {
+            const back = replace restored with .None
+            match back {
+                Some(found): state.changed.Restore($found)
+                None: {}
+            }
+        })
+    })
+}
+
+fn udisksReread(client u64, $done fn() void) void {
+    const key = format.U64(client)
+    const bus = udisksBus(client) else { return }
+    const serial = udisksClients.Edit(fn(&table col.Map<udisksClientState>) u64 capture(key) {
+        var next u64 = 0
+        discard table.Edit(key, fn(&state udisksClientState) void capture(&next) {
+            state.serial += 1
+            next = state.serial
+        })
+        next
+    })
+    ReadUDisks(bus, fn(read Option<UDisksObjects>) void capture(client, serial, $done) {
+        if udisksStore(client, serial, udisksObjectsCopy(read)) { done() }
+    })
+}
+
+fn udisksObjectsCopy(read Option<UDisksObjects>) Option<UDisksObjects> {
+    match read {
+        Some(found): .Some(udisksIndexed(found.root))
+        None: .None
+    }
+}
+
+fn udisksIndexed(root sinty.Variant) UDisksObjects {
+    var index = col.NewMap<i32>()
+    var position = 0
+    while position < root.Len() {
+        index.Set(root.At(position).At(0).Text(), position)
+        position += 1
+    }
+    UDisksObjects { root = root.Copy() index = index }
+}
+
+/// Opens a live view of UDisks2. Done gets the view, or what went wrong when there is no system bus.
+fn OpenUDisks($done fn(Option<UDisksClient>, String) void) void {
+    const bus = sinty.SystemBus() else {
+        done(.None, "The system bus is not available")
+        return
+    }
+    const client = sinty.NewStateId()
+    const key = format.U64(client)
+    var pending Option<udisksClientState> = .Some(udisksClientState {
+        bus = bus objects = udisksNothing() available = false serial = 0 changed = sinty.NewHandlers()
+    })
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, &pending) {
+        const state = replace pending with .None else { return }
+        table.Set(key, $state)
+    })
+    discard WatchUDisks(bus, fn() void capture(client) { udisksReread(client, fn() void capture(client) { udisksEmit(client) }) })
+    udisksReread(client, fn() void capture(client, $done) { done(.Some(UDisksClient { id = client }), "") })
+}
