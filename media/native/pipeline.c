@@ -466,6 +466,13 @@ char *sinty_gst_factory_metadata(void *element, const char *key) {
 
 /* Properties. */
 
+typedef struct {
+    void *type_class;
+    const char *name;
+    int flags;
+    size_t value_type;
+} param_spec_abi;
+
 static void *property_of(void *object, const char *name) {
     return p_g_object_class_find_property(*(void **)object, name);
 }
@@ -482,9 +489,13 @@ int sinty_gst_set_text(void *object, const char *name, const char *value) {
 }
 
 int sinty_gst_set_string(void *object, const char *name, const char *value) {
-    if (property_of(object, name) == NULL)
+    const param_spec_abi *spec = property_of(object, name);
+    if (spec == NULL)
         return 0;
-    p_g_object_set(object, name, value, NULL);
+    if (spec->value_type == TYPE_STRING)
+        p_g_object_set(object, name, value, NULL);
+    else
+        p_gst_util_set_object_arg(object, name, value);
     return 1;
 }
 
