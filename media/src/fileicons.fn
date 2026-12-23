@@ -1,0 +1,364 @@
+package sinty.media
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+/// Tells whether the descriptor of a plugin is installed and the person keeps it on. A plugin that an application ships is on until it is
+/// turned off; any other plugin is off until it is turned on.
+fn IsFilePluginOn(module String) bool {
+    const descriptor = pluginDescriptor(module)
+    if descriptor == "" { return false }
+    const settings = sinty.SafeSettings("dev.sinty.desktop") else { return false }
+    if settings.GetStrv("enabled-plugins").Contains(module) { return true }
+    if settings.GetStrv("disabled-plugins").Contains(module) { return false }
+    pluginOwner(descriptor) != ""
+}
+
+fn pluginOwner(descriptor String) String {
+    const content = fs.ReadTextSync(descriptor, 65536) else { return "" }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        if text.StartsWith(line, "X-Singularity-App=") { return texts.Trim(texts.Slice(line, 18, text.ByteLen(line))) }
+    }
+    ""
+}
+
+/// The folders that hold plugins, in the order they are searched.
+fn pluginFolders() texts.List {
+    var folders = texts.NewList()
+    match gio.GetenvValue("SINGULARITY_PLUGIN_PATH") {
+        Some(value): {
+            const parts = texts.Split(value, 58)
+            var index = 0
+            while index < parts.Len() {
+                folders.Append(parts.At(index))
+                index += 1
+            }
+        }
+        None: {}
+    }
+    match gio.FileReadLink("/proc/self/exe") {
+        Ok(program): {
+            const prefix = gio.PathDirname(gio.PathDirname(program))
+            const names = texts.Fields("share lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu")
+            var index = 0
+            while index < names.Len() {
+                folders.Append(prefix + "/" + names.At(index) + "/singularity/plugins")
+                index += 1
+            }
+        }
+        Err(problem): { discard problem }
+    }
+    folders.Append(gio.XdgUserDataDir() + "/singularity/plugins")
+    const shared = gio.XdgSystemDataDirs()
+    var index = 0
+    while index < shared.Len() {
+        folders.Append(col.TextAt(shared, index) + "/singularity/plugins")
+        index += 1
+    }
+    folders
+}
+
+fn pluginDescriptor(module String) String {
+    const folders = pluginFolders()
+    var index = 0
+    while index < folders.Len() {
+        const path = folders.At(index) + "/" + module + "/" + module + ".plugin"
+        index += 1
+        if gio.FileTest(path, gio.FileTestExists()) { return path }
+    }
+    ""
+}
+
+/// Which program makes the icon of a file.
+enum FileIconKind {
+    Nothing
+    Program
+    Font
+}
+
+/// The icon a file gets from its content: the icon inside a Windows program, or a sample of a font.
+fn FileIconKindOf(path String, contentType String) FileIconKind {
+    if path == "" { return .Nothing }
+    if isProgramFile(path, contentType) && IsFilePluginOn("exe-icon") { return .Program }
+    if sinty.IsFontFile(path, contentType) && IsFilePluginOn("font-previews") { return .Font }
+    .Nothing
+}
+
+fn isProgramFile(path String, contentType String) bool {
+    if text.EndsWith(texts.Lower(path), ".exe") { return true }
+    contentType == "application/x-ms-dos-executable" || contentType == "application/x-msdownload" || contentType == "application/x-dosexec" ||
+        contentType == "application/vnd.microsoft.portable-executable"
+}
+
+/// Makes the icon of a file away from the interface and gives it to done, or .None when the file has none.
+fn LoadFileIcon(kind FileIconKind, path String, size i32, $done fn(Option<sit.Texture>) void) void {
+    match kind {
+        Nothing: done(.None)
+        Font: done(sinty.FontFileIcon(path, if size > 0 { size } else { 48 }))
+        Program: {
+            const file = text.Copy(path)
+            const started = sinty.RunForResult<Option<sinty.ScaledImage>>(
+                fn() Option<sinty.ScaledImage> capture($file) { ProgramIcon(file) },
+                fn(image Option<sinty.ScaledImage>) void capture($done) { done(textureOf(image)) }
+            )
+            discard started
+        }
+    }
+}
+
+/// The largest icon inside a Windows program, kept in the cache folder until the program changes; it blocks, so call it from a worker.
+fn ProgramIcon(path String) Option<sinty.ScaledImage> {
+    const facts = gio.Stat(path) else { return .None }
+    const key = path + "|" + format.I64(facts.Mtime) + "|" + format.I64(facts.Size)
+    const cached = gio.XdgUserCacheDir() + "/singularity-files/exe-icons/" + gio.ComputeChecksumForString(.Md5, key) + ".png"
+    if gio.FileTest(cached, gio.FileTestExists()) {
+        const kept = fs.ReadBytesSync(cached, 67108864) else { return .None }
+        match DecodeThumbnail(kept, 4096) {
+            Some(image): { return .Some(image) }
+            None: {}
+        }
+    }
+    const data = fs.ReadBytesSync(path, 1073741824) else { return .None }
+    const image = programPicture(data) else { return .None }
+    discard gio.MkdirWithParents(gio.PathDirname(cached), 493)
+    const texture = sinty.ScaledImageTexture(image) else { return .Some(image) }
+    discard texture.SaveToPng(cached)
+    .Some(image)
+}
+
+fn peByte(data bytes.Bytes, at u64) u32 {
+    const value = data.At(at) else { return 0 }
+    const narrow = u32.From(value) else { return 0 }
+    narrow
+}
+
+fn peWord(data bytes.Bytes, at u64) u32 { peByte(data, at) | (peByte(data, at + 1) << 8) }
+
+fn peLong(data bytes.Bytes, at u64) u32 { peWord(data, at) | (peWord(data, at + 2) << 16) }
+
+/// A stretch of a file; a size of zero stands for none.
+struct peSpan {
+    at u64
+    size u64
+}
+
+struct peSection {
+    at u64
+    address u64
+    length u64
+}
+
+struct peEntry {
+    at u64
+    folder bool
+    found bool
+}
+
+fn peNothing() peSpan { peSpan { at = 0 size = 0 } }
+
+/// Looks a numbered entry up in a resource folder, or takes the first one when the number is 0.
+fn peLookup(data bytes.Bytes, section peSection, folder u64, wanted u32) peEntry {
+    const none = peEntry { at = 0 folder = false found = false }
+    const base = section.at + folder
+    if base + 16 > section.length { return none }
+    const total = u64.From(peWord(data, base + 12)) + u64.From(peWord(data, base + 14))
+    var index u64 = 0
+    while index < total {
+        const place = base + 16 + index * 8
+        index += 1
+        if place + 8 > section.length { return none }
+        const name = peLong(data, place)
+        const target = peLong(data, place + 4)
+        const named = (name & 2147483648) != 0
+        if wanted == 0 || (!named && name == wanted) {
+            return peEntry { at = u64.From(target & 2147483647) folder = (target & 2147483648) != 0 found = true }
+        }
+    }
+    none
+}
+
+fn peLeaf(data bytes.Bytes, section peSection, entry peEntry) peSpan {
+    const place = section.at + entry.at
+    if place + 8 > section.length { return peNothing() }
+    const address = u64.From(peLong(data, place))
+    const size = u64.From(peLong(data, place + 4))
+    if address + section.at < section.address { return peNothing() }
+    const at = address + section.at - section.address
+    if at + size > section.length { return peNothing() }
+    peSpan { at = at size = size }
+}
+
+fn peResources(data bytes.Bytes) Option<peSection> {
+    const length = data.Len() else { return .None }
+    if length < 64 || peWord(data, 0) != 23117 { return .None }
+    const head = u64.From(peLong(data, 60))
+    if head + 24 > length || peLong(data, head) != 17744 { return .None }
+    const count = u64.From(peWord(data, head + 6))
+    const first = head + 24 + u64.From(peWord(data, head + 20))
+    var index u64 = 0
+    while index < count {
+        const place = first + index * 40
+        index += 1
+        if place + 40 > length { return .None }
+        if peLong(data, place) != 1920168494 || peByte(data, place + 4) != 99 { continue }
+        const at = u64.From(peLong(data, place + 20))
+        if at == 0 { return .None }
+        return .Some(peSection { at = at address = u64.From(peLong(data, place + 12)) length = length })
+    }
+    .None
+}
+
+fn peGroup(data bytes.Bytes, section peSection) peSpan {
+    const kinds = peLookup(data, section, 0, 14)
+    if !kinds.found || !kinds.folder { return peNothing() }
+    const group = peLookup(data, section, kinds.at, 0)
+    if !group.found || !group.folder { return peNothing() }
+    const leaf = peLookup(data, section, group.at, 0)
+    if !leaf.found || leaf.folder { return peNothing() }
+    peLeaf(data, section, leaf)
+}
+
+fn peIcon(data bytes.Bytes, section peSection, icons u64, wanted u32) peSpan {
+    const found = peLookup(data, section, icons, wanted)
+    if wanted == 0 || !found.found || !found.folder { return peNothing() }
+    const leaf = peLookup(data, section, found.at, 0)
+    if !leaf.found || leaf.folder { return peNothing() }
+    const span = peLeaf(data, section, leaf)
+    if span.size > 4194304 { return peNothing() }
+    span
+}
+
+fn sideOf(value u32) u32 { if value == 0 { 256 } else { value } }
+
+fn programPicture(data bytes.Bytes) Option<sinty.ScaledImage> {
+    const section = peResources(data) else { return .None }
+    const group = peGroup(data, section)
+    if group.size < 6 { return .None }
+    const count = u64.From(peWord(data, group.at + 4))
+    if count == 0 || count > 64 { return .None }
+    const icons = peLookup(data, section, 0, 3)
+    if !icons.found || !icons.folder { return .None }
+    var best = peNothing()
+    var most u32 = 0
+    var index u64 = 0
+    while index < count {
+        const place = group.at + 6 + index * 14
+        index += 1
+        if place + 14 > section.length { break }
+        const span = peIcon(data, section, icons.at, peWord(data, place + 12))
+        if span.size == 0 { continue }
+        const weight = sideOf(peByte(data, place)) * sideOf(peByte(data, place + 1)) * 64 + peWord(data, place + 6)
+        if weight > most {
+            most = weight
+            best = span
+        }
+    }
+    if best.size == 0 { return .None }
+    const picture = data.Slice(best.at, best.at + best.size) else { return .None }
+    DecodeIconImage(picture)
+}
+
+struct iconShape {
+    width u64
+    height u64
+    depth u64
+    colors u64
+    palette u64
+    rows u64
+    stride u64
+}
+
+/// Decodes one image of an icon file: PNG data, or a bitmap without its file header.
+fn DecodeIconImage(data bytes.Bytes) Option<sinty.ScaledImage> {
+    if peLong(data, 0) == 1196314761 { return DecodeThumbnail(data, 4096) }
+    const shape = iconShapeOf(data) else { return .None }
+    const pixels = iconPixels(data, shape) else { return .None }
+    const width = i32.From(shape.width) else { return .None }
+    const height = i32.From(shape.height) else { return .None }
+    .Some(sinty.ScaledImageFromPixels(width, height, $pixels, shape.width * 4))
+}
+
+fn iconShapeOf(data bytes.Bytes) Option<iconShape> {
+    const length = data.Len() else { return .None }
+    const head = u64.From(peLong(data, 0))
+    if length < 40 || head < 40 || peLong(data, 16) != 0 { return .None }
+    const width = u64.From(peLong(data, 4))
+    const height = u64.From(peLong(data, 8)) / 2
+    const depth = u64.From(peWord(data, 14))
+    if width == 0 || height == 0 || width > 1024 || height > 1024 { return .None }
+    if depth != 1 && depth != 4 && depth != 8 && depth != 24 && depth != 32 { return .None }
+    const used = u64.From(peLong(data, 32))
+    const known u64 = if depth > 8 { 0 } else { if used != 0 { used } else { u64.From(1) << depth } }
+    if known > 256 { return .None }
+    const stride = (width * depth + 31) / 32 * 4
+    const rows = head + known * 4
+    if rows + stride * height > length { return .None }
+    .Some(iconShape { width = width height = height depth = depth colors = known palette = head rows = rows stride = stride })
+}
+
+/// The color of one pixel as blue, green, red and alpha, from the lowest byte up.
+fn iconColor(data bytes.Bytes, shape iconShape, row u64, column u64) u32 {
+    if shape.depth == 32 { return peLong(data, row + column * 4) }
+    if shape.depth == 24 { return peWord(data, row + column * 3) | (peByte(data, row + column * 3 + 2) << 16) | 4278190080 }
+    const bit = column * shape.depth
+    const value = peByte(data, row + bit / 8)
+    const shift = 8 - shape.depth - bit % 8
+    const mask = (u64.From(1) << shape.depth) - 1
+    const index = (u64.From(value) >> shift) & mask
+    if index >= shape.colors { return 4278190080 }
+    (peLong(data, shape.palette + index * 4) & 16777215) | 4278190080
+}
+
+fn hasAlpha(data bytes.Bytes, shape iconShape) bool {
+    if shape.depth != 32 { return false }
+    var at u64 = 0
+    while at < shape.width * shape.height {
+        if peByte(data, shape.rows + at * 4 + 3) != 0 { return true }
+        at += 1
+    }
+    false
+}
+
+fn iconPixels(data bytes.Bytes, shape iconShape) Option<own bytes.Bytes> {
+    const length = data.Len() else { return .None }
+    const alpha = hasAlpha(data, shape)
+    const cover = shape.rows + shape.stride * shape.height
+    const coverStride = (shape.width + 31) / 32 * 4
+    const covered = cover + coverStride * shape.height <= length
+    const opened = bytes.NewBuilder(shape.width * shape.height * 4) else { return .None }
+    var pixels = opened
+    var line u64 = 0
+    while line < shape.height {
+        const turned = shape.height - 1 - line
+        line += 1
+        var column u64 = 0
+        while column < shape.width {
+            const color = iconColor(data, shape, shape.rows + turned * shape.stride, column)
+            var opacity = color >> 24
+            if !alpha {
+                const bits = peByte(data, cover + turned * coverStride + column / 8)
+                const shift = 7 - column % 8
+                const hidden = covered && ((u64.From(bits) >> shift) & 1) != 0
+                opacity = if hidden { 0 } else { 255 }
+            }
+            column += 1
+            discard pixels.WriteByte(u64.From((color >> 16) & 255))
+            discard pixels.WriteByte(u64.From((color >> 8) & 255))
+            discard pixels.WriteByte(u64.From(color & 255))
+            discard pixels.WriteByte(u64.From(opacity))
+        }
+    }
+    const made = pixels.Finish() else { return .None }
+    .Some(made)
+}

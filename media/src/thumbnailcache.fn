@@ -1,0 +1,176 @@
+package sinty.media
+
+import sinty
+import sinty.system
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn folderBits() i32 { 448 }
+
+fn privateBits() i32 { 384 }
+
+/// Turns encoded image data into pixels, scaled down so the longer side is at most pixels; 0 keeps the size.
+fn DecodeThumbnail(data bytes.Bytes, pixels i32) Option<sinty.ScaledImage> {
+    const source = sit.NewTextureFromBytes(data) else { return .None }
+    pixelsOf(source, pixels)
+}
+
+fn pixelsOf(source sit.Texture, pixels i32) Option<sinty.ScaledImage> {
+    const width = source.GetWidth()
+    const height = source.GetHeight()
+    if width <= 0 || height <= 0 return .None
+    const size = if pixels > 0 {
+        system.ThumbnailScale(width, height, pixels)
+    } else {
+        system.PixelSize { Width = width Height = height }
+    }
+    var shown = source
+    if size.Width != width || size.Height != height {
+        const scaled = source.Scaled(size.Width, size.Height) else { return .None }
+        shown = scaled
+    }
+    const rows = shown.Download(.R8G8B8A8) else { return .None }
+    const sit.DownloadedPixels { Data Stride } = rows
+    .Some(sinty.ScaledImageFromPixels(size.Width, size.Height, $Data, Stride))
+}
+
+/// Scales an image down so its longer side is at most pixels.
+fn ScaleThumbnail(image sinty.ScaledImage, pixels i32) Option<sinty.ScaledImage> {
+    const texture = sinty.ScaledImageTexture(image) else { return .None }
+    pixelsOf(texture, pixels)
+}
+
+/// The thumbnail of an address that is valid for a modification time in seconds: the smallest one holding pixels, else the largest.
+fn LoadCachedThumbnail(uri String, mtime i64, pixels i32) Option<sinty.ScaledImage> {
+    var id = uri + "\n" + format.I64(mtime) + "\n" + format.I32(pixels)
+    var index = 0
+    while index < 4 {
+        match gio.Stat(system.ThumbnailPath(uri, system.ThumbnailSizeAt(index))) {
+            Ok(info): {
+                id = id + "\n" + format.I64(info.Mtime) + "." + format.U32(info.MtimeNsec / 1000) + ":" + format.U64(info.Size)
+            }
+            Err(_): { id = id + "\n-" }
+        }
+        index += 1
+    }
+    const address = text.Copy(uri)
+    const packed = sinty.SharedCompute().Call(
+        3,
+        sinty.ComputeKey("thumbnail-cache", bytes.FromText(id)),
+        fn() own bytes.Bytes capture($address, mtime, pixels) {
+            const found = readCached(address, mtime, pixels) else { return bytes.FromText("") }
+            sinty.PackScaledImage(found)
+        }
+    )
+    sinty.UnpackScaledImage(packed)
+}
+
+fn readCached(uri String, mtime i64, pixels i32) Option<sinty.ScaledImage> {
+    const start = system.ThumbnailSizeIndex(system.ThumbnailSizeFor(pixels))
+    var index = start
+    while index < 4 {
+        match readValid(system.ThumbnailPath(uri, system.ThumbnailSizeAt(index)), uri, mtime) {
+            Some(image): { return .Some(image) }
+            None: {}
+        }
+        index += 1
+    }
+    index = start - 1
+    while index >= 0 {
+        match readValid(system.ThumbnailPath(uri, system.ThumbnailSizeAt(index)), uri, mtime) {
+            Some(image): { return .Some(image) }
+            None: {}
+        }
+        index -= 1
+    }
+    .None
+}
+
+fn readValid(path String, uri String, mtime i64) Option<sinty.ScaledImage> {
+    if !gio.FileTest(path, gio.FileTestIsRegular()) return .None
+    const data = gio.FileGetContents(path) else { return .None }
+    if !validFor(data, uri, mtime) return .None
+    DecodeThumbnail(data, 0)
+}
+
+fn validFor(data bytes.Bytes, uri String, mtime i64) bool {
+    const address = PngText(data, "Thumb::URI") else { return false }
+    const time = PngText(data, "Thumb::MTime") else { return false }
+    address == uri && time == format.I64(mtime)
+}
+
+/// Stores an image as the thumbnail of an address at each size up to largest, and always at 128 and 256 pixels.
+fn SaveThumbnail(image sinty.ScaledImage, uri String, mtime i64, mime Option<String>, largest system.ThumbnailSize) bool {
+    const last = system.ThumbnailSizeIndex(largest)
+    var complete = true
+    var index = 0
+    while index < 4 && (index < 2 || index <= last) {
+        const size = system.ThumbnailSizeAt(index)
+        const written = match ScaleThumbnail(image, size.Pixels()) {
+            Some(scaled): writeThumbnail(scaled, system.ThumbnailPath(uri, size), uri, mtime, mime)
+            None: false
+        }
+        complete = complete && written
+        index += 1
+    }
+    complete
+}
+
+/// Records that an application can make no thumbnail for an address at a modification time.
+fn SaveThumbnailFailure(app String, uri String, mtime i64) bool {
+    const marker = sinty.ScaledImageFromPixels(1, 1, $emptyPixel(), 4)
+    writeThumbnail(marker, system.ThumbnailFailurePath(app, uri), uri, mtime, .None)
+}
+
+fn emptyPixel() own bytes.Bytes {
+    const opened = bytes.NewBuilder(4) else { return bytes.FromText("") }
+    var made = opened
+    var index = 0
+    while index < 4 {
+        discard made.WriteByte(0)
+        index += 1
+    }
+    const pixel = made.Finish() else { return bytes.FromText("") }
+    pixel
+}
+
+/// Tells whether an application recorded a failure for an address that is still valid.
+fn HasThumbnailFailed(app String, uri String, mtime i64) bool {
+    const path = system.ThumbnailFailurePath(app, uri)
+    if !gio.FileTest(path, gio.FileTestIsRegular()) return false
+    const data = gio.FileGetContents(path) else { return false }
+    validFor(data, uri, mtime)
+}
+
+fn writeThumbnail(image sinty.ScaledImage, path String, uri String, mtime i64, mime Option<String>) bool {
+    if gio.MkdirWithParents(gio.PathDirname(path), folderBits()) != 0 return false
+    const texture = sinty.ScaledImageTexture(image) else { return false }
+    const png = texture.SaveToPngBytes() else { return false }
+    var entries = texts.NewList()
+    entries.Append("Thumb::URI")
+    entries.Append(text.Copy(uri))
+    entries.Append("Thumb::MTime")
+    entries.Append(format.I64(mtime))
+    entries.Append("Software")
+    entries.Append("Singularity")
+    match mime {
+        Some(kind): {
+            entries.Append("Thumb::Mimetype")
+            entries.Append(text.Copy(kind))
+        }
+        None: {}
+    }
+    const marked = PngWithText(png, entries) else { return false }
+    const temporary = path + "." + gio.UuidStringRandom() + ".tmp"
+    match gio.FileSetContentsFull(temporary, marked, gio.FileSetContentsFlagsConsistent(), privateBits()) {
+        Ok: {}
+        Err(_): { return false }
+    }
+    if gio.Rename(temporary, path) == 0 return true
+    discard gio.Unlink(temporary)
+    false
+}
