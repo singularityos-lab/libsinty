@@ -1,0 +1,218 @@
+package sinty.services
+
+import linux
+import sit
+import sit.gio
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+struct relay {
+    toHost Option<CollabFileShare>
+    toGuest Option<CollabFileShare>
+    result String
+    stored String
+}
+
+@threadlocal
+var relayed relay = relay { toHost = .None toGuest = .None result = "" stored = "" }
+
+fn relayTo(host bool, data String) void {
+    var share u64 = 0
+    relayed.With(fn(held relay) void capture(&share, host) {
+        const wanted = if host { held.toHost } else { held.toGuest }
+        match wanted {
+            Some(found): { share = found.Id }
+            None: {}
+        }
+    })
+    CollabFileShare { Id = share }.Handle(if host { "Guest" } else { "Host" }, data)
+}
+
+fn noteResult(value String) void {
+    relayed.Edit(fn(&held relay) void capture(value) { held.result = held.result + text.Copy(value) })
+}
+
+fn takenResult() String {
+    relayed.Edit(fn(&held relay) String { replace held.result with "" })
+}
+
+fn storedUpload() String {
+    var stored = ""
+    relayed.With(fn(held relay) void capture(&stored) { stored = text.Copy(held.stored) })
+    stored
+}
+
+fn linkedShares() [2]CollabFileShare {
+    const host = NewCollabFileShare(fn(data String) void { relayTo(false, data) })
+    const guest = NewCollabFileShare(fn(data String) void { relayTo(true, data) })
+    relayed.Edit(fn(&held relay) void capture(host, guest) {
+        held.toHost = .Some(host)
+        held.toGuest = .Some(guest)
+        held.result = ""
+        held.stored = ""
+    })
+    [host, guest]
+}
+
+fn scratchFolder(name String) String {
+    const folder = gio.GetTmpDir() + "/collab-" + name + "-" + gio.UuidStringRandom()
+    discard gio.MkdirWithParents(folder, 448)
+    folder
+}
+
+fn put(path String, content String) void {
+    const data = bytes.FromText(content)
+    match gio.FileSetContentsFull(path, data, 0, 384) {
+        Ok: {}
+        Err(problem): fail(problem.Message)
+    }
+}
+
+fn contentOf(path String) String {
+    const read = gio.FileGetContents(path) else { return "(missing)" }
+    const content = read.Text() else { return "(not text)" }
+    content
+}
+
+fn resultText(problem Option<CollabFileProblem>) String {
+    match problem {
+        None: "ok;"
+        Some(found): {
+            if found.Refused return "refused;"
+            if found.Cancelled return "cancelled;"
+            "failed;"
+        }
+    }
+}
+
+fn drainFiles() void {
+    var turns = 0
+    while turns < 40 {
+        discard sit.Iterate(false)
+        turns += 1
+    }
+}
+
+test "shared paths stay inside the folder" {
+    expect(CollabValidPath("a/b.txt"))
+    expect(!CollabValidPath("../a"))
+    expect(!CollabValidPath("a/../../b"))
+    expect(!CollabValidPath("/etc/passwd"))
+    expect(!CollabValidPath("a//b"))
+    expect(!CollabValidPath(""))
+}
+
+test "files travel whole, and only those of the folder" {
+    const shares = linkedShares()
+    const host = CollabFileShare { Id = shares[0].Id }
+    const guest = CollabFileShare { Id = shares[1].Id }
+    const folder = scratchFolder("host")
+    const away = scratchFolder("guest")
+    var pieces = texts.NewList()
+    var line = 0
+    while line < 26216 {
+        pieces.Append("0123456789abcd\n")
+        line += 1
+    }
+    const big = texts.Join(pieces, "") + "and a tail"
+    expect(text.ByteLen(big) > 2 * CollabFileChunk())
+    discard gio.MkdirWithParents(folder + "/docs", 448)
+    put(folder + "/docs/plan.txt", big)
+    put(folder + "/empty.txt", "")
+    put(away + "/secret", "outside")
+    match linux.SymbolicLink(away + "/secret", folder + "/link") {
+        Ok: {}
+        Err(problem): fail(linux.Describe(problem))
+    }
+    host.Serve(folder)
+    discard guest.Fetch("docs/plan.txt", away + "/plan.txt", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(takenResult() == "ok;")
+    discard guest.Fetch("empty.txt", away + "/empty.txt", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(takenResult() == "ok;")
+    discard guest.Fetch("link", away + "/link", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    discard guest.Fetch("docs", away + "/docs", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(takenResult() == "refused;refused;")
+    expect(!gio.FileTest(away + "/link", gio.FileTestExists()))
+    expect(contentOf(away + "/plan.txt") == big)
+    expect(contentOf(away + "/empty.txt") == "")
+    discard host.ConnectUploaded(fn(arrival CollabFileArrival) void {
+        relayed.Edit(fn(&held relay) void capture(arrival) { held.stored = arrival.Author + ":" + arrival.Path })
+    })
+    discard guest.Upload(away + "/plan.txt", "inbox/plan.txt", false, fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(takenResult() == "ok;" && storedUpload() == "")
+    host.SetAcceptUploads(true)
+    discard guest.Upload(away + "/plan.txt", "inbox/plan.txt", false, fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(takenResult() == "ok;" && storedUpload() == "Guest:inbox/plan.txt")
+    expect(contentOf(folder + "/inbox/plan.txt") == big)
+    discard guest.Upload(away + "/empty.txt", "inbox/plan.txt", false, fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(contentOf(folder + "/inbox/plan.txt") == big && contentOf(folder + "/inbox/plan (2).txt") == "")
+    host.Release()
+    guest.Release()
+    discard fs.RemoveTree(folder, 1000, 10)
+    discard fs.RemoveTree(away, 1000, 10)
+}
+
+test "a single shared file hides the others beside it" {
+    const shares = linkedShares()
+    const host = CollabFileShare { Id = shares[0].Id }
+    const guest = CollabFileShare { Id = shares[1].Id }
+    const folder = scratchFolder("single")
+    put(folder + "/book.pdf", "%PDF-1.7 tiny")
+    put(folder + "/private.txt", "secret")
+    host.ServeFile(folder + "/book.pdf", "Shared Book.pdf")
+    discard guest.Fetch("Shared Book.pdf", folder + "/a.pdf", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    discard guest.Fetch("private.txt", folder + "/b.txt", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    drainFiles()
+    expect(takenResult() == "ok;refused;")
+    expect(contentOf(folder + "/a.pdf") == "%PDF-1.7 tiny")
+    host.Release()
+    guest.Release()
+    discard fs.RemoveTree(folder, 1000, 10)
+}
+
+test "a cancelled transfer leaves nothing behind" {
+    const share = NewCollabFileShare(fn(data String) void { discard data })
+    const id = share.Fetch("a.txt", "/nonexistent/a.txt", fn(problem Option<CollabFileProblem>) void { noteResult(resultText(problem)) })
+    share.Cancel(id)
+    share.Cancel(id)
+    expect(takenResult() == "cancelled;")
+    share.Release()
+}
+
+test "people who play together agree on the moment" {
+    const play = NewCollabPlayTogether("Video", "Film", true)
+    expect(play.Current().IsNone())
+    play.Report(false, 42000, 1.0)
+    match play.Current() {
+        Some(now): expect(!now.Playing && now.Position == 42000)
+        None: fail("the state was not kept")
+    }
+    play.Report(true, 1000, 2.0)
+    gio.Usleep(300000)
+    match play.Current() {
+        Some(now): expect(now.Playing && now.Rate == 2.0 && now.Position >= 1550 && now.Position <= 1900)
+        None: fail("the state was not kept")
+    }
+    play.Report(true, 1700, 2.0)
+    match play.Current() {
+        Some(now): expect(now.Position >= 1550 && now.Position <= 1900)
+        None: fail("the state was not kept")
+    }
+    expect(!CollabNeedsSeek(10000, 10800))
+    expect(CollabNeedsSeek(10000, 12000))
+    expect(CollabIsRemoteUri("https://example.org/a.mp4"))
+    expect(!CollabIsRemoteUri("file:///home/a.mp4"))
+    expect(!play.HasMedia())
+    expect(play.SetMedia("https://example.org/a.mp4", "Film") == "")
+    expect(play.HasMedia() && play.MediaTitle() == "Film")
+    play.Release()
+}

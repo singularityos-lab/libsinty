@@ -1,0 +1,365 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sit.gio
+import reals
+import std.format
+import std.json as tree
+import std.text
+import texts
+import xdg
+
+/// How far two players may drift before one follows the other, in milliseconds.
+fn CollabPlayDrift() i64 { 1200 }
+
+/// What everybody plays.
+struct CollabPlayback {
+    Playing bool
+    Position i64
+    Rate f64
+    Author String
+}
+
+struct playState {
+    session CollabSession
+    media CollabDocument
+    state CollabDocument
+    files CollabFileShare
+    hosting bool
+    readOnly bool
+    title String
+    rawId i32
+    remote sinty.HandlersOf<CollabPlayback>
+    mediaChanged sinty.Handlers
+    ended sinty.Handlers
+}
+
+@threadlocal
+var playTogethers col.Map<playState> = col.NewMap<playState>()
+
+fn playChange(id u64, change fn(&playState) void) void {
+    const key = format.U64(id)
+    playTogethers.Edit(fn(&table col.Map<playState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state playState) void capture(change) { change(&state) })
+    })
+}
+
+fn playValue(document CollabDocument, key String) String {
+    const value = document.Get(key) else { return "" }
+    value
+}
+
+fn playEmit(id u64, take fn(&playState) sinty.HandlerBatch) void {
+    var taken Option<sinty.HandlerBatch> = .None
+    playChange(id, fn(&state playState) void capture(&taken, take) { taken = .Some(take(&state)) })
+    const found = replace taken with .None
+    const batch = found else { return }
+    batch.Call()
+}
+
+/// Tells whether an address is on the web.
+fn CollabIsRemoteUri(uri String) bool {
+    text.StartsWith(uri, "http://") || text.StartsWith(uri, "https://")
+}
+
+/// Tells whether a player is too far from the others.
+fn CollabNeedsSeek(local i64, shared i64) bool {
+    const apart = if local > shared { local - shared } else { shared - local }
+    apart > CollabPlayDrift()
+}
+
+/// Plays the same media at the same moment with the people of a session.
+struct CollabPlayTogether {
+    Id u64
+    Session CollabSession
+    media CollabDocument
+    state CollabDocument
+    files CollabFileShare
+
+    /// Tells whether this computer started the session.
+    fn Hosting(self) bool {
+        var hosting = false
+        playChange(self.Id, fn(&state playState) void capture(&hosting) { hosting = state.hosting })
+        hosting
+    }
+
+    /// Tells whether this person may only watch.
+    fn ReadOnly(self) bool {
+        var readOnly = false
+        playChange(self.Id, fn(&state playState) void capture(&readOnly) { readOnly = state.readOnly })
+        readOnly
+    }
+
+    /// Returns the title of what plays.
+    fn MediaTitle(self) String {
+        var title = ""
+        playChange(self.Id, fn(&state playState) void capture(&title) { title = text.Copy(state.title) })
+        title
+    }
+
+    fn setTitle(self, title String) void {
+        playChange(self.Id, fn(&state playState) void capture(title) { state.title = text.Copy(title) })
+    }
+
+    /// Chooses what everybody plays and returns what went wrong, or empty.
+    fn SetMedia(self, uri String, title String) String {
+        self.setTitle(title)
+        if CollabIsRemoteUri(uri) {
+            self.media.Set("uri", uri)
+            self.media.Remove("name")
+        } else {
+            const path = sinty.PathFromUri(uri)
+            if path == "" return i18n.Tr("This media cannot be shared")
+            const base = pathName(path)
+            const name = if CollabValidPath(base) { base } else { "media" }
+            self.files.ServeFile(path, name)
+            self.media.Remove("uri")
+            self.media.Set("name", name)
+        }
+        self.media.Set("title", title)
+        const version = sinty.TryParseInt64(playValue(self.media, "v")) else { 0 }
+        self.media.Set("v", format.I64(version + 1))
+        ""
+    }
+
+    /// Joins a session another person started.
+    fn Join(self, session String, snapshot String, role String, hostName String) void {
+        playChange(self.Id, fn(&state playState) void capture(role) { state.readOnly = text.Equal(role, "view") })
+        self.Session.Model().Load(snapshot)
+        self.setTitle(playValue(self.media, "title"))
+        self.Session.Join(session, hostName)
+    }
+
+    /// Tells whether there is something to play.
+    fn HasMedia(self) bool { self.media.Get("uri").IsSome() || self.media.Get("name").IsSome() }
+
+    /// Gets what plays, copying the file here when it is one; the callback gets its address, or what went wrong.
+    fn FetchMedia(self, $done fn(String, Option<CollabFileProblem>) void) String {
+        match self.media.Get("uri") {
+            Some(uri): {
+                if CollabIsRemoteUri(uri) {
+                    done(uri, .None)
+                    return ""
+                }
+                done("", .Some(fileProblem(false, i18n.Tr("The shared media has an invalid address"))))
+                return ""
+            }
+            None: {}
+        }
+        const name = playValue(self.media, "name")
+        if !CollabValidPath(name) || text.Contains(name, "/") {
+            done("", .Some(fileProblem(false, i18n.Tr("Nothing is playing"))))
+            return ""
+        }
+        const folder = xdg.CacheHome() + "/singularity/play-together/" + self.Session.Id()
+        discard gio.MkdirWithParents(folder, 448)
+        const target = folder + "/" + name
+        const part = folder + "/." + name + ".part"
+        const partial = text.Copy(part)
+        self.files.Fetch(name, part, fn(problem Option<CollabFileProblem>) void capture($done, $target, $partial) {
+            if problem.IsSome() {
+                done("", problem)
+                return
+            }
+            if gio.Rename(partial, target) != 0 {
+                done("", .Some(fileProblem(false, i18n.Tr("Nothing is playing"))))
+                return
+            }
+            done(gio.FilenameToUri(target), .None)
+        })
+    }
+
+    /// Stops getting the media.
+    fn CancelFetch(self, transfer String) void {
+        if transfer != "" { self.files.Cancel(transfer) }
+    }
+
+    /// Connects a handler called while the media is copied.
+    fn ConnectProgress(self, $handler fn(CollabFileProgress) void) i32 { self.files.ConnectProgress($handler) }
+
+    /// Removes a handler added with ConnectProgress.
+    fn DisconnectProgress(self, id i32) void { self.files.DisconnectProgress(id) }
+
+    /// Tells the others what this player does, unless they already know.
+    fn Report(self, playing bool, position i64, rate f64) void {
+        if self.ReadOnly() && !self.Hosting() return
+        match self.Current() {
+            Some(known): {
+                if known.Playing == playing && known.Rate == rate && !CollabNeedsSeek(position, known.Position) return
+            }
+            None: {}
+        }
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("p")
+        writer.AddBooleanValue(playing)
+        writer.SetMemberName("pos")
+        writer.AddIntValue(position)
+        writer.SetMemberName("t")
+        writer.AddIntValue(gio.GetRealTime() / 1000)
+        writer.SetMemberName("r")
+        writer.AddDoubleValue(rate)
+        writer.EndObject()
+        self.state.Set("s", writer.Text())
+    }
+
+    /// Returns what everybody should be playing now.
+    fn Current(self) Option<CollabPlayback> {
+        const saved = self.state.Get("s") else { return .None }
+        const decoded = CollabDecode(saved) else { return .None }
+        var fields = $decoded
+        const playing = sjson.TakeBool(&fields, "p", false)
+        const time = sjson.TakeInt(&fields, "t", 0)
+        var position = sjson.TakeInt(&fields, "pos", 0)
+        const rate = playRate(&fields)
+        if playing {
+            const elapsed = gio.GetRealTime() / 1000 - time
+            if elapsed > 0 && elapsed < 86400000 { position += reals.Whole(reals.Of(elapsed) * rate) }
+        }
+        .Some(CollabPlayback { Playing = playing Position = position Rate = rate Author = "" })
+    }
+
+    fn emitState(self, author String) void {
+        const known = self.Current() else { return }
+        var taken Option<sinty.HandlerBatchOf<CollabPlayback>> = .None
+        playChange(self.Id, fn(&state playState) void capture(&taken) { taken = .Some(state.remote.Take()) })
+        const found = replace taken with .None
+        const batch = found else { return }
+        batch.Call(CollabPlayback { Playing = known.Playing Position = known.Position Rate = known.Rate Author = text.Copy(author) })
+    }
+
+    /// Ends the session and forgets it.
+    fn Stop(self, $done fn() void) void {
+        const together = self.Clone()
+        self.Session.Stop(fn() void capture(together, $done) {
+            together.close()
+            done()
+        })
+    }
+
+    fn close(self) void {
+        var rawId = -1
+        playChange(self.Id, fn(&state playState) void capture(&rawId) {
+            rawId = state.rawId
+            state.rawId = -1
+        })
+        if rawId >= 0 { CollabClientDefault().DisconnectRaw(rawId) }
+    }
+
+    /// Returns another handle of the same session.
+    fn Clone(self) CollabPlayTogether {
+        CollabPlayTogether {
+            Id = self.Id
+            Session = self.Session.Clone()
+            media = CollabDocument { Shared = self.media.Shared }
+            state = CollabDocument { Shared = self.state.Shared }
+            files = CollabFileShare { Id = self.files.Id }
+        }
+    }
+
+    /// Adds a handler called when another person plays, pauses or seeks.
+    fn ConnectRemoteState(self, $handler fn(CollabPlayback) void) i32 {
+        var id = -1
+        var pending Option<fn(CollabPlayback) void> = .Some(handler)
+        playChange(self.Id, fn(&state playState) void capture(&id, &pending) {
+            const run = replace pending with .None else { return }
+            id = state.remote.Add($run)
+        })
+        id
+    }
+
+    /// Adds a handler called when another person chooses something else to play.
+    fn ConnectMediaChanged(self, $handler fn() void) i32 {
+        var id = -1
+        var pending Option<fn() void> = .Some(handler)
+        playChange(self.Id, fn(&state playState) void capture(&id, &pending) {
+            const run = replace pending with .None else { return }
+            id = state.mediaChanged.Add($run)
+        })
+        id
+    }
+
+    /// Adds a handler called when the session is over.
+    fn ConnectEnded(self, $handler fn() void) i32 {
+        var id = -1
+        var pending Option<fn() void> = .Some(handler)
+        playChange(self.Id, fn(&state playState) void capture(&id, &pending) {
+            const run = replace pending with .None else { return }
+            id = state.ended.Add($run)
+        })
+        id
+    }
+
+    /// Forgets the session.
+    fn Release(self) void {
+        self.close()
+        self.files.Release()
+        self.Session.Release()
+        const key = format.U64(self.Id)
+        playTogethers.Edit(fn(&table col.Map<playState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+fn playRate(&fields tree.Object) f64 {
+    const held = fields.Take("r") else { return 1.0 }
+    sjson.DoubleOf(held)
+}
+
+/// Creates a session to play a kind of media with others.
+fn NewCollabPlayTogether(kind String, title String, hosting bool) CollabPlayTogether {
+    const id = sinty.NewStateId()
+    const record = NewCollabRecord()
+    const media = NewCollabDocument()
+    const state = NewCollabDocument()
+    record.Add("media", media.Shared)
+    record.Add("state", state.Shared)
+    const session = NewCollabSession(kind, title, record.Shared)
+    const sender = session.Clone()
+    const files = NewCollabFileShare(fn(data String) void capture(sender) {
+        const live = sender.Id()
+        if live != "" { CollabClientDefault().Whisper(live, data) }
+    })
+    const together = CollabPlayTogether { Id = id Session = session media = media state = state files = files }
+    const receiver = together.Clone()
+    const rawId = CollabClientDefault().ConnectRaw(fn(live String, author String, data String) void capture(receiver) {
+        if live != "" && live == receiver.Session.Id() { receiver.files.Handle(author, data) }
+    })
+    const kept = together.Clone()
+    const CollabPlayTogether { Id as keptId Session as keptSession media as keptMedia state as keptState files as keptFiles } = kept
+    discard keptId
+    var pending Option<playState> = .Some(playState {
+        session = keptSession
+        media = keptMedia
+        state = keptState
+        files = keptFiles
+        hosting = hosting
+        readOnly = false
+        title = ""
+        rawId = rawId
+        remote = sinty.NewHandlersOf<CollabPlayback>()
+        mediaChanged = sinty.NewHandlers()
+        ended = sinty.NewHandlers()
+    })
+    playTogethers.Edit(fn(&table col.Map<playState>) void capture(&pending, id) {
+        const held = replace pending with .None else { return }
+        table.Set(format.U64(id), $held)
+    })
+    const watcher = together.Clone()
+    discard media.ConnectChanged(fn(event CollabChange) void capture(watcher) {
+        watcher.setTitle(playValue(watcher.media, "title"))
+        if event.Key == "v" { playEmit(watcher.Id, fn(&held playState) sinty.HandlerBatch { held.mediaChanged.Take() }) }
+    })
+    const follower = together.Clone()
+    discard state.ConnectChanged(fn(event CollabChange) void capture(follower) {
+        if event.Key == "s" { follower.emitState(event.Author) }
+    })
+    const closing = together.Clone()
+    discard session.ConnectClosed(fn() void capture(closing) {
+        closing.close()
+        playEmit(closing.Id, fn(&held playState) sinty.HandlerBatch { held.ended.Take() })
+    })
+    together
+}

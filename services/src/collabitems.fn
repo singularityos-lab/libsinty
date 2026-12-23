@@ -1,0 +1,342 @@
+package sinty.services
+
+import sinty.collections as col
+import sinty.json as sjson
+import std.json as tree
+import std.format
+import std.text
+import texts
+
+/// One character of a shared text; deleted ones stay to place later edits.
+struct collabItem {
+    Time i64
+    Site i32
+    Content String
+    Deleted bool
+}
+
+struct collabInsertion {
+    Offset i32
+    Content String
+    Latest i64
+}
+
+fn collabContinues(code u64) bool { code >= 128 && code < 192 }
+
+fn collabCharacterSize(code u64) u64 {
+    if code < 192 return 1
+    if code < 224 return 2
+    if code < 240 return 3
+    4
+}
+
+fn collabCharacters(value String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const size = text.ByteLen(value)
+    var at u64 = 0
+    while at < size {
+        const end = at + collabCharacterSize(texts.ByteAt(value, at))
+        result.Push(texts.Slice(value, at, end))
+        at = end
+    }
+    result
+}
+
+fn collabItemKey(time i64, site String) String {
+    format.I64(time) + "@" + site
+}
+
+/// The characters of a shared text in the order every person sees them.
+struct collabItems {
+    held col.Vec<collabItem>
+    sites col.Vec<String>
+    seenDeletes col.Map<bool>
+
+    fn siteIndex(&self, site String) i32 {
+        const known = self.knownSite(site)
+        if known >= 0 return known
+        self.sites.Push(text.Copy(site))
+        self.sites.Len() - 1
+    }
+
+    fn knownSite(self, site String) i32 {
+        var found = -1
+        self.sites.Each(fn(index i32, known String) void capture(&found, site) {
+            if found < 0 && text.Equal(known, site) { found = index }
+        })
+        found
+    }
+
+    fn content(self) String {
+        var builder = text.NewBuilder()
+        self.held.Each(fn(index i32, item collabItem) void capture(&builder) {
+            discard index
+            if !item.Deleted { discard builder.Write(item.Content) }
+        })
+        const joined = builder.Finish() else { "" }
+        joined
+    }
+
+    fn length(self) i32 { self.visibleBefore(self.held.Len()) }
+
+    fn visibleBefore(self, limit i32) i32 {
+        var count = 0
+        self.held.Each(fn(index i32, item collabItem) void capture(&count, limit) {
+            if index < limit && !item.Deleted { count += 1 }
+        })
+        count
+    }
+
+    fn indexOfVisible(self, offset i32) i32 {
+        if offset <= 0 return -1
+        var seen = 0
+        var found = self.held.Len() - 1
+        self.held.Each(fn(index i32, item collabItem) void capture(&seen, &found, offset) {
+            if item.Deleted return
+            seen += 1
+            if seen == offset { found = index }
+        })
+        found
+    }
+
+    fn find(self, time i64, site String) i32 {
+        const place = self.knownSite(site)
+        var found = -2
+        if place < 0 return found
+        self.held.Each(fn(index i32, item collabItem) void capture(&found, time, place) {
+            if found < 0 && item.Time == time && item.Site == place { found = index }
+        })
+        found
+    }
+
+    fn splice(&self, at i32, $fresh col.Vec<collabItem>) void {
+        var tail = col.NewVec<collabItem>()
+        while self.held.Len() > at {
+            const item = self.held.Pop() else { break }
+            tail.Push($item)
+        }
+        var added = $fresh
+        added.Reverse()
+        while added.Len() > 0 {
+            const item = added.Pop() else { break }
+            self.held.Push($item)
+        }
+        while tail.Len() > 0 {
+            const item = tail.Pop() else { break }
+            self.held.Push($item)
+        }
+    }
+
+    /// Inserts characters typed here and returns the edit to send.
+    fn insert(&self, offset i32, value String, first i64, site String) String {
+        const at = self.indexOfVisible(offset)
+        var afterTime i64 = 0
+        var afterSite = 0
+        if at >= 0 {
+            self.held.Visit(at, fn(item collabItem) void capture(&afterTime, &afterSite) {
+                afterTime = item.Time
+                afterSite = item.Site
+            })
+        }
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("k")
+        writer.AddStringValue("i")
+        writer.SetMemberName("at")
+        writer.AddIntValue(afterTime)
+        writer.SetMemberName("as")
+        writer.AddStringValue(if at >= 0 { col.TextAt(self.sites, afterSite) } else { "" })
+        writer.SetMemberName("t")
+        writer.AddIntValue(first)
+        writer.SetMemberName("s")
+        writer.AddStringValue(site)
+        writer.SetMemberName("c")
+        writer.BeginArray()
+        const place = self.siteIndex(site)
+        var fresh = col.NewVec<collabItem>()
+        var time = first
+        collabCharacters(value).Each(fn(index i32, character String) void capture(&fresh, &writer, &time, place) {
+            discard index
+            writer.AddStringValue(character)
+            fresh.Push(collabItem { Time = time Site = place Content = text.Copy(character) Deleted = false })
+            time += 1
+        })
+        writer.EndArray()
+        writer.EndObject()
+        self.splice(at + 1, $fresh)
+        writer.Text()
+    }
+
+    /// Deletes characters here and returns the edit to send.
+    fn delete(&self, offset i32, length i32) String {
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("k")
+        writer.AddStringValue("d")
+        writer.SetMemberName("ids")
+        writer.BeginArray()
+        var index = 0
+        var seen = 0
+        var removed = 0
+        while index < self.held.Len() && removed < length {
+            var deleted = false
+            var time i64 = 0
+            var site = 0
+            self.held.Visit(index, fn(item collabItem) void capture(&deleted, &time, &site) {
+                deleted = item.Deleted
+                time = item.Time
+                site = item.Site
+            })
+            if !deleted && seen < offset {
+                seen += 1
+                deleted = true
+            }
+            if !deleted {
+                self.markDeleted(index)
+                writer.BeginArray()
+                writer.AddIntValue(time)
+                writer.AddStringValue(col.TextAt(self.sites, site))
+                writer.EndArray()
+                removed += 1
+            }
+            index += 1
+        }
+        writer.EndArray()
+        writer.EndObject()
+        writer.Text()
+    }
+
+    fn markDeleted(&self, index i32) void {
+        self.held.Edit(index, fn(&item collabItem) void { item.Deleted = true })
+    }
+
+    fn follows(self, index i32, time i64, site String) bool {
+        var otherTime i64 = 0
+        var otherSite = 0
+        self.held.Visit(index, fn(item collabItem) void capture(&otherTime, &otherSite) {
+            otherTime = item.Time
+            otherSite = item.Site
+        })
+        if otherTime != time return otherTime > time
+        text.Compare(col.TextAt(self.sites, otherSite), site) > 0
+    }
+
+    /// Applies characters typed elsewhere and returns what became visible, which may be empty.
+    fn applyInsert(&self, &change tree.Object) Option<collabInsertion> {
+        const afterTime = sjson.TakeInt(&change, "at", 0)
+        const afterSite = sjson.TakeText(&change, "as", "")
+        const first = sjson.TakeInt(&change, "t", 0)
+        const site = sjson.TakeText(&change, "s", "")
+        const listed = sjson.TakeArray(&change, "c") else { return .None }
+        var characters = $listed
+        if characters.Len() == 0 return .None
+        if self.find(first, site) >= 0 return .None
+        const previous = if afterTime == 0 && afterSite == "" { -1 } else { self.find(afterTime, afterSite) }
+        if previous == -2 return .None
+        var at = previous + 1
+        while at < self.held.Len() && self.follows(at, first, site) { at += 1 }
+        const start = self.visibleBefore(at)
+        const place = self.siteIndex(site)
+        var fresh = col.NewVec<collabItem>()
+        var shown = text.NewBuilder()
+        var time = first
+        while characters.Len() > 0 {
+            const character = collabNextText(&characters) else { "" }
+            const gone = !self.seenDeletes.Remove(collabItemKey(time, site)).IsNone()
+            if !gone { discard shown.Write(character) }
+            fresh.Push(collabItem { Time = time Site = place Content = character Deleted = gone })
+            time += 1
+        }
+        self.splice(at, $fresh)
+        const visible = shown.Finish() else { "" }
+        .Some(collabInsertion { Offset = start Content = visible Latest = time - 1 })
+    }
+
+    /// Applies a deletion made elsewhere and returns the offset it removed, or -1.
+    fn applyDelete(&self, time i64, site String) i32 {
+        const index = self.find(time, site)
+        if index < 0 {
+            self.seenDeletes.Set(collabItemKey(time, site), true)
+            return -1
+        }
+        var deleted = false
+        self.held.Visit(index, fn(item collabItem) void capture(&deleted) { deleted = item.Deleted })
+        if deleted return -1
+        const offset = self.visibleBefore(index)
+        self.markDeleted(index)
+        offset
+    }
+
+    fn snapshot(self) String {
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("items")
+        writer.BeginArray()
+        const sites = col.CloneTexts(self.sites)
+        self.held.Each(fn(index i32, item collabItem) void capture(&writer, sites) {
+            discard index
+            writer.BeginArray()
+            writer.AddIntValue(item.Time)
+            writer.AddStringValue(col.TextAt(sites, item.Site))
+            writer.AddStringValue(item.Content)
+            writer.AddBooleanValue(item.Deleted)
+            writer.EndArray()
+        })
+        writer.EndArray()
+        writer.EndObject()
+        writer.Text()
+    }
+
+    /// Replaces the text with a snapshot and returns the latest time in it.
+    fn load(&self, snapshot String) i64 {
+        var latest i64 = 0
+        const parsed = CollabDecode(snapshot) else { return latest }
+        var members = $parsed
+        const listed = sjson.TakeArray(&members, "items") else { return latest }
+        var rows = $listed
+        self.held.Clear()
+        var running = true
+        while running {
+            match rows.PopFront() {
+                Some(row): {
+                    match row {
+                        Array(found): {
+                            var fields = found
+                            const time = collabNextInt(&fields)
+                            const site = collabNextText(&fields) else { "" }
+                            const content = collabNextText(&fields) else { "" }
+                            const deleted = match fields.PopFront() {
+                                Some(flag): sjson.BoolOf(flag)
+                                None: false
+                            }
+                            if time > latest { latest = time }
+                            const place = self.siteIndex(site)
+                            self.held.Push(collabItem { Time = time Site = place Content = content Deleted = deleted })
+                        }
+                        _: {}
+                    }
+                }
+                None: { running = false }
+            }
+        }
+        latest
+    }
+}
+
+fn newCollabItems(initial String) collabItems {
+    var items = collabItems {
+        held = col.NewVec<collabItem>()
+        sites = col.NewVec<String>()
+        seenDeletes = col.NewMap<bool>()
+    }
+    items.sites.Push("")
+    var time i64 = 0
+    var held = col.NewVec<collabItem>()
+    collabCharacters(initial).Each(fn(index i32, character String) void capture(&held, &time) {
+        discard index
+        time += 1
+        held.Push(collabItem { Time = time Site = 0 Content = text.Copy(character) Deleted = false })
+    })
+    items.held = held
+    items
+}

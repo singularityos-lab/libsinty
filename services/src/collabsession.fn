@@ -1,0 +1,520 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio
+import std.format
+import std.text
+import texts
+
+struct sessionState {
+    model u64
+    kind String
+    title String
+    id String
+    hosting bool
+    people col.Vec<String>
+    joinedId i32
+    leftId i32
+    endedId i32
+    presenceId i32
+    agentJoinedId i32
+    agentLeftId i32
+    wired bool
+    ownAgent String
+    agents col.Map<String>
+    personJoined sinty.HandlersOf<String>
+    personLeft sinty.HandlersOf<String>
+    closed sinty.Handlers
+}
+
+@threadlocal
+var collabSessions col.Map<sessionState> = col.NewMap<sessionState>()
+
+fn sessionChange(id u64, change fn(&sessionState) void) void {
+    const key = format.U64(id)
+    collabSessions.Edit(fn(&table col.Map<sessionState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state sessionState) void capture(change) { change(&state) })
+    })
+}
+
+fn sessionText(id u64, read fn(sessionState) String) String {
+    var result = ""
+    sessionChange(id, fn(&state sessionState) void capture(&result, read) { result = read(state) })
+    result
+}
+
+fn sessionEmitPerson(id u64, joined bool, name String) void {
+    var taken Option<sinty.HandlerBatchOf<String>> = .None
+    sessionChange(id, fn(&state sessionState) void capture(&taken, joined) {
+        taken = .Some(if joined { state.personJoined.Take() } else { state.personLeft.Take() })
+    })
+    const batch = replace taken with .None else { return }
+    batch.Call(name)
+}
+
+fn sessionOwnerName() String {
+    const real = gio.GetRealName()
+    if real != "" && real != "Unknown" return real
+    gio.GetUserName()
+}
+
+/// A model shared live with other people. Copies of the handle name the same session.
+struct CollabSession implements col.Cloner<CollabSession> {
+    State u64
+
+    fn Clone(self) CollabSession { CollabSession { State = self.State } }
+
+    /// Returns the shared model.
+    fn Model(self) CollabShared {
+        var model u64 = 0
+        sessionChange(self.State, fn(&state sessionState) void capture(&model) { model = state.model })
+        CollabShared { Id = model }
+    }
+
+    /// Returns the kind of item shared.
+    fn Kind(self) String { sessionText(self.State, fn(state sessionState) String { text.Copy(state.kind) }) }
+
+    /// Returns the title people see.
+    fn Title(self) String { sessionText(self.State, fn(state sessionState) String { text.Copy(state.title) }) }
+
+    /// Changes the title people see when invited.
+    fn SetTitle(self, title String) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(title) { state.title = text.Copy(title) })
+    }
+
+    /// Returns the id of the session, or empty while it is not live.
+    fn Id(self) String { sessionText(self.State, fn(state sessionState) String { text.Copy(state.id) }) }
+
+    /// Tells whether the session is live.
+    fn Active(self) bool { self.Id() != "" }
+
+    /// Tells whether this computer hosts the session.
+    fn Hosting(self) bool {
+        var hosting = false
+        sessionChange(self.State, fn(&state sessionState) void capture(&hosting) { hosting = state.hosting })
+        hosting
+    }
+
+    /// Returns the names of the others in the session.
+    fn People(self) col.Vec<String> {
+        var people = col.NewVec<String>()
+        sessionChange(self.State, fn(&state sessionState) void capture(&people) { people = col.CloneTexts(state.people) })
+        people
+    }
+
+    fn setHosting(self, hosting bool) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(hosting) { state.hosting = hosting })
+    }
+
+    fn addPerson(self, name String) bool {
+        var added = false
+        sessionChange(self.State, fn(&state sessionState) void capture(&added, name) {
+            if col.HasText(state.people, name) return
+            state.people.Push(text.Copy(name))
+            added = true
+        })
+        added
+    }
+
+    fn removePerson(self, name String) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(name) {
+            var index = 0
+            while index < state.people.Len() {
+                if text.Equal(col.TextAt(state.people, index), name) {
+                    discard state.people.RemoveAt(index)
+                    return
+                }
+                index += 1
+            }
+        })
+    }
+
+    fn ownAgent(self) String { sessionText(self.State, fn(state sessionState) String { text.Copy(state.ownAgent) }) }
+
+    fn setOwnAgent(self, name String) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(name) { state.ownAgent = text.Copy(name) })
+    }
+
+    fn wire(self, session String) void {
+        const state = self.State
+        sessionChange(state, fn(&held sessionState) void capture(session) {
+            held.id = text.Copy(session)
+            held.wired = true
+        })
+        const model = self.Model()
+        model.Attach(session)
+        const client = CollabClientDefault()
+        const handle = CollabSession { State = state }
+        const joined = client.ConnectJoined(fn(sid String, name String) void capture(handle) {
+            if !text.Equal(sid, handle.Id()) return
+            discard handle.addPerson(name)
+            sessionEmitPerson(handle.State, true, name)
+            if handle.ownAgent() != "" { handle.tellAgent(true) }
+        })
+        const left = client.ConnectLeft(fn(sid String, name String) void capture(handle) {
+            if text.Equal(sid, handle.Id()) { handle.personGone(name) }
+        })
+        const presence = model.ConnectPresence(fn(event CollabPresence) void capture(handle) { handle.readAgent(event.State) })
+        const agent = sinty.AgentPresenceDefault()
+        agent.Claim()
+        const agentJoined = agent.ConnectJoined(fn() void capture(handle) { handle.agentHere(true) })
+        const agentLeft = agent.ConnectLeft(fn() void capture(handle) { handle.agentHere(false) })
+        if agent.Active() { self.agentHere(true) }
+        const ended = client.ConnectEnded(fn(sid String) void capture(handle) {
+            if text.Equal(sid, handle.Id()) { handle.finish() }
+        })
+        sessionChange(state, fn(&held sessionState) void capture(joined, left, presence, agentJoined, agentLeft, ended) {
+            held.joinedId = joined
+            held.leftId = left
+            held.presenceId = presence
+            held.agentJoinedId = agentJoined
+            held.agentLeftId = agentLeft
+            held.endedId = ended
+        })
+    }
+
+    fn personGone(self, name String) void {
+        self.removePerson(name)
+        sessionEmitPerson(self.State, false, name)
+        var gone = col.NewVec<String>()
+        sessionChange(self.State, fn(&state sessionState) void capture(&gone, name) {
+            state.agents.Each(fn(agent String, owner String) void capture(&gone, name) {
+                if text.Equal(owner, name) { gone.Push(text.Copy(agent)) }
+            })
+        })
+        const session = CollabSession { State = self.State }
+        gone.Each(fn(index i32, agent String) void capture(session) {
+            discard index
+            session.agentGone(agent)
+        })
+    }
+
+    fn tellAgent(self, here bool) void {
+        const owner = sessionOwnerName()
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("agent")
+        writer.BeginObject()
+        writer.SetMemberName("name")
+        writer.AddStringValue(sinty.AgentPresenceDefault().OwnedName(owner))
+        writer.SetMemberName("owner")
+        writer.AddStringValue(owner)
+        writer.SetMemberName("here")
+        writer.AddBooleanValue(here)
+        writer.EndObject()
+        writer.EndObject()
+        self.Model().SetPresence(writer.Text())
+    }
+
+    fn agentHere(self, here bool) void {
+        if here {
+            const name = sinty.AgentPresenceDefault().OwnedName(sessionOwnerName())
+            self.setOwnAgent(name)
+            if self.addPerson(name) { sessionEmitPerson(self.State, true, name) }
+            self.tellAgent(true)
+            return
+        }
+        const name = self.ownAgent()
+        if name != "" {
+            self.removePerson(name)
+            sessionEmitPerson(self.State, false, name)
+            self.setOwnAgent("")
+        }
+        self.tellAgent(false)
+    }
+
+    fn readAgent(self, presence String) void {
+        const parsed = CollabDecode(presence) else { return }
+        var state = $parsed
+        const found = sjson.TakeObject(&state, "agent") else { return }
+        var agent = $found
+        const name = sjson.TakeText(&agent, "name", "")
+        if name == "" || text.Equal(name, self.ownAgent()) return
+        if !sjson.TakeBool(&agent, "here", false) {
+            self.agentGone(name)
+            return
+        }
+        const owner = sjson.TakeText(&agent, "owner", "")
+        var added = false
+        sessionChange(self.State, fn(&held sessionState) void capture(&added, name, owner) {
+            if held.agents.Has(name) return
+            held.agents.Set(name, text.Copy(owner))
+            held.people.Push(text.Copy(name))
+            added = true
+        })
+        if added { sessionEmitPerson(self.State, true, name) }
+    }
+
+    fn agentGone(self, name String) void {
+        var known = false
+        sessionChange(self.State, fn(&state sessionState) void capture(&known, name) {
+            known = !state.agents.Remove(name).IsNone()
+        })
+        if !known return
+        self.removePerson(name)
+        sessionEmitPerson(self.State, false, name)
+    }
+
+    fn finish(self) void {
+        if self.unwire() {
+            self.Model().Flush()
+            self.Model().Detach()
+        }
+        sessionChange(self.State, fn(&state sessionState) void { state.id = "" })
+        var taken Option<sinty.HandlerBatch> = .None
+        sessionChange(self.State, fn(&state sessionState) void capture(&taken) { taken = .Some(state.closed.Take()) })
+        const batch = replace taken with .None else { return }
+        batch.Call()
+    }
+
+    fn unwire(self) bool {
+        var wired = false
+        sessionChange(self.State, fn(&state sessionState) void capture(&wired) {
+            wired = state.wired
+            state.wired = false
+        })
+        if !wired return false
+        if self.ownAgent() != "" { self.agentHere(false) }
+        const model = self.Model()
+        const client = CollabClientDefault()
+        const agent = sinty.AgentPresenceDefault()
+        sessionChange(self.State, fn(&state sessionState) void capture(model, client, agent) {
+            agent.DisconnectJoined(state.agentJoinedId)
+            agent.DisconnectLeft(state.agentLeftId)
+            agent.Release()
+            state.agents.Clear()
+            client.DisconnectJoined(state.joinedId)
+            client.DisconnectLeft(state.leftId)
+            client.DisconnectEnded(state.endedId)
+        })
+        var presence = -1
+        sessionChange(self.State, fn(&state sessionState) void capture(&presence) { presence = state.presenceId })
+        model.DisconnectPresence(presence)
+        true
+    }
+
+    /// Shares the model with a person, starting the session when needed. Done gets the problem, or empty.
+    fn ShareWith(self, person CollabPerson, readOnly bool, $done fn(String) void) void {
+        const client = CollabClientDefault()
+        const id = self.Id()
+        if id != "" {
+            client.Invite(id, person.Id, $done)
+            return
+        }
+        self.start(person.Id, readOnly, fn(session String, problem String) void capture($done) {
+            discard session
+            done(problem)
+        })
+    }
+
+    fn start(self, person String, readOnly bool, $done fn(String, String) void) void {
+        const handle = CollabSession { State = self.State }
+        CollabClientDefault().Share(person, self.Kind(), self.Title(), self.Model().Snapshot(), readOnly,
+            fn(session String, problem String) void capture(handle, $done) {
+                if problem == "" {
+                    handle.setHosting(true)
+                    handle.wire(session)
+                }
+                done(session, problem)
+            })
+    }
+
+    /// Joins a session after its snapshot was loaded into the model.
+    fn Join(self, session String, hostName String) void {
+        self.setHosting(false)
+        sessionChange(self.State, fn(&state sessionState) void capture(hostName) { state.people.Push(text.Copy(hostName)) })
+        self.wire(session)
+    }
+
+    /// Takes up a session that is still live, applying every edit made so far.
+    fn Resume(self, session String, asHost bool, hostName String, $done fn(bool) void) void {
+        const handle = CollabSession { State = self.State }
+        const id = text.Copy(session)
+        const host = text.Copy(hostName)
+        CollabClientDefault().Replay(session, fn(snapshot String, edits Option<texts.List>) void capture(handle, asHost, $id, $host, $done) {
+            discard snapshot
+            match edits {
+                Some(list): {
+                    handle.setHosting(asHost)
+                    if !asHost { discard handle.addPerson(host) }
+                    handle.wire(id)
+                    const model = handle.Model()
+                    var index = 0
+                    while index < list.Len() {
+                        model.Merge("", list.At(index))
+                        index += 1
+                    }
+                    done(true)
+                }
+                None: done(false)
+            }
+        })
+    }
+
+    /// Creates an invitation link, starting the session when needed. Done gets the link and the problem.
+    fn CreateLink(self, readOnly bool, $done fn(String, String) void) void {
+        const id = self.Id()
+        if id != "" {
+            CollabClientDefault().CreateLink(id, $done)
+            return
+        }
+        const finish = sinty.NewCallback<linkResult>(fn(result linkResult) void capture($done) { done(result.link, result.problem) })
+        self.start("", readOnly, fn(session String, problem String) void capture($finish) {
+            if problem != "" {
+                finish.Call(linkResult { link = "" problem = text.Copy(problem) })
+                return
+            }
+            const last = finish.Clone()
+            CollabClientDefault().CreateLink(session, fn(link String, failure String) void capture($last) {
+                last.Call(linkResult { link = text.Copy(link) problem = text.Copy(failure) })
+            })
+        })
+    }
+
+    /// Creates an invitation link and shows it.
+    fn ShareLink(self, anchor sit.Widget, readOnly bool) void {
+        const target = anchor.AsWidget()
+        self.CreateLink(readOnly, fn(link String, problem String) void capture(target) {
+            if problem != "" {
+                sit.Warning("Singularity", "collab: " + problem)
+                return
+            }
+            CollabShowLink(target, link)
+        })
+    }
+
+    /// Lets the person pick who to share with; shared runs once they were invited.
+    fn PickAndShare(self, anchor sit.Widget, $shared fn(CollabPerson) void) void {
+        const target = anchor.AsWidget()
+        const handle = CollabSession { State = self.State }
+        const finished = sinty.NewCallback<CollabPerson>($shared)
+        CollabPick(anchor, true, fn(person CollabPerson) void capture(handle, $finished) {
+            const chosen = person.Clone()
+            const done = finished.Clone()
+            handle.ShareWith(person, false, fn(problem String) void capture($chosen, $done) {
+                if problem != "" {
+                    sit.Warning("Singularity", "collab: " + problem)
+                    return
+                }
+                done.Call(chosen)
+            })
+        }, .Some(fn() void capture(handle, target) { handle.ShareLink(target, false) }))
+    }
+
+    /// Leaves the session.
+    fn Stop(self, $done fn() void) void {
+        const id = self.Id()
+        if id == "" {
+            done()
+            return
+        }
+        self.Model().Flush()
+        const handle = CollabSession { State = self.State }
+        CollabClientDefault().Leave(id, fn(problem String) void capture(handle, $done) {
+            discard problem
+            if handle.Id() != "" { handle.finish() }
+            done()
+        })
+    }
+
+    /// Stores what the model holds now for those who join later.
+    fn RefreshSnapshot(self) void {
+        const id = self.Id()
+        if id == "" || !self.Hosting() return
+        CollabClientDefault().UpdateSnapshot(id, self.Model().Snapshot())
+    }
+
+    fn connectPerson(self, joined bool, $handler fn(String) void) i32 {
+        var pending Option<fn(String) void> = .Some(handler)
+        var connected = -1
+        sessionChange(self.State, fn(&state sessionState) void capture(&pending, &connected, joined) {
+            const callback = replace pending with .None else { return }
+            if joined {
+                connected = state.personJoined.Add($callback)
+                return
+            }
+            connected = state.personLeft.Add($callback)
+        })
+        connected
+    }
+
+    /// Adds a handler called with the name of who joins.
+    fn ConnectPersonJoined(self, $handler fn(String) void) i32 { self.connectPerson(true, $handler) }
+
+    /// Removes a handler added with ConnectPersonJoined.
+    fn DisconnectPersonJoined(self, id i32) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(id) { state.personJoined.Remove(id) })
+    }
+
+    /// Adds a handler called with the name of who leaves.
+    fn ConnectPersonLeft(self, $handler fn(String) void) i32 { self.connectPerson(false, $handler) }
+
+    /// Removes a handler added with ConnectPersonLeft.
+    fn DisconnectPersonLeft(self, id i32) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(id) { state.personLeft.Remove(id) })
+    }
+
+    /// Adds a handler called when the session ends or is left.
+    fn ConnectClosed(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var connected = -1
+        sessionChange(self.State, fn(&state sessionState) void capture(&pending, &connected) {
+            const callback = replace pending with .None else { return }
+            connected = state.closed.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectClosed.
+    fn DisconnectClosed(self, id i32) void {
+        sessionChange(self.State, fn(&state sessionState) void capture(id) { state.closed.Remove(id) })
+    }
+
+    /// Forgets the session without leaving it; the model stays.
+    fn Release(self) void {
+        if self.unwire() { self.Model().Detach() }
+        const key = format.U64(self.State)
+        var taken Option<sessionState> = .None
+        collabSessions.Edit(fn(&table col.Map<sessionState>) void capture(&taken, key) { taken = table.Remove(key) })
+        discard taken
+    }
+}
+
+struct linkResult {
+    link String
+    problem String
+}
+
+/// Creates a session, not live yet, that shares a model under a kind and a title.
+fn NewCollabSession(kind String, title String, model CollabShared) CollabSession {
+    const id = sinty.NewStateId()
+    var pending Option<sessionState> = .Some(sessionState {
+        model = model.Id
+        kind = text.Copy(kind)
+        title = text.Copy(title)
+        id = ""
+        hosting = false
+        people = col.NewVec<String>()
+        joinedId = -1
+        leftId = -1
+        endedId = -1
+        presenceId = -1
+        agentJoinedId = -1
+        agentLeftId = -1
+        wired = false
+        ownAgent = ""
+        agents = col.NewMap<String>()
+        personJoined = sinty.NewHandlersOf<String>()
+        personLeft = sinty.NewHandlersOf<String>()
+        closed = sinty.NewHandlers()
+    })
+    const key = format.U64(id)
+    collabSessions.Edit(fn(&table col.Map<sessionState>) void capture(&pending, key) {
+        const state = replace pending with .None else { return }
+        table.Set(key, $state)
+    })
+    CollabSession { State = id }
+}

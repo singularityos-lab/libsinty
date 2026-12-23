@@ -1,0 +1,301 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import std.format
+import std.shared as shared
+import std.text
+import texts
+
+/// What changed between two texts, in characters.
+struct CollabDifference {
+    Start i32
+    Removed i32
+    Inserted String
+}
+
+fn collabCount(value String, from u64, until u64) i32 {
+    var count = 0
+    var at = from
+    while at < until {
+        if !collabContinues(texts.ByteAt(value, at)) { count += 1 }
+        at += 1
+    }
+    count
+}
+
+/// Finds the one replacement that turns a text into another.
+fn CollabDiff(before String, after String) CollabDifference {
+    const beforeSize = text.ByteLen(before)
+    const afterSize = text.ByteLen(after)
+    const shorter = if beforeSize < afterSize { beforeSize } else { afterSize }
+    var prefix u64 = 0
+    while prefix < shorter && texts.ByteAt(before, prefix) == texts.ByteAt(after, prefix) { prefix += 1 }
+    while prefix > 0 && ((prefix < beforeSize && collabContinues(texts.ByteAt(before, prefix))) ||
+        (prefix < afterSize && collabContinues(texts.ByteAt(after, prefix)))) { prefix -= 1 }
+    var suffix u64 = 0
+    while suffix < shorter - prefix &&
+        texts.ByteAt(before, beforeSize - suffix - 1) == texts.ByteAt(after, afterSize - suffix - 1) { suffix += 1 }
+    while suffix > 0 && collabContinues(texts.ByteAt(before, beforeSize - suffix)) { suffix -= 1 }
+    CollabDifference {
+        Start = collabCount(before, 0, prefix)
+        Removed = collabCount(before, prefix, beforeSize - suffix)
+        Inserted = texts.Slice(after, prefix, afterSize - suffix)
+    }
+}
+
+struct textBindingState {
+    model u64
+    getter shared.Shared<fn() String>
+    setter shared.Shared<fn(String, String) void>
+    last String
+    applying bool
+    dirty bool
+    author String
+    before i32
+    inserted i32
+    removed i32
+    after i32
+}
+
+struct unitsBindingState {
+    model u64
+    getter shared.Shared<fn() col.Map<String>>
+    setter shared.Shared<fn(col.Map<Option<String>>, String) void>
+    incoming col.Map<Option<String>>
+    author String
+    applying bool
+    before i32
+    changed i32
+    after i32
+}
+
+@threadlocal
+var textBindings col.Map<textBindingState> = col.NewMap<textBindingState>()
+
+@threadlocal
+var unitsBindings col.Map<unitsBindingState> = col.NewMap<unitsBindingState>()
+
+fn textBindingChange(id u64, change fn(&textBindingState) void) void {
+    const key = format.U64(id)
+    textBindings.Edit(fn(&table col.Map<textBindingState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state textBindingState) void capture(change) { change(&state) })
+    })
+}
+
+fn unitsBindingChange(id u64, change fn(&unitsBindingState) void) void {
+    const key = format.U64(id)
+    unitsBindings.Edit(fn(&table col.Map<unitsBindingState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state unitsBindingState) void capture(change) { change(&state) })
+    })
+}
+
+/// Keeps a text an app edits its own way equal to a shared text.
+struct CollabTextBinding implements col.Cloner<CollabTextBinding> {
+    Id u64
+
+    fn Clone(self) CollabTextBinding { CollabTextBinding { Id = self.Id } }
+
+    /// Returns the shared text.
+    fn Shared(self) CollabText {
+        var model u64 = 0
+        textBindingChange(self.Id, fn(&state textBindingState) void capture(&model) { model = state.model })
+        CollabText { Shared = CollabShared { Id = model } }
+    }
+
+    fn current(self) Option<String> {
+        var taken Option<shared.Shared<fn() String>> = .None
+        textBindingChange(self.Id, fn(&state textBindingState) void capture(&taken) {
+            if !state.applying { taken = .Some(state.getter.Clone()) }
+        })
+        const getter = replace taken with .None else { return .None }
+        var content = ""
+        getter.With(fn(read fn() String) void capture(&content) { content = read() })
+        .Some(content)
+    }
+
+    /// Shares what the person here changed since the last call.
+    fn LocalChanged(self) void {
+        const now = self.current() else { return }
+        var last = ""
+        textBindingChange(self.Id, fn(&state textBindingState) void capture(&last) { last = text.Copy(state.last) })
+        if text.Equal(now, last) return
+        const difference = CollabDiff(last, now)
+        const model = self.Shared()
+        if difference.Removed > 0 { model.Delete(difference.Start, difference.Removed) }
+        if difference.Inserted != "" { model.Insert(difference.Start, difference.Inserted) }
+        textBindingChange(self.Id, fn(&state textBindingState) void capture(now) { state.last = text.Copy(now) })
+    }
+
+    fn remote(self, author String) void {
+        textBindingChange(self.Id, fn(&state textBindingState) void capture(author) {
+            state.author = text.Copy(author)
+            state.dirty = true
+        })
+    }
+
+    fn applyRemote(self) void {
+        const content = self.Shared().Content()
+        var author = ""
+        var taken Option<shared.Shared<fn(String, String) void>> = .None
+        textBindingChange(self.Id, fn(&state textBindingState) void capture(&taken, &author, content) {
+            if !state.dirty return
+            state.dirty = false
+            state.last = text.Copy(content)
+            state.applying = true
+            author = text.Copy(state.author)
+            taken = .Some(state.setter.Clone())
+        })
+        const setter = replace taken with .None else { return }
+        setter.With(fn(write fn(String, String) void) void capture(content, author) { write(content, author) })
+        textBindingChange(self.Id, fn(&state textBindingState) void { state.applying = false })
+    }
+
+    /// Stops the binding; the shared text stays.
+    fn Release(self) void {
+        const key = format.U64(self.Id)
+        var taken Option<textBindingState> = .None
+        textBindings.Edit(fn(&table col.Map<textBindingState>) void capture(&taken, key) { taken = table.Remove(key) })
+        const state = replace taken with .None else { return }
+        const model = CollabText { Shared = CollabShared { Id = state.model } }
+        model.Shared.DisconnectBeforeRemote(state.before)
+        model.DisconnectInserted(state.inserted)
+        model.DisconnectRemoved(state.removed)
+        model.Shared.DisconnectAfterRemote(state.after)
+    }
+}
+
+/// Binds a shared text to how an app reads and writes its own; the setter also gets who changed it.
+fn NewCollabTextBinding(
+    model CollabText, $getter fn() String, $setter fn(String, String) void
+) CollabTextBinding {
+    const binding = CollabTextBinding { Id = sinty.NewStateId() }
+    const before = model.Shared.ConnectBeforeRemote(fn() void capture(binding) { binding.LocalChanged() })
+    const inserted = model.ConnectInserted(fn(event CollabInsertion) void capture(binding) { binding.remote(event.Author) })
+    const removed = model.ConnectRemoved(fn(event CollabRemoval) void capture(binding) { binding.remote(event.Author) })
+    const after = model.Shared.ConnectAfterRemote(fn() void capture(binding) { binding.applyRemote() })
+    var pending Option<textBindingState> = .Some(textBindingState {
+        model = model.Shared.Id
+        getter = shared.New<fn() String>($getter)
+        setter = shared.New<fn(String, String) void>($setter)
+        last = model.Content()
+        applying = false
+        dirty = false
+        author = ""
+        before = before
+        inserted = inserted
+        removed = removed
+        after = after
+    })
+    const key = format.U64(binding.Id)
+    textBindings.Edit(fn(&table col.Map<textBindingState>) void capture(&pending, key) {
+        const state = replace pending with .None else { return }
+        table.Set(key, $state)
+    })
+    binding
+}
+
+/// Keeps the items of an app equal to the values of a shared document.
+struct CollabUnitsBinding implements col.Cloner<CollabUnitsBinding> {
+    Id u64
+
+    fn Clone(self) CollabUnitsBinding { CollabUnitsBinding { Id = self.Id } }
+
+    /// Returns the shared document.
+    fn Document(self) CollabDocument {
+        var model u64 = 0
+        unitsBindingChange(self.Id, fn(&state unitsBindingState) void capture(&model) { model = state.model })
+        CollabDocument { Shared = CollabShared { Id = model } }
+    }
+
+    fn current(self, whileApplying bool) Option<col.Map<String>> {
+        var taken Option<shared.Shared<fn() col.Map<String>>> = .None
+        unitsBindingChange(self.Id, fn(&state unitsBindingState) void capture(&taken, whileApplying) {
+            if whileApplying || !state.applying { taken = .Some(state.getter.Clone()) }
+        })
+        const getter = replace taken with .None else { return .None }
+        var values = col.NewMap<String>()
+        getter.With(fn(read fn() col.Map<String>) void capture(&values) { values = read() })
+        .Some(values)
+    }
+
+    /// Shares what the person here changed since the last call.
+    fn LocalChanged(self) void {
+        const values = self.current(false) else { return }
+        discard self.Document().Update(values)
+    }
+
+    fn incoming(self, change CollabChange) void {
+        unitsBindingChange(self.Id, fn(&state unitsBindingState) void capture(change) {
+            state.incoming.Set(change.Key, collabCopyValue(change.Value))
+            state.author = text.Copy(change.Author)
+        })
+    }
+
+    fn applyRemote(self) void {
+        var batch = col.NewMap<Option<String>>()
+        var author = ""
+        var taken Option<shared.Shared<fn(col.Map<Option<String>>, String) void>> = .None
+        unitsBindingChange(self.Id, fn(&state unitsBindingState) void capture(&taken, &author, &batch) {
+            if state.incoming.Len() == 0 return
+            batch = replace state.incoming with col.NewMap<Option<String>>()
+            state.applying = true
+            author = text.Copy(state.author)
+            taken = .Some(state.setter.Clone())
+        })
+        const setter = replace taken with .None else { return }
+        setter.With(fn(write fn(col.Map<Option<String>>, String) void) void capture(batch, author) { write(batch, author) })
+        unitsBindingChange(self.Id, fn(&state unitsBindingState) void { state.applying = false })
+        const local = self.current(true) else { return }
+        const document = self.Document()
+        local.Each(fn(key String, value String) void capture(batch, document) {
+            if batch.Has(key) { document.Adopt(key, value) }
+        })
+    }
+
+    /// Takes how this app writes every item it already shares.
+    fn AdoptLocal(self) void {
+        const local = self.current(true) else { return }
+        const document = self.Document()
+        local.Each(fn(key String, value String) void capture(document) { document.Adopt(key, value) })
+    }
+
+    /// Stops the binding; the shared document stays.
+    fn Release(self) void {
+        const key = format.U64(self.Id)
+        var taken Option<unitsBindingState> = .None
+        unitsBindings.Edit(fn(&table col.Map<unitsBindingState>) void capture(&taken, key) { taken = table.Remove(key) })
+        const state = replace taken with .None else { return }
+        const model = CollabDocument { Shared = CollabShared { Id = state.model } }
+        model.Shared.DisconnectBeforeRemote(state.before)
+        model.DisconnectChanged(state.changed)
+        model.Shared.DisconnectAfterRemote(state.after)
+    }
+}
+
+/// Binds a shared document to the items of an app; the setter gets the items others changed or removed and who did.
+fn NewCollabUnitsBinding(
+    model CollabDocument, $getter fn() col.Map<String>, $setter fn(col.Map<Option<String>>, String) void
+) CollabUnitsBinding {
+    const binding = CollabUnitsBinding { Id = sinty.NewStateId() }
+    const before = model.Shared.ConnectBeforeRemote(fn() void capture(binding) { binding.LocalChanged() })
+    const changed = model.ConnectChanged(fn(event CollabChange) void capture(binding) { binding.incoming(event) })
+    const after = model.Shared.ConnectAfterRemote(fn() void capture(binding) { binding.applyRemote() })
+    var pending Option<unitsBindingState> = .Some(unitsBindingState {
+        model = model.Shared.Id
+        getter = shared.New<fn() col.Map<String>>($getter)
+        setter = shared.New<fn(col.Map<Option<String>>, String) void>($setter)
+        incoming = col.NewMap<Option<String>>()
+        author = ""
+        applying = false
+        before = before
+        changed = changed
+        after = after
+    })
+    const key = format.U64(binding.Id)
+    unitsBindings.Edit(fn(&table col.Map<unitsBindingState>) void capture(&pending, key) {
+        const state = replace pending with .None else { return }
+        table.Set(key, $state)
+    })
+    binding
+}

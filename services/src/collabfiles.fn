@@ -1,0 +1,722 @@
+package sinty.services
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio
+import std.bytes
+import std.format
+import std.shared as shared
+import std.text
+import texts
+
+/// How many bytes of a file travel in one message.
+fn CollabFileChunk() u64 { 196608 }
+
+/// The largest file that can be shared, in bytes.
+fn CollabFileMaxSize() i64 { 2147483648 }
+
+/// Why a transfer ended without the file.
+struct CollabFileProblem {
+    /// Tells whether this side cancelled it.
+    Cancelled bool
+    /// Tells whether the other side, or a rule, refused it.
+    Refused bool
+    /// Says what happened.
+    Message String
+}
+
+/// How much of a file went by.
+struct CollabFileProgress {
+    Path String
+    Done i64
+    Total i64
+}
+
+/// A file another person sent here.
+struct CollabFileArrival {
+    Path String
+    Author String
+}
+
+struct incomingFile {
+    path String
+    destination String
+    opened bool
+    next i64
+    size i64
+    done i64
+    finished sinty.Callback<Option<CollabFileProblem>>
+}
+
+struct uploadedFile {
+    target String
+    part String
+    next i64
+    done i64
+}
+
+struct outgoingFile {
+    source String
+    path String
+    size i64
+    index i64
+    done i64
+    upload bool
+    overwrite bool
+    finished Option<sinty.Callback<Option<CollabFileProblem>>>
+}
+
+struct fileShareState {
+    whisper shared.Shared<fn(String) void>
+    root String
+    single String
+    singleName String
+    uploads bool
+    incoming col.Map<incomingFile>
+    arriving col.Map<uploadedFile>
+    outgoing col.Map<outgoingFile>
+    progress sinty.HandlersOf<CollabFileProgress>
+    uploaded sinty.HandlersOf<CollabFileArrival>
+}
+
+@threadlocal
+var fileShares col.Map<fileShareState> = col.NewMap<fileShareState>()
+
+fn fileShareChange(id u64, change fn(&fileShareState) void) void {
+    const key = format.U64(id)
+    fileShares.Edit(fn(&table col.Map<fileShareState>) void capture(key, change) {
+        discard table.Edit(key, fn(&state fileShareState) void capture(change) { change(&state) })
+    })
+}
+
+fn fileProblem(refused bool, message String) CollabFileProblem {
+    CollabFileProblem { Cancelled = false Refused = refused Message = text.Copy(message) }
+}
+
+/// Tells whether a relative path stays inside the shared folder.
+fn CollabValidPath(path String) bool {
+    if path == "" || text.StartsWith(path, "/") || text.Contains(path, "\\") return false
+    const parts = texts.Split(path, 47)
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        if part == "" || part == "." || part == ".." return false
+        index += 1
+    }
+    true
+}
+
+fn pathName(path String) String {
+    const parts = texts.Split(path, 47)
+    parts.At(parts.Len() - 1)
+}
+
+fn pathFolder(path String) String {
+    const size = text.ByteLen(path) - text.ByteLen(pathName(path))
+    if size <= 1 return "/"
+    texts.Slice(path, 0, size - 1)
+}
+
+fn pathTaken(path String) bool {
+    const status = linux.LinkStatus(path) else { return false }
+    discard status
+    true
+}
+
+fn freeName(wanted String) String {
+    if !pathTaken(wanted) return text.Copy(wanted)
+    const name = pathName(wanted)
+    var stem = text.Copy(name)
+    var extension = ""
+    var at = text.ByteLen(name)
+    while at > 1 {
+        at -= 1
+        if texts.ByteAt(name, at) == 46 {
+            stem = texts.Slice(name, 0, at)
+            extension = texts.Slice(name, at, text.ByteLen(name))
+            break
+        }
+    }
+    const folder = pathFolder(wanted)
+    var number i64 = 2
+    while true {
+        const candidate = folder + "/" + stem + " (" + format.I64(number) + ")" + extension
+        if !pathTaken(candidate) return candidate
+        number += 1
+    }
+    text.Copy(wanted)
+}
+
+fn fileMessage(kind String, id String) sjson.Writer {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("fs")
+    writer.AddStringValue(kind)
+    writer.SetMemberName("id")
+    writer.AddStringValue(id)
+    writer
+}
+
+fn fileText(&writer sjson.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn byteCount(data bytes.Bytes) u64 {
+    const count = data.Len() else { return 0 }
+    count
+}
+
+fn answerTransfer(finished Option<sinty.Callback<Option<CollabFileProblem>>>, problem Option<CollabFileProblem>) bool {
+    match finished {
+        Some(handler): {
+            handler.Call(problem)
+            true
+        }
+        None: false
+    }
+}
+
+fn createEmpty(path String, mode i32) Option<CollabFileProblem> {
+    const nothing = bytes.FromText("")
+    match gio.FileSetContentsFull(path, nothing, 0, mode) {
+        Ok: .None
+        Err(problem): .Some(fileProblem(false, problem.Message))
+    }
+}
+
+/// Sends files of a folder to the people of a session and takes theirs, through messages of the session.
+struct CollabFileShare {
+    Id u64
+
+    /// Shares a folder.
+    fn Serve(self, folder String) void {
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(folder) {
+            state.root = text.Copy(folder)
+            state.single = ""
+        })
+    }
+
+    /// Shares one file, under a name.
+    fn ServeFile(self, path String, name String) void {
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(path, name) {
+            state.root = pathFolder(path)
+            state.single = text.Copy(path)
+            state.singleName = text.Copy(name)
+        })
+    }
+
+    /// Returns the shared folder, or empty.
+    fn Root(self) String {
+        var root = ""
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&root) { root = text.Copy(state.root) })
+        root
+    }
+
+    /// Chooses whether others may add files to the shared folder.
+    fn SetAcceptUploads(self, accept bool) void {
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(accept) { state.uploads = accept })
+    }
+
+    /// Returns the file a shared path stands for, or nothing when it is not shared.
+    fn Resolve(self, path String) Option<String> {
+        var root = ""
+        var single = ""
+        var singleName = ""
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&root, &single, &singleName) {
+            root = text.Copy(state.root)
+            single = text.Copy(state.single)
+            singleName = text.Copy(state.singleName)
+        })
+        if root == "" || !CollabValidPath(path) return .None
+        if single != "" {
+            if path == singleName return .Some(single)
+            return .None
+        }
+        const parts = texts.Split(path, 47)
+        var file = root
+        var index = 0
+        while index < parts.Len() {
+            file = file + "/" + parts.At(index)
+            index += 1
+            match linux.LinkStatus(file) {
+                Ok(status): {
+                    if status.IsSymbolicLink() return .None
+                }
+                Err(problem): {
+                    match problem {
+                        NotFound: {}
+                        _: { return .None }
+                    }
+                }
+            }
+        }
+        .Some(file)
+    }
+
+    fn send(self, message String) void {
+        var held Option<shared.Shared<fn(String) void>> = .None
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&held) { held = .Some(state.whisper.Clone()) })
+        const found = replace held with .None
+        const whisper = found else { return }
+        whisper.With(fn(run fn(String) void) void capture(message) { run(message) })
+    }
+
+    fn emitProgress(self, path String, done i64, total i64) void {
+        var taken Option<sinty.HandlerBatchOf<CollabFileProgress>> = .None
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&taken) { taken = .Some(state.progress.Take()) })
+        const found = replace taken with .None
+        const batch = found else { return }
+        batch.Call(CollabFileProgress { Path = text.Copy(path) Done = done Total = total })
+    }
+
+    /// Asks the others for a file and writes it to a destination; the callback gets what went wrong, or nothing.
+    /// Returns the id Cancel takes.
+    fn Fetch(self, path String, destination String, $done fn(Option<CollabFileProblem>) void) String {
+        if !CollabValidPath(path) {
+            done(.Some(fileProblem(true, "invalid path")))
+            return ""
+        }
+        const id = gio.UuidStringRandom()
+        var pending Option<incomingFile> = .Some(incomingFile {
+            path = text.Copy(path)
+            destination = text.Copy(destination)
+            opened = false
+            next = 0
+            size = 0
+            done = 0
+            finished = sinty.NewCallback<Option<CollabFileProblem>>($done)
+        })
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&pending, id) {
+            const job = replace pending with .None else { return }
+            state.incoming.Set(id, $job)
+        })
+        var ask = fileMessage("get", id)
+        fileText(&ask, "path", path)
+        ask.EndObject()
+        self.send(ask.Text())
+        id
+    }
+
+    /// Sends a file to the shared folder of the others; the callback gets what went wrong, or nothing.
+    /// Returns the id Cancel takes.
+    fn Upload(self, source String, path String, replaceExisting bool, $done fn(Option<CollabFileProblem>) void) String {
+        if !CollabValidPath(path) {
+            done(.Some(fileProblem(true, "invalid path")))
+            return ""
+        }
+        const status = linux.Status(source) else problem {
+            done(.Some(fileProblem(false, linux.Describe(problem))))
+            return ""
+        }
+        const size = i64.From(status.Size) else { CollabFileMaxSize() + 1 }
+        if size > CollabFileMaxSize() {
+            done(.Some(fileProblem(true, "file too large")))
+            return ""
+        }
+        const id = gio.UuidStringRandom()
+        self.startSending(id, outgoingFile {
+            source = text.Copy(source)
+            path = text.Copy(path)
+            size = size
+            index = 0
+            done = 0
+            upload = true
+            overwrite = replaceExisting
+            finished = .Some(sinty.NewCallback<Option<CollabFileProblem>>($done))
+        })
+        id
+    }
+
+    /// Stops a transfer; its callback is told that it was cancelled.
+    fn Cancel(self, id String) void {
+        const problem = CollabFileProblem { Cancelled = true Refused = false Message = "cancelled" }
+        self.finishSending(id, .Some(problem))
+        self.finish(id, .Some(CollabFileProblem { Cancelled = true Refused = false Message = "cancelled" }))
+    }
+
+    fn startSending(self, id String, $job outgoingFile) void {
+        var pending Option<outgoingFile> = .Some(job)
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&pending, id) {
+            const held = replace pending with .None else { return }
+            state.outgoing.Set(id, $held)
+        })
+        self.sendNext(id)
+    }
+
+    fn sendNext(self, id String) void {
+        var known = false
+        var source = ""
+        var path = ""
+        var size i64 = 0
+        var index i64 = 0
+        var done i64 = 0
+        var upload = false
+        var replacing = false
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&known, &source, &path, &size, &index, &done, &upload, &replacing, id) {
+            discard state.outgoing.Edit(id, fn(&job outgoingFile) void capture(&known, &source, &path, &size, &index, &done, &upload, &replacing) {
+                known = true
+                source = text.Copy(job.source)
+                path = text.Copy(job.path)
+                size = job.size
+                index = job.index
+                done = job.done
+                upload = job.upload
+                replacing = job.overwrite
+                job.index += 1
+            })
+        })
+        if !known return
+        const offset = u64.From(done) else { 0 }
+        const data = linux.ReadRange(source, offset, CollabFileChunk()) else problem {
+            self.finishSending(id, .Some(fileProblem(false, linux.Describe(problem))))
+            return
+        }
+        const amount = byteCount(data)
+        const last = amount < CollabFileChunk()
+        const encoded = bytes.EncodeBase64(data) else { "" }
+        var message = fileMessage(if upload { "put" } else { "chunk" }, id)
+        if upload { fileText(&message, "path", path) }
+        message.SetMemberName("i")
+        message.AddIntValue(index)
+        message.SetMemberName("size")
+        message.AddIntValue(size)
+        message.SetMemberName("last")
+        message.AddBooleanValue(last)
+        if upload {
+            message.SetMemberName("replace")
+            message.AddBooleanValue(replacing)
+        }
+        fileText(&message, "d", encoded)
+        message.EndObject()
+        self.send(message.Text())
+        const sent = i64.From(amount) else { 0 }
+        done += sent
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id, done) {
+            discard state.outgoing.Edit(id, fn(&job outgoingFile) void capture(done) { job.done = done })
+        })
+        if upload { self.emitProgress(path, done, size) }
+        if last {
+            self.finishSending(id, .None)
+            return
+        }
+        const share = CollabFileShare { Id = self.Id }
+        const transfer = text.Copy(id)
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(share, $transfer) {
+            share.sendNext(transfer)
+            false
+        })
+    }
+
+    fn finishSending(self, id String, $problem Option<CollabFileProblem>) void {
+        var taken Option<outgoingFile> = .None
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&taken, id) { taken = state.outgoing.Remove(id) })
+        const found = replace taken with .None
+        const job = found else { return }
+        if answerTransfer(job.finished, problem) return
+        const failure = problem else { return }
+        self.sendError(id, failure.Message)
+    }
+
+    fn sendError(self, id String, reason String) void {
+        var message = fileMessage("error", id)
+        fileText(&message, "reason", reason)
+        message.EndObject()
+        self.send(message.Text())
+    }
+
+    /// Handles a message of the session.
+    fn Handle(self, author String, data String) void {
+        const decoded = CollabDecode(data) else { return }
+        var message = $decoded
+        const kind = sjson.TakeText(&message, "fs", "")
+        const id = sjson.TakeText(&message, "id", "")
+        if kind == "" || id == "" return
+        if kind == "get" {
+            if self.Root() != "" { self.answer(id, sjson.TakeText(&message, "path", "")) }
+            return
+        }
+        if kind == "error" {
+            self.finish(id, .Some(fileProblem(true, sjson.TakeText(&message, "reason", "refused"))))
+            return
+        }
+        const piece = filePiece {
+            index = sjson.TakeInt(&message, "i", -1)
+            size = sjson.TakeInt(&message, "size", 0)
+            last = sjson.TakeBool(&message, "last", false)
+            overwrite = sjson.TakeBool(&message, "replace", false)
+            path = sjson.TakeText(&message, "path", "")
+            data = sjson.TakeText(&message, "d", "")
+        }
+        if kind == "chunk" { self.receiveChunk(id, piece) }
+        if kind == "put" { self.receiveUpload(id, author, piece) }
+    }
+
+    fn answer(self, id String, path String) void {
+        const file = self.Resolve(path) else {
+            self.sendError(id, "not shared")
+            return
+        }
+        const status = linux.LinkStatus(file) else problem {
+            self.sendError(id, linux.Describe(problem))
+            return
+        }
+        if !status.IsRegular() {
+            self.sendError(id, "not a file")
+            return
+        }
+        const size = i64.From(status.Size) else { CollabFileMaxSize() + 1 }
+        if size > CollabFileMaxSize() {
+            self.sendError(id, "file too large")
+            return
+        }
+        self.startSending(id, outgoingFile {
+            source = file
+            path = text.Copy(path)
+            size = size
+            index = 0
+            done = 0
+            upload = false
+            overwrite = false
+            finished = .None
+        })
+    }
+
+    fn receiveChunk(self, id String, piece filePiece) void {
+        var known = false
+        var opened = false
+        var next i64 = 0
+        var done i64 = 0
+        var path = ""
+        var destination = ""
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&known, &opened, &next, &done, &path, &destination, id, piece) {
+            discard state.incoming.Edit(id, fn(&job incomingFile) void capture(&known, &opened, &next, &done, &path, &destination, piece) {
+                known = true
+                opened = job.opened
+                next = job.next
+                done = job.done
+                path = text.Copy(job.path)
+                destination = text.Copy(job.destination)
+                if piece.index == job.next { job.size = piece.size }
+            })
+        })
+        if !known return
+        if piece.index != next {
+            self.finish(id, .Some(fileProblem(false, "lost part of the file")))
+            return
+        }
+        if !opened {
+            const problem = createEmpty(destination, 438)
+            if problem.IsSome() {
+                self.finish(id, $problem)
+                return
+            }
+        }
+        const content = bytes.DecodeBase64(piece.data) else { bytes.FromText("") }
+        const amount = i64.From(byteCount(content)) else { 0 }
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id) {
+            discard state.incoming.Edit(id, fn(&job incomingFile) void {
+                job.opened = true
+                job.next += 1
+            })
+        })
+        if done + amount > piece.size {
+            self.finish(id, .Some(fileProblem(false, "the file grew while sending")))
+            return
+        }
+        const problem = appendBytes(destination, done, content)
+        if problem.IsSome() {
+            self.finish(id, $problem)
+            return
+        }
+        const total = done + amount
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id, total) {
+            discard state.incoming.Edit(id, fn(&job incomingFile) void capture(total) { job.done = total })
+        })
+        self.emitProgress(path, total, piece.size)
+        if piece.last { self.finish(id, .None) }
+    }
+
+    fn finish(self, id String, $problem Option<CollabFileProblem>) void {
+        var taken Option<incomingFile> = .None
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&taken, id) { taken = state.incoming.Remove(id) })
+        const found = replace taken with .None
+        const job = found else { return }
+        if problem.IsSome() { discard gio.Unlink(job.destination) }
+        job.finished.Call(problem)
+    }
+
+    fn receiveUpload(self, id String, author String, piece filePiece) void {
+        var open = false
+        var known = false
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&open, &known, id) {
+            open = state.root != "" && state.single == "" && state.uploads
+            known = state.arriving.Has(id)
+        })
+        if !open || (!known && piece.index != 0) return
+        const refusal = self.storeUpload(id, author, piece, known) else { return }
+        sit.Warning("Singularity", "collab: upload refused: " + refusal)
+        self.dropUpload(id)
+    }
+
+    fn openUpload(self, id String, piece filePiece) Option<String> {
+        const target = self.Resolve(piece.path) else { return .Some("not shared") }
+        if piece.size > CollabFileMaxSize() return .Some("file too large")
+        const folder = pathFolder(target)
+        if !pathTaken(folder) {
+            const made = gio.MkdirWithParents(folder, 511)
+            if made != 0 return .Some("the folder could not be made")
+        }
+        const part = folder + "/." + pathName(target) + ".part-" + shortId(id)
+        match createEmpty(part, 384) {
+            Some(problem): { return .Some(text.Copy(problem.Message)) }
+            None: {}
+        }
+        var pending Option<uploadedFile> = .Some(uploadedFile { target = target part = part next = 0 done = 0 })
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&pending, id) {
+            const held = replace pending with .None else { return }
+            state.arriving.Set(id, $held)
+        })
+        .None
+    }
+
+    fn storeUpload(self, id String, author String, piece filePiece, known bool) Option<String> {
+        if !known {
+            const refusal = self.openUpload(id, piece)
+            if refusal.IsSome() return refusal
+        }
+        var next i64 = 0
+        var done i64 = 0
+        var target = ""
+        var part = ""
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&next, &done, &target, &part, id) {
+            discard state.arriving.Edit(id, fn(&job uploadedFile) void capture(&next, &done, &target, &part) {
+                next = job.next
+                done = job.done
+                target = text.Copy(job.target)
+                part = text.Copy(job.part)
+                job.next += 1
+            })
+        })
+        if piece.index != next return .Some("lost part of the file")
+        const content = bytes.DecodeBase64(piece.data) else { bytes.FromText("") }
+        const amount = i64.From(byteCount(content)) else { 0 }
+        const total = done + amount
+        if total > CollabFileMaxSize() return .Some("file too large")
+        match appendBytes(part, done, content) {
+            Some(problem): { return .Some(text.Copy(problem.Message)) }
+            None: {}
+        }
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id, total) {
+            discard state.arriving.Edit(id, fn(&job uploadedFile) void capture(total) { job.done = total })
+        })
+        if !piece.last return .None
+        const place = if piece.overwrite { target } else { freeName(target) }
+        if gio.Rename(part, place) != 0 return .Some("the file could not be put in place")
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id) { discard state.arriving.Remove(id) })
+        self.emitUploaded(piece.path, author)
+        .None
+    }
+
+    fn dropUpload(self, id String) void {
+        var taken Option<uploadedFile> = .None
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&taken, id) { taken = state.arriving.Remove(id) })
+        const found = replace taken with .None
+        const job = found else { return }
+        discard gio.Unlink(job.part)
+    }
+
+    fn emitUploaded(self, path String, author String) void {
+        var taken Option<sinty.HandlerBatchOf<CollabFileArrival>> = .None
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&taken) { taken = .Some(state.uploaded.Take()) })
+        const found = replace taken with .None
+        const batch = found else { return }
+        batch.Call(CollabFileArrival { Path = text.Copy(path) Author = text.Copy(author) })
+    }
+
+    /// Adds a handler called while a file goes by.
+    fn ConnectProgress(self, $handler fn(CollabFileProgress) void) i32 {
+        var id = -1
+        var pending Option<fn(CollabFileProgress) void> = .Some(handler)
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&id, &pending) {
+            const run = replace pending with .None else { return }
+            id = state.progress.Add($run)
+        })
+        id
+    }
+
+    /// Removes a handler added with ConnectProgress.
+    fn DisconnectProgress(self, id i32) void {
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id) { state.progress.Remove(id) })
+    }
+
+    /// Adds a handler called when another person added a file here.
+    fn ConnectUploaded(self, $handler fn(CollabFileArrival) void) i32 {
+        var id = -1
+        var pending Option<fn(CollabFileArrival) void> = .Some(handler)
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(&id, &pending) {
+            const run = replace pending with .None else { return }
+            id = state.uploaded.Add($run)
+        })
+        id
+    }
+
+    /// Removes a handler added with ConnectUploaded.
+    fn DisconnectUploaded(self, id i32) void {
+        fileShareChange(self.Id, fn(&state fileShareState) void capture(id) { state.uploaded.Remove(id) })
+    }
+
+    /// Forgets the share and what it was sending.
+    fn Release(self) void {
+        const key = format.U64(self.Id)
+        fileShares.Edit(fn(&table col.Map<fileShareState>) void capture(key) { discard table.Remove(key) })
+    }
+}
+
+struct filePiece {
+    index i64
+    size i64
+    last bool
+    overwrite bool
+    path String
+    data String
+}
+
+fn shortId(id String) String {
+    if text.ByteLen(id) <= 8 return texts.Replace(id, "/", "-")
+    texts.Replace(texts.Slice(id, 0, 8), "/", "-")
+}
+
+fn appendBytes(path String, offset i64, content bytes.Bytes) Option<CollabFileProblem> {
+    if byteCount(content) == 0 return .None
+    const place = u64.From(offset) else { return .Some(fileProblem(false, "lost part of the file")) }
+    match linux.WriteRange(path, place, content) {
+        Ok: .None
+        Err(problem): .Some(fileProblem(false, linux.Describe(problem)))
+    }
+}
+
+/// Creates a share that sends its messages with a function.
+fn NewCollabFileShare($whisper fn(String) void) CollabFileShare {
+    const id = sinty.NewStateId()
+    var pending Option<fileShareState> = .Some(fileShareState {
+        whisper = shared.New<fn(String) void>($whisper)
+        root = ""
+        single = ""
+        singleName = ""
+        uploads = false
+        incoming = col.NewMap<incomingFile>()
+        arriving = col.NewMap<uploadedFile>()
+        outgoing = col.NewMap<outgoingFile>()
+        progress = sinty.NewHandlersOf<CollabFileProgress>()
+        uploaded = sinty.NewHandlersOf<CollabFileArrival>()
+    })
+    fileShares.Edit(fn(&table col.Map<fileShareState>) void capture(&pending, id) {
+        const state = replace pending with .None else { return }
+        table.Set(format.U64(id), $state)
+    })
+    CollabFileShare { Id = id }
+}

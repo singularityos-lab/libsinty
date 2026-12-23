@@ -1,0 +1,844 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import sit.gio
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+/// What a shared model holds.
+enum CollabModel {
+    Document
+    Text
+    Record
+}
+
+/// What another person says about themselves, as a JSON object.
+struct CollabPresence {
+    Author String
+    State String
+}
+
+/// A document value another person set, or removed when it holds nothing.
+struct CollabChange {
+    Key String
+    Value Option<String>
+    Author String
+}
+
+/// Text another person typed.
+struct CollabInsertion {
+    Offset i32
+    Content String
+    Author String
+}
+
+/// Characters another person removed.
+struct CollabRemoval {
+    Offset i32
+    Length i32
+    Author String
+}
+
+struct sharedState {
+    kind CollabModel
+    session String
+    site String
+    owner u64
+    partName String
+    clock i64
+    outgoing texts.List
+    flushId u32
+    entries collabEntries
+    items collabItems
+    order col.Vec<String>
+    parts col.Map<u64>
+    presence sinty.HandlersOf<CollabPresence>
+    before sinty.Handlers
+    after sinty.Handlers
+    ended sinty.Handlers
+    changed sinty.HandlersOf<CollabChange>
+    inserted sinty.HandlersOf<CollabInsertion>
+    removed sinty.HandlersOf<CollabRemoval>
+
+    fn tick(&self) i64 {
+        const now = gio.GetRealTime() / 1000
+        self.clock = if self.clock + 1 > now { self.clock + 1 } else { now }
+        self.clock
+    }
+
+    fn observe(&self, time i64) void {
+        if time > self.clock { self.clock = time }
+    }
+
+    fn takeMessage(&self) Option<String> {
+        if self.outgoing.Len() == 0 return .None
+        const taken = replace self.outgoing with texts.NewList()
+        .Some("{\"o\":[" + texts.Join(taken, ",") + "]}")
+    }
+}
+
+struct sharedTable {
+    models col.Map<sharedState>
+    attached col.Map<u64>
+}
+
+@threadlocal
+var collabModels sharedTable = sharedTable {
+    models = col.NewMap<sharedState>()
+    attached = col.NewMap<u64>()
+}
+
+fn sharedKey(id u64) String { format.U64(id) }
+
+fn sharedChange(id u64, change fn(&sharedState) void) void {
+    const key = sharedKey(id)
+    collabModels.Edit(fn(&table sharedTable) void capture(key, change) {
+        discard table.models.Edit(key, fn(&state sharedState) void capture(change) { change(&state) })
+    })
+}
+
+fn sharedText(id u64, read fn(sharedState) String) String {
+    var result = ""
+    sharedChange(id, fn(&state sharedState) void capture(&result, read) { result = read(state) })
+    result
+}
+
+fn sharedOwner(id u64) u64 {
+    var owner u64 = 0
+    sharedChange(id, fn(&state sharedState) void capture(&owner) { owner = state.owner })
+    owner
+}
+
+fn sharedKind(id u64) CollabModel {
+    var kind CollabModel = .Document
+    sharedChange(id, fn(&state sharedState) void capture(&kind) { kind = state.kind })
+    kind
+}
+
+fn sharedParts(id u64) col.Vec<u64> {
+    var parts = col.NewVec<u64>()
+    sharedChange(id, fn(&state sharedState) void capture(&parts) {
+        var index = 0
+        while index < state.order.Len() {
+            discard state.parts.Visit(col.TextAt(state.order, index), fn(part u64) void capture(&parts) { parts.Push(part) })
+            index += 1
+        }
+    })
+    parts
+}
+
+fn sharedPart(id u64, name String) u64 {
+    var found u64 = 0
+    sharedChange(id, fn(&state sharedState) void capture(&found, name) {
+        discard state.parts.Visit(name, fn(part u64) void capture(&found) { found = part })
+    })
+    found
+}
+
+fn sharedEmit(id u64, take fn(&sharedState) sinty.HandlerBatch) void {
+    var taken Option<sinty.HandlerBatch> = .None
+    sharedChange(id, fn(&state sharedState) void capture(&taken, take) { taken = .Some(take(&state)) })
+    const batch = replace taken with .None
+    match batch {
+        Some(handlers): handlers.Call()
+        None: {}
+    }
+}
+
+fn sharedEmitBefore(id u64) void {
+    sharedParts(id).Each(fn(index i32, part u64) void {
+        discard index
+        sharedEmitBefore(part)
+    })
+    sharedEmit(id, fn(&state sharedState) sinty.HandlerBatch { state.before.Take() })
+}
+
+fn sharedEmitAfter(id u64) void {
+    sharedParts(id).Each(fn(index i32, part u64) void {
+        discard index
+        sharedEmitAfter(part)
+    })
+    sharedEmit(id, fn(&state sharedState) sinty.HandlerBatch { state.after.Take() })
+}
+
+fn sharedEmitChange(id u64, event CollabChange) void {
+    var taken Option<sinty.HandlerBatchOf<CollabChange>> = .None
+    sharedChange(id, fn(&state sharedState) void capture(&taken) { taken = .Some(state.changed.Take()) })
+    const batch = replace taken with .None
+    match batch {
+        Some(handlers): handlers.Call(event)
+        None: {}
+    }
+}
+
+fn sharedEmitInsertion(id u64, event CollabInsertion) void {
+    var taken Option<sinty.HandlerBatchOf<CollabInsertion>> = .None
+    sharedChange(id, fn(&state sharedState) void capture(&taken) { taken = .Some(state.inserted.Take()) })
+    const batch = replace taken with .None
+    match batch {
+        Some(handlers): handlers.Call(event)
+        None: {}
+    }
+}
+
+fn sharedEmitRemoval(id u64, event CollabRemoval) void {
+    var taken Option<sinty.HandlerBatchOf<CollabRemoval>> = .None
+    sharedChange(id, fn(&state sharedState) void capture(&taken) { taken = .Some(state.removed.Take()) })
+    const batch = replace taken with .None
+    match batch {
+        Some(handlers): handlers.Call(event)
+        None: {}
+    }
+}
+
+fn sharedEmitPresence(id u64, event CollabPresence) void {
+    var taken Option<sinty.HandlerBatchOf<CollabPresence>> = .None
+    sharedChange(id, fn(&state sharedState) void capture(&taken) { taken = .Some(state.presence.Take()) })
+    const batch = replace taken with .None
+    match batch {
+        Some(handlers): handlers.Call(event)
+        None: {}
+    }
+}
+
+fn sharedQueue(id u64, operation String) void {
+    const owner = sharedOwner(id)
+    if owner != 0 {
+        const name = sharedText(id, fn(state sharedState) String { text.Copy(state.partName) })
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("n")
+        writer.AddStringValue(name)
+        writer.SetMemberName("o")
+        writer.AddRawValue(operation)
+        writer.EndObject()
+        sharedQueue(owner, writer.Text())
+        return
+    }
+    sharedChange(id, fn(&state sharedState) void capture(operation) { state.outgoing.Append(text.Copy(operation)) })
+    sharedScheduleFlush(id)
+}
+
+fn sharedScheduleFlush(id u64) void {
+    var wanted = false
+    sharedChange(id, fn(&state sharedState) void capture(&wanted) {
+        wanted = state.session != "" && state.flushId == 0 && state.outgoing.Len() > 0
+    })
+    if !wanted return
+    const source = sit.AddTimeout(sit.PriorityDefault(), 40, fn() bool capture(id) {
+        sharedChange(id, fn(&state sharedState) void { state.flushId = 0 })
+        CollabShared { Id = id }.Flush()
+        false
+    })
+    sharedChange(id, fn(&state sharedState) void capture(source) { state.flushId = source })
+}
+
+fn sharedApplyEntry(id u64, $items own tree.Array, author String) void {
+    if items.Len() < 4 return
+    var fields = $items
+    const key = collabNextText(&fields) else { "" }
+    const value = collabNextText(&fields)
+    const time = collabNextInt(&fields)
+    const site = collabNextText(&fields) else { "" }
+    var applied = false
+    sharedChange(id, fn(&state sharedState) void capture(&applied, key, value, time, site) {
+        state.observe(time)
+        const stamp = collabStamp { Time = time Site = text.Copy(site) }
+        if !state.entries.accepts(key, stamp) return
+        state.entries.set(key, collabCopyValue(value), $stamp)
+        applied = true
+    })
+    if applied {
+        sharedEmitChange(id, CollabChange { Key = key Value = value Author = text.Copy(author) })
+    }
+}
+
+fn sharedApplyText(id u64, $change own tree.Object, author String) void {
+    var fields = $change
+    const kind = sjson.TakeText(&fields, "k", "")
+    if kind == "i" {
+        var shown Option<collabInsertion> = .None
+        sharedChange(id, fn(&state sharedState) void capture(&shown, &fields) {
+            shown = state.items.applyInsert(&fields)
+        })
+        const visible = shown else { return }
+        const collabInsertion { Offset as offset Content as content Latest as latest } = visible
+        sharedChange(id, fn(&state sharedState) void capture(latest) { state.observe(latest) })
+        if content == "" return
+        sharedEmitInsertion(id, CollabInsertion { Offset = offset Content = content Author = text.Copy(author) })
+        return
+    }
+    if kind != "d" return
+    const listed = sjson.TakeArray(&fields, "ids") else { return }
+    var ids = $listed
+    var running = true
+    while running {
+        match ids.PopFront() {
+            Some(value): {
+                match value {
+                    Array(found): {
+                        var pair = found
+                        if pair.Len() >= 2 {
+                            const time = collabNextInt(&pair)
+                            const site = collabNextText(&pair) else { "" }
+                            sharedRemoveItem(id, time, site, author)
+                        }
+                    }
+                    _: {}
+                }
+            }
+            None: { running = false }
+        }
+    }
+}
+
+fn sharedRemoveItem(id u64, time i64, site String, author String) void {
+    var offset = -1
+    sharedChange(id, fn(&state sharedState) void capture(&offset, time, site) {
+        offset = state.items.applyDelete(time, site)
+    })
+    if offset < 0 return
+    sharedEmitRemoval(id, CollabRemoval { Offset = offset Length = 1 Author = text.Copy(author) })
+}
+
+fn sharedApply(id u64, $operation tree.Value, author String) void {
+    const kind = sharedKind(id)
+    match operation {
+        Array(found): {
+            if kind == .Document { sharedApplyEntry(id, $found, author) }
+        }
+        Object(found): {
+            if kind == .Text {
+                sharedApplyText(id, $found, author)
+                return
+            }
+            if kind != .Record return
+            var fields = found
+            const part = sharedPart(id, sjson.TakeText(&fields, "n", ""))
+            const inner = fields.Take("o") else { return }
+            if part != 0 { sharedApply(part, $inner, author) }
+        }
+        _: {}
+    }
+}
+
+fn sharedReceive(id u64, author String, data String) void {
+    const parsed = CollabDecode(data) else { return }
+    var message = $parsed
+    match sjson.TakeObject(&message, "p") {
+        Some(state): {
+            const encoded = tree.Stringify(tree.Value.Object($state)) else { "{}" }
+            sharedEmitPresence(id, CollabPresence { Author = text.Copy(author) State = encoded })
+        }
+        None: {}
+    }
+    const listed = sjson.TakeArray(&message, "o") else { return }
+    var operations = $listed
+    sharedEmitBefore(id)
+    var running = true
+    while running {
+        match operations.PopFront() {
+            Some(operation): sharedApply(id, $operation, author)
+            None: { running = false }
+        }
+    }
+    sharedEmitAfter(id)
+}
+
+fn sharedAttached(session String) u64 {
+    collabModels.With(fn(table sharedTable) u64 capture(session) {
+        var found u64 = 0
+        discard table.attached.Visit(session, fn(id u64) void capture(&found) { found = id })
+        found
+    })
+}
+
+/// Hands a message to the model shared in its session.
+fn collabRoute(session String, author String, data String) void {
+    const id = sharedAttached(session)
+    if id != 0 { sharedReceive(id, author, data) }
+}
+
+/// Tells the model shared in a session that the session ended.
+fn collabRouteEnded(session String) void {
+    const id = sharedAttached(session)
+    if id != 0 { sharedEmit(id, fn(&state sharedState) sinty.HandlerBatch { state.ended.Take() }) }
+}
+
+/// A model several people edit at once. Copies of the handle name the same model.
+struct CollabShared implements col.Cloner<CollabShared> {
+    Id u64
+
+    fn Clone(self) CollabShared { CollabShared { Id = self.Id } }
+
+    /// Returns what the model holds.
+    fn Kind(self) CollabModel { sharedKind(self.Id) }
+
+    /// Returns the session the model is attached to, or empty.
+    fn Session(self) String {
+        sharedText(self.Id, fn(state sharedState) String { text.Copy(state.session) })
+    }
+
+    /// Returns the short id that marks the edits made here.
+    fn Site(self) String {
+        sharedText(self.Id, fn(state sharedState) String { text.Copy(state.site) })
+    }
+
+    /// Tells whether the model is attached to a session.
+    fn Attached(self) bool { self.Session() != "" }
+
+    /// Attaches the model to a session and sends the edits waiting.
+    fn Attach(self, session String) void {
+        self.Detach()
+        const id = self.Id
+        sharedChange(id, fn(&state sharedState) void capture(session) { state.session = text.Copy(session) })
+        discard CollabClientDefault()
+        collabModels.Edit(fn(&table sharedTable) void capture(session, id) { table.attached.Set(session, id) })
+        sharedScheduleFlush(id)
+    }
+
+    /// Detaches the model from its session.
+    fn Detach(self) void {
+        const session = self.Session()
+        if session == "" return
+        const id = self.Id
+        if sharedAttached(session) == id {
+            collabModels.Edit(fn(&table sharedTable) void capture(session) { discard table.attached.Remove(session) })
+        }
+        sharedChange(id, fn(&state sharedState) void { state.session = "" })
+    }
+
+    /// Sends the edits waiting now.
+    fn Flush(self) void {
+        const session = self.Session()
+        if session == "" return
+        const message = self.TakeOutgoing() else { return }
+        CollabClientDefault().SendRaw(session, message)
+    }
+
+    /// Takes the edits waiting as one message, or nothing without any.
+    fn TakeOutgoing(self) Option<String> {
+        var message Option<String> = .None
+        sharedChange(self.Id, fn(&state sharedState) void capture(&message) { message = state.takeMessage() })
+        message
+    }
+
+    /// Applies a message another person sent.
+    fn Merge(self, author String, data String) void { sharedReceive(self.Id, author, data) }
+
+    /// Tells the others a JSON object about the person here.
+    fn SetPresence(self, state String) void {
+        const session = self.Session()
+        if session == "" return
+        CollabClientDefault().SendRaw(session, "{\"p\":" + state + "}")
+    }
+
+    /// Writes everything the model holds.
+    fn Snapshot(self) String {
+        const kind = self.Kind()
+        if kind == .Document return sharedText(self.Id, fn(state sharedState) String { state.entries.snapshot() })
+        if kind == .Text return sharedText(self.Id, fn(state sharedState) String { state.items.snapshot() })
+        const id = self.Id
+        const names = CollabRecord { Shared = CollabShared { Id = id } }.Names()
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        names.Each(fn(index i32, name String) void capture(&writer, id) {
+            discard index
+            writer.SetMemberName(name)
+            writer.AddStringValue(CollabShared { Id = sharedPart(id, name) }.Snapshot())
+        })
+        writer.EndObject()
+        writer.Text()
+    }
+
+    /// Replaces what the model holds with a snapshot.
+    fn Load(self, snapshot String) void {
+        const kind = self.Kind()
+        if kind == .Record {
+            const parsed = CollabDecode(snapshot) else { return }
+            var members = $parsed
+            const names = CollabRecord { Shared = CollabShared { Id = self.Id } }.Names()
+            var index = 0
+            while index < names.Len() {
+                const name = col.TextAt(names, index)
+                index += 1
+                const held = members.Take(name)
+                match held {
+                    Some(value): {
+                        const content = sjson.TextOf(value) else { "" }
+                        CollabShared { Id = sharedPart(self.Id, name) }.Load(content)
+                    }
+                    None: {}
+                }
+            }
+            return
+        }
+        sharedChange(self.Id, fn(&state sharedState) void capture(kind, snapshot) {
+            const latest = if kind == .Text { state.items.load(snapshot) } else { state.entries.load(snapshot) }
+            state.observe(latest)
+        })
+    }
+
+    /// Adds a handler for what others say about themselves.
+    fn ConnectPresence(self, $handler fn(CollabPresence) void) i32 {
+        var pending Option<fn(CollabPresence) void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.presence.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectPresence.
+    fn DisconnectPresence(self, handler i32) void {
+        sharedChange(self.Id, fn(&state sharedState) void capture(handler) { state.presence.Remove(handler) })
+    }
+
+    /// Adds a handler that runs before edits from others are applied.
+    fn ConnectBeforeRemote(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.before.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectBeforeRemote.
+    fn DisconnectBeforeRemote(self, handler i32) void {
+        sharedChange(self.Id, fn(&state sharedState) void capture(handler) { state.before.Remove(handler) })
+    }
+
+    /// Adds a handler that runs after edits from others were applied.
+    fn ConnectAfterRemote(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.after.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectAfterRemote.
+    fn DisconnectAfterRemote(self, handler i32) void {
+        sharedChange(self.Id, fn(&state sharedState) void capture(handler) { state.after.Remove(handler) })
+    }
+
+    /// Adds a handler that runs when the session of the model ends.
+    fn ConnectEnded(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.ended.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectEnded.
+    fn DisconnectEnded(self, handler i32) void {
+        sharedChange(self.Id, fn(&state sharedState) void capture(handler) { state.ended.Remove(handler) })
+    }
+
+    /// Forgets the model with its parts and handlers.
+    fn Release(self) void {
+        self.Detach()
+        var source u32 = 0
+        sharedChange(self.Id, fn(&state sharedState) void capture(&source) { source = state.flushId })
+        if source != 0 { discard sit.RemoveSource(source) }
+        sharedParts(self.Id).Each(fn(index i32, part u64) void {
+            discard index
+            CollabShared { Id = part }.Release()
+        })
+        const key = sharedKey(self.Id)
+        var dropped Option<sharedState> = .None
+        collabModels.Edit(fn(&table sharedTable) void capture(&dropped, key) { dropped = table.models.Remove(key) })
+        discard dropped
+    }
+}
+
+fn newShared(kind CollabModel, initial String) CollabShared {
+    const id = sinty.NewStateId()
+    var pending Option<sharedState> = .Some(sharedState {
+        kind = kind
+        session = ""
+        site = texts.Slice(gio.UuidStringRandom(), 0, 8)
+        owner = 0
+        partName = ""
+        clock = 0
+        outgoing = texts.NewList()
+        flushId = 0
+        entries = newCollabEntries()
+        items = newCollabItems(initial)
+        order = col.NewVec<String>()
+        parts = col.NewMap<u64>()
+        presence = sinty.NewHandlersOf<CollabPresence>()
+        before = sinty.NewHandlers()
+        after = sinty.NewHandlers()
+        ended = sinty.NewHandlers()
+        changed = sinty.NewHandlersOf<CollabChange>()
+        inserted = sinty.NewHandlersOf<CollabInsertion>()
+        removed = sinty.NewHandlersOf<CollabRemoval>()
+    })
+    const key = sharedKey(id)
+    collabModels.Edit(fn(&table sharedTable) void capture(&pending, key) {
+        const taken = replace pending with .None
+        const state = taken else { return }
+        table.models.Set(key, $state)
+    })
+    CollabShared { Id = id }
+}
+
+/// Named values several people edit at once; the last edit of each wins.
+struct CollabDocument implements col.Cloner<CollabDocument> {
+    Shared CollabShared
+
+    fn Clone(self) CollabDocument { CollabDocument { Shared = self.Shared.Clone() } }
+
+    /// Returns a value, or nothing when it is not set.
+    fn Get(self, key String) Option<String> {
+        var found Option<String> = .None
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&found, key) { found = state.entries.value(key) })
+        found
+    }
+
+    /// Returns the names of the values set, in order.
+    fn Keys(self) col.Vec<String> {
+        var keys = col.NewVec<String>()
+        self.Values().Each(fn(key String, value String) void capture(&keys) {
+            discard value
+            keys.Push(text.Copy(key))
+        })
+        keys
+    }
+
+    /// Returns every value set.
+    fn Values(self) col.Map<String> {
+        var values = col.NewMap<String>()
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&values) { values = state.entries.values() })
+        values
+    }
+
+    fn write(self, key String, value Option<String>) void {
+        var operation = ""
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&operation, key, value) {
+            if !state.entries.has(key) && value.IsNone() return
+            const current = state.entries.value(key)
+            if state.entries.has(key) && collabSameValue(current, value) return
+            const time = state.tick()
+            const stamp = collabStamp { Time = time Site = text.Copy(state.site) }
+            operation = collabEntryOperation(key, value, stamp)
+            state.entries.set(key, collabCopyValue(value), $stamp)
+        })
+        if operation != "" { sharedQueue(self.Shared.Id, operation) }
+    }
+
+    /// Sets a value and shares the edit.
+    fn Set(self, key String, value String) void { self.write(key, .Some(text.Copy(value))) }
+
+    /// Removes a value and shares the edit.
+    fn Remove(self, key String) void { self.write(key, .None) }
+
+    /// Keeps the way this app writes a known value without sharing an edit.
+    fn Adopt(self, key String, value String) void {
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(key, value) { state.entries.adopt(key, value) })
+    }
+
+    /// Shares what differs from the current values and returns how many do.
+    fn Update(self, current col.Map<String>) i32 {
+        const known = self.Values()
+        const document = CollabDocument { Shared = self.Shared.Clone() }
+        var count = 0
+        current.Each(fn(key String, value String) void capture(&count, known, document) {
+            var same = false
+            discard known.Visit(key, fn(held String) void capture(&same, value) { same = text.Equal(held, value) })
+            if same return
+            document.Set(key, value)
+            count += 1
+        })
+        known.Each(fn(key String, value String) void capture(&count, current, document) {
+            discard value
+            if current.Has(key) return
+            document.Remove(key)
+            count += 1
+        })
+        count
+    }
+
+    /// Replaces the values without sharing an edit.
+    fn LoadValues(self, values col.Map<String>) void {
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(values) {
+            var fresh = newCollabEntries()
+            values.Each(fn(key String, value String) void capture(&fresh) {
+                fresh.set(key, .Some(text.Copy(value)), collabStamp { Time = 0 Site = "" })
+            })
+            state.entries = fresh
+        })
+    }
+
+    /// Adds a handler for the values others change.
+    fn ConnectChanged(self, $handler fn(CollabChange) void) i32 {
+        var pending Option<fn(CollabChange) void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.changed.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectChanged.
+    fn DisconnectChanged(self, handler i32) void {
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(handler) { state.changed.Remove(handler) })
+    }
+}
+
+/// Creates an empty shared document.
+fn NewCollabDocument() CollabDocument { CollabDocument { Shared = newShared(.Document, "") } }
+
+/// Text several people type in at once; every edit is kept.
+struct CollabText implements col.Cloner<CollabText> {
+    Shared CollabShared
+
+    fn Clone(self) CollabText { CollabText { Shared = self.Shared.Clone() } }
+
+    /// Returns the text everyone sees.
+    fn Content(self) String {
+        sharedText(self.Shared.Id, fn(state sharedState) String { state.items.content() })
+    }
+
+    /// Counts the characters.
+    fn Length(self) i32 {
+        var length = 0
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&length) { length = state.items.length() })
+        length
+    }
+
+    /// Inserts text at a character offset and shares the edit.
+    fn Insert(self, offset i32, value String) void {
+        if value == "" return
+        var operation = ""
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&operation, offset, value) {
+            const first = state.tick()
+            const site = text.Copy(state.site)
+            const size = state.items.held.Len()
+            operation = state.items.insert(offset, value, first, site)
+            const added = i64.From(state.items.held.Len() - size)
+            state.observe(first + added - 1)
+        })
+        sharedQueue(self.Shared.Id, operation)
+    }
+
+    /// Deletes characters from an offset and shares the edit.
+    fn Delete(self, offset i32, length i32) void {
+        if length <= 0 return
+        var operation = ""
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&operation, offset, length) {
+            operation = state.items.delete(offset, length)
+        })
+        sharedQueue(self.Shared.Id, operation)
+    }
+
+    /// Adds a handler for the text others type.
+    fn ConnectInserted(self, $handler fn(CollabInsertion) void) i32 {
+        var pending Option<fn(CollabInsertion) void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.inserted.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectInserted.
+    fn DisconnectInserted(self, handler i32) void {
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(handler) { state.inserted.Remove(handler) })
+    }
+
+    /// Adds a handler for the characters others remove.
+    fn ConnectRemoved(self, $handler fn(CollabRemoval) void) i32 {
+        var pending Option<fn(CollabRemoval) void> = .Some(handler)
+        var connected = -1
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&pending, &connected) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            connected = state.removed.Add($callback)
+        })
+        connected
+    }
+
+    /// Removes a handler added with ConnectRemoved.
+    fn DisconnectRemoved(self, handler i32) void {
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(handler) { state.removed.Remove(handler) })
+    }
+}
+
+/// Creates a shared text that starts with some content.
+fn NewCollabText(initial String) CollabText { CollabText { Shared = newShared(.Text, initial) } }
+
+/// Named shared models that travel in one session.
+struct CollabRecord implements col.Cloner<CollabRecord> {
+    Shared CollabShared
+
+    fn Clone(self) CollabRecord { CollabRecord { Shared = self.Shared.Clone() } }
+
+    /// Adds a part under a name not taken yet.
+    fn Add(self, name String, part CollabShared) void {
+        if sharedPart(self.Shared.Id, name) != 0 return
+        const owner = self.Shared.Id
+        const id = part.Id
+        sharedChange(id, fn(&state sharedState) void capture(owner, name) {
+            state.owner = owner
+            state.partName = text.Copy(name)
+        })
+        sharedChange(owner, fn(&state sharedState) void capture(id, name) {
+            state.parts.Set(name, id)
+            state.order.Push(text.Copy(name))
+        })
+    }
+
+    /// Returns a part.
+    fn Part(self, name String) Option<CollabShared> {
+        const id = sharedPart(self.Shared.Id, name)
+        if id == 0 return .None
+        .Some(CollabShared { Id = id })
+    }
+
+    /// Returns a part that is a text.
+    fn Text(self, name String) Option<CollabText> {
+        const part = self.Part(name) else { return .None }
+        if part.Kind() != .Text return .None
+        .Some(CollabText { Shared = part })
+    }
+
+    /// Returns a part that is a document.
+    fn Document(self, name String) Option<CollabDocument> {
+        const part = self.Part(name) else { return .None }
+        if part.Kind() != .Document return .None
+        .Some(CollabDocument { Shared = part })
+    }
+
+    /// Returns the names of the parts in the order they were added.
+    fn Names(self) col.Vec<String> {
+        var names = col.NewVec<String>()
+        sharedChange(self.Shared.Id, fn(&state sharedState) void capture(&names) { names = col.CloneTexts(state.order) })
+        names
+    }
+}
+
+/// Creates a record without parts.
+fn NewCollabRecord() CollabRecord { CollabRecord { Shared = newShared(.Record, "") } }
