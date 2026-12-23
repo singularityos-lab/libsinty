@@ -1,0 +1,294 @@
+package sinty.terminal
+
+import reals
+import sit
+import std.text
+import texts
+import vt
+
+/// The four faces of a font and the size of a cell.
+struct fontSet {
+    regular sit.FontDescription
+    bold sit.FontDescription
+    italic sit.FontDescription
+    boldItalic sit.FontDescription
+    cellWidth i64
+    cellHeight i64
+    baseline i64
+
+    fn copied(self) fontSet {
+        fontSet {
+            regular = self.regular.Copy()
+            bold = self.bold.Copy()
+            italic = self.italic.Copy()
+            boldItalic = self.boldItalic.Copy()
+            cellWidth = self.cellWidth
+            cellHeight = self.cellHeight
+            baseline = self.baseline
+        }
+    }
+}
+
+/// Reads the size of a cell from a line of a hundred letters.
+fn measureFont(description String) fontSet {
+    const regular = sit.ParseFontDescription(description)
+    var bold = regular.Copy()
+    bold.SetWeight(.Bold)
+    var italic = regular.Copy()
+    italic.SetStyle(.Italic)
+    var boldItalic = bold.Copy()
+    boldItalic.SetStyle(.Italic)
+    const surface = sit.NewImageSurface(1, 1)
+    const canvas = sit.NewCanvas(surface)
+    var layout = sit.CreateLayout(canvas)
+    layout.SetFontDescription(regular)
+    var sample = ""
+    var letters = 0
+    while letters < 10 {
+        sample += "MMMMMMMMMM"
+        letters += 1
+    }
+    layout.SetText(sample)
+    const size = layout.PixelSize()
+    const units = i64.From(size.Width) * 1024 / 100
+    var width = (units + 512) / 1024
+    var height = i64.From(size.Height)
+    if width < 1 { width = 1 }
+    if height < 1 { height = 1 }
+    fontSet {
+        regular = regular.Copy()
+        bold = bold.Copy()
+        italic = italic.Copy()
+        boldItalic = boldItalic.Copy()
+        cellWidth = width
+        cellHeight = height
+        baseline = (i64.From(layout.GetBaseline()) + 1023) / 1024
+    }
+}
+
+struct colorSet {
+    foreground u32
+    background u32
+    cursor u32
+}
+
+struct runColor {
+    foreground u32
+    background u32
+}
+
+struct plainText {
+    value String
+    end u32
+}
+
+fn colorOf(value u32, alpha f64) sit.Rgba {
+    sit.Rgba { Red = colorPart(value >> 16) Green = colorPart(value >> 8) Blue = colorPart(value) Alpha = alpha }
+}
+
+fn colorPart(value u32) f64 {
+    f64.From(value & 255) / 255.0
+}
+
+fn isPlain(cell vt.Cell) bool {
+    !cell.Wide && cell.Cluster == 0 && cell.Code < 127
+}
+
+fn codeText(code u32) String {
+    if code == 0 return " "
+    texts.FromCode(u64.From(code))
+}
+
+methods session {
+    fn colors(self) colorSet {
+        var foreground = self.terminal.ForegroundColor()
+        var background = self.terminal.BackgroundColor()
+        if self.terminal.ReverseVideo() {
+            const swap = foreground
+            foreground = background
+            background = swap
+        }
+        colorSet { foreground = foreground background = background cursor = self.terminal.CursorColor() }
+    }
+
+    fn draw(self, snapshot sit.Snapshot, width i32, height i32) void {
+        const palette = self.colors()
+        const across = reals.Of(i64.From(width))
+        const down = reals.Of(i64.From(height))
+        snapshot.PushClip(0.0, 0.0, across, down)
+        snapshot.AppendColor(colorOf(palette.background, self.backgroundAlpha), 0.0, 0.0, across, down)
+        const rows = i64.From(self.terminal.Rows())
+        var row i64 = 0
+        while row < rows {
+            self.drawLine(snapshot, row, palette)
+            row += 1
+        }
+        self.drawCursor(snapshot, palette)
+        snapshot.Pop()
+    }
+
+    fn drawLine(self, snapshot sit.Snapshot, row i64, palette colorSet) void {
+        const line = row - signed(self.offset)
+        const cells = self.terminal.Line(line)
+        const columns = self.terminal.Columns()
+        const place = line + signed(self.terminal.ScrollbackLines())
+        const y = self.padTop + row * self.face.cellHeight
+        var column u32 = 0
+        while column < columns {
+            const cell = cells.Cell(column)
+            if cell.Spacer {
+                column += 1
+                continue
+            }
+            const chosen = self.isSelected(place, i64.From(column))
+            if !isPlain(cell) {
+                const span u32 = if cell.Wide { 2 } else { 1 }
+                const glyph = if cell.Cluster != 0 { self.terminal.ClusterText(cell.Cluster) } else { codeText(cell.Code) }
+                self.drawRun(snapshot, palette, y, column, span, glyph, cell.Style, chosen, false, span == 1 && cell.Cluster == 0)
+                column += span
+                continue
+            }
+            const run = self.plainRun(cells, column, place, chosen)
+            self.drawRun(snapshot, palette, y, column, run.end - column, run.value, cell.Style, chosen, false, true)
+            column = run.end
+        }
+    }
+
+    fn plainRun(self, cells vt.Line, start u32, line i64, chosen bool) plainText {
+        const columns = self.terminal.Columns()
+        const style = cells.Cell(start).Style
+        var builder = text.NewBuilder()
+        var column = start
+        while column < columns {
+            const next = cells.Cell(column)
+            if !isPlain(next) || next.Style != style || self.isSelected(line, i64.From(column)) != chosen { break }
+            const code u64 = if next.Code == 0 { 32 } else { u64.From(next.Code) }
+            const wrote = builder.WriteCodePoint(code) else { break }
+            discard wrote
+            column += 1
+        }
+        if column == start { column = start + 1 }
+        const value = builder.Finish() else { return plainText { value = "" end = column } }
+        plainText { value = value end = column }
+    }
+
+    fn drawRun(self, snapshot sit.Snapshot, palette colorSet, y i64, column u32, count u32, value String, styleId u64, chosen bool, cursor bool, gridded bool) void {
+        const style = self.terminal.Style(styleId)
+        const colors = self.runColors(style, palette, chosen, cursor)
+        const x = reals.Of(self.padLeft + i64.From(column) * self.face.cellWidth)
+        const top = reals.Of(y)
+        const width = reals.Of(i64.From(count) * self.face.cellWidth)
+        const height = reals.Of(self.face.cellHeight)
+        if colors.background != palette.background || cursor {
+            snapshot.AppendColor(colorOf(colors.background, 1.0), x, top, width, height)
+        }
+        if !style.Hidden && !text.IsEmpty(texts.Trim(value)) {
+            const alpha = if style.Dim { 0.6 } else { 1.0 }
+            const advance = if gridded { reals.Of(self.face.cellWidth) } else { 0.0 }
+            const baseline = reals.Of(y + self.face.baseline)
+            const ink = colorOf(colors.foreground, alpha)
+            if style.Bold && style.Italic {
+                snapshot.AppendTextGrid(value, self.face.boldItalic, advance, ink, x, baseline)
+            }
+            if style.Bold && !style.Italic { snapshot.AppendTextGrid(value, self.face.bold, advance, ink, x, baseline) }
+            if !style.Bold && style.Italic { snapshot.AppendTextGrid(value, self.face.italic, advance, ink, x, baseline) }
+            if !style.Bold && !style.Italic { snapshot.AppendTextGrid(value, self.face.regular, advance, ink, x, baseline) }
+        }
+        const decoration = self.terminal.Resolve(style.Decoration, colors.foreground)
+        self.decorate(snapshot, style, colorOf(decoration, 1.0), colorOf(colors.foreground, 1.0), x, y, width)
+    }
+
+    fn runColors(self, style vt.Style, palette colorSet, chosen bool, cursor bool) runColor {
+        if cursor return runColor { foreground = palette.background background = palette.cursor }
+        var foreground = self.terminal.Resolve(style.Foreground, palette.foreground)
+        const background = self.terminal.Resolve(style.Background, palette.background)
+        if style.Bold { foreground = self.brightened(style, foreground) }
+        if style.Inverse != chosen return runColor { foreground = background background = foreground }
+        runColor { foreground = foreground background = background }
+    }
+
+    fn brightened(self, style vt.Style, color u32) u32 {
+        match style.Foreground {
+            Palette(index): {
+                if index < 8 return self.terminal.PaletteColor(index + 8)
+                color
+            }
+            _: color
+        }
+    }
+
+    fn decorate(self, snapshot sit.Snapshot, style vt.Style, decoration sit.Rgba, color sit.Rgba, x f64, y i64, width f64) void {
+        const under = reals.Of(y + self.face.baseline) + 2.0
+        match style.Underline {
+            None: {}
+            Single: snapshot.AppendColor(decoration, x, under, width, 1.0)
+            Double: {
+                snapshot.AppendColor(decoration, x, under, width, 1.0)
+                snapshot.AppendColor(decoration, x, under + 2.0, width, 1.0)
+            }
+            Curly: curl(snapshot, decoration, x, under + 1.0, width)
+            Dotted: dashes(snapshot, decoration, x, under, width, 1.0)
+            Dashed: dashes(snapshot, decoration, x, under, width, 3.0)
+        }
+        if style.Strike {
+            const middle = reals.Of(y) + reals.Of(self.face.cellHeight) / 2.0
+            snapshot.AppendColor(color, x, middle, width, 1.0)
+        }
+        if style.Overline { snapshot.AppendColor(color, x, reals.Of(y) + 0.5, width, 1.0) }
+    }
+
+    fn drawCursor(self, snapshot sit.Snapshot, palette colorSet) void {
+        if self.offset > 0 || !self.terminal.CursorVisible() return
+        if self.focused && self.terminal.CursorBlinks() && !self.blinkOn return
+        const row = i64.From(self.terminal.CursorRow())
+        const column = self.terminal.CursorColumn()
+        const cell = self.terminal.CellAt(row, column)
+        const y = self.padTop + row * self.face.cellHeight
+        const left = reals.Of(self.padLeft + i64.From(column) * self.face.cellWidth)
+        const top = reals.Of(y)
+        const span u32 = if cell.Wide { 2 } else { 1 }
+        const width = reals.Of(i64.From(span) * self.face.cellWidth)
+        const height = reals.Of(self.face.cellHeight)
+        const color = colorOf(palette.cursor, 1.0)
+        if !self.focused {
+            snapshot.AppendBorder(left, top, width, height, 0.0, [1.0, 1.0, 1.0, 1.0], [color, color, color, color])
+            return
+        }
+        match self.terminal.CursorShape() {
+            Block: {
+                var glyph = ""
+                if cell.Code != 0 { glyph = codeText(cell.Code) }
+                if cell.Cluster != 0 { glyph = self.terminal.ClusterText(cell.Cluster) }
+                self.drawRun(snapshot, palette, y, column, span, glyph, cell.Style, false, true, !cell.Wide && cell.Cluster == 0)
+            }
+            Underline: snapshot.AppendColor(color, left, top + height - 2.0, width, 2.0)
+            Bar: snapshot.AppendColor(color, left, top, 2.0, height)
+        }
+    }
+}
+
+fn dashes(snapshot sit.Snapshot, color sit.Rgba, left f64, y f64, width f64, length f64) void {
+    var x = left
+    while x < left + width {
+        const rest = left + width - x
+        snapshot.AppendColor(color, x, y, if rest < length { rest } else { length }, 1.0)
+        x += length * 2.0
+    }
+}
+
+fn curl(snapshot sit.Snapshot, color sit.Rgba, left f64, y f64, width f64) void {
+    snapshot.AppendCairo(left, y - 3.0, width, 6.0, fn(canvas sit.Canvas) void capture(color, width) {
+        canvas.SetSourceRgba(color.Red, color.Green, color.Blue, color.Alpha)
+        canvas.SetLineWidth(1.0)
+        canvas.MoveTo(0.0, 3.0)
+        var x = 0.0
+        var up = true
+        while x < width {
+            const peak = if up { 1.5 } else { 4.5 }
+            canvas.CurveTo(x + 1.0, peak, x + 2.0, peak, x + 3.0, 3.0)
+            x += 3.0
+            up = !up
+        }
+        canvas.Stroke()
+    })
+}

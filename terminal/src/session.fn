@@ -1,0 +1,294 @@
+package sinty.terminal
+
+import linux
+import sit
+import std.bytes
+import std.text
+import texts
+import vt
+
+/// The state of one terminal: the emulator, its program, how it is shown and what is selected.
+struct session {
+    terminal own vt.Terminal
+    face fontSet
+    padTop i64
+    padRight i64
+    padBottom i64
+    padLeft i64
+    backgroundAlpha f64
+    inputEnabled bool
+    width i64
+    height i64
+    control i32
+    child i32
+    watch u32
+    blinker u32
+    resender u32
+    outgoing texts.List
+    received String
+    offset u64
+    selecting bool
+    selected bool
+    block bool
+    anchorLine i64
+    anchorColumn i64
+    headLine i64
+    headColumn i64
+    pressedButton u64
+    focused bool
+    blinkOn bool
+    scrollRest i64
+    status i32
+    link String
+    events Events
+    changed bool
+    stale bool
+    clipboard Option<String>
+    primary Option<String>
+    pasteAsked u8
+
+    fn release(&self) void {
+        if self.watch != 0 { discard sit.RemoveSource(self.watch) }
+        if self.blinker != 0 { discard sit.RemoveSource(self.blinker) }
+        if self.resender != 0 { discard sit.RemoveSource(self.resender) }
+        if self.control >= 0 { linux.CloseDescriptor(self.control) }
+        self.watch = 0
+        self.blinker = 0
+        self.resender = 0
+        self.control = -1
+    }
+
+    /// Takes the program that starts in a waiting terminal.
+    fn adopt(&self, control i32, child i32) void {
+        self.control = control
+        self.child = child
+        self.received = ""
+        self.announceSize()
+    }
+
+    /// Tells the program how large its screen is.
+    fn announceSize(&self) void {
+        if self.control < 0 return
+        const columns = low16(u64.From(self.terminal.Columns()))
+        const rows = low16(u64.From(self.terminal.Rows()))
+        linux.SetTerminalSize(self.control, columns, rows, low16(unsigned(self.width)), low16(unsigned(self.height))) else { return }
+    }
+
+    fn write(&self, value String) void {
+        if text.IsEmpty(value) return
+        if self.control < 0 {
+            self.received += value
+            self.changed = true
+            return
+        }
+        self.outgoing.Append(text.Copy(value))
+        if self.outgoing.Len() == 1 { self.flush() }
+    }
+
+    /// Sends the waiting text until the program stops taking it.
+    fn flush(&self) void {
+        while self.outgoing.Len() > 0 {
+            const next = self.outgoing.At(0)
+            const size = text.ByteLen(next)
+            const taken = linux.WriteSome(self.control, bytes.FromText(next)) else problem {
+                match problem {
+                    Other(code): { if code == 11 || code == 4 return }
+                    _: {}
+                }
+                self.outgoing = texts.NewList()
+                return
+            }
+            var rest = texts.NewList()
+            if taken < size { rest.Append(texts.Slice(next, taken, size)) }
+            var index = 1
+            while index < self.outgoing.Len() {
+                rest.Append(text.Copy(self.outgoing.At(index)))
+                index += 1
+            }
+            self.outgoing = $rest
+            if taken < size return
+        }
+    }
+
+    fn contents(self) String {
+        const shift = signed(self.terminal.ScrollbackLines())
+        const from = vt.Position { Line = 0 - shift Column = 0 }
+        const to = vt.Position { Line = i64.From(self.terminal.Rows()) - 1 Column = self.terminal.Columns() }
+        self.terminal.Text(from, to, false)
+    }
+
+    fn useFont(&self, face fontSet) void {
+        self.face = face.copied()
+        self.terminal.SetCellSize(low32(unsigned(face.cellWidth)), low32(unsigned(face.cellHeight)))
+        self.stale = true
+    }
+
+    /// Fits the screen of the program to the size of the view.
+    fn fit(&self) void {
+        self.stale = true
+        if self.width <= 0 || self.height <= 0 return
+        var columns = (self.width - self.padLeft - self.padRight) / self.face.cellWidth
+        var rows = (self.height - self.padTop - self.padBottom) / self.face.cellHeight
+        if columns < 2 { columns = 2 }
+        if rows < 1 { rows = 1 }
+        const across = low32(unsigned(columns))
+        const down = low32(unsigned(rows))
+        if across == self.terminal.Columns() && down == self.terminal.Rows() return
+        self.terminal.Resize(across, down)
+        self.events.Resized = true
+        self.changed = true
+        self.announceSize()
+    }
+
+    /// Reads what the program wrote.
+    fn readOutput(&self) void {
+        var total u64 = 0
+        while total < 4194304 {
+            const chunk = linux.ReadSome(self.control, 65536) else problem {
+                match problem {
+                    Other(code): {
+                        if code == 11 || code == 4 {
+                            if total > 0 { self.afterOutput() }
+                            return
+                        }
+                    }
+                    _: {}
+                }
+                if total > 0 { self.afterOutput() }
+                self.childGone()
+                return
+            }
+            const size = chunk.Len() else { break }
+            if size == 0 {
+                if total > 0 { self.afterOutput() }
+                self.childGone()
+                return
+            }
+            self.terminal.Feed(chunk)
+            total += size
+        }
+        self.afterOutput()
+    }
+
+    fn afterOutput(&self) void {
+        self.events.ContentsChanged = true
+        self.changed = true
+        self.write(self.terminal.TakeReply())
+        const changes = self.terminal.TakeChanges()
+        if changes.Title { self.events.TitleChanged = true }
+        if changes.Directory { self.events.DirectoryChanged = true }
+        if changes.Bells > 0 { self.events.Bell = true }
+        if changes.Clipboard { self.clipboard = .Some(self.terminal.ClipboardText()) }
+        if self.offset > 0 && changes.Scrolled > 0 {
+            const limit = self.terminal.ScrollbackLines()
+            self.offset += changes.Scrolled
+            if self.offset > limit { self.offset = limit }
+        }
+        if self.terminal.Synchronized() return
+        self.stale = true
+    }
+
+    fn childGone(&self) void {
+        if self.events.Exited return
+        self.events.Exited = true
+        self.changed = true
+        self.watch = 0
+        const ended = linux.WaitFor(self.child) else { return }
+        self.status = ended.Code
+    }
+
+    fn scrollTo(&self, lines u64) void {
+        const limit = self.terminal.ScrollbackLines()
+        self.offset = if lines > limit { limit } else { lines }
+        self.stale = true
+    }
+
+    fn reset(&self, clearHistory bool) void {
+        self.terminal.Reset()
+        if clearHistory { self.terminal.FeedText(texts.FromCode(27) + "[3J") }
+        if self.selected {
+            self.selected = false
+            self.selecting = false
+            self.selectionMoved()
+        }
+        self.offset = 0
+        self.stale = true
+    }
+
+    fn changeFocus(&self, focused bool) void {
+        self.focused = focused
+        self.write(self.terminal.EncodeFocus(focused))
+        self.blinkOn = true
+        self.stale = true
+    }
+}
+
+fn newSession($terminal own vt.Terminal, control i32, child i32, face fontSet) session {
+    var made = session {
+        terminal = terminal
+        face = face.copied()
+        padTop = 8
+        padRight = 8
+        padBottom = 8
+        padLeft = 8
+        backgroundAlpha = 1.0
+        inputEnabled = true
+        width = 0
+        height = 0
+        control = control
+        child = child
+        watch = 0
+        blinker = 0
+        resender = 0
+        outgoing = texts.NewList()
+        received = ""
+        offset = 0
+        selecting = false
+        selected = false
+        block = false
+        anchorLine = 0
+        anchorColumn = 0
+        headLine = 0
+        headColumn = 0
+        pressedButton = 0
+        focused = false
+        blinkOn = true
+        scrollRest = 0
+        status = 0
+        link = ""
+        events = noEvents()
+        changed = false
+        stale = false
+        clipboard = .None
+        primary = .None
+        pasteAsked = 0
+    }
+    made.useFont(face)
+    made
+}
+
+fn signed(value u64) i64 {
+    const converted = i64.From(value) else { return 0 }
+    converted
+}
+
+fn unsigned(value i64) u64 {
+    if value < 0 return 0
+    const converted = u64.From(value) else { return 0 }
+    converted
+}
+
+fn low32(value u64) u32 {
+    const converted = u32.From(value & 4294967295) else { return 0 }
+    converted
+}
+
+fn low16(value u64) u16 {
+    const converted = u16.From(value & 65535) else { return 0 }
+    converted
+}
+
+fn low8(value u64) u8 {
+    const converted = u8.From(value & 255) else { return 0 }
+    converted
+}

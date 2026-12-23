@@ -1,0 +1,254 @@
+package sinty.terminal
+
+import linux
+import reals
+import sinty.collections as col
+import sit
+import std.env
+import std.format
+import std.text
+import vt
+
+/// Creates a terminal running a program in directory.
+///
+/// arguments holds the program followed by its arguments, each ended by a NUL byte; when empty, the shell of the user
+/// runs. environment holds NAME=value entries, each ended by a NUL byte; when empty, the program gets the environment
+/// of this process. TERM, COLORTERM and TERM_PROGRAM are always set for the terminal.
+fn New(arguments String, environment String, directory String) Result<TerminalView, String> {
+    const shown = NewWaiting()
+    shown.Start(arguments, environment, directory) else problem {
+        shown.Close()
+        return .Err($problem)
+    }
+    .Ok(shown)
+}
+
+/// Creates a terminal without a program. What is typed goes to TerminalView.TakeInput until Start runs one.
+fn NewWaiting() TerminalView { showTerminal(-1, -1) }
+
+struct program {
+    control i32
+    child i32
+}
+
+fn startProgram(arguments String, environment String, directory String) Result<program, String> {
+    const pair = linux.OpenPseudoTerminal() else { return .Err("cannot open a pseudo-terminal") }
+    var path = firstArgument(arguments)
+    var vector = text.Copy(arguments)
+    if text.IsEmpty(path) {
+        path = userShell()
+        vector = path + "\0"
+    }
+    const found = linux.FindProgram(path)
+    if text.IsEmpty(found) {
+        linux.CloseDescriptor(pair.Device)
+        linux.CloseDescriptor(pair.Control)
+        return .Err("cannot find " + path)
+    }
+    var started = linux.NewProgram(found, vector)
+    started.Environment = if text.IsEmpty(environment) { childEnvironment(inherited()) } else { childEnvironment(environment) }
+    started.Directory = text.Copy(directory)
+    started.Input = pair.Device
+    started.Output = pair.Device
+    started.Error = pair.Device
+    started.NewSession = true
+    started.ControllingTerminal = true
+    const child = linux.Start(started) else {
+        linux.CloseDescriptor(pair.Device)
+        linux.CloseDescriptor(pair.Control)
+        return .Err("cannot start " + path)
+    }
+    linux.CloseDescriptor(pair.Device)
+    linux.DoNotWait(pair.Control) else { return .Err("cannot configure the pseudo-terminal") }
+    .Ok(program { control = pair.Control child = child })
+}
+
+fn showTerminal(control i32, child i32) TerminalView {
+    const area = sit.NewCustomWidget("terminal")
+    area.SetFocusable(true)
+    area.SetCanFocus(true)
+    area.SetHexpand(true)
+    area.SetVexpand(true)
+    area.AddCssClass("terminal")
+    area.SetCursorFromName("text")
+    const id = lastTerminal.Edit(fn(&last u64) u64 {
+        const next = last + 1
+        last = next
+        next
+    })
+    const shown = TerminalView { id = id area = area }
+    var made Option<session> = .Some(newSession(vt.NewTerminal(80, 24, 10000), control, child, measureFont("Monospace 11")))
+    const key = shown.key()
+    terminals.Edit(fn(&held col.Map<session>) void capture(key, &made) {
+        const taken = replace made with .None else { return }
+        held.Set(key, $taken)
+    })
+    connect(shown)
+    shown
+}
+
+fn watchOutput(shown TerminalView, control i32) void {
+    const source = sit.AddFd(0, control, 25, fn(condition u32) bool capture(shown) {
+        const readable = (condition & 1) != 0
+        shown.change(fn(&item session) void capture(readable) {
+            if readable { item.readOutput() } else { item.childGone() }
+        })
+        readTerminal<bool>(shown, false, fn(item session) bool { item.watch != 0 })
+    })
+    shown.change(fn(&item session) void capture(source) { item.watch = source })
+}
+
+fn connect(shown TerminalView) void {
+    const area = shown.area
+    area.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture(shown) {
+        const key = shown.key()
+        terminals.With(fn(held col.Map<session>) void capture(key, snapshot, width, height) {
+            discard held.Visit(key, fn(item session) void capture(snapshot, width, height) { item.draw(snapshot, width, height) })
+        })
+    })
+    area.OnAllocate(fn(width i32, height i32, baseline i32) void capture(shown) {
+        discard baseline
+        shown.change(fn(&item session) void capture(width, height) {
+            const across = i64.From(width)
+            const down = i64.From(height)
+            if across == item.width && down == item.height return
+            item.width = across
+            item.height = down
+            item.fit()
+        })
+    })
+    const method = sit.NewInputMethodContext(area)
+    method.OnCommit(fn(value String) void capture(shown) {
+        shown.change(fn(&item session) void capture(value) { item.typed(value) })
+    })
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(shown, keys, method) {
+        discard code
+        if isModifierKey(keyval) return false
+        match keys.GetCurrentEvent() {
+            Some(event): { if method.FilterKeypress(event) return true }
+            None: {}
+        }
+        shown.change(fn(&item session) void capture(keyval, state) { item.key(keyval, state) })
+        true
+    })
+    area.AddController(keys)
+    const click = sit.NewGestureClick()
+    click.SetButton(0)
+    discard click.OnPressed(fn(count i32, x f64, y f64) void capture(shown, click) {
+        discard shown.area.GrabFocus()
+        const event = pointerAt(x, y, click.GetCurrentButton(), click.GetCurrentEventState(), count)
+        shown.change(fn(&item session) void capture(event) { item.mouse(.Pressed, event) })
+    })
+    discard click.OnReleased(fn(count i32, x f64, y f64) void capture(shown, click) {
+        const event = pointerAt(x, y, click.GetCurrentButton(), click.GetCurrentEventState(), count)
+        shown.change(fn(&item session) void capture(event) { item.mouse(.Released, event) })
+    })
+    area.AddController(click)
+    const motion = sit.NewEventControllerMotion()
+    discard motion.OnMotion(fn(x f64, y f64) void capture(shown, motion) {
+        const event = pointerAt(x, y, 0, motion.GetCurrentEventState(), 0)
+        shown.change(fn(&item session) void capture(event) { item.mouse(.Moved, event) })
+    })
+    area.AddController(motion)
+    const wheel = sit.NewEventControllerScroll(sit.EventControllerScrollFlagsVertical())
+    discard wheel.OnScroll(fn(across f64, down f64) bool capture(shown, wheel) {
+        discard across
+        const state = wheel.GetCurrentEventState()
+        shown.change(fn(&item session) void capture(down, state) { item.wheel(down, state) })
+        true
+    })
+    area.AddController(wheel)
+    const focus = sit.NewEventControllerFocus()
+    discard focus.OnEnter(fn() void capture(shown, method) {
+        method.FocusIn()
+        shown.change(fn(&item session) void { item.changeFocus(true) })
+    })
+    discard focus.OnLeave(fn() void capture(shown, method) {
+        method.FocusOut()
+        shown.change(fn(&item session) void { item.changeFocus(false) })
+    })
+    area.AddController(focus)
+}
+
+fn isModifierKey(keyval u32) bool {
+    keyval >= 65505 && keyval <= 65518
+}
+
+fn userShell() String {
+    const found = env.Get("SHELL") else { return "/bin/sh" }
+    match found {
+        Some(shell): {
+            if text.IsEmpty(shell) return "/bin/sh"
+            return shell
+        }
+        None: {
+            return "/bin/sh"
+        }
+    }
+}
+
+fn firstArgument(arguments String) String {
+    const end = text.Find(arguments, "\0")
+    match end {
+        Some(at): {
+            const head = text.Slice(arguments, 0, at) else { return "" }
+            return head
+        }
+        None: {
+            return text.Copy(arguments)
+        }
+    }
+}
+
+fn inherited() String {
+    const source = linux.OpenToRead("/proc/self/environ") else { return "" }
+    var body = ""
+    while true {
+        const chunk = linux.ReadSome(source, 1048576) else { break }
+        const size = chunk.Len() else { break }
+        if size == 0 break
+        const piece = chunk.Text() else { break }
+        body += piece
+    }
+    linux.CloseDescriptor(source)
+    body
+}
+
+fn childEnvironment(body String) String {
+    var kept = ""
+    var rest = text.Copy(body)
+    while !text.IsEmpty(rest) {
+        const end = text.Find(rest, "\0")
+        var entry = ""
+        var after = ""
+        match end {
+            Some(at): {
+                const head = text.Slice(rest, 0, at) else { break }
+                const tail = text.Slice(rest, at + 1, text.ByteLen(rest)) else {
+                    break
+                }
+                entry = head
+                after = tail
+            }
+            None: {
+                entry = text.Copy(rest)
+            }
+        }
+        rest = after
+        if text.IsEmpty(entry) continue
+        if text.StartsWith(entry, "TERM=") ||
+            text.StartsWith(entry, "COLORTERM=") ||
+            text.StartsWith(entry, "VTE_VERSION=") ||
+            text.StartsWith(entry, "COLUMNS=") ||
+            text.StartsWith(entry, "LINES=") || text.StartsWith(
+            entry,
+            "TERM_PROGRAM"
+        ) {
+            continue
+        }
+        kept += entry + "\0"
+    }
+    kept +
+        "TERM=xterm-256color\0COLORTERM=truecolor\0TERM_PROGRAM=Singularity\0"
+}

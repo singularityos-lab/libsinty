@@ -1,0 +1,479 @@
+package sinty.terminal
+
+import linux
+import sinty.collections as col
+import sit
+import std.bytes
+import std.format
+import std.text
+import vt
+
+/// What happened in a terminal since the last call to TerminalView.TakeEvents.
+struct Events {
+    /// The window title changed.
+    TitleChanged bool
+    /// The working directory changed.
+    DirectoryChanged bool
+    /// The program rang the bell.
+    Bell bool
+    /// The selection changed.
+    SelectionChanged bool
+    /// The program ended.
+    Exited bool
+    /// The text on screen changed.
+    ContentsChanged bool
+    /// The size in cells changed.
+    Resized bool
+    /// A link was clicked with Control held; read it with TerminalView.ClickedLink.
+    LinkClicked bool
+}
+
+@threadlocal
+var terminals col.Map<session> = col.NewMap<session>()
+
+@threadlocal
+var lastTerminal u64 = 0
+
+/// A terminal on screen running a program on a pseudo-terminal. Copies of the handle name the same terminal.
+struct TerminalView {
+    id u64
+    area sit.CustomWidget
+
+    /// Returns another handle of the same terminal.
+    fn Clone(self) TerminalView { TerminalView { id = self.id area = self.area } }
+
+    fn key(self) String {
+        format.U64(self.id)
+    }
+
+    fn change(self, work fn(&session) void) void {
+        const known = terminals.Edit(fn(&held col.Map<session>) bool capture(self, work) { held.Edit(self.key(), work) })
+        if known { settle(self.Clone()) }
+    }
+
+    /// Returns the widget to put in a window.
+    fn Widget(self) sit.WidgetRef {
+        self.area.AsWidget()
+    }
+
+    /// Runs a program in a terminal made by NewWaiting; the arguments are those of New.
+    fn Start(self, arguments String, environment String, directory String) Result<void, String> {
+        if self.Descriptor() >= 0 return .Err("the terminal already runs a program")
+        const made = startProgram(arguments, environment, directory) else problem { return .Err($problem) }
+        const control = made.control
+        const child = made.child
+        self.change(fn(&item session) void capture(control, child) { item.adopt(control, child) })
+        watchOutput(self.Clone(), control)
+        .Ok
+    }
+
+    /// Returns what was typed while no program runs, and forgets it.
+    fn TakeInput(self) String {
+        const key = self.key()
+        terminals.Edit(fn(&held col.Map<session>) String capture(key) {
+            var typed = ""
+            discard held.Edit(key, fn(&item session) void capture(&typed) { typed = replace item.received with "" })
+            typed
+        })
+    }
+
+    /// Ends the terminal: its sources stop and the pseudo-terminal closes.
+    fn Close(self) void {
+        const key = self.key()
+        var gone Option<session> = terminals.Edit(fn(&held col.Map<session>) Option<session> capture(key) { held.Remove(key) })
+        const taken = replace gone with .None
+        match taken {
+            Some(item): {
+                var ended = item
+                ended.release()
+            }
+            None: {}
+        }
+    }
+
+    /// Runs a callback after anything happens; read what with TakeEvents.
+    fn OnEvents(self, $callback fn() void) void {
+        var pending Option<fn() void> = .Some(callback)
+        const key = self.key()
+        terminalCalls.Edit(fn(&calls col.Map<fn() void>) void capture(key, &pending) {
+            const taken = replace pending with .None else { return }
+            calls.Set(key, $taken)
+        })
+    }
+
+    /// Moves the keyboard focus to the terminal.
+    fn GrabFocus(self) bool {
+        self.area.GrabFocus()
+    }
+
+    /// Returns what happened since the last call, and forgets it.
+    fn TakeEvents(self) Events {
+        const key = self.key()
+        var events = noEvents()
+        terminals.Edit(fn(&held col.Map<session>) void capture(key, &events) {
+            discard held.Edit(key, fn(&item session) void capture(&events) {
+                events = item.events
+                const exited = item.events.Exited
+                item.events = noEvents()
+                item.events.Exited = exited
+            })
+        })
+        events
+    }
+
+    /// Returns how many columns the screen has.
+    fn Columns(self) u32 {
+        readTerminal<u32>(self.Clone(), 0, fn(item session) u32 { item.terminal.Columns() })
+    }
+
+    /// Returns how many rows the screen has.
+    fn Rows(self) u32 {
+        readTerminal<u32>(self.Clone(), 0, fn(item session) u32 { item.terminal.Rows() })
+    }
+
+    /// Returns the row of the cursor on the screen.
+    fn CursorRow(self) u32 {
+        readTerminal<u32>(self.Clone(), 0, fn(item session) u32 { item.terminal.CursorRow() })
+    }
+
+    /// Returns the column of the cursor.
+    fn CursorColumn(self) u32 {
+        readTerminal<u32>(self.Clone(), 0, fn(item session) u32 { item.terminal.CursorColumn() })
+    }
+
+    /// Returns the oldest line kept, as a negative number when the scrollback holds lines; screen rows count from 0.
+    fn FirstLine(self) i64 {
+        readTerminal<i64>(self.Clone(), 0, fn(item session) i64 { item.terminal.FirstLine() })
+    }
+
+    /// Returns the text between two positions, both included, as plain text or with escape sequences for its colours
+    /// and styles.
+    fn TextRange(self, from vt.Position, to vt.Position, formatted bool) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String capture(from, to, formatted) {
+            if formatted return item.terminal.FormattedText(from, to)
+            item.terminal.Text(from, to, false)
+        })
+    }
+
+    /// Returns the address of the last link clicked.
+    fn ClickedLink(self) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String { text.Copy(item.link) })
+    }
+
+    /// Returns the title the program set.
+    fn Title(self) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String { item.terminal.Title() })
+    }
+
+    /// Returns the directory the shell announced, as a file URI.
+    fn CurrentDirectory(self) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String { item.terminal.CurrentDirectory() })
+    }
+
+    /// Returns the text of the screen and the scrollback, as plain text.
+    fn Contents(self) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String { item.contents() })
+    }
+
+    /// Returns the screen and the scrollback with their colours, as escape sequences.
+    fn FormattedContents(self) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String { item.terminal.FormattedContents() })
+    }
+
+    /// Tells whether the program uses the alternate screen, as full-screen programs do.
+    fn AlternateScreen(self) bool {
+        readTerminal<bool>(self.Clone(), false, fn(item session) bool { item.terminal.AlternateScreen() })
+    }
+
+    /// Returns the exit status of the program once it ended.
+    fn ExitStatus(self) i32 {
+        readTerminal<i32>(self.Clone(), 0, fn(item session) i32 { item.status })
+    }
+
+    /// Returns the descriptor of the pseudo-terminal.
+    fn Descriptor(self) i32 {
+        readTerminal<i32>(self.Clone(), -1, fn(item session) i32 { item.control })
+    }
+
+    /// Returns the process id of the program.
+    fn ProcessId(self) i32 {
+        readTerminal<i32>(self.Clone(), -1, fn(item session) i32 { item.child })
+    }
+
+    /// Returns the process group in the foreground, such as an editor the shell started.
+    fn ForegroundGroup(self) Result<i32, linux.Error> {
+        linux.TerminalForeground(self.Descriptor())
+    }
+
+    /// Sends text to the program as if typed.
+    fn Write(self, value String) void {
+        self.change(fn(&item session) void capture(value) { item.write(value) })
+    }
+
+    /// Shows text as if the program wrote it.
+    fn Feed(self, value String) void {
+        self.change(fn(&item session) void capture(value) {
+            item.terminal.FeedText(value)
+            item.afterOutput()
+        })
+    }
+
+    /// Changes the font, as a description such as "Monospace 11".
+    fn SetFont(self, description String) void {
+        const measured = measureFont(description)
+        self.change(fn(&item session) void capture(measured) {
+            item.useFont(measured)
+            item.fit()
+        })
+    }
+
+    /// Tells whether keys and pastes reach the program; a paused view keeps showing output.
+    fn SetInputEnabled(self, enabled bool) void {
+        self.change(fn(&item session) void capture(enabled) { item.inputEnabled = enabled })
+    }
+
+    /// Changes how opaque the default background is, from 0 to 1, for windows that show what is behind them.
+    fn SetBackgroundAlpha(self, alpha f64) void {
+        self.change(fn(&item session) void capture(alpha) {
+            item.backgroundAlpha = alpha
+            if alpha < 0.0 { item.backgroundAlpha = 0.0 }
+            if alpha > 1.0 { item.backgroundAlpha = 1.0 }
+            item.stale = true
+        })
+    }
+
+    /// Changes the space between the edges of the view and the text.
+    fn SetPadding(self, top i64, right i64, bottom i64, left i64) void {
+        self.change(fn(&item session) void capture(top, right, bottom, left) {
+            item.padTop = atLeastZero(top)
+            item.padRight = atLeastZero(right)
+            item.padBottom = atLeastZero(bottom)
+            item.padLeft = atLeastZero(left)
+            item.fit()
+        })
+    }
+
+    /// Tells whether the view has the keyboard focus.
+    fn HasFocus(self) bool {
+        self.area.HasFocus()
+    }
+
+    /// Tells whether another handle names this terminal.
+    fn Same(self, other TerminalView) bool {
+        self.id == other.id
+    }
+
+    /// Changes the default colours and the palette, as 0xRRGGBB values.
+    fn SetColors(self, foreground u32, background u32, cursor u32, palette [u32]) void {
+        self.change(fn(&item session) void capture(foreground, background, cursor, palette) {
+            item.terminal.SetColors(foreground, background, cursor, palette)
+            item.stale = true
+        })
+    }
+
+    /// Changes how many lines the scrollback keeps.
+    fn SetScrollbackLines(self, lines u32) void {
+        self.change(fn(&item session) void capture(lines) {
+            item.terminal.SetScrollbackLimit(lines)
+            item.offset = 0
+            item.stale = true
+        })
+    }
+
+    /// Returns how many lines the view is scrolled back.
+    fn ScrollOffset(self) u64 {
+        readTerminal<u64>(self.Clone(), 0, fn(item session) u64 { item.offset })
+    }
+
+    /// Scrolls the view back by a number of lines; zero follows the output.
+    fn SetScrollOffset(self, lines u64) void {
+        self.change(fn(&item session) void capture(lines) { item.scrollTo(lines) })
+    }
+
+    /// Tells whether some text is selected.
+    fn HasSelection(self) bool {
+        readTerminal<bool>(self.Clone(), false, fn(item session) bool { item.selected })
+    }
+
+    /// Returns the selected text.
+    fn SelectedText(self) String {
+        readTerminal<String>(self.Clone(), "", fn(item session) String { item.selectedText() })
+    }
+
+    /// Puts the selection on the clipboard.
+    fn Copy(self) void {
+        if !self.HasSelection() return
+        self.area.GetClipboard().SetText(self.SelectedText())
+    }
+
+    /// Sends the clipboard to the program.
+    fn Paste(self) void {
+        requestPaste(self.Clone(), false)
+    }
+
+    /// Selects all text, scrollback included.
+    fn SelectAll(self) void {
+        self.change(fn(&item session) void { item.selectAll() })
+    }
+
+    /// Looks for text from the selection, or the bottom, and selects it.
+    fn Search(self, needle String, backward bool) bool {
+        var found = false
+        self.change(fn(&item session) void capture(needle, backward, &found) { found = item.search(needle, backward) })
+        found
+    }
+
+    /// Brings the terminal back to its first state, and also empties the scrollback when asked.
+    fn Reset(self, clearHistory bool) void {
+        self.change(fn(&item session) void capture(clearHistory) { item.reset(clearHistory) })
+    }
+}
+
+fn readTerminal<T>(shown TerminalView, $fallback T, look fn(session) T) T {
+    var found Option<T> = .None
+    const key = shown.key()
+    terminals.With(fn(held col.Map<session>) void capture(key, look, &found) {
+        discard held.Visit(key, fn(item session) void capture(look, &found) { found = .Some(look(item)) })
+    })
+    const value = found else { return fallback }
+    value
+}
+
+@threadlocal
+var terminalCalls col.Map<fn() void> = col.NewMap<fn() void>()
+
+fn noEvents() Events {
+    Events {
+        TitleChanged = false DirectoryChanged = false Bell = false SelectionChanged = false Exited = false
+        ContentsChanged = false Resized = false LinkClicked = false
+    }
+}
+
+fn happened(events Events) bool {
+    events.TitleChanged || events.DirectoryChanged || events.Bell || events.SelectionChanged || events.Exited ||
+        events.ContentsChanged || events.Resized || events.LinkClicked
+}
+
+fn atLeastZero(value i64) i64 {
+    if value < 0 return 0
+    value
+}
+
+/// What a change of a terminal asks of the toolkit, done once the terminal is free again.
+struct outcome {
+    draw bool
+    clipboard Option<String>
+    primary Option<String>
+    paste u8
+    call bool
+    blink bool
+    resend bool
+    stopped Option<u32>
+}
+
+/// Does what the last change of a terminal asked for.
+fn settle(shown TerminalView) void {
+    const key = shown.key()
+    var asked = outcome { draw = false clipboard = .None primary = .None paste = 0 call = false blink = false resend = false stopped = .None }
+    terminals.Edit(fn(&held col.Map<session>) void capture(key, &asked) {
+        discard held.Edit(key, fn(&item session) void capture(&asked) {
+            asked.draw = item.stale
+            asked.clipboard = replace item.clipboard with .None
+            asked.primary = replace item.primary with .None
+            asked.paste = item.pasteAsked
+            asked.call = item.changed
+            item.changed = false
+            asked.blink = item.focused && item.terminal.CursorBlinks()
+            asked.resend = item.outgoing.Len() > 0 && item.resender == 0
+            item.stale = false
+            item.pasteAsked = 0
+            if !asked.blink && item.blinker != 0 {
+                asked.stopped = .Some(item.blinker)
+                item.blinker = 0
+                item.blinkOn = true
+            }
+            if asked.blink && item.blinker != 0 { asked.blink = false }
+        })
+    })
+    if asked.draw { shown.area.QueueDraw() }
+    match replace asked.clipboard with .None {
+        Some(value): shown.area.GetClipboard().SetText(value)
+        None: {}
+    }
+    match replace asked.primary with .None {
+        Some(value): shown.area.GetPrimaryClipboard().SetText(value)
+        None: {}
+    }
+    match asked.stopped {
+        Some(source): { discard sit.RemoveSource(source) }
+        None: {}
+    }
+    if asked.blink { startBlink(shown) }
+    if asked.resend { startResend(shown) }
+    if asked.paste != 0 { requestPaste(shown, asked.paste == 2) }
+    if asked.call { callEvents(key) }
+}
+
+fn callEvents(key String) void {
+    var found = terminalCalls.Edit(fn(&calls col.Map<fn() void>) Option<fn() void> capture(key) { calls.Remove(key) })
+    const taken = replace found with .None
+    match taken {
+        Some(callback): {
+            callback()
+            var back Option<fn() void> = .Some(callback)
+            const alive = terminals.With(fn(held col.Map<session>) bool capture(key) { held.Has(key) })
+            if !alive return
+            terminalCalls.Edit(fn(&calls col.Map<fn() void>) void capture(key, &back) {
+                const moved = replace back with .None else { return }
+                if !calls.Has(key) { calls.Set(key, $moved) }
+            })
+        }
+        None: {}
+    }
+}
+
+fn startBlink(shown TerminalView) void {
+    const source = sit.AddTimeout(0, 600, fn() bool capture(shown) {
+        shown.change(fn(&item session) void {
+            if !item.focused || !item.terminal.CursorBlinks() return
+            item.blinkOn = !item.blinkOn
+            item.stale = true
+        })
+        readTerminal<bool>(shown, false, fn(item session) bool { item.blinker != 0 })
+    })
+    const key = shown.key()
+    terminals.Edit(fn(&held col.Map<session>) void capture(key, source) {
+        discard held.Edit(key, fn(&item session) void capture(source) { item.blinker = source })
+    })
+}
+
+/// Keeps sending what the program was too busy to read.
+fn startResend(shown TerminalView) void {
+    const source = sit.AddTimeout(0, 10, fn() bool capture(shown) {
+        const key = shown.key()
+        terminals.Edit(fn(&held col.Map<session>) bool capture(key) {
+            var more = false
+            discard held.Edit(key, fn(&item session) void capture(&more) {
+                item.flush()
+                more = item.outgoing.Len() > 0
+                if !more { item.resender = 0 }
+            })
+            more
+        })
+    })
+    const key = shown.key()
+    terminals.Edit(fn(&held col.Map<session>) void capture(key, source) {
+        discard held.Edit(key, fn(&item session) void capture(source) { item.resender = source })
+    })
+}
+
+fn requestPaste(shown TerminalView, primary bool) void {
+    const clipboard = if primary { shown.area.GetPrimaryClipboard() } else { shown.area.GetClipboard() }
+    clipboard.ReadText(fn(value String) void capture(shown) {
+        shown.change(fn(&item session) void capture(value) {
+            if !item.inputEnabled return
+            item.write(item.terminal.EncodePaste(value))
+            item.offset = 0
+        })
+    })
+}
