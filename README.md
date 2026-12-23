@@ -33,6 +33,9 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.textrecognition` | `textrecognition` | Text recognition in images and a view with selectable text |
 | `sinty.drawing` | `drawing` | Pictures, patterns, fonts and text layouts shared by the creative apps |
 | `sinty.pdf` | `pdf` | PDF reading, writing, signing, redaction and archival conversion |
+| `sinty.pdfengine` | `pdfengine` | PDF documents, pages, forms, annotations and signatures as shared handles over `sinty.pdf` |
+| `sinty.poppler` | `poppler` | PDF pages drawn, searched and selected with poppler-glib |
+| `sinty.pdfpreview` | `pdfpreview` | The first page of a PDF document as an icon |
 | `sinty.print` | `print` | Printing over IPP: printers, options, media sizes and jobs |
 | `sinty.markup` | `markup` | Image markup editor: shapes, text, redaction and crop |
 | `sinty.media` | `media` | Audio and video playback through GStreamer, with a player view |
