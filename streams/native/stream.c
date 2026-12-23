@@ -48,6 +48,7 @@ typedef struct stream {
     SSL_CTX *context;
     SSL *ssl;
     int server;
+    int demand;
     int secure;
     char *host;
     uint64_t certificate;
@@ -1193,6 +1194,10 @@ void sinty_streams_secure(uint64_t handle, int32_t server, const fdn_string *hos
 
 int32_t sinty_streams_unsafe(uint64_t handle) { return of(handle)->secure; }
 
+void sinty_streams_demand(uint64_t handle) { of(handle)->demand = 1; }
+
+int32_t sinty_streams_demands(uint64_t handle) { return of(handle)->demand; }
+
 int32_t sinty_streams_is_server(uint64_t handle) { return of(handle)->server; }
 
 int32_t sinty_streams_is_secure(uint64_t handle) { return of(handle)->ssl != NULL && of(handle)->secure == 0; }
@@ -1250,7 +1255,14 @@ int32_t sinty_streams_begin_tls(uint64_t handle) {
     if (context != NULL) {
         SSL_CTX_set_options(context, SSL_OP_IGNORE_UNEXPECTED_EOF);
         SSL_CTX_set_mode(context, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-        SSL_CTX_set_verify(context, server ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, accept_all);
+        int check = server ? SSL_VERIFY_NONE : SSL_VERIFY_PEER;
+        if (server && s->demand) {
+            check = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+            SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
+            SSL_CTX_set_num_tickets(context, 0);
+            SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
+        }
+        SSL_CTX_set_verify(context, check, accept_all);
         identity *held = identity_of(own);
         if (held != NULL && held->key != NULL) {
             SSL_CTX_use_certificate(context, held->certificate);
