@@ -1,0 +1,514 @@
+package sinty.platform
+
+import sinty.cells
+import sinty.values
+import sit.gio
+import std.text
+
+/// Matches letters of both cases.
+fn RegexCaseless() i32 { 1 }
+
+/// Lets ^ and $ match at every line.
+fn RegexMultiline() i32 { 2 }
+
+/// Lets a dot match line ends.
+fn RegexDotAll() i32 { 4 }
+
+/// Ignores blanks and comments in the pattern.
+fn RegexExtended() i32 { 8 }
+
+/// Asks for a faster pattern; it changes no result.
+fn RegexOptimize() i32 { 8192 }
+
+struct regexState {
+    regex gio.Regex
+}
+
+/// A compiled pattern for several owners.
+struct Regex {
+    state cells.Cell<regexState>
+
+    fn Clone(self) Regex { Regex { state = self.state.Clone() } }
+
+    fn Same(self, other Regex) bool { self.state.Same(other.state) }
+
+    fn IsNull(self) bool { self.state.IsNull() }
+
+    fn GetPattern(self) String {
+        cells.Read<regexState, String>(self.state, fn(state regexState) String { state.regex.GetPattern() })
+    }
+
+    fn GetCaptureCount(self) i32 {
+        cells.Read<regexState, i32>(self.state, fn(state regexState) i32 { state.regex.GetCaptureCount() })
+    }
+
+    /// Tells whether the pattern matches somewhere.
+    fn Matches(self, subject String) bool { self.Match(subject).Matches() }
+
+    /// Looks for the first match.
+    fn Match(self, subject String) MatchInfo { self.MatchFrom(subject, 0) }
+
+    /// Looks for the first match from a byte on.
+    fn MatchFrom(self, subject String, start i32) MatchInfo {
+        const info = MatchInfo {
+            state = cells.NewCell<matchState>(matchState {
+                regex = self.Clone()
+                prepared = gio.NewRegexSubject(subject)
+                subject = text.Copy(subject)
+                place = start
+                spans = cells.Ints()
+                count = 0
+            })
+        }
+        discard info.Next()
+        info
+    }
+
+    fn hit(self, prepared gio.RegexSubject, from i32) Option<gio.RegexHit> {
+        cells.Read<regexState, Option<gio.RegexHit>>(self.state, fn(state regexState) Option<gio.RegexHit> capture(prepared, from) {
+            state.regex.MatchAt(prepared, from)
+        })
+    }
+
+    fn numberOf(self, name String) i32 {
+        cells.Read<regexState, i32>(self.state, fn(state regexState) i32 capture(name) { state.regex.GroupNumber(name) })
+    }
+
+    /// Replaces every match by plain text.
+    fn ReplaceLiteral(self, subject String, start i32, fresh String) Result<String, values.Fault> {
+        self.ReplaceWith(subject, start, fn(_info MatchInfo, out cells.Writer) bool capture(fresh) {
+            out.Append(fresh)
+            false
+        })
+    }
+
+    /// Replaces every match by a text where \1, \g<1>, \0 and \g<name> stand for groups and \n, \t and the like
+    /// for characters.
+    fn Replace(self, subject String, start i32, fresh String) Result<String, values.Fault> {
+        const pieces = templateOf(fresh) else fault { return .Err(fault) }
+        self.ReplaceWith(subject, start, fn(info MatchInfo, out cells.Writer) bool capture(pieces) {
+            writeTemplate(pieces, info, out)
+            false
+        })
+    }
+
+    /// Replaces every match by what the function writes, until it returns true.
+    fn ReplaceWith(self, subject String, start i32, write fn(MatchInfo, cells.Writer) bool) Result<String, values.Fault> {
+        const out = cells.NewWriter()
+        const info = self.MatchFrom(subject, start)
+        var from i32 = 0
+        var done = false
+        while !done && info.Matches() {
+            var begin i32 = 0
+            var end i32 = 0
+            discard info.FetchPos(0, &begin, &end)
+            out.Append(cells.Substring(subject, from, begin - from))
+            done = write(info, out)
+            from = end
+            discard info.Next()
+        }
+        out.Append(cells.Substring(subject, from, -1))
+        .Ok(out.Text())
+    }
+
+    /// Cuts a text at every match, into at most so many parts when the limit is above 0; the groups of the
+    /// pattern become parts too.
+    fn Split(self, subject String, limit i32) cells.List<String> {
+        const parts = cells.Texts()
+        if subject == "" return parts
+        if limit == 1 {
+            parts.Add(text.Copy(subject))
+            return parts
+        }
+        const info = self.Match(subject)
+        var count i32 = 0
+        var last i32 = 0
+        var empty = false
+        while true {
+            if !info.Matches() {
+                if !empty { parts.Add(cells.Substring(subject, last, -1)) }
+                break
+            }
+            var begin i32 = 0
+            var end i32 = 0
+            discard info.FetchPos(0, &begin, &end)
+            empty = begin == end
+            if last != end {
+                parts.Add(cells.Substring(subject, last, begin - last))
+                count += 1
+                var group i32 = 1
+                while group < info.GetMatchCount() {
+                    parts.Add(cells.OrEmpty(info.Fetch(group)))
+                    group += 1
+                }
+            }
+            last = info.place()
+            if empty { last = placeBefore(subject, last) }
+            if limit > 0 && count >= limit - 1 {
+                if last < cells.Length(subject) { parts.Add(cells.Substring(subject, last, -1)) }
+                break
+            }
+            discard info.Next()
+        }
+        parts
+    }
+}
+
+fn placeBefore(subject String, place i32) i32 {
+    var at = place
+    var skipped u32 = 0
+    if at > cells.Length(subject) return at - 1
+    discard cells.PreviousChar(subject, &at, &skipped)
+    at
+}
+
+fn placeAfter(subject String, place i32) i32 {
+    var at = place
+    var skipped u32 = 0
+    if !cells.NextChar(subject, &at, &skipped) return place + 1
+    at
+}
+
+/// Returns the null pattern.
+fn NoRegex() Regex { Regex { state = cells.NullCell<regexState>() } }
+
+/// Compiles a pattern; the options are RegexCaseless and the others, combined with |.
+fn NewRegex(pattern String, options i32) Result<Regex, values.Fault> {
+    const regex = gio.NewRegex(pattern, values.UintOfI32(options), 0) else error {
+        return .Err(values.NewFault("GLib.RegexError.COMPILE", error.Message))
+    }
+    .Ok(Regex { state = cells.NewCell<regexState>(regexState { regex = regex }) })
+}
+
+/// Compiles a pattern that is known to be right.
+fn KnownRegex(pattern String, options i32) Regex {
+    const regex = NewRegex(pattern, options) else error { panic(error.Message) }
+    regex
+}
+
+/// Tells whether a pattern matches somewhere in a text.
+fn RegexMatchSimple(pattern String, subject String, options i32) bool {
+    const regex = NewRegex(pattern, options) else { return false }
+    regex.Matches(subject)
+}
+
+/// Cuts a text at every match of a pattern.
+fn RegexSplitSimple(pattern String, subject String, options i32) cells.List<String> {
+    const regex = NewRegex(pattern, options) else { return cells.NullList<String>() }
+    regex.Split(subject, 0)
+}
+
+/// Returns a pattern that matches a text as it is.
+fn RegexEscape(value String) String { gio.RegexEscapeString(value) }
+
+struct matchState {
+    regex Regex
+    prepared gio.RegexSubject
+    subject String
+    place i32
+    spans cells.List<i32>
+    count i32
+}
+
+/// The current match of a search, for several owners.
+struct MatchInfo {
+    state cells.Cell<matchState>
+
+    fn Clone(self) MatchInfo { MatchInfo { state = self.state.Clone() } }
+
+    fn Same(self, other MatchInfo) bool { self.state.Same(other.state) }
+
+    fn IsNull(self) bool { self.state.IsNull() }
+
+    fn place(self) i32 { cells.Read<matchState, i32>(self.state, fn(state matchState) i32 { state.place }) }
+
+    fn spans(self) cells.List<i32> {
+        cells.Read<matchState, cells.List<i32>>(self.state, fn(state matchState) cells.List<i32> { state.spans.Clone() })
+    }
+
+    /// Returns the searched text.
+    fn GetString(self) String { cells.Read<matchState, String>(self.state, fn(state matchState) String { text.Copy(state.subject) }) }
+
+    /// Tells whether there is a current match.
+    fn Matches(self) bool { self.GetMatchCount() > 0 }
+
+    /// Counts the groups up to the last one that took part, the whole match included.
+    fn GetMatchCount(self) i32 { cells.Read<matchState, i32>(self.state, fn(state matchState) i32 { state.count }) }
+
+    /// Moves to the next match.
+    fn Next(self) bool {
+        self.state.Edit(fn(&state matchState) void { step(&state) })
+        self.Matches()
+    }
+
+    /// Gives the bytes a group covers, -1 twice when it took no part.
+    fn FetchPos(self, group i32, &begin i32, &end i32) bool {
+        const spans = self.spans()
+        if !self.Matches() || group < 0 || group * 2 >= spans.Size() return false
+        begin = spans.At(group * 2)
+        end = spans.At(group * 2 + 1)
+        true
+    }
+
+    /// Returns the text of a group, empty when it took no part.
+    fn Fetch(self, group i32) Option<String> {
+        var begin i32 = 0
+        var end i32 = 0
+        if !self.FetchPos(group, &begin, &end) return .None
+        if begin < 0 return .Some("")
+        .Some(cells.Substring(self.GetString(), begin, end - begin))
+    }
+
+    /// Returns the text of a named group.
+    fn FetchNamed(self, name String) Option<String> {
+        const regex = cells.Read<matchState, Regex>(self.state, fn(state matchState) Regex { state.regex.Clone() })
+        const group = regex.numberOf(name)
+        if group < 0 return .None
+        self.Fetch(group)
+    }
+
+    /// Returns the texts of all groups.
+    fn FetchAll(self) cells.List<String> {
+        const all = cells.Texts()
+        var group i32 = 0
+        while group < self.GetMatchCount() {
+            all.Add(cells.OrEmpty(self.Fetch(group)))
+            group += 1
+        }
+        all
+    }
+}
+
+/// Returns the null search.
+fn NoMatchInfo() MatchInfo { MatchInfo { state = cells.NullCell<matchState>() } }
+
+fn spansOf(hit gio.RegexHit, groups i32, &count i32) cells.List<i32> {
+    const spans = cells.Ints()
+    var group i32 = 0
+    count = 0
+    while group <= groups {
+        const span = hit.Span(group) else { gio.RegexSpan { Start = -1 End = -1 } }
+        spans.Add(span.Start)
+        spans.Add(span.End)
+        group += 1
+        if span.Start >= 0 { count = group }
+    }
+    spans
+}
+
+fn step(&state matchState) void {
+    const had = state.count > 0
+    while true {
+        if state.place < 0 || state.place > cells.Length(state.subject) {
+            state.count = 0
+            return
+        }
+        const found = state.regex.hit(state.prepared, state.place) else {
+            state.count = 0
+            return
+        }
+        var count i32 = 0
+        const spans = spansOf(found, state.regex.GetCaptureCount(), &count)
+        const begin = spans.At(0)
+        const end = spans.At(1)
+        state.place = end if state.place != end else placeAfter(state.subject, end)
+        const repeated = had && begin == state.spans.At(0) && end == state.spans.At(1)
+        state.spans = spans
+        state.count = count
+        if !repeated return
+    }
+}
+
+enum pieceKind {
+    Text
+    Character
+    Group
+    Named
+    Case
+}
+
+struct piece {
+    kind pieceKind
+    text String
+    number i32
+
+    fn Clone(self) piece { piece { kind = self.kind text = text.Copy(self.text) number = self.number } }
+}
+
+fn templateFault(problem String, template String) values.Fault {
+    values.NewFault("GLib.RegexError.REPLACE", "Error while parsing replacement text “" + template + "”: " + problem)
+}
+
+fn plainPiece(kind pieceKind, number i32) piece { piece { kind = kind text = "" number = number } }
+
+fn escapedCharacter(code u32) i32 {
+    if code == 116 return 9
+    if code == 110 return 10
+    if code == 118 return 11
+    if code == 114 return 13
+    if code == 102 return 12
+    if code == 97 return 7
+    if code == 98 return 8
+    if code == 92 return 92
+    -1
+}
+
+fn caseChange(code u32) i32 {
+    if code == 108 return 4
+    if code == 117 return 3
+    if code == 76 return 2
+    if code == 85 return 1
+    if code == 69 return 0
+    -1
+}
+
+fn templateOf(template String) Result<cells.List<piece>, values.Fault> {
+    const pieces = cells.NewList<piece>(fn(value piece) piece { value.Clone() }, fn(_left piece, _right piece) bool { false })
+    const size = cells.Length(template)
+    var at i32 = 0
+    while at < size {
+        if cells.ByteAt(template, at) != 92 {
+            const from = at
+            while at < size && cells.ByteAt(template, at) != 92 { at += 1 }
+            pieces.Add(piece { kind = .Text text = cells.Substring(template, from, at - from) number = 0 })
+            continue
+        }
+        at += 1
+        if at >= size return .Err(templateFault("stray final “\\”", template))
+        const code = u32.From(cells.ByteAt(template, at))
+        const plain = escapedCharacter(code)
+        if plain >= 0 {
+            pieces.Add(plainPiece(.Character, plain))
+            at += 1
+            continue
+        }
+        const change = caseChange(code)
+        if change >= 0 {
+            pieces.Add(plainPiece(.Case, change))
+            at += 1
+            continue
+        }
+        if code == 120 {
+            const found = hexPiece(template, &at) else fault { return .Err(fault) }
+            pieces.Add($found)
+            continue
+        }
+        if code == 103 {
+            const found = namedPiece(template, &at) else fault { return .Err(fault) }
+            pieces.Add($found)
+            continue
+        }
+        if !cells.IsDigit(code) return .Err(templateFault("unknown escape sequence", template))
+        pieces.Add(numberPiece(template, &at))
+    }
+    .Ok(pieces)
+}
+
+fn hexPiece(template String, &at i32) Result<piece, values.Fault> {
+    at += 1
+    var value i32 = 0
+    if cells.ByteAt(template, at) == 123 {
+        at += 1
+        while true {
+            const digit = values.HexDigitValue(u32.From(cells.ByteAt(template, at)))
+            if digit < 0 return .Err(templateFault("hexadecimal digit or “}” expected", template))
+            value = value * 16 + digit
+            at += 1
+            if cells.ByteAt(template, at) == 125 break
+        }
+        at += 1
+        return .Ok(plainPiece(.Character, value))
+    }
+    var step i32 = 0
+    while step < 2 {
+        const digit = values.HexDigitValue(u32.From(cells.ByteAt(template, at)))
+        if digit < 0 return .Err(templateFault("hexadecimal digit expected", template))
+        value = value * 16 + digit
+        at += 1
+        step += 1
+    }
+    .Ok(plainPiece(.Character, value))
+}
+
+fn namedPiece(template String, &at i32) Result<piece, values.Fault> {
+    at += 1
+    if cells.ByteAt(template, at) != 60 {
+        return .Err(templateFault("missing “<” in symbolic reference", template))
+    }
+    const end = cells.IndexOf(template, ">", at)
+    if end < 0 return .Err(templateFault("unfinished symbolic reference", template))
+    const name = cells.Substring(template, at + 1, end - at - 1)
+    if name == "" return .Err(templateFault("zero-length symbolic reference", template))
+    const numbered = cells.IsDigit(u32.From(cells.ByteAt(name, 0)))
+    var index i32 = 0
+    var number i32 = 0
+    while index < cells.Length(name) {
+        const code = u32.From(cells.ByteAt(name, index))
+        if numbered && !cells.IsDigit(code) return .Err(templateFault("digit expected", template))
+        if !cells.IsAlphanumeric(code) && code != 95 return .Err(templateFault("illegal symbolic reference", template))
+        if numbered { number = number * 10 + values.DigitValue(code) }
+        index += 1
+    }
+    at = end + 1
+    if numbered return .Ok(plainPiece(.Group, number))
+    .Ok(piece { kind = .Named text = name number = 0 })
+}
+
+fn numberPiece(template String, &at i32) piece {
+    var base i32 = 0
+    if cells.ByteAt(template, at) == 48 && values.DigitValue(u32.From(cells.ByteAt(template, at + 1))) >= 0 {
+        base = 8
+        at += 1
+    }
+    var octal i32 = 0
+    var decimal i32 = 0
+    var count i32 = 0
+    while count < 3 {
+        const digit = values.DigitValue(u32.From(cells.ByteAt(template, at)))
+        if digit < 0 || digit > 7 && base == 8 break
+        if digit > 7 { base = 10 }
+        if count == 2 && base == 10 break
+        octal = octal * 8 + digit
+        decimal = decimal * 10 + digit
+        at += 1
+        count += 1
+    }
+    if base == 8 || count == 3 return plainPiece(.Character, octal)
+    plainPiece(.Group, decimal)
+}
+
+fn writeCased(value String, &change i32, out cells.Writer) void {
+    if value == "" return
+    if change == 0 {
+        out.Append(value)
+        return
+    }
+    if change == 1 {
+        out.Append(values.Up(value))
+        return
+    }
+    if change == 2 {
+        out.Append(values.Down(value))
+        return
+    }
+    const first = cells.CharAt(value, 0)
+    out.AppendChar(values.UpperChar(first) if change == 3 else values.LowerChar(first))
+    out.Append(cells.Substring(value, placeAfter(value, 0), -1))
+    change = 0
+}
+
+fn writeTemplate(pieces cells.List<piece>, info MatchInfo, out cells.Writer) void {
+    var change i32 = 0
+    var at i32 = 0
+    while at < pieces.Size() {
+        const piece = pieces.At(at)
+        at += 1
+        match piece.kind {
+            Text: { writeCased(piece.text, &change, out) }
+            Character: { writeCased(cells.CharText(values.UintOfI32(piece.number)), &change, out) }
+            Group: { writeCased(cells.OrEmpty(info.Fetch(piece.number)), &change, out) }
+            Named: { writeCased(cells.OrEmpty(info.FetchNamed(piece.text)), &change, out) }
+            Case: { change = piece.number }
+        }
+    }
+}
