@@ -251,3 +251,15 @@ void sinty_net_stream_close(uint64_t handle) {
     }
     free(stream);
 }
+
+/* The descriptor to wait on, or -1 when decrypted bytes are ready without waiting. */
+int32_t sinty_net_stream_socket(uint64_t handle) {
+    const sinty_net_stream *stream = (const sinty_net_stream *)(uintptr_t)handle;
+    if (stream == NULL || stream->fd < 0) {
+        return -2;
+    }
+    if (stream->ssl != NULL && SSL_pending(stream->ssl) > 0) {
+        return -1;
+    }
+    return stream->fd;
+}

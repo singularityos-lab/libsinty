@@ -1,0 +1,358 @@
+package sinty
+
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+/// What happens on a WebSocket, told on the interface thread.
+struct WebSocketEvents {
+    /// Tells whether the server accepted the connection.
+    Opened fn(bool) void
+    /// Gives each text message.
+    Received fn(String) void
+    /// The connection ended without a call to Close.
+    Lost fn() void
+}
+
+struct webSocketEntry {
+    events WebSocketEvents
+    wake Wake
+}
+
+@threadlocal
+var webSockets col.Map<webSocketEntry> = col.NewMap<webSocketEntry>()
+
+/// The client side of a WebSocket.
+struct WebSocket {
+    key String
+    wake Wake
+
+    fn Clone(self) WebSocket { WebSocket { key = text.Copy(self.key) wake = self.wake.Clone() } }
+
+    /// Closes the connection; its events are not told any more.
+    fn Close(self) void {
+        self.wake.Raise()
+        webSockets.Edit(fn(&all col.Map<webSocketEntry>) void capture(self) { discard all.Remove(self.key) })
+    }
+}
+
+enum webSocketNews {
+    Opened(bool)
+    Received(String)
+    Lost
+}
+
+fn tellWebSocket(events WebSocketEvents, news webSocketNews) void {
+    match news {
+        Opened(done): tellOpened(events.Opened, done)
+        Received(message): tellReceived(events.Received, message)
+        Lost: tellLost(events.Lost)
+    }
+}
+
+fn tellOpened(opened fn(bool) void, done bool) void { opened(done) }
+
+fn tellReceived(received fn(String) void, message String) void { received(message) }
+
+fn tellLost(lost fn() void) void { lost() }
+
+/// Runs the handlers of a socket outside the table, so they may close it or open others.
+fn deliverWebSocket(key String, $news webSocketNews) void {
+    const taken = webSockets.Edit(fn(&all col.Map<webSocketEntry>) Option<webSocketEntry> capture(key) { all.Remove(key) }) else { return }
+    tellWebSocket(taken.events, news)
+    if taken.wake.Raised() return
+    keepWebSocket(key, $taken)
+}
+
+fn keepWebSocket(key String, $entry webSocketEntry) void {
+    var pending Option<webSocketEntry> = .Some($entry)
+    webSockets.Edit(fn(&all col.Map<webSocketEntry>) void capture(key, &pending) {
+        const taken = replace pending with .None
+        const found = taken else { return }
+        all.Set(key, $found)
+    })
+}
+
+/// Opens a WebSocket at a ws or wss address, asking for protocol when it is not empty.
+fn OpenWebSocket(url String, protocol String, agent String, $events WebSocketEvents) WebSocket {
+    const key = format.U64(NewStateId())
+    const wake = NewWake()
+    keepWebSocket(key, webSocketEntry { events = events wake = wake.Clone() })
+    const dispatcher = sit.GetUiDispatcher()
+    const address = text.Copy(url)
+    const wanted = text.Copy(protocol)
+    const name = text.Copy(agent)
+    const stop = wake.Clone()
+    const id = text.Copy(key)
+    discard RunInThread(
+        fn() void capture($dispatcher, $address, $wanted, $name, $stop, $id) {
+            serveWebSocket(address, wanted, name, stop, fn($news webSocketNews) void capture(dispatcher, id) {
+                const owner = text.Copy(id)
+                dispatcher.Post(fn() void capture($owner, $news) { deliverWebSocket(owner, copyNews(news)) })
+            })
+        },
+        fn() void {}
+    )
+    WebSocket { key = key wake = wake }
+}
+
+fn copyNews(news webSocketNews) webSocketNews {
+    match news {
+        Opened(done): .Opened(done)
+        Received(message): .Received(text.Copy(message))
+        Lost: .Lost
+    }
+}
+
+fn serveWebSocket(url String, protocol String, agent String, wake Wake, tell fn($webSocketNews) void) void {
+    const opened = connectWebSocket(url, protocol, agent) else {
+        if !wake.Raised() { tell(.Opened(false)) }
+        return
+    }
+    var connection = opened
+    if wake.Raised() return
+    tell(.Opened(true))
+    var message = webSocketMessage { words = "" open = false kept = false }
+    var pinged = gio.GetMonotonicTime()
+    while true {
+        const frame = nextFrame(&connection, wake, &pinged)
+        match frame {
+            Arrived(found): {
+                if !message.take(&connection, found, tell) {
+                    tell(.Lost)
+                    return
+                }
+            }
+            Closed: {
+                discard connection.stream.Write(webSocketFrame(8, webSocketClosing()))
+                return
+            }
+            Broken: {
+                if !wake.Raised() { tell(.Lost) }
+                return
+            }
+        }
+    }
+}
+
+/// A message, that may come in several pieces.
+struct webSocketMessage {
+    words String
+    open bool
+    kept bool
+
+    fn take(&self, &connection HttpConnection, frame webSocketPiece, tell fn($webSocketNews) void) bool {
+        if frame.head.opcode == 8 {
+            discard connection.stream.Write(webSocketFrame(8, frame.data))
+            return false
+        }
+        if frame.head.opcode == 9 {
+            connection.stream.Write(webSocketFrame(10, frame.data)) else { return false }
+            return true
+        }
+        if frame.head.opcode > 9 return true
+        if frame.head.opcode != 0 {
+            self.words = ""
+            self.open = true
+            self.kept = frame.head.opcode == 1
+        }
+        if !self.open return false
+        if self.kept {
+            const piece = frame.data.Text() else { return false }
+            self.words += piece
+        }
+        if !frame.head.final return true
+        self.open = false
+        if self.kept { tell(.Received(text.Copy(self.words))) }
+        self.words = ""
+        true
+    }
+}
+
+struct webSocketHead {
+    final bool
+    opcode u64
+    masked bool
+    start u64
+    length u64
+}
+
+struct webSocketPiece {
+    head webSocketHead
+    data own bytes.Bytes
+}
+
+enum webSocketStep {
+    Arrived(webSocketPiece)
+    Closed
+    Broken
+}
+
+/// Reads the head of a frame, when enough of it is there.
+fn webSocketHeadOf(data bytes.Bytes) Option<webSocketHead> {
+    const size = data.Len() else { return .None }
+    if size < 2 return .None
+    const first = httpByte(data, 0)
+    const second = httpByte(data, 1)
+    const short = second & 127
+    const masked = second >= 128
+    var wide u64 = 0
+    if short == 126 { wide = 2 }
+    if short == 127 { wide = 8 }
+    const mask u64 = if masked { 4 } else { 0 }
+    if size < 2 + wide + mask return .None
+    var length = short
+    if wide > 0 {
+        length = 0
+        var index u64 = 0
+        while index < wide {
+            length = (length << 8) | httpByte(data, 2 + index)
+            index += 1
+        }
+    }
+    .Some(webSocketHead { final = first >= 128 opcode = first & 15 masked = masked start = 2 + wide + mask length = length })
+}
+
+fn nextFrame(&connection HttpConnection, wake Wake, &pinged i64) webSocketStep {
+    while true {
+        match webSocketHeadOf(connection.pending) {
+            Some(head): {
+                if head.masked || head.length > httpLineLimit() return .Broken
+                const held = connection.pending.Len() else { return .Broken }
+                if held >= head.start + head.length {
+                    discard connection.take(head.start)
+                    const data = connection.take(head.length) else { return .Broken }
+                    return .Arrived(webSocketPiece { head = head data = data })
+                }
+            }
+            None: {}
+        }
+        const now = gio.GetMonotonicTime()
+        if now - pinged >= webSocketPingEvery() {
+            pinged = now
+            connection.stream.Write(webSocketFrame(9, bytes.FromText(""))) else { return .Broken }
+        }
+        const rest = i32.From((webSocketPingEvery() - (now - pinged)) / 1000 + 1) else { return .Broken }
+        match connection.stream.Wait(wake, rest) {
+            Ready: {
+                const more = connection.fill() else { return .Broken }
+                if !more return .Broken
+            }
+            TimedOut: {}
+            Woken: { return .Closed }
+            Failed: { return .Broken }
+        }
+    }
+    .Broken
+}
+
+/// Thirty seconds, in microseconds.
+fn webSocketPingEvery() i64 { 30000000 }
+
+fn webSocketClosing() own bytes.Bytes {
+    const made = bytes.NewBuilder(2) else { return bytes.FromText("") }
+    var code = made
+    discard code.WriteByte(3)
+    discard code.WriteByte(232)
+    const finished = code.Finish() else { return bytes.FromText("") }
+    finished
+}
+
+/// A whole frame, masked as clients must.
+fn webSocketFrame(opcode u64, data bytes.Bytes) own bytes.Bytes { maskedFrame(opcode, data, u64.From(gio.RandomInt())) }
+
+fn maskedFrame(opcode u64, data bytes.Bytes, mask u64) own bytes.Bytes {
+    const length = data.Len() else { return bytes.FromText("") }
+    const made = bytes.NewBuilder(length + 14) else { return bytes.FromText("") }
+    var out = made
+    discard out.WriteByte(128 | opcode)
+    if length < 126 { discard out.WriteByte(128 | length) }
+    if length >= 126 && length < 65536 {
+        discard out.WriteByte(254)
+        discard out.WriteByte(length >> 8)
+        discard out.WriteByte(length & 255)
+    }
+    if length >= 65536 {
+        discard out.WriteByte(255)
+        var shift u64 = 64
+        while shift > 0 {
+            shift -= 8
+            discard out.WriteByte((length >> shift) & 255)
+        }
+    }
+    var index u64 = 0
+    while index < 4 {
+        discard out.WriteByte(maskByte(mask, index))
+        index += 1
+    }
+    index = 0
+    while index < length {
+        discard out.WriteByte(httpByte(data, index) ^ maskByte(mask, index & 3))
+        index += 1
+    }
+    const finished = out.Finish() else { return bytes.FromText("") }
+    finished
+}
+
+fn maskByte(mask u64, index u64) u64 { (mask >> (24 - index * 8)) & 255 }
+
+fn webSocketKey() String {
+    const made = bytes.NewBuilder(16) else { return "" }
+    var key = made
+    var words = 0
+    while words < 4 {
+        const word = u64.From(gio.RandomInt())
+        var index u64 = 0
+        while index < 4 {
+            discard key.WriteByte(maskByte(word, index))
+            index += 1
+        }
+        words += 1
+    }
+    const finished = key.Finish() else { return "" }
+    Base64EncodeBytes(finished)
+}
+
+/// The proof a server gives for a key.
+fn webSocketAccept(key String) String {
+    const digest = gio.ComputeChecksumForString(.Sha1, key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    const raw = texts.FromHex(digest) else { return "" }
+    Base64EncodeBytes(raw)
+}
+
+fn webSocketHttp(url String) Option<String> {
+    const lower = texts.Lower(url)
+    const size = text.ByteLen(url)
+    if text.StartsWith(lower, "wss://") return .Some("https://" + texts.Slice(url, 6, size))
+    if text.StartsWith(lower, "ws://") return .Some("http://" + texts.Slice(url, 5, size))
+    if text.StartsWith(lower, "https://") || text.StartsWith(lower, "http://") return .Some(text.Copy(url))
+    .None
+}
+
+fn connectWebSocket(url String, protocol String, agent String) Result<own HttpConnection, String> {
+    const address = webSocketHttp(url) else { return .Err("The address is not valid") }
+    const target = httpTargetOf(address) else problem { return .Err(problem) }
+    const opened = OpenHttpConnection(address, 40) else problem { return .Err(problem) }
+    var connection = opened
+    const key = webSocketKey()
+    var head = "GET " + target.resource + " HTTP/1.1\r\nHost: " + target.authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    head += "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
+    if protocol != "" { head += "Sec-WebSocket-Protocol: " + protocol + "\r\n" }
+    if agent != "" { head += "User-Agent: " + agent + "\r\n" }
+    connection.stream.Write(bytes.FromText(head + "\r\n")) else problem { return .Err(problem) }
+    const status = connection.line() else problem { return .Err(problem) }
+    if !text.StartsWith(status, "HTTP/1.1 101") return .Err("The server refused the connection")
+    var proof = ""
+    while true {
+        const line = connection.line() else problem { return .Err(problem) }
+        if line == "" break
+        const cut = texts.Cut(line, ":")
+        if httpHeaderIs(texts.Trim(cut.Before), "Sec-WebSocket-Accept") { proof = texts.Trim(cut.After) }
+    }
+    if proof != webSocketAccept(key) return .Err("The server refused the connection")
+    .Ok(connection)
+}
