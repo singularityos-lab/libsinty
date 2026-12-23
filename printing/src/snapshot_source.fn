@@ -1,0 +1,191 @@
+package sinty.printing
+
+import sinty.cells
+import sinty.drawing
+import sinty.i18n
+import sinty.numeric
+import sinty.values
+import sit
+
+struct snapshotSourceData {
+    strips cells.Cell<stripRoute>
+    strip drawing.Picture
+    serial i32
+    pixelsPerPoint f64
+    cuts cells.List<i32>
+    format PageFormat
+    slices cells.Map<i32, drawing.Picture>
+    resolution f64
+}
+
+struct stripRoute {
+    render fn(SnapshotSource, i32, f64) Result<drawing.Picture, values.Fault>
+}
+
+fn runStrip(call fn(SnapshotSource, i32, f64) Result<drawing.Picture, values.Fault>, node SnapshotSource, width i32, resolution f64) Result<drawing.Picture, values.Fault> { call(node, width, resolution) }
+
+struct SnapshotSource implements cells.Handle<SnapshotSource> {
+    base PageSource
+    cell cells.Cell<snapshotSourceData>
+
+    /// Returns the source as any code that prints takes it.
+    fn Base(self) PageSource { self.base.Clone() }
+
+    fn Clone(self) SnapshotSource { SnapshotSource { base = self.base.Clone() cell = self.cell.Clone() } }
+
+    fn Same(self, other SnapshotSource) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Strip(self) drawing.Picture { cells.Read(self.cell, fn(data snapshotSourceData) drawing.Picture { data.strip.Clone() }) }
+
+    fn SetStrip(self, value drawing.Picture) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.strip = value.Clone() }) }
+
+    fn Serial(self) i32 { cells.Read(self.cell, fn(data snapshotSourceData) i32 { data.serial }) }
+
+    fn SetSerial(self, value i32) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.serial = value }) }
+
+    fn PixelsPerPoint(self) f64 { cells.Read(self.cell, fn(data snapshotSourceData) f64 { data.pixelsPerPoint }) }
+
+    fn SetPixelsPerPoint(self, value f64) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.pixelsPerPoint = value }) }
+
+    fn Cuts(self) cells.List<i32> { cells.Read(self.cell, fn(data snapshotSourceData) cells.List<i32> { data.cuts.Clone() }) }
+
+    fn SetCuts(self, value cells.List<i32>) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.cuts = value.Clone() }) }
+
+    fn Format(self) PageFormat { cells.Read(self.cell, fn(data snapshotSourceData) PageFormat { data.format.Clone() }) }
+
+    fn SetFormat(self, value PageFormat) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.format = value.Clone() }) }
+
+    fn Slices(self) cells.Map<i32, drawing.Picture> { cells.Read(self.cell, fn(data snapshotSourceData) cells.Map<i32, drawing.Picture> { data.slices.Clone() }) }
+
+    fn SetSlices(self, value cells.Map<i32, drawing.Picture>) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.slices = value.Clone() }) }
+
+    fn Resolution(self) f64 { cells.Read(self.cell, fn(data snapshotSourceData) f64 { data.resolution }) }
+
+    fn SetResolution(self, value f64) void { self.cell.Edit(fn(&data snapshotSourceData) void capture(value) { data.resolution = value }) }
+
+    /// Lets a subclass draw the whole document as one strip, some pixels of a style sheet wide.
+    fn RouteRenderStrip(self, $call fn(SnapshotSource, i32, f64) Result<drawing.Picture, values.Fault>) void {
+        const strips = cells.Read(self.cell, fn(data snapshotSourceData) cells.Cell<stripRoute> { data.strips.Clone() })
+        var pending Option<fn(SnapshotSource, i32, f64) Result<drawing.Picture, values.Fault>> = .Some(call)
+        strips.Edit(fn(&held stripRoute) void capture(&pending) {
+            const fresh = replace pending with .None else { return }
+            held.render = fresh
+        })
+    }
+
+    fn RenderStrip(self, cssWidth i32, resolution f64) Result<drawing.Picture, values.Fault> {
+        const strips = cells.Read(self.cell, fn(data snapshotSourceData) cells.Cell<stripRoute> { data.strips.Clone() })
+        cells.Read(strips, fn(held stripRoute) Result<drawing.Picture, values.Fault> capture(self, cssWidth, resolution) { runStrip(held.render, self, cssWidth, resolution) })
+    }
+
+    fn Paginate(self, formatValue PageFormat) Result<i32, values.Fault> {
+        self.SetSerial(self.Serial() + 1)
+        const ticket = self.Serial()
+        const cssWidth = numeric.MaxInt(values.IntOfF64(numeric.Floor(formatValue.ContentWidth() * SnapshotSourceCssPxPerPoint())), 1)
+        const got = self.RenderStrip(cssWidth, self.Resolution()) else fault { return .Err(fault) }
+        const rendered = got.Clone()
+        if ticket != self.Serial() {
+            return .Err(values.NewFault("GLib.IOError.CANCELLED", i18n.Tr("A newer layout replaced this one")))
+        }
+        self.SetFormat(formatValue.Clone())
+        self.base.SetPageWidth(formatValue.Width())
+        self.base.SetPageHeight(formatValue.Height())
+        self.Slices().Clear()
+        self.SetStrip(rendered.Clone())
+        self.SetPixelsPerPoint(f64.From(self.Strip().Width()) / numeric.Max(formatValue.ContentWidth(), 1.0))
+        const pagePx = numeric.MaxInt(values.IntOfF64(numeric.Floor(formatValue.ContentHeight() * self.PixelsPerPoint())), 1)
+        self.SetCuts(SnapshotSourcePageBreaks(self.Strip(), pagePx, pagePx / 5))
+        return .Ok(self.Cuts().Size() - 1)
+    }
+
+    fn RenderPage(self, cr sit.Canvas, index i32) void {
+        if self.Strip().IsNull() || index < 0 || index + 1 >= self.Cuts().Size() return
+        var slice = values.ValueOr<drawing.Picture>(self.Slices().Get(index), drawing.NoPicture())
+        if slice.IsNull() {
+            const h = numeric.MaxInt(self.Cuts().At(index + 1) - self.Cuts().At(index), 1)
+            slice = drawing.NewPicture(self.Strip().Width(), h)
+            const sc = slice.Canvas()
+            sc.SetSourceSurface(self.Strip().Surface(), 0.0, f64.From(-self.Cuts().At(index)))
+            sc.Paint()
+            self.Slices().Set(index, slice.Clone())
+        }
+        cr.Save()
+        cr.Translate(self.Format().MarginLeft(), self.Format().MarginTop())
+        cr.Scale(1.0 / self.PixelsPerPoint(), 1.0 / self.PixelsPerPoint())
+        cr.SetSourceSurface(slice.Surface(), 0.0, 0.0)
+        cr.Paint()
+        cr.Restore()
+    }
+}
+
+fn NoSnapshotSource() SnapshotSource { SnapshotSource { base = NoPageSource() cell = cells.NullCell<snapshotSourceData>() } }
+
+fn snapshotSourceFields() snapshotSourceData {
+
+    snapshotSourceData {
+        strips = cells.NewCell(stripRoute { render = fn(_node SnapshotSource, _width i32, _resolution f64) Result<drawing.Picture, values.Fault> { panic("abstract") } })
+        strip = drawing.NoPicture()
+        serial = 0
+        pixelsPerPoint = 1.0
+        cuts = cells.Ints()
+        format = NewPageFormat()
+        slices = cells.IntMap<drawing.Picture>(fn(value drawing.Picture) drawing.Picture { value.Clone() })
+        resolution = 2.0
+    }
+}
+
+fn SnapshotSourceCssPxPerPoint() f64 { 96.0 / 72.0 }
+
+fn SnapshotSourcePageBreaks(surface drawing.Picture, pagePx i32, search i32) cells.List<i32> {
+    var pagePx2 = pagePx
+    const height = surface.Height()
+    var result = cells.IntsOf([0])
+    var start = 0
+    pagePx2 = numeric.MaxInt(pagePx2, 1)
+    while start + pagePx2 < height {
+        var cut = start + pagePx2
+        var y = cut
+        while y > cut - search && y > start {
+            if SnapshotSourceUniformRow(surface, y) {
+                cut = y
+                break
+            }
+            y -= 1
+        }
+        result.Add(cut)
+        start = cut
+    }
+    if height > 0 && result.At(result.Size() - 1) < height {
+        result.Add(height)
+    }
+    if result.Size() == 1 {
+        result.Add(numeric.MaxInt(height, 1))
+    }
+    return result.Copy()
+}
+
+fn SnapshotSourceUniformRow(surface drawing.Picture, y i32) bool {
+    const w = surface.Width()
+    if y < 0 || y >= surface.Height() || w == 0 return false
+    const pixels = surface.Load()
+    const first = pixels.At(0, y)
+    for x in range(1, w, 1) {
+        if pixels.At(x, y) != first return false
+    }
+    return true
+}
+
+fn SnapshotSourceSurfaceFromTexture(texture sit.Texture) drawing.Picture { drawing.PictureOfTexture(texture) }
+
+/// Makes the base of a snapshot source defined in another package.
+fn FreshSnapshotSource() SnapshotSource {
+    const cell0 = cells.NewCell(snapshotSourceFields())
+    SnapshotSource { base = PageSource { cell = cells.NewCell(pageSourceFields()) sort = .SnapshotSource(cell0.Clone()) } cell = cell0 }
+}
+
+/// Runs the constructor of the base class.
+fn BuildSnapshotSource(made SnapshotSource) void { discard made }

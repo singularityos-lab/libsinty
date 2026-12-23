@@ -1,0 +1,281 @@
+package sinty.printing
+
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.collections as col
+import sinty.fibers
+import sinty.i18n
+import sinty.print as printing
+import sinty.values
+import std.bytes
+import std.format
+import std.text as strings
+
+fn groupTag(name String) u64 {
+    if name == "job" return printing.JobGroup()
+    if name == "printer" return printing.PrinterGroup()
+    if name == "subscription" return 6
+    printing.OperationGroup()
+}
+
+fn groupName(tag u64) String {
+    if tag == printing.OperationGroup() return "operation"
+    if tag == printing.JobGroup() return "job"
+    if tag == printing.PrinterGroup() return "printer"
+    if tag == printing.UnsupportedGroup() return "unsupported"
+    if tag == 6 return "subscription"
+    if tag == 7 return "event"
+    "other"
+}
+
+fn valueTag(name String) u64 {
+    if name == "name" return printing.NameTag()
+    if name == "text" return printing.TextTag()
+    if name == "uri" return printing.UriTag()
+    if name == "mimeMediaType" return printing.MimeTag()
+    if name == "naturalLanguage" return printing.LanguageTag()
+    if name == "charset" return printing.CharsetTag()
+    if name == "integer" return printing.IntegerTag()
+    if name == "enum" return printing.EnumTag()
+    if name == "boolean" return printing.BooleanTag()
+    if name == "rangeOfInteger" return printing.RangeTag()
+    if name == "collection" return printing.CollectionTag()
+    printing.KeywordTag()
+}
+
+fn numberValue(tag u64, number i32) printing.IppValue {
+    if tag == printing.EnumTag() return printing.EnumValue(number)
+    printing.IntegerValue(number)
+}
+
+fn memberValue(&message printing.IppMessage, value appcore.Variant) Option<printing.IppValue> {
+    if value.IsOfType("v") return memberValue(&message, value.GetVariant())
+    if value.IsOfType("i") return .Some(printing.IntegerValue(value.GetInt32()))
+    if value.IsOfType("b") return .Some(printing.BooleanValue(value.GetBoolean()))
+    if value.IsOfType("s") return .Some(printing.TextValue(printing.KeywordTag(), value.GetString()))
+    if value.IsOfType("a{sv}") return .Some(collectionValue(&message, value))
+    .None
+}
+
+fn collectionValue(&message printing.IppMessage, dict appcore.Variant) printing.IppValue {
+    var members = printing.NewIppGroup(0)
+    const walk = appcore.NewVariantIter(dict)
+    while true {
+        const entry = walk.NextValue()
+        if entry.IsNull() break
+        match memberValue(&message, entry.GetChildValue(1).GetVariant()) {
+            Some(value): { members.Add(entry.GetChildValue(0).GetString(), $value) }
+            None: {}
+        }
+    }
+    message.AddCollection($members)
+}
+
+fn attributeValues(&message printing.IppMessage, tag u64, value appcore.Variant) col.Vec<printing.IppValue> {
+    var found = col.NewVec<printing.IppValue>()
+    if tag == printing.CollectionTag() {
+        if value.IsOfType("a{sv}") { found.Push(collectionValue(&message, value)) }
+        return found
+    }
+    if value.IsOfType("s") {
+        found.Push(printing.TextValue(tag, value.GetString()))
+        return found
+    }
+    if value.IsOfType("as") {
+        for word in value.GetStrv().Items() { found.Push(printing.TextValue(tag, word)) }
+        return found
+    }
+    if value.IsOfType("i") {
+        found.Push(numberValue(tag, value.GetInt32()))
+        return found
+    }
+    if value.IsOfType("b") {
+        found.Push(printing.BooleanValue(value.GetBoolean()))
+        return found
+    }
+    if value.IsOfType("(ii)") {
+        found.Push(printing.RangeValue(value.GetChildValue(0).GetInt32(), value.GetChildValue(1).GetInt32()))
+        return found
+    }
+    const numbers = value.IsOfType("ai")
+    if !numbers && !value.IsOfType("a(ii)") return found
+    for at in range(0, value.NChildren(), 1) {
+        const child = value.GetChildValue(at)
+        if numbers {
+            found.Push(numberValue(tag, child.GetInt32()))
+        } else {
+            found.Push(printing.RangeValue(child.GetChildValue(0).GetInt32(), child.GetChildValue(1).GetInt32()))
+        }
+    }
+    found
+}
+
+fn messageOf(operation i32, attributes appcore.Variant) printing.IppMessage {
+    var message = printing.NewIppRequest(values.UlongOfI32(operation), 1)
+    if attributes.IsNull() return message
+    const walk = appcore.NewVariantIter(attributes)
+    while true {
+        const entry = walk.NextValue()
+        if entry.IsNull() break
+        const group = entry.GetChildValue(0).GetString()
+        const tag = valueTag(entry.GetChildValue(1).GetString())
+        const found = attributeValues(&message, tag, entry.GetChildValue(3).GetVariant())
+        if found.Len() == 0 continue
+        message.PutAll(groupTag(group), entry.GetChildValue(2).GetString(), $found)
+    }
+    message
+}
+
+fn valueVariant(message printing.IppMessage, value printing.IppValue) appcore.Variant {
+    const tag = value.Tag
+    if tag == printing.IntegerTag() || tag == printing.EnumTag() return appcore.VariantInt32(value.Number)
+    if tag == printing.BooleanTag() return appcore.VariantBoolean(value.Number != 0)
+    if tag == printing.RangeTag() return appcore.VariantTuple(appcore.VariantsOf([appcore.VariantInt32(value.Number), appcore.VariantInt32(value.Upper)]))
+    if tag == printing.ResolutionTag() {
+        const units = i32.From(value.Units) else { 0 }
+        return appcore.VariantTuple(appcore.VariantsOf([appcore.VariantInt32(value.Number), appcore.VariantInt32(value.Upper), appcore.VariantInt32(units)]))
+    }
+    if tag == printing.CollectionTag() return groupVariant(message, message.Collection(value.Number), "")
+    if tag == printing.NoValueTag() return appcore.NoVariant()
+    appcore.VariantString(value.Text)
+}
+
+fn attributeVariant(message printing.IppMessage, entry printing.IppAttribute) appcore.Variant {
+    const items = appcore.NewVariants()
+    for at in range(0, entry.Values.Len(), 1) {
+        const item = valueVariant(message, col.At(entry.Values, at))
+        if !item.IsNull() { items.Add($item) }
+    }
+    if items.Size() == 0 return appcore.NoVariant()
+    if entry.Values.Len() == 1 return items.At(0)
+    const kind = items.At(0).GetTypeString()
+    var same = true
+    for item in items.Items() {
+        if item.GetTypeString() != kind { same = false }
+    }
+    const built = appcore.NewVariantBuilder("a" + kind if same else "av")
+    for item in items.Items() {
+        built.AddValue(item if same else appcore.VariantVariant(item))
+    }
+    built.End()
+}
+
+fn groupVariant(message printing.IppMessage, group printing.IppGroup, name String) appcore.Variant {
+    const built = appcore.NewVariantBuilder("a{sv}")
+    if name != "" { built.AddEntry(appcore.VariantString("@group"), appcore.VariantVariant(appcore.VariantString(name))) }
+    for at in range(0, group.Attributes.Len(), 1) {
+        const entry = col.At(group.Attributes, at)
+        const value = attributeVariant(message, entry)
+        if !value.IsNull() { built.AddEntry(appcore.VariantString(entry.Name), appcore.VariantVariant(value)) }
+    }
+    built.End()
+}
+
+fn replyVariant(message printing.IppMessage) appcore.Variant {
+    const groups = appcore.NewVariantBuilder("aa{sv}")
+    var said = ""
+    for at in range(0, message.Groups.Len(), 1) {
+        const group = col.At(message.Groups, at)
+        if group.Tag == printing.OperationGroup() { said = group.Text("status-message") }
+        groups.AddValue(groupVariant(message, group, groupName(group.Tag)))
+    }
+    const code = i32.From(message.Code) else { 0 }
+    appcore.VariantTuple(appcore.VariantsOf([appcore.VariantInt32(code), appcore.VariantString(said), groups.End()]))
+}
+
+/// What a worker needs for one request.
+struct ippJob {
+    uri String
+    resource String
+    socket String
+    /// The encoded message.
+    body own bytes.Bytes
+    /// The file sent after the message.
+    document Option<own bytes.Bytes>
+}
+
+enum ippReply {
+    Answered(printing.IppMessage)
+    Failed(String)
+}
+
+fn unreachableText() String { i18n.Tr("The print service did not answer") }
+
+fn deviceExchange(uri String, body bytes.Bytes) ippReply {
+    const address = printing.ParseDeviceAddress(uri) else { return .Failed("Invalid printer address " + uri) }
+    const length = body.Len() else { return .Failed(unreachableText()) }
+    const head = "POST " + address.Resource + " HTTP/1.1\r\nHost: " + address.Host + ":" + format.U64(u64.From(address.Port)) +
+        "\r\nContent-Type: application/ipp\r\nContent-Length: " + format.U64(length) + "\r\nConnection: close\r\n\r\n"
+    const builder = bytes.NewBuilder(268435456) else { return .Failed(unreachableText()) }
+    var out = builder
+    out.Write(bytes.FromText(head)) else { return .Failed(unreachableText()) }
+    out.Write(body) else { return .Failed(unreachableText()) }
+    const request = out.Finish() else { return .Failed(unreachableText()) }
+    const reply = sinty.ExchangeOverSocket(address.Host, address.Port, address.Secure, true, request, 67108864, 8) else problem { return .Failed(problem) }
+    const content = printing.HttpBody(reply) else error { return .Failed(strings.Copy(error.Message)) }
+    const decoded = printing.DecodeIpp(content) else { return .Failed(unreachableText()) }
+    const printing.DecodedIpp { Message Next as end } = decoded
+    discard end
+    .Answered(Message)
+}
+
+fn copiedDocument(document Option<own bytes.Bytes>) Option<own bytes.Bytes> {
+    match document {
+        Some(data): {
+            const size = data.Len() else { return .None }
+            const copied = data.Slice(0, size) else { return .None }
+            .Some(copied)
+        }
+        None: .None
+    }
+}
+
+fn runJob(job ippJob) ippReply {
+    if job.uri != "" return deviceExchange(job.uri, job.body)
+    const decoded = printing.DecodeIpp(job.body) else { return .Failed(unreachableText()) }
+    const socket = strings.Copy(job.socket)
+    const resource = strings.Copy(job.resource)
+    const printing.DecodedIpp { Message as message Next as end } = decoded
+    discard end
+    const document = copiedDocument(job.document)
+    const going = spawn printing.ExchangeIpp($socket, $resource, $message, $document)
+    const answer = $going.wait() else error { return .Failed(strings.Copy(error.Message)) }
+    .Answered(answer)
+}
+
+fn jobFor(uri Option<String>, operation i32, resource String, attributes appcore.Variant, documentPath Option<String>) Result<ippJob, values.Fault> {
+    var document Option<own bytes.Bytes> = .None
+    if !documentPath.IsNone() {
+        const read = values.ReadFile(cells.OrEmpty(documentPath)) else fault { return .Err(fault) }
+        document = .Some(read.ToBytes())
+    }
+    const body = printing.EncodeIpp(messageOf(operation, attributes)) else { return .Err(values.NewFault("Singularity.Print.PrintError.INVALID", unreachableText())) }
+    .Ok(ippJob {
+        uri = cells.OrEmpty(uri)
+        resource = strings.Copy(resource)
+        socket = printing.PrintServerSocket()
+        body = body
+        document = document
+    })
+}
+
+fn answerOf(reply ippReply) Result<appcore.Variant, values.Fault> {
+    match reply {
+        Answered(message): .Ok(replyVariant(message))
+        Failed(message): .Err(values.NewFault("Singularity.Print.PrintError.UNREACHABLE", message))
+    }
+}
+
+/// Sends a request from a worker while the running work waits.
+fn exchange(uri Option<String>, operation i32, resource String, attributes appcore.Variant, documentPath Option<String>) Result<appcore.Variant, values.Fault> {
+    const job = jobFor(uri, operation, resource, attributes, documentPath) else fault { return .Err(fault) }
+    if !fibers.CanPause() return answerOf(runJob(job))
+    answerOf(fibers.InWorker<ippReply>(fn() ippReply capture($job) { runJob(job) }))
+}
+
+/// Sends a request and blocks until the answer is there.
+fn exchangeBlocking(uri Option<String>, operation i32, resource String, attributes appcore.Variant, documentPath Option<String>) Result<appcore.Variant, values.Fault> {
+    const job = jobFor(uri, operation, resource, attributes, documentPath) else fault { return .Err(fault) }
+    answerOf(runJob(job))
+}
