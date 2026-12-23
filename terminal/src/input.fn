@@ -58,8 +58,8 @@ methods session {
         const held = modifiersOf(state)
         const shift = held.Shift
         const control = held.Control
-        if control && shift && (keyval == 67 || keyval == 99) {
-            if self.selected { self.clipboard = .Some(self.selectedText()) }
+        if control && shift && self.selected && (keyval == 67 || keyval == 99) {
+            self.clipboard = .Some(self.selectedText())
             return
         }
         if control && shift && (keyval == 86 || keyval == 118) {
@@ -100,7 +100,7 @@ methods session {
             self.selected = false
             self.selectionMoved()
         }
-        self.offset = 0
+        self.followOutput()
         self.blinkOn = true
         self.write(value)
         self.stale = true
@@ -108,15 +108,14 @@ methods session {
 
     fn cellAt(self, x i64, y i64) cellPoint {
         var column = (x - self.padLeft) / self.face.cellWidth
-        var row = (y - self.padTop) / self.face.cellHeight
+        const height = y - self.padTop - self.fine
+        var row = height / self.face.cellHeight
         const columns = i64.From(self.terminal.Columns())
         const rows = i64.From(self.terminal.Rows())
         if x < self.padLeft {
             column = 0
         }
-        if y < self.padTop {
-            row = 0
-        }
+        if height < 0 { row = if self.fine > 0 { -1 } else { 0 } }
         if column >= columns {
             column = columns - 1
         }
@@ -127,6 +126,8 @@ methods session {
     }
 
     fn mouse(&self, kind pointerKind, event pointerEvent) void {
+        self.pointerX = event.x
+        self.pointerY = event.y
         const at = self.cellAt(event.x, event.y)
         if self.reportsMouse(event, at) {
             self.reportMouse(kind, event, at)
@@ -152,7 +153,7 @@ methods session {
     }
 
     fn reportsMouse(self, event pointerEvent, at cellPoint) bool {
-        if event.shift || self.offset != 0 || at.line < 0 return false
+        if event.shift || self.scrolledBack() || at.line < 0 return false
         match self.terminal.MouseTracking() {
             Off: false
             _: true
@@ -243,6 +244,25 @@ methods session {
         self.headColumn = at.column
         self.selected = true
         self.stale = true
+    }
+
+    /// Tells whether a selection is dragged above or below the view.
+    fn dragsOutside(self) bool { self.selecting && (self.pointerY < 0 || self.pointerY >= self.height) }
+
+    /// Scrolls a line towards the pointer and selects up to there; false when the pointer came back.
+    fn dragFurther(&self) bool {
+        if !self.dragsOutside() {
+            self.dragger = 0
+            return false
+        }
+        if self.pointerY < 0 {
+            self.scrollTo(self.offset + 1)
+        } else {
+            self.scrollTo(if self.offset > 0 { self.offset - 1 } else { 0 })
+        }
+        const at = self.cellAt(self.pointerX, self.pointerY)
+        self.dragSelection(at, at.line + signed(self.terminal.ScrollbackLines()))
+        true
     }
 
     fn openLink(&self, at cellPoint) void {
@@ -353,8 +373,12 @@ methods session {
         true
     }
 
-    fn wheel(&self, delta f64, state u32) void {
-        const amount = reals.Whole(reals.Floor(delta * 100.0))
+    /// Scrolls the view, or tells the program, by the clicks of a wheel or the pixels of a touchpad.
+    fn wheel(&self, delta f64, pixels bool, state u32) void {
+        const size = self.face.cellHeight
+        const step = (i64.From(self.terminal.Rows()) + 9) / 10 * size
+        const amount = reals.Whole(reals.Floor(if pixels { delta * 100.0 } else { delta * 100.0 * reals.Of(step) }))
+        const total = self.scrollRest + amount
         const tracking = self.terminal.MouseTracking()
         var reporting = (state & sit.ModifierTypeShiftMask()) == 0
         match tracking {
@@ -363,8 +387,10 @@ methods session {
             }
             _: {}
         }
-        if reporting && amount != 0 {
-            const button = if amount < 0 {
+        if reporting {
+            const clicks = total / (step * 100)
+            self.scrollRest = total - clicks * step * 100
+            const button = if clicks < 0 {
                 vt.MouseButton.WheelUp
             } else {
                 vt.MouseButton.WheelDown
@@ -375,16 +401,25 @@ methods session {
                 Control = (state & sit.ModifierTypeControlMask()) != 0
                 Super = false
             }
-            self.write(
-                self.terminal.EncodeMouse(.Press, button, 0, 0, 0, 0, held)
-            )
+            const at = self.cellAt(self.pointerX, self.pointerY)
+            var left i64 = if clicks < 0 { 0 - clicks } else { clicks }
+            while left > 0 {
+                self.write(self.terminal.EncodeMouse(
+                    .Press,
+                    button,
+                    low32(unsigned(at.column)),
+                    low32(unsigned(at.line)),
+                    low32(unsigned(self.pointerX - self.padLeft)),
+                    low32(unsigned(self.pointerY - self.padTop)),
+                    held
+                ))
+                left -= 1
+            }
             return
         }
-        const total = self.scrollRest + amount
-        const lines = total / 34
-        self.scrollRest = total - lines * 34
-        if lines == 0 return
         if self.terminal.WheelSendsArrows() {
+            const lines = total / (size * 100)
+            self.scrollRest = total - lines * size * 100
             const key = if lines < 0 { vt.Key.Up } else { vt.Key.Down }
             var count i64 = if lines < 0 { 0 - lines } else { lines }
             const plain = vt.Modifiers {
@@ -399,14 +434,9 @@ methods session {
             }
             return
         }
-        if lines < 0 {
-            self.scrollTo(self.offset + unsigned(0 - lines))
-            return
-        }
-        const down = unsigned(lines)
-        self.scrollTo(
-            if self.offset > down { self.offset - down } else { 0 }
-        )
+        const moved = total / 100
+        self.scrollRest = total - moved * 100
+        if moved != 0 { self.scrollPixels(moved) }
     }
 
     fn selectedText(self) String {
@@ -418,7 +448,7 @@ methods session {
     fn typed(&self, value String) void {
         if !self.inputEnabled return
         self.write(value)
-        self.offset = 0
+        self.followOutput()
         self.stale = true
     }
 
@@ -479,10 +509,10 @@ methods session {
                 self.block = false
                 const rows = i64.From(self.terminal.Rows())
                 if at.Line < 0 || at.Line >= rows {
-                    self.offset = unsigned(rows / 2 - at.Line)
+                    self.scrollTo(unsigned(rows / 2 - at.Line))
                 }
                 if at.Line >= 0 && at.Line < rows {
-                    self.offset = 0
+                    self.followOutput()
                 }
                 self.selectionMoved()
                 self.stale = true
