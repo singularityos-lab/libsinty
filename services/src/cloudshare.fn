@@ -1,0 +1,293 @@
+package sinty.services
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+/// Where a file lives in an online account.
+struct CloudLocation implements col.Cloner<CloudLocation> {
+    AccountId String
+    EntryId String
+    Name String
+    IsFolder bool
+
+    fn Clone(self) CloudLocation {
+        CloudLocation { AccountId = text.Copy(self.AccountId) EntryId = text.Copy(self.EntryId) Name = text.Copy(self.Name) IsFolder = self.IsFolder }
+    }
+}
+
+fn copyCloudEntry(entry Option<CloudEntry>) Option<CloudEntry> {
+    match entry {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// A file that has a public link.
+struct SharedFile implements col.Cloner<SharedFile> {
+    Link SharedLink
+    /// The copy uploaded to make the link, or nothing when the file was already online.
+    Uploaded Option<CloudEntry>
+    /// Local path of the file, or an empty text.
+    Source String
+
+    fn Clone(self) SharedFile {
+        const uploaded = copyCloudEntry(self.Uploaded)
+        SharedFile { Link = self.Link.Clone() Uploaded = uploaded Source = text.Copy(self.Source) }
+    }
+}
+
+@threadlocal
+var cloudLocators col.Vec<fn(String) Option<CloudLocation>> = col.NewVec<fn(String) Option<CloudLocation>>()
+
+/// Adds a function that tells where the file of a local path lives online.
+fn AddCloudLocator($locator fn(String) Option<CloudLocation>) void {
+    var pending Option<fn(String) Option<CloudLocation>> = .Some($locator)
+    cloudLocators.Edit(fn(&list col.Vec<fn(String) Option<CloudLocation>>) void capture(&pending) {
+        const kept = replace pending with .None else { return }
+        list.Push($kept)
+    })
+}
+
+/// Where the file of a local path lives online, or nothing for an ordinary file.
+fn LocateCloudFile(path String) Option<CloudLocation> {
+    if path == "" { return .None }
+    match CloudFileFor(path) {
+        Some(working): {
+            return .Some(CloudLocation {
+                AccountId = text.Copy(working.AccountId) EntryId = text.Copy(working.Entry.Id) Name = text.Copy(working.Entry.Name)
+                IsFolder = working.Entry.IsFolder
+            })
+        }
+        None: {}
+    }
+    const asked = cloudLocators.With(fn(list col.Vec<fn(String) Option<CloudLocation>>) Option<CloudLocation> capture(path) {
+        var found Option<CloudLocation> = .None
+        list.Each(fn(index i32, locator fn(String) Option<CloudLocation>) void capture(path, &found) {
+            discard index
+            if found.IsNone() { found = locator(path) }
+        })
+        found
+    })
+    if asked.IsSome() { return asked }
+    const account = optionText(gio.FileXattrUser(path, "singularity.cloud-account"))
+    const entry = optionText(gio.FileXattrUser(path, "singularity.cloud-id"))
+    if account == "" || entry == "" { return .None }
+    .Some(CloudLocation { AccountId = account EntryId = entry Name = gio.PathBasename(path) IsFolder = sinty.IsFolder(path) })
+}
+
+/// The accounts that keep files and can make links.
+fn LinkAccounts() col.Vec<LinkSharing> {
+    var found = col.NewVec<LinkSharing>()
+    sinty.AccountsManagerDefault().GetAccountsFor(.Files).Each(fn(index i32, account sinty.Account) void capture(&found) {
+        discard index
+        if !account.Healthy() return
+        match LinkSharingForAccount(account.Id()) {
+            Some(links): found.Push($links)
+            None: {}
+        }
+    })
+    found
+}
+
+fn shareSettingsPath() String { gio.BuildFilename(gio.BuildFilename(gio.XdgUserConfigDir(), "singularity"), "share.ini") }
+
+fn shareSettings() keyfile.KeyFile {
+    const file = keyfile.Open(shareSettingsPath(), keyfile.NoFlags()) else { return keyfile.New() }
+    file
+}
+
+fn shareSetting(key String) String {
+    const value = shareSettings().String("Links", key) else { return "" }
+    value
+}
+
+fn rememberShareSetting(key String, value String) void {
+    var file = shareSettings()
+    discard file.SetString("Links", key, value)
+    const path = shareSettingsPath()
+    discard sinty.MakePrivateFolder(gio.PathDirname(path))
+    if !sinty.WriteTextFile(path, file.Text()) { gio.Warning("Singularity", "share: cannot write " + path) }
+}
+
+/// The account the last link was made with.
+fn LastLinkAccount() String { shareSetting("account") }
+
+fn SetLastLinkAccount(id String) void { rememberShareSetting("account", id) }
+
+/// The access of the last link.
+fn LastLinkAccess() LinkAccess { LinkAccessFromId(shareSetting("access")) }
+
+fn SetLastLinkAccess(access LinkAccess) void { rememberShareSetting("access", LinkAccessId(access)) }
+
+/// The account links are made with unless the person picks another one.
+fn DefaultLinkAccount() Option<LinkSharing> {
+    const accounts = LinkAccounts()
+    const last = LastLinkAccount()
+    var index = 0
+    while index < accounts.Len() {
+        const links = col.At(accounts, index)
+        if links.AccountId == last { return .Some($links) }
+        index += 1
+    }
+    if accounts.Len() == 0 { return .None }
+    .Some(col.At(accounts, 0))
+}
+
+fn cloudAccountGone() CloudError { cloudError(.NotFound, i18n.Tr("The online account of this file is no longer available")) }
+
+fn cloudAccountNoLinks(name String) CloudError { cloudError(.Invalid, cloudFill(i18n.Tr("%s cannot create links"), name)) }
+
+/// The link service and the profile name of an account. Blocks: call it from a worker.
+fn linksOfAccount(id String) Result<LinkSharing, CloudError> {
+    const account = AccountProfile(id, "files") else { return .Err(cloudAccountGone()) }
+    const links = linkSharingOf(account) else { return .Err(cloudAccountNoLinks(cloudAccountName(account))) }
+    .Ok($links)
+}
+
+/// Makes a link to a file that is already online. Blocks: call it from a worker.
+fn linkLocation(location CloudLocation, access LinkAccess, end linkEnd, stop concurrent.Cancellation) Result<SharedLink, CloudError> {
+    const links = linksOfAccount(location.AccountId) else problem { return .Err($problem) }
+    var entry = emptyCloudEntry()
+    entry.Id = text.Copy(location.EntryId)
+    entry.Name = text.Copy(location.Name)
+    entry.IsFolder = location.IsFolder
+    links.create(entry, access, end, stop)
+}
+
+/// Makes a link to a file that is already online and gives it back on the thread of the interface.
+fn LinkCloudLocation(location CloudLocation, access LinkAccess, expires Option<gio.DateTime>, $done fn(Result<SharedLink, CloudError>) void) void {
+    const place = location.Clone()
+    const end = linkEndOf(expires)
+    discard sinty.RunForResult<Result<SharedLink, CloudError>>(fn() Result<SharedLink, CloudError> capture($place, access, $end) {
+        linkLocation(place, access, end, concurrent.NewCancellationSource().Token())
+    }, fn($answer Result<SharedLink, CloudError>) void capture($done) { done(answer) })
+}
+
+fn cloudShareFolder(&drive CloudDrive, stop concurrent.Cancellation) Result<String, CloudError> {
+    const wanted = i18n.Tr("Shared")
+    const root = drive.RootId()
+    const entries = drive.List(root, stop) else problem { return .Err($problem) }
+    var index = 0
+    while index < entries.Len() {
+        const entry = col.At(entries, index)
+        if entry.IsFolder && entry.Name == wanted { return .Ok(text.Copy(entry.Id)) }
+        index += 1
+    }
+    const made = drive.CreateFolder(root, wanted) else problem { return .Err($problem) }
+    .Ok(text.Copy(made.Id))
+}
+
+fn lastDot(name String) Option<u64> {
+    var at = text.ByteLen(name)
+    while at > 0 {
+        at -= 1
+        if texts.Slice(name, at, at + 1) == "." { return .Some(at) }
+    }
+    .None
+}
+
+/// A name no entry of a folder has yet, with a number before the extension when it is taken.
+fn cloudFreeName(existing col.Vec<CloudEntry>, name String) String {
+    var taken = texts.NewList()
+    existing.Each(fn(index i32, entry CloudEntry) void capture(&taken) {
+        discard index
+        taken.Append(gio.Utf8Strdown(entry.Name))
+    })
+    if !taken.Contains(gio.Utf8Strdown(name)) { return text.Copy(name) }
+    const length = text.ByteLen(name)
+    const dot = lastDot(name) else { 0 }
+    const split = if dot > 0 { dot } else { length }
+    const stem = texts.Slice(name, 0, split)
+    const extension = texts.Slice(name, split, length)
+    var number = 2
+    while number < 1000 {
+        const candidate = stem + " (" + format.I32(number) + ")" + extension
+        if !taken.Contains(gio.Utf8Strdown(candidate)) { return candidate }
+        number += 1
+    }
+    stem + " " + texts.Slice(gio.UuidStringRandom(), 0, 8) + extension
+}
+
+/// Uploads a file into the folder of shared files of an account. Blocks: call it from a worker.
+fn uploadShared(accountId String, name String, path String, stop concurrent.Cancellation, progress fn(i64, i64) void) Result<CloudEntry, CloudError> {
+    const found = CloudDriveForAccount(accountId) else { return .Err(cloudError(.Invalid, cloudFill(i18n.Tr("%s has no files"), name))) }
+    var drive = found
+    const folder = cloudShareFolder(&drive, stop) else problem { return .Err($problem) }
+    const existing = drive.List(folder, stop) else problem { return .Err($problem) }
+    drive.Upload(folder, cloudFreeName(existing, gio.PathBasename(path)), path, stop, progress)
+}
+
+/// Uploads a file and makes a link to the copy; the copy goes away again when the link cannot be made. Blocks: call it from a worker.
+fn uploadAndLink(
+    links LinkSharing,
+    path String,
+    access LinkAccess,
+    end linkEnd,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<SharedFile, CloudError> {
+    const entry = uploadShared(links.AccountId, links.AccountName, path, stop, progress) else problem { return .Err($problem) }
+    const made = links.create(entry, access, end, stop) else problem {
+        discardUpload(links.AccountId, entry)
+        return .Err($problem)
+    }
+    .Ok(SharedFile { Link = made Uploaded = .Some(entry) Source = text.Copy(path) })
+}
+
+fn discardUpload(accountId String, entry CloudEntry) void {
+    const found = CloudDriveForAccount(accountId) else { return }
+    var drive = found
+    match drive.Delete(entry) {
+        Ok: {}
+        Err(_): {}
+    }
+}
+
+/// Removes a link, and the copy uploaded for it. Blocks: call it from a worker.
+fn unshare(shared SharedFile, stop concurrent.Cancellation) Result<void, CloudError> {
+    const account = AccountProfile(shared.Link.AccountId, "files") else { return .Err(cloudAccountGone()) }
+    match linkSharingOf(account) {
+        Some(links): { links.remove(shared.Link, stop) else problem { return .Err($problem) } }
+        None: {}
+    }
+    match copyCloudEntry(shared.Uploaded) {
+        Some(entry): {
+            const found = CloudDriveForAccount(shared.Link.AccountId) else { return .Ok }
+            var drive = found
+            return drive.Delete(entry)
+        }
+        None: {}
+    }
+    .Ok
+}
+
+fn unshareEach(shared col.Vec<SharedFile>, stop concurrent.Cancellation) Result<void, CloudError> {
+    var index = 0
+    while index < shared.Len() {
+        unshare(col.At(shared, index), stop) else problem { return .Err($problem) }
+        index += 1
+    }
+    .Ok
+}
+
+/// Removes links, and the copies uploaded for them, one after the other.
+fn UnshareFiles(shared col.Vec<SharedFile>, stop concurrent.Cancellation, $done fn(Result<void, CloudError>) void) void {
+    const gone = col.CloneVec<SharedFile>(shared)
+    const token = stop.Clone()
+    discard sinty.RunForResult<Result<void, CloudError>>(fn() Result<void, CloudError> capture($gone, $token) { unshareEach(gone, token) },
+        fn($answer Result<void, CloudError>) void capture($done) { done(answer) })
+}
+
+/// Removes a link that was made for a file already online.
+fn RemoveSharedLink(link SharedLink, $done fn(Result<void, CloudError>) void) void {
+    var list = col.NewVec<SharedFile>()
+    list.Push(SharedFile { Link = link.Clone() Uploaded = .None Source = "" })
+    UnshareFiles(list, concurrent.NewCancellationSource().Token(), $done)
+}

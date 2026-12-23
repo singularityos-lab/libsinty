@@ -1,0 +1,605 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+/// The rows of the share sheet that say how a link is made.
+struct linkControls {
+    group sinty.PreferencesGroup
+    accountRow sinty.ActionRow
+    account sinty.ChoiceButton
+    access sinty.ChoiceButton
+    expiryRow sinty.ActionRow
+    expiry sinty.ChoiceButton
+}
+
+fn copyLinkControls(controls linkControls) linkControls {
+    linkControls {
+        group = controls.group
+        accountRow = controls.accountRow
+        account = controls.account
+        access = controls.access
+        expiryRow = controls.expiryRow
+        expiry = controls.expiry
+    }
+}
+
+fn linkChoice(group sinty.PreferencesGroup, title String, labels texts.List) linkRow {
+    const choice = sinty.NewChoiceButtonFromStrings(labels)
+    choice.Button.SetValign(.Center)
+    sit.UpdateAccessibleText(choice.Button, .Label, title)
+    const row = sinty.NewActionRow(title, "")
+    row.AddSuffix(choice.Button)
+    group.AddRow(row.Row)
+    linkRow { row = row choice = choice }
+}
+
+struct linkRow {
+    row sinty.ActionRow
+    choice sinty.ChoiceButton
+}
+
+fn buildLinkControls() linkControls {
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Link"))
+    const account = linkChoice(group, i18n.Tr("Upload To"), texts.NewList())
+    var rights = texts.NewList()
+    rights.Append(LinkAccessLabel(.View))
+    rights.Append(LinkAccessLabel(.Edit))
+    const access = linkChoice(group, i18n.Tr("Access"), rights)
+    access.choice.SetSelected(if LastLinkAccess() == .Edit { 1 } else { 0 })
+    var ends = texts.NewList()
+    ends.Append(i18n.Tr("Never"))
+    ends.Append(i18n.Tr("In a Day"))
+    ends.Append(i18n.Tr("In a Week"))
+    ends.Append(i18n.Tr("In a Month"))
+    const expiry = linkChoice(group, i18n.Tr("Expires"), ends)
+    group.Root.SetVisible(false)
+    linkControls {
+        group = group
+        accountRow = account.row
+        account = account.choice
+        access = access.choice
+        expiryRow = expiry.row
+        expiry = expiry.choice
+    }
+}
+
+fn followLinkControls(sheet ShareSheet, controls linkControls) void {
+    const owner = sheet.handle()
+    controls.account.OnSelected(fn(index u32) void capture($owner) {
+        discard index
+        updateLinkExpiry(owner)
+    })
+    controls.access.OnSelected(fn(index u32) void { SetLastLinkAccess(if index == 1 { .Edit } else { .View }) })
+}
+
+/// Reads the online accounts, fills the link rows, then runs then.
+fn loadLinkAccounts(sheet ShareSheet, $then fn() void) void {
+    const owner = sheet.handle()
+    sinty.AccountsManagerDefault().Load(fn() void capture($owner, $then) {
+        showLinkAccounts(owner)
+        then()
+    })
+}
+
+fn showLinkAccounts(sheet ShareSheet) void {
+    const parts = sheet.parts() else { return }
+    const content = sheet.Content()
+    const accounts = LinkAccounts()
+    sheet.keepAccounts(accounts)
+    const detail = sheetDetail(content)
+    parts.detail.SetLabel(detail)
+    parts.detail.SetVisible(detail != "")
+    var names = texts.NewList()
+    accounts.Each(fn(index i32, links LinkSharing) void capture(&names) {
+        discard index
+        names.Append(text.Copy(links.AccountName))
+    })
+    parts.link.account.SetStrings(names)
+    match DefaultLinkAccount() {
+        Some(preferred): {
+            var index = 0
+            while index < accounts.Len() {
+                if text.Equal(col.At(accounts, index).AccountId, preferred.AccountId) {
+                    const position = u32.From(index) else { 0 }
+                    parts.link.account.SetSelected(position)
+                }
+                index += 1
+            }
+        }
+        None: {}
+    }
+    const wantsLink = content.HasFiles() || content.Location.IsSome()
+    const local = hasLocalFiles(content)
+    parts.link.accountRow.Row.SetVisible(accounts.Len() > 0 && content.HasFiles() && local)
+    parts.link.group.Root.SetVisible(wantsLink && (accounts.Len() > 0 || content.Location.IsSome() || !local))
+    updateLinkExpiry(sheet)
+}
+
+fn hasLocalFiles(content ShareContent) bool {
+    var index = 0
+    while index < content.Files.Len() {
+        if LocateCloudFile(sharedFilePath(content.Files.At(index))).IsNone() { return true }
+        index += 1
+    }
+    false
+}
+
+fn selectedLinkAccount(sheet ShareSheet) Option<LinkSharing> {
+    const parts = sheet.parts() else { return .None }
+    const index = i32.From(parts.link.account.Selected()) else { return .None }
+    const accounts = sheet.linkAccounts()
+    if index >= accounts.Len() { return .None }
+    .Some(col.At(accounts, index))
+}
+
+fn updateLinkExpiry(sheet ShareSheet) void {
+    const parts = sheet.parts() else { return }
+    const content = sheet.Content()
+    var seen = texts.NewList()
+    match copyLocation(content.Location) {
+        Some(location): seen.Append(text.Copy(location.AccountId))
+        None: {}
+    }
+    const chosen = selectedLinkAccount(sheet)
+    var index = 0
+    while index < content.Files.Len() {
+        match LocateCloudFile(sharedFilePath(content.Files.At(index))) {
+            Some(location): seen.Append(text.Copy(location.AccountId))
+            None: {
+                match copyLinkSharing(chosen) {
+                    Some(links): seen.Append(text.Copy(links.AccountId))
+                    None: {}
+                }
+            }
+        }
+        index += 1
+    }
+    var supported = seen.Len() > 0
+    index = 0
+    while index < seen.Len() {
+        match LinkSharingForAccount(seen.At(index)) {
+            Some(links): { if !links.SupportsExpiry() { supported = false } }
+            None: { supported = false }
+        }
+        index += 1
+    }
+    parts.link.expiryRow.Row.SetVisible(supported)
+}
+
+fn chosenLinkAccess(sheet ShareSheet) LinkAccess {
+    const parts = sheet.parts() else { return .View }
+    if parts.link.access.Selected() == 1 { .Edit } else { .View }
+}
+
+fn chosenLinkEnd(sheet ShareSheet) Option<gio.DateTime> {
+    const parts = sheet.parts() else { return .None }
+    if !parts.link.expiryRow.Row.GetVisible() { return .None }
+    const now = gio.NewDateTimeNowLocal() else { return .None }
+    const chosen = parts.link.expiry.Selected()
+    if chosen == 1 { return now.AddDays(1) }
+    if chosen == 2 { return now.AddDays(7) }
+    if chosen == 3 { return now.AddMonths(1) }
+    .None
+}
+
+/// The line under the title of the share sheet.
+fn sheetDetail(content ShareContent) String {
+    match copyLocation(content.Location) {
+        Some(location): {
+            const account = sinty.AccountsManagerDefault().GetAccount(location.AccountId) else { return i18n.Tr("Online file") }
+            return account.DisplayName()
+        }
+        None: {}
+    }
+    const detail = content.SummarySubtitle()
+    if content.Files.Len() != 1 { return detail }
+    const location = LocateCloudFile(sharedFilePath(content.Files.At(0))) else { return detail }
+    const owner = sinty.AccountsManagerDefault().GetAccount(location.AccountId) else { return detail }
+    i18n.Fill2(i18n.Tr("%s, online in %s"), detail, owner.DisplayName())
+}
+
+/// The files a share sheet is making links to.
+struct linkRun {
+    sheet ShareSheet
+    upload Option<LinkSharing>
+    always bool
+    access LinkAccess
+    end linkEnd
+    token concurrent.Cancellation
+    files texts.List
+    at i32
+    made col.Vec<SharedFile>
+}
+
+fn copyLinkSharing(links Option<LinkSharing>) Option<LinkSharing> {
+    match links {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn copyLocation(location Option<CloudLocation>) Option<CloudLocation> {
+    match location {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// Makes a link to everything the sheet shares, uploading what is not online yet; always uploads a new copy of
+/// files that are. done only runs when every link was made.
+fn createLinks(sheet ShareSheet, upload Option<LinkSharing>, always bool, $done fn(col.Vec<SharedFile>) void) void {
+    const content = sheet.Content()
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    match copyLocation(content.Location) {
+        Some(location): {
+            sheet.BeginWork(i18n.Fill1(i18n.Tr("Creating a link to %s"), location.Name), "").OnCancel(fn() void capture($source) { source.Cancel() })
+            linkOnline(sheet, location, $token, $done)
+            return
+        }
+        None: {}
+    }
+    if (always || hasLocalFiles(content)) && upload.IsNone() {
+        sheet.ShowStatus("singularity-account-generic", i18n.Tr("No Online Account"),
+            i18n.Tr("Add a Nextcloud, Google or Microsoft account in Settings, Online Accounts, to share files with a link."))
+        return
+    }
+    sheet.BeginWork("", "").OnCancel(fn() void capture($source) { source.Cancel() })
+    linkNext(linkRun {
+        sheet = sheet.handle()
+        upload = copyLinkSharing(upload)
+        always = always
+        access = chosenLinkAccess(sheet)
+        end = linkEndOf(chosenLinkEnd(sheet))
+        token = $token
+        files = content.Files.Copy()
+        at = 0
+        made = col.NewVec<SharedFile>()
+    }, $done)
+}
+
+fn linkOnline(sheet ShareSheet, location CloudLocation, $token concurrent.Cancellation, $done fn(col.Vec<SharedFile>) void) void {
+    const place = location.Clone()
+    const access = chosenLinkAccess(sheet)
+    const end = linkEndOf(chosenLinkEnd(sheet))
+    const owner = sheet.handle()
+    discard sinty.RunForResult<Result<SharedLink, CloudError>>(fn() Result<SharedLink, CloudError> capture($place, access, $end, $token) {
+        linkLocation(place, access, end, token)
+    }, fn($answer Result<SharedLink, CloudError>) void capture($owner, $done) {
+        owner.EndWork()
+        match answer {
+            Ok(link): {
+                var shared = col.NewVec<SharedFile>()
+                shared.Push(SharedFile { Link = $link Uploaded = .None Source = "" })
+                done(shared)
+            }
+            Err(problem): {
+                if problem.Stopped() { owner.ShowHome() } else { owner.ShowError(i18n.Tr("Could Not Create the Link"), problem.Message) }
+            }
+        }
+    })
+}
+
+fn linkNext($run linkRun, $done fn(col.Vec<SharedFile>) void) void {
+    if run.at >= run.files.Len() {
+        run.sheet.EndWork()
+        done(run.made)
+        return
+    }
+    const file = run.files.At(run.at)
+    const path = sharedFilePath(file)
+    const name = sharedFileName(file)
+    const detail = if run.files.Len() > 1 { i18n.Fill2(i18n.Tr("%d of %d"), format.I32(run.at + 1), format.I32(run.files.Len())) } else { "" }
+    const place Option<CloudLocation> = if run.always { .None } else { LocateCloudFile(path) }
+    const upload = copyLinkSharing(run.upload)
+    const target = match copyLinkSharing(upload) {
+        Some(links): text.Copy(links.AccountName)
+        None: ""
+    }
+    const label = if place.IsSome() { i18n.Fill1(i18n.Tr("Creating a link to %s"), name) } else {
+        i18n.Fill2(i18n.Tr("Uploading %s to %s"), name, target)
+    }
+    run.sheet.UpdateWork(label, detail)
+    run.sheet.UpdateFraction(0, 0)
+    const shower = run.sheet.handle()
+    const progress = sinty.NewWorkerProgress(fn(done i64, total i64) void capture($shower) { shower.UpdateFraction(done, total) })
+    const reporter = progress.Clone()
+    const access = run.access
+    const end = run.end.Clone()
+    const token = run.token.Clone()
+    var waiting Option<linkRun> = .Some($run)
+    var finished Option<fn(col.Vec<SharedFile>) void> = .Some($done)
+    discard sinty.RunForResult<Result<SharedFile, CloudError>>(fn() Result<SharedFile, CloudError> capture($path, $place, $upload, access, $end, $token, $reporter) {
+        linkOne(path, place, upload, access, end, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+    }, fn($answer Result<SharedFile, CloudError>) void capture($name, $progress, var $waiting, var $finished) {
+        progress.Close()
+        match answer {
+            Ok(shared): {
+                const held = replace waiting with .None else { return }
+                const after = replace finished with .None else { return }
+                if shared.Uploaded.IsSome() { SetLastLinkAccount(shared.Link.AccountId) }
+                var rest = held
+                rest.made.Push($shared)
+                rest.at += 1
+                linkNext($rest, $after)
+            }
+            Err(problem): {
+                const held = replace waiting with .None else { return }
+                undoLinkRun(held, name, problem)
+            }
+        }
+    })
+}
+
+fn linkOne(
+    path String,
+    place Option<CloudLocation>,
+    upload Option<LinkSharing>,
+    access LinkAccess,
+    end linkEnd,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<SharedFile, CloudError> {
+    match place {
+        Some(location): {
+            const link = linkLocation(location, access, end, stop) else problem { return .Err($problem) }
+            return .Ok(SharedFile { Link = link Uploaded = .None Source = text.Copy(path) })
+        }
+        None: {}
+    }
+    match upload {
+        Some(links): uploadAndLink(links, path, access, end, stop, progress)
+        None: .Err(cloudError(.Invalid, i18n.Tr("Choose an online account to upload to")))
+    }
+}
+
+/// Takes back the links made before the one that failed, then tells what happened.
+fn undoLinkRun(run linkRun, name String, problem CloudError) void {
+    const gone = col.CloneVec<SharedFile>(run.made)
+    const sheet = run.sheet.handle()
+    const file = text.Copy(name)
+    const failure = problem.Clone()
+    discard sinty.RunForResult<bool>(fn() bool capture($gone) {
+        const token = concurrent.NewCancellationSource().Token()
+        var index = 0
+        while index < gone.Len() {
+            match unshare(col.At(gone, index), token) {
+                Ok: {}
+                Err(_): {}
+            }
+            index += 1
+        }
+        true
+    }, fn($finished bool) void capture($sheet, $file, $failure) {
+        discard finished
+        sheet.EndWork()
+        if !failure.Stopped() {
+            sheet.ShowError(i18n.Fill1(i18n.Tr("Could Not Share %s"), file), failure.Message)
+            return
+        }
+        if sheet.workedHidden() { sheet.Finish() } else { sheet.ShowHome() }
+    })
+}
+
+fn joinLinks(shared col.Vec<SharedFile>) String {
+    var urls = texts.NewList()
+    shared.Each(fn(index i32, item SharedFile) void capture(&urls) {
+        discard index
+        urls.Append(text.Copy(item.Link.Url))
+    })
+    texts.Join(urls, "\n")
+}
+
+/// Copies the new links, with a way to take them back.
+fn linkReady(sheet ShareSheet, shared col.Vec<SharedFile>) void {
+    const value = joinLinks(shared)
+    const parent = sheet.ParentWindow()
+    match parent {
+        Some(window): {
+            match sinty.AppWindowOf(window) {
+                Some(host): {
+                    window.GetClipboard().SetText(value)
+                    const links = col.CloneVec<SharedFile>(shared)
+                    const title = if shared.Len() == 1 { i18n.Tr("Link copied") } else {
+                        i18n.Fill1(i18n.Tr("%d links copied"), format.I32(shared.Len()))
+                    }
+                    host.AddActionToast(title, i18n.Tr("Undo"), 5, fn() void capture(window, $links, $value) { undoLinks(window, links, value) })
+                    sheet.Finish()
+                    return
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const shown = sheet.Window() else { return }
+    sheet.HoldClipboard()
+    shown.GetClipboard().SetText(value)
+    showLinks(sheet, i18n.Tr("Link Copied"), shared)
+}
+
+fn undoLinks(window sit.Window, shared col.Vec<SharedFile>, value String) void {
+    const copied = text.Copy(value)
+    const count = shared.Len()
+    UnshareFiles(shared, concurrent.NewCancellationSource().Token(), fn(answer Result<void, CloudError>) void capture(window, $copied, count) {
+        const host = sinty.AppWindowOf(window) else { return }
+        match answer {
+            Ok: {
+                forgetClipboard(window, copied)
+                host.AddToast(sinty.NewToast(if count == 1 { i18n.Tr("Link removed") } else { i18n.Tr("Links removed") }))
+            }
+            Err(problem): host.AddToast(sinty.NewToast(i18n.Fill1(i18n.Tr("Could not remove the link: %s"), problem.Message)))
+        }
+    })
+}
+
+/// Empties the clipboard when it still holds the links that are gone.
+fn forgetClipboard(window sit.Window, value String) void {
+    const copied = text.Copy(value)
+    window.GetClipboard().ReadTextAsync(.None, fn(clipboard sit.Clipboard, $result sit.ClipboardReadResult) void capture($copied) {
+        const current = clipboard.ReadTextFinish($result) else { return }
+        if current == copied { clipboard.SetText("") }
+    })
+}
+
+fn removeShared(sheet ShareSheet, shared col.Vec<SharedFile>) void {
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    const one = shared.Len() == 1
+    sheet.BeginWork(if one { i18n.Tr("Removing the link") } else { i18n.Tr("Removing the links") }, "").OnCancel(fn() void capture($source) { source.Cancel() })
+    var uploaded = false
+    shared.Each(fn(index i32, item SharedFile) void capture(&uploaded) {
+        discard index
+        if item.Uploaded.IsSome() { uploaded = true }
+    })
+    const owner = sheet.handle()
+    UnshareFiles(shared, token, fn(answer Result<void, CloudError>) void capture($owner, one, uploaded) {
+        owner.EndWork()
+        match answer {
+            Ok: owner.ShowStatus("user-trash-full", if one { i18n.Tr("Link Removed") } else { i18n.Tr("Links Removed") }, if uploaded {
+                i18n.Tr("The uploaded copies and their links no longer exist.")
+            } else { i18n.Tr("Anyone who has the link can no longer open it.") })
+            Err(problem): owner.ShowError(i18n.Tr("Could Not Remove the Link"), problem.Message)
+        }
+    })
+}
+
+fn removeLinksButton(sheet ShareSheet, shared col.Vec<SharedFile>) sit.Button {
+    const remove = pillButton(if shared.Len() == 1 { i18n.Tr("Remove Link") } else { i18n.Tr("Remove Links") })
+    remove.AddCssClass("destructive-action")
+    const owner = sheet.handle()
+    const links = col.CloneVec<SharedFile>(shared)
+    discard remove.OnClicked(fn() void capture($owner, $links) { removeShared(owner, links) })
+    remove
+}
+
+/// Shows the links with buttons to copy, scan and remove them.
+fn showLinks(sheet ShareSheet, title String, shared col.Vec<SharedFile>) void {
+    sheet.EndWork()
+    sheet.revealAfterBackground()
+    const content = sheet.Content()
+    const one = shared.Len() == 1
+    const box = sit.NewBox(.Vertical, 12)
+    const group = sinty.NewPreferencesGroup(if one { i18n.Tr("Link") } else { i18n.Tr("Links") })
+    group.SetDescription(linksDescription(shared))
+    shared.Each(fn(index i32, item SharedFile) void capture(group, content) {
+        discard index
+        const name = if item.Source != "" { gio.PathBasename(item.Source) } else { content.SummaryTitle() }
+        const row = sinty.NewActionRow(name, item.Link.Url)
+        const copy = sit.NewButtonFromIconName("edit-copy-symbolic")
+        copy.SetTooltipText(i18n.Tr("Copy Link"))
+        copy.AddCssClass("flat")
+        copy.SetValign(.Center)
+        const url = text.Copy(item.Link.Url)
+        discard copy.OnClicked(fn() void capture(copy, $url) {
+            copy.GetClipboard().SetText(url)
+            copy.SetIconName("object-select-symbolic")
+        })
+        row.AddSuffix(copy)
+        group.AddRow(row.Row)
+    })
+    box.Append(group.Root)
+    const actions = sit.NewBox(.Horizontal, 12)
+    actions.SetHalign(.Center)
+    actions.Append(removeLinksButton(sheet, shared))
+    if one {
+        const scan = pillButton(i18n.Tr("Show QR Code"))
+        const owner = sheet.handle()
+        const url = joinLinks(shared)
+        discard scan.OnClicked(fn() void capture($owner, $url) { owner.ShowQr(url) })
+        actions.Append(scan)
+    }
+    const copyAll = pillButton(if one { i18n.Tr("Copy Link") } else { i18n.Tr("Copy Links") })
+    copyAll.AddCssClass("suggested-action")
+    const value = joinLinks(shared)
+    discard copyAll.OnClicked(fn() void capture(copyAll, $value) {
+        copyAll.GetClipboard().SetText(value)
+        copyAll.SetLabel(i18n.Tr("Copied"))
+    })
+    actions.Append(copyAll)
+    box.Append(actions)
+    sheet.ShowPage(title, box)
+}
+
+fn linksDescription(shared col.Vec<SharedFile>) String {
+    if shared.Len() == 0 { return i18n.Tr("Anyone with the link can open it.") }
+    const until = col.At(shared, 0).Link.Expires() else { return i18n.Tr("Anyone with the link can open it.") }
+    i18n.Fill1(i18n.Tr("Anyone with the link can open it until %s."), optionText(until.Format("%x")))
+}
+
+fn activateCopyLink(sheet ShareSheet) void {
+    const owner = sheet.handle()
+    createLinks(sheet, selectedLinkAccount(sheet), false, fn(shared col.Vec<SharedFile>) void capture($owner) { linkReady(owner, shared) })
+}
+
+fn activateLinkQr(sheet ShareSheet) void {
+    const owner = sheet.handle()
+    createLinks(sheet, selectedLinkAccount(sheet), false, fn(shared col.Vec<SharedFile>) void capture($owner) {
+        if shared.Len() == 1 { owner.showQr(joinLinks(shared), shared) }
+    })
+}
+
+fn activateUpload(sheet ShareSheet) void {
+    const accounts = sheet.linkAccounts()
+    if accounts.Len() == 0 {
+        sheet.ShowStatus("singularity-account-generic", i18n.Tr("No Online Account"),
+            i18n.Tr("Add a Nextcloud, Google or Microsoft account in Settings, Online Accounts, to upload files."))
+        return
+    }
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Accounts"))
+    var index = 0
+    while index < accounts.Len() {
+        const links = col.At(accounts, index)
+        index += 1
+        const account = sinty.AccountsManagerDefault().GetAccount(links.AccountId) else { continue }
+        const row = shareRow(account.DisplayName(), account.ProviderName(), .Themed(gio.NewThemedIcon(account.IconName())))
+        const owner = sheet.handle()
+        row.OnActivated(fn() void capture($owner, $links) {
+            const shown = owner.handle()
+            const name = text.Copy(links.AccountName)
+            createLinks(owner, .Some(links.Clone()), true, fn(shared col.Vec<SharedFile>) void capture($shown, $name) {
+                showLinks(shown, i18n.Fill1(i18n.Tr("Sent to %s"), name), shared)
+            })
+        })
+        group.AddRow(row.Row)
+    }
+    sheet.ShowPage(i18n.Tr("Send to Online Account"), group.Root)
+}
+
+/// Opens the share sheet over a window and copies a link to files, given as paths or URIs.
+fn CopyShareLink(parent sit.Window, files texts.List) ShareSheet {
+    const sheet = ShareFiles(parent, files)
+    sheet.RunTarget("copy-link")
+    sheet
+}
+
+fn cloudEntryContent(accountId String, entryId String, name String, isFolder bool) ShareContent {
+    ShareContentForLocation(CloudLocation { AccountId = text.Copy(accountId) EntryId = text.Copy(entryId) Name = text.Copy(name) IsFolder = isFolder })
+}
+
+/// Opens the share sheet over a window and copies a link to a file of an online account.
+fn CopyCloudEntryLink(parent sit.Window, accountId String, entryId String, name String, isFolder bool) ShareSheet {
+    const sheet = ShareCloudEntry(parent, accountId, entryId, name, isFolder)
+    sheet.RunTarget("copy-link")
+    sheet
+}
+
+/// Opens the share sheet for a file of an online account.
+fn ShareCloudEntry(parent sit.Window, accountId String, entryId String, name String, isFolder bool) ShareSheet {
+    Share(parent, cloudEntryContent(accountId, entryId, name, isFolder))
+}
+
+/// The icon beside the title of the share sheet.
+fn sheetIcon(content ShareContent) gio.Icon {
+    const location = copyLocation(content.Location) else { return content.Icon() }
+    if location.IsFolder { return .Themed(gio.NewThemedIcon("folder")) }
+    .Themed(gio.NewThemedIcon(gio.ContentTypeGetGenericIconName(CloudGuessType(location.Name))))
+}

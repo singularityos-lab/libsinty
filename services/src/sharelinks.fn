@@ -1,0 +1,367 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as json
+import sit.gio as gio
+import std.concurrent
+import std.json as tree
+import std.text
+import texts
+
+/// What the people who have a link may do with the file.
+enum LinkAccess {
+    View
+    Edit
+}
+
+/// The name of an access in the settings.
+fn LinkAccessId(access LinkAccess) String { if access == .Edit { "edit" } else { "view" } }
+
+/// The name of an access for the person.
+fn LinkAccessLabel(access LinkAccess) String { if access == .Edit { i18n.Tr("Can Edit") } else { i18n.Tr("View Only") } }
+
+/// The access a name of the settings stands for; anything unknown only lets people look.
+fn LinkAccessFromId(id String) LinkAccess { if id == "edit" { .Edit } else { .View } }
+
+/// A public link to a file of an online account.
+struct SharedLink implements col.Cloner<SharedLink> {
+    AccountId String
+    EntryId String
+    /// Identifier of the permission or share on the server.
+    ShareId String
+    Url String
+    Access LinkAccess
+    /// When the link stops working, in seconds since 1970, or 0 when it never does.
+    ExpiresAt i64
+
+    fn Clone(self) SharedLink {
+        SharedLink {
+            AccountId = text.Copy(self.AccountId) EntryId = text.Copy(self.EntryId) ShareId = text.Copy(self.ShareId)
+            Url = text.Copy(self.Url) Access = self.Access ExpiresAt = self.ExpiresAt
+        }
+    }
+
+    /// When the link stops working, or nothing.
+    fn Expires(self) Option<gio.DateTime> {
+        if self.ExpiresAt == 0 { return .None }
+        gio.NewDateTimeFromUnixLocal(self.ExpiresAt)
+    }
+}
+
+/// The end of a link as the providers spell it; both empty for a link without end.
+struct linkEnd {
+    utc String
+    day String
+
+    fn Clone(self) linkEnd { linkEnd { utc = text.Copy(self.utc) day = text.Copy(self.day) } }
+}
+
+fn linkEndOf(expires Option<gio.DateTime>) linkEnd {
+    match expires {
+        Some(moment): {
+            const utc = match moment.ToUtc() {
+                Some(world): optionText(world.Format("%Y-%m-%dT%H:%M:%SZ"))
+                None: ""
+            }
+            linkEnd { utc = utc day = optionText(moment.Format("%Y-%m-%d")) }
+        }
+        None: linkEnd { utc = "" day = "" }
+    }
+}
+
+enum linkProvider {
+    Google
+    OneDrive
+    Ocs
+}
+
+/// Makes and removes public links to the files of an account: Google Drive, OneDrive, Nextcloud or ownCloud.
+struct LinkSharing implements col.Cloner<LinkSharing> {
+    /// Identifier of the account.
+    AccountId String
+    /// Name of the account for the person.
+    AccountName String
+    provider linkProvider
+    api String
+    root String
+
+    fn Clone(self) LinkSharing {
+        LinkSharing {
+            AccountId = text.Copy(self.AccountId) AccountName = text.Copy(self.AccountName) provider = self.provider
+            api = text.Copy(self.api) root = text.Copy(self.root)
+        }
+    }
+
+    /// Tells whether a link can stop working at a date.
+    fn SupportsExpiry(self) bool { self.provider != .Google }
+
+    /// Tells whether a link can let people change the file.
+    fn SupportsEdit(self) bool { true }
+
+    /// Makes a link on a worker and gives it back on the thread of the interface.
+    fn CreateLink(
+        self,
+        entry CloudEntry,
+        access LinkAccess,
+        expires Option<gio.DateTime>,
+        $done fn(Result<SharedLink, CloudError>) void
+    ) void {
+        const links = self.Clone()
+        const target = entry.Clone()
+        const end = linkEndOf(expires)
+        discard sinty.RunForResult<Result<SharedLink, CloudError>>(fn() Result<SharedLink, CloudError> capture($links, $target, access, $end) {
+            links.create(target, access, end, concurrent.NewCancellationSource().Token())
+        }, fn($answer Result<SharedLink, CloudError>) void capture($done) { done(answer) })
+    }
+
+    /// Removes a link on a worker; a link that is already gone counts as removed.
+    fn RemoveLink(self, link SharedLink, $done fn(Result<void, CloudError>) void) void {
+        const links = self.Clone()
+        const gone = link.Clone()
+        discard sinty.RunForResult<Result<void, CloudError>>(fn() Result<void, CloudError> capture($links, $gone) {
+            links.remove(gone, concurrent.NewCancellationSource().Token())
+        }, fn($answer Result<void, CloudError>) void capture($done) { done(answer) })
+    }
+
+    fn profile(self) Result<sinty.Variant, CloudError> {
+        const account = AccountProfile(self.AccountId, "files") else {
+            return .Err(cloudError(.NotFound, i18n.Tr("The online account of this file is no longer available")))
+        }
+        .Ok($account)
+    }
+
+    fn create(self, entry CloudEntry, access LinkAccess, end linkEnd, stop concurrent.Cancellation) Result<SharedLink, CloudError> {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const account = self.profile() else problem { return .Err($problem) }
+        match self.provider {
+            Google: self.createGoogle(account, entry, access)
+            OneDrive: self.createOneDrive(account, entry, access, end)
+            Ocs: self.createOcs(account, entry, access, end)
+        }
+    }
+
+    fn remove(self, link SharedLink, stop concurrent.Cancellation) Result<void, CloudError> {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const account = self.profile() else problem { return .Err($problem) }
+        match self.provider {
+            Google: self.removePermission(account, self.api + "files/" + cloudEscape(link.EntryId) + "/permissions/" + cloudEscape(link.ShareId))
+            OneDrive: self.removePermission(account, self.item(link.EntryId) + "/permissions/" + cloudEscape(link.ShareId))
+            Ocs: {
+                const url = self.shares() + "/" + cloudEscape(link.ShareId) + "?format=json"
+                const reply = cloudSend(account, "DELETE", url, "", "", ocsHeaders()) else problem { return .Err($problem) }
+                if reply.Status == 404 { return .Ok }
+                const data = ocsData(reply, "DELETE") else problem { return .Err($problem) }
+                discard data
+                .Ok
+            }
+        }
+    }
+
+    fn removePermission(self, account sinty.Variant, url String) Result<void, CloudError> {
+        const reply = cloudSend(account, "DELETE", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+        if reply.Status == 404 || reply.Ok() { return .Ok }
+        .Err(cloudStatusError(reply.Status, "DELETE"))
+    }
+
+    fn shared(self, entry CloudEntry, id String, url String, access LinkAccess, until i64) SharedLink {
+        SharedLink {
+            AccountId = text.Copy(self.AccountId) EntryId = text.Copy(entry.Id) ShareId = text.Copy(id) Url = text.Copy(url)
+            Access = access ExpiresAt = until
+        }
+    }
+
+    fn createGoogle(self, account sinty.Variant, entry CloudEntry, access LinkAccess) Result<SharedLink, CloudError> {
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("role")
+        writer.AddStringValue(if access == .Edit { "writer" } else { "reader" })
+        writer.SetMemberName("type")
+        writer.AddStringValue("anyone")
+        writer.SetMemberName("allowFileDiscovery")
+        writer.AddBooleanValue(false)
+        writer.EndObject()
+        const file = self.api + "files/" + cloudEscape(entry.Id)
+        const created = cloudSendOk(account, "POST", file + "/permissions?fields=id,role,type", "application/json", writer.Text(),
+            cloudNoHeaders()) else problem { return .Err($problem) }
+        const tookPermission = cloudObjectOf(created) else problem { return .Err($problem) }
+        var permission = tookPermission
+        const id = json.TakeText(&permission, "id", "")
+        const read = cloudSendOk(account, "GET", file + "?fields=" + cloudEscape("id,webViewLink"), "", "", cloudNoHeaders()) else problem {
+            return .Err($problem)
+        }
+        const tookFound = cloudObjectOf(read) else problem { return .Err($problem) }
+        var found = tookFound
+        const url = json.TakeText(&found, "webViewLink", "")
+        if url == "" { return .Err(linkMissing()) }
+        .Ok(self.shared(entry, id, url, access, 0))
+    }
+
+    fn item(self, id String) String {
+        if id == "root" { return self.api + "me/drive/root" }
+        self.api + "me/drive/items/" + cloudEscape(id)
+    }
+
+    fn createOneDrive(self, account sinty.Variant, entry CloudEntry, access LinkAccess, end linkEnd) Result<SharedLink, CloudError> {
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("type")
+        writer.AddStringValue(LinkAccessId(access))
+        writer.SetMemberName("scope")
+        writer.AddStringValue("anonymous")
+        if end.utc != "" {
+            writer.SetMemberName("expirationDateTime")
+            writer.AddStringValue(end.utc)
+        }
+        writer.EndObject()
+        const reply = cloudSendOk(account, "POST", self.item(entry.Id) + "/createLink", "application/json", writer.Text(), cloudNoHeaders()) else problem {
+            return .Err($problem)
+        }
+        const tookMade = cloudObjectOf(reply) else problem { return .Err($problem) }
+        var made = tookMade
+        const tookLink = json.TakeObject(&made, "link") else { return .Err(linkMissing()) }
+        var link = tookLink
+        const url = json.TakeText(&link, "webUrl", "")
+        if url == "" { return .Err(linkMissing()) }
+        const until = cloudIsoTime(json.TakeText(&made, "expirationDateTime", ""))
+        .Ok(self.shared(entry, json.TakeText(&made, "id", ""), url, access, until))
+    }
+
+    fn shares(self) String { self.api + "/ocs/v2.php/apps/files_sharing/api/v1/shares" }
+
+    /// The path of an entry from the top folder of the person, the way the sharing service names it.
+    fn PathOf(self, entryId String) String {
+        var path = text.Copy(entryId)
+        if text.StartsWith(path, self.root) { path = texts.Slice(path, text.ByteLen(self.root), text.ByteLen(path)) }
+        while text.StartsWith(path, "/") { path = texts.Slice(path, 1, text.ByteLen(path)) }
+        if text.EndsWith(path, "/") { path = texts.Slice(path, 0, text.ByteLen(path) - 1) }
+        "/" + path
+    }
+
+    fn createOcs(self, account sinty.Variant, entry CloudEntry, access LinkAccess, end linkEnd) Result<SharedLink, CloudError> {
+        const editing = if entry.IsFolder { "15" } else { "3" }
+        const permissions = if access == .Edit { editing } else { "1" }
+        var body = "path=" + cloudEscape(self.PathOf(entry.Id)) + "&shareType=3&permissions=" + permissions
+        if end.day != "" { body = body + "&expireDate=" + cloudEscape(end.day) }
+        const reply = cloudSend(account, "POST", self.shares() + "?format=json", "application/x-www-form-urlencoded", body, ocsHeaders()) else problem {
+            return .Err($problem)
+        }
+        const tookData = ocsData(reply, "POST") else problem { return .Err($problem) }
+        var data = tookData
+        const url = json.TakeText(&data, "url", "")
+        if url == "" { return .Err(linkMissing()) }
+        const id = match data.Take("id") {
+            Some(value): spelledId(value)
+            None: ""
+        }
+        const until = ocsDay(json.TakeText(&data, "expiration", ""))
+        .Ok(self.shared(entry, id, url, access, until))
+    }
+}
+
+fn linkMissing() CloudError { cloudProtocol(i18n.Tr("The server did not return a link")) }
+
+fn spelledId(value tree.Value) String {
+    match value {
+        Text(found): text.Copy(found)
+        Number(found): text.Copy(found)
+        _: ""
+    }
+}
+
+/// The start of the local day "YYYY-MM-DD..." names, in seconds since 1970, or 0.
+fn ocsDay(value String) i64 {
+    if text.ByteLen(value) < 10 { return 0 }
+    const parts = texts.Split(texts.Slice(value, 0, 10), 45)
+    if parts.Len() != 3 { return 0 }
+    const year = i32.From(cloudInteger(parts.At(0))) else { return 0 }
+    const month = i32.From(cloudInteger(parts.At(1))) else { return 0 }
+    const day = i32.From(cloudInteger(parts.At(2))) else { return 0 }
+    const moment = gio.NewDateTimeLocal(year, month, day, 0, 0, 0.0) else { return 0 }
+    moment.ToUnix()
+}
+
+fn ocsHeaders() col.Vec<AccountHeader> {
+    var headers = col.NewVec<AccountHeader>()
+    headers.Push(AccountHeader { Name = "OCS-APIRequest" Value = "true" })
+    headers.Push(AccountHeader { Name = "Accept" Value = "application/json" })
+    headers
+}
+
+/// The data of an answer of the sharing service, or the failure its status code stands for.
+fn ocsData(reply AccountReply, what String) Result<own tree.Object, CloudError> {
+    const tookRoot = cloudObjectOf(reply) else problem {
+        if !reply.Ok() { return .Err(cloudStatusError(reply.Status, what)) }
+        return .Err($problem)
+    }
+    var root = tookRoot
+    const tookOcs = json.TakeObject(&root, "ocs") else { return .Err(cloudProtocol(i18n.Tr("The server sent an unexpected answer"))) }
+    var ocs = tookOcs
+    var code i64 = 0
+    var message = ""
+    match json.TakeObject(&ocs, "meta") {
+        Some(found): {
+            var meta = found
+            code = json.TakeInt(&meta, "statuscode", 0)
+            message = json.TakeText(&meta, "message", "")
+        }
+        None: {}
+    }
+    if code != 100 && code != 200 { return .Err(ocsProblem(code, message, what, reply.Status)) }
+    const data = json.TakeObject(&ocs, "data") else { return .Ok(json.MembersObject(json.NewMembers())) }
+    .Ok($data)
+}
+
+fn ocsProblem(code i64, message String, what String, status u32) CloudError {
+    const kind CloudFailure = ocsFailure(code)
+    if message != "" { return cloudError(kind, message) }
+    match kind {
+        NotFound: cloudStatusError(404, what)
+        NotAllowed: cloudStatusError(403, what)
+        _: cloudProtocol(gio.StrdupPrintf(i18n.Tr("%s failed with HTTP %u"), [gio.PrintfS(what), gio.PrintfU(u64.From(status))]))
+    }
+}
+
+fn ocsFailure(code i64) CloudFailure {
+    if code == 404 { return .NotFound }
+    if code == 403 || code == 997 { return .NotAllowed }
+    .Protocol
+}
+
+fn linkSharingFrom(id String, name String, provider String, server String, endpoint fn(String) String) Option<LinkSharing> {
+    const api = endpoint("files-api")
+    if api == "google-drive" {
+        return .Some(newLinkSharing(id, name, .Google, cloudWithSlash(textUnlessEmpty(endpoint("google-drive"), "https://www.googleapis.com/drive/v3/")), ""))
+    }
+    if api == "onedrive" {
+        return .Some(newLinkSharing(id, name, .OneDrive, cloudWithSlash(textUnlessEmpty(endpoint("graph"), "https://graph.microsoft.com/v1.0/")), ""))
+    }
+    if api != "webdav" || (provider != "nextcloud" && provider != "owncloud") { return .None }
+    const files = endpoint("webdav")
+    if files == "" || server == "" { return .None }
+    const host = if text.EndsWith(server, "/") { texts.Slice(server, 0, text.ByteLen(server) - 1) } else { text.Copy(server) }
+    const root = cloudWithSlash(files)
+    .Some(newLinkSharing(id, name, .Ocs, host, davKey(root, root)))
+}
+
+fn newLinkSharing(id String, name String, provider linkProvider, api String, root String) LinkSharing {
+    LinkSharing { AccountId = text.Copy(id) AccountName = text.Copy(name) provider = provider api = text.Copy(api) root = text.Copy(root) }
+}
+
+fn textUnlessEmpty(value String, fallback String) String { if value == "" { text.Copy(fallback) } else { text.Copy(value) } }
+
+/// The link service of an account the interface knows, or nothing when the account cannot make links.
+fn LinkSharingForAccount(accountId String) Option<LinkSharing> {
+    const account = sinty.AccountsManagerDefault().GetAccount(accountId) else { return .None }
+    if !account.HasCapability(.Files) { return .None }
+    linkSharingFrom(accountId, account.DisplayName(), account.Provider(), account.Server(), fn(key String) String capture(account) {
+        optionText(account.GetEndpoint(key))
+    })
+}
+
+/// The link service of an account profile, or nothing.
+fn linkSharingOf(account sinty.Variant) Option<LinkSharing> {
+    linkSharingFrom(account.LookupText("id", ""), cloudAccountName(account), account.LookupText("provider", ""), account.LookupText("server", ""),
+        fn(key String) String capture(account) { calendarEndpoint(account, key, "") })
+}
