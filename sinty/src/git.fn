@@ -1,0 +1,696 @@
+package sinty
+
+import sinty.collections as col
+import sit.gio as gio
+import std.concurrent
+import std.env
+import std.format
+import std.path
+import std.text
+import texts
+
+/// Holds one commit of a log.
+struct CommitInfo implements col.Cloner<CommitInfo> {
+    Hash String
+    ShortHash String
+    Subject String
+    AuthorName String
+    AuthorEmail String
+    DateIso String
+    RelativeDate String
+    Parents texts.List
+    Refs texts.List
+    /// Holds the column of the commit in the history graph.
+    Lane i32
+
+    fn Clone(self) CommitInfo {
+        CommitInfo {
+            Hash = text.Copy(self.Hash)
+            ShortHash = text.Copy(self.ShortHash)
+            Subject = text.Copy(self.Subject)
+            AuthorName = text.Copy(self.AuthorName)
+            AuthorEmail = text.Copy(self.AuthorEmail)
+            DateIso = text.Copy(self.DateIso)
+            RelativeDate = text.Copy(self.RelativeDate)
+            Parents = copyTexts(self.Parents)
+            Refs = copyTexts(self.Refs)
+            Lane = self.Lane
+        }
+    }
+}
+
+/// Holds a local or remote branch.
+struct BranchInfo implements col.Cloner<BranchInfo> {
+    Name String
+    IsRemote bool
+    IsCurrent bool
+    Upstream String
+    Ahead i32
+    Behind i32
+    Tip String
+
+    fn Clone(self) BranchInfo {
+        BranchInfo {
+            Name = text.Copy(self.Name)
+            IsRemote = self.IsRemote
+            IsCurrent = self.IsCurrent
+            Upstream = text.Copy(self.Upstream)
+            Ahead = self.Ahead
+            Behind = self.Behind
+            Tip = text.Copy(self.Tip)
+        }
+    }
+}
+
+/// Tells what happened to a file in a repository.
+enum GitFileState {
+    Untracked
+    Modified
+    Added
+    Deleted
+    Renamed
+    Conflicted
+    TypeChange
+}
+
+methods GitFileState {
+    /// Returns the number that saved windows carry for the state.
+    fn Code(self) i32 {
+        match self {
+            Untracked: 0
+            Modified: 1
+            Added: 2
+            Deleted: 3
+            Renamed: 4
+            Conflicted: 5
+            TypeChange: 6
+        }
+    }
+}
+
+/// Reads a state back from its number.
+fn GitFileStateOf(code i32) GitFileState {
+    if code == 0 return .Untracked
+    if code == 2 return .Added
+    if code == 3 return .Deleted
+    if code == 4 return .Renamed
+    if code == 5 return .Conflicted
+    if code == 6 return .TypeChange
+    .Modified
+}
+
+/// Holds one changed file.
+struct GitFileChange implements col.Cloner<GitFileChange> {
+    Path String
+    /// Holds the path before a rename, or nothing.
+    OrigPath String
+    State GitFileState
+    Staged bool
+    Conflicted bool
+
+    fn Clone(self) GitFileChange {
+        GitFileChange {
+            Path = text.Copy(self.Path)
+            OrigPath = text.Copy(self.OrigPath)
+            State = self.State
+            Staged = self.Staged
+            Conflicted = self.Conflicted
+        }
+    }
+}
+
+/// Holds the branch and the changed files of a working tree.
+struct GitStatusReport {
+    Staged col.Vec<GitFileChange>
+    Unstaged col.Vec<GitFileChange>
+    Untracked col.Vec<GitFileChange>
+    Conflicts col.Vec<GitFileChange>
+    Branch String
+    Ahead i32
+    Behind i32
+
+    fn HasConflicts(self) bool {
+        self.Conflicts.Len() > 0
+    }
+
+    /// Counts the changed files of every kind.
+    fn Total(self) i32 {
+        self.Staged.Len() + self.Unstaged.Len() + self.Untracked.Len() + self.Conflicts.Len()
+    }
+}
+
+/// Holds what a run of git printed and how it ended.
+struct GitResult {
+    Ok bool
+    StdoutText String
+    StderrText String
+    ExitCode i32
+}
+
+struct gitRepoState {
+    changed uiEvent
+}
+
+@threadlocal
+var gitRepos col.Map<gitRepoState> = col.NewMap<gitRepoState>()
+
+@threadlocal
+var nextGitRepo u64 = 0
+
+/// Runs git on one working tree. Every operation answers on the calling UI
+/// loop; copies of the handle share their Changed handlers.
+struct GitRepo implements col.Cloner<GitRepo> {
+    Path String
+    DisplayName String
+    key String
+
+    fn Clone(self) GitRepo {
+        GitRepo { Path = text.Copy(self.Path) DisplayName = text.Copy(self.DisplayName) key = text.Copy(self.key) }
+    }
+
+    /// Tells whether two handles are the same repository object.
+    fn Same(self, other GitRepo) bool {
+        self.key == other.key
+    }
+
+    /// Calls a handler after every operation that changes the repository.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some($handler)
+        var id = -1
+        gitRepos.Edit(fn(&repos col.Map<gitRepoState>) void capture(self, &pending, &id) {
+            discard repos.Edit(self.key, fn(&state gitRepoState) void capture(&pending, &id) {
+                const callback = replace pending with .None else { return }
+                id = state.changed.Connect($callback)
+            })
+        })
+        id
+    }
+
+    /// Removes a handler added with OnChanged.
+    fn ForgetChanged(self, id i32) void {
+        gitRepos.Edit(fn(&repos col.Map<gitRepoState>) void capture(self, id) {
+            discard repos.Edit(self.key, fn(&state gitRepoState) void capture(id) { state.changed.Disconnect(id) })
+        })
+    }
+
+    /// Calls the Changed handlers.
+    fn EmitChanged(self) void {
+        const key = text.Copy(self.key)
+        var count = 0
+        gitRepos.Edit(fn(&repos col.Map<gitRepoState>) void capture(key, &count) {
+            discard repos.Edit(key, fn(&state gitRepoState) void capture(&count) { count = state.changed.handlers.Len() })
+        })
+        var index = 0
+        while index < count {
+            var taken Option<fn() void> = .None
+            const at = index
+            index += 1
+            gitRepos.Edit(fn(&repos col.Map<gitRepoState>) void capture(key, at, &taken) {
+                discard repos.Edit(key, fn(&state gitRepoState) void capture(at, &taken) { taken = state.changed.TakeHandler(at) })
+            })
+            const callback = taken else { continue }
+            callback()
+            var kept Option<fn() void> = .Some($callback)
+            gitRepos.Edit(fn(&repos col.Map<gitRepoState>) void capture(key, at, &kept) {
+                discard repos.Edit(key, fn(&state gitRepoState) void capture(at, &kept) {
+                    const restored = replace kept with .None else { return }
+                    state.changed.RestoreHandler(at, $restored)
+                })
+            })
+        }
+    }
+
+    /// Runs git with the given arguments in the working tree.
+    fn Run(self, argv [String], $done fn(GitResult) void) void {
+        RunGitIn(self.Path, argv, $done)
+    }
+
+    fn runChanging(self, argv [String], $done fn(GitResult) void) void {
+        const repo = self.Clone()
+        self.Run(argv, fn(result GitResult) void capture($repo, $done) {
+            repo.EmitChanged()
+            done(result)
+        })
+    }
+
+    /// Lists the latest commits of every branch, or of one revision.
+    fn Log(self, max i32, revision String, $done fn(col.Vec<CommitInfo>) void) void {
+        const layout = "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%D%x1f%s%x1e"
+        const count = "--max-count=" + format.I32(max)
+        const finish = fn(result GitResult) void capture($done) { done(parseCommits(result)) }
+        if revision == "" {
+            self.Run(["git", "log", "--all", "--date-order", count, layout], $finish)
+            return
+        }
+        self.Run(["git", "log", count, layout, text.Copy(revision)], $finish)
+    }
+
+    /// Lists the local and remote branches.
+    fn Branches(self, $done fn(col.Vec<BranchInfo>) void) void {
+        const layout = "--format=%(refname)%1f%(refname:short)%1f%(HEAD)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname)%1f%(symref)"
+        self.Run(["git", "for-each-ref", layout, "refs/heads", "refs/remotes"], fn(result GitResult) void capture($done) {
+            done(parseBranches(result))
+        })
+    }
+
+    /// Reads the branch and the changed files.
+    fn Status(self, $done fn(GitStatusReport) void) void {
+        self.Run(["git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "--branch"], fn(result GitResult) void capture($done) {
+            done(parseGitStatus(result))
+        })
+    }
+
+    /// Reads the diff of a file in the working tree, or of what is staged.
+    fn DiffWorking(self, file String, staged bool, $done fn(String) void) void {
+        const finish = fn(result GitResult) void capture($done) { done(result.StdoutText) }
+        if staged {
+            self.Run(["git", "diff", "--cached", "--", text.Copy(file)], $finish)
+            return
+        }
+        self.Run(["git", "diff", "--", text.Copy(file)], $finish)
+    }
+
+    /// Shows a file git does not track yet as added lines.
+    fn DiffUntracked(self, file String, $done fn(String) void) void {
+        self.Run(["git", "diff", "--no-index", "--", "/dev/null", text.Copy(file)], fn(result GitResult) void capture($done) {
+            done(result.StdoutText)
+        })
+    }
+
+    /// Reads what a commit changed, in one file when a path is given.
+    fn DiffCommit(self, hash String, file String, $done fn(String) void) void {
+        const finish = fn(result GitResult) void capture($done) { done(result.StdoutText) }
+        if file != "" {
+            self.Run(["git", "show", text.Copy(hash), "--", text.Copy(file)], $finish)
+            return
+        }
+        self.Run(["git", "show", text.Copy(hash)], $finish)
+    }
+
+    /// Lists the files a commit changed.
+    fn CommitFiles(self, hash String, $done fn(texts.List) void) void {
+        self.Run(["git", "show", "--name-only", "--pretty=format:", text.Copy(hash)], fn(result GitResult) void capture($done) {
+            var files = texts.NewList()
+            const lines = texts.Split(result.StdoutText, 10)
+            var index = 0
+            while index < lines.Len() {
+                const line = gio.StrStrip(lines.At(index))
+                index += 1
+                if line != "" { files.Append($line) }
+            }
+            done(files)
+        })
+    }
+
+    fn Stage(self, file String, $done fn(GitResult) void) void {
+        self.runChanging(["git", "add", "--", text.Copy(file)], $done)
+    }
+
+    fn Unstage(self, file String, $done fn(GitResult) void) void {
+        self.runChanging(["git", "reset", "-q", "HEAD", "--", text.Copy(file)], $done)
+    }
+
+    fn StageAll(self, $done fn(GitResult) void) void {
+        self.runChanging(["git", "add", "-A"], $done)
+    }
+
+    /// Throws away the unstaged changes of a file.
+    fn Discard(self, file String, $done fn(GitResult) void) void {
+        self.runChanging(["git", "checkout", "--", text.Copy(file)], $done)
+    }
+
+    fn Commit(self, message String, $done fn(GitResult) void) void {
+        self.runChanging(["git", "commit", "-m", text.Copy(message)], $done)
+    }
+
+    fn Checkout(self, branch String, $done fn(GitResult) void) void {
+        self.runChanging(["git", "checkout", text.Copy(branch)], $done)
+    }
+
+    fn CreateBranch(self, name String, checkout bool, $done fn(GitResult) void) void {
+        if checkout {
+            self.runChanging(["git", "checkout", "-b", text.Copy(name)], $done)
+            return
+        }
+        self.runChanging(["git", "branch", text.Copy(name)], $done)
+    }
+
+    fn Fetch(self, $done fn(GitResult) void) void {
+        self.runChanging(["git", "fetch", "--all", "--prune"], $done)
+    }
+
+    fn Pull(self, $done fn(GitResult) void) void {
+        self.runChanging(["git", "pull", "--ff-only"], $done)
+    }
+
+    fn Push(self, $done fn(GitResult) void) void {
+        self.runChanging(["git", "push"], $done)
+    }
+
+    /// Returns a path relative to the working tree, or the path itself for a
+    /// file outside it.
+    fn Relative(self, file String) String {
+        const root = if text.EndsWith(self.Path, "/") { text.Copy(self.Path) } else { self.Path + "/" }
+        if !text.StartsWith(file, root) || text.ByteLen(file) == text.ByteLen(root) return text.Copy(file)
+        texts.Slice(file, text.ByteLen(root), text.ByteLen(file))
+    }
+
+    /// Reads a file as the last commit has it.
+    fn HeadText(self, relative String, $done fn(Option<String>) void) void {
+        self.Run(["git", "show", "HEAD:" + relative], fn(result GitResult) void capture($done) {
+            if !result.Ok {
+                done(.None)
+                return
+            }
+            done(.Some(text.Copy(result.StdoutText)))
+        })
+    }
+
+    fn IsTracked(self, relative String, $done fn(bool) void) void {
+        self.Run(["git", "ls-files", "--error-unmatch", "--", text.Copy(relative)], fn(result GitResult) void capture($done) { done(result.Ok) })
+    }
+
+    fn CurrentBranch(self, $done fn(String) void) void {
+        self.Run(["git", "rev-parse", "--abbrev-ref", "HEAD"], fn(result GitResult) void capture($done) {
+            done(if result.Ok { gio.StrStrip(result.StdoutText) } else { "" })
+        })
+    }
+
+    /// Stages every change and commits it.
+    fn CommitAll(self, message String, $done fn(GitResult) void) void {
+        const repo = self.Clone()
+        const words = text.Copy(message)
+        var pending Option<fn(GitResult) void> = .Some($done)
+        self.Run(["git", "add", "-A"], fn(added GitResult) void capture($repo, $words, var $pending) {
+            const finish = replace pending with .None else { return }
+            if !added.Ok {
+                finish(added)
+                return
+            }
+            repo.Commit(words, $finish)
+        })
+    }
+
+    /// Stages a file whose conflicts were resolved.
+    fn StageConflictResolved(self, file String, $done fn(GitResult) void) void {
+        self.Stage(file, $done)
+    }
+}
+
+/// Opens a repository at the top folder of its working tree.
+fn NewGitRepo(root String) GitRepo {
+    const id = nextGitRepo.Edit(fn(&next u64) u64 {
+        const incremented = next + 1
+        next = incremented
+        incremented
+    })
+    const key = format.U64(id)
+    gitRepos.Edit(fn(&repos col.Map<gitRepoState>) void capture(key) { repos.Set(key, gitRepoState { changed = newUiEvent() }) })
+    GitRepo { Path = text.Copy(root) DisplayName = gio.PathBasename(root) key = key }
+}
+
+/// Finds the top folder of the repository a folder belongs to.
+fn DiscoverGitRepo(directory String, $done fn(Option<String>) void) void {
+    RunGitIn(directory, ["git", "rev-parse", "--show-toplevel"], fn(result GitResult) void capture($done) {
+        const top = gio.StrStrip(result.StdoutText)
+        if !result.Ok || top == "" {
+            done(.None)
+            return
+        }
+        done(.Some(top))
+    })
+}
+
+fn gitSearchPath() String {
+    const home = gio.HomeDirectory()
+    var parts = texts.NewList()
+    parts.Append(path.Join(home, ".local/bin"))
+    parts.Append(path.Join(home, "bin"))
+    parts.Append("/usr/local/bin")
+    parts.Append("/usr/bin")
+    parts.Append("/bin")
+    const configured = env.Get("PATH") else { .None }
+    const inherited = configured else { "" }
+    const current = texts.Split(inherited, 58)
+    var index = 0
+    while index < current.Len() {
+        const part = current.At(index)
+        index += 1
+        if part != "" && !parts.Contains(part) { parts.Append($part) }
+    }
+    texts.Join(parts, ":")
+}
+
+fn gitExecutable(name String, searchPath String) String {
+    const directories = texts.Split(searchPath, 58)
+    var index = 0
+    while index < directories.Len() {
+        const candidate = path.Join(directories.At(index), name)
+        index += 1
+        if IsExecutable(candidate) return candidate
+    }
+    text.Copy(name)
+}
+
+/// Runs a git command in a folder and answers on the calling UI loop.
+fn RunGitIn(directory String, argv [String], $done fn(GitResult) void) void {
+    var arguments = texts.NewList()
+    for argument in argv { arguments.Append(text.Copy(argument)) }
+    const searchPath = gitSearchPath()
+    const executable = gitExecutable(arguments.At(0), searchPath)
+    var environment = SetEnvironment(CurrentEnvironment(), "GIT_PAGER", "cat")
+    environment = SetEnvironment(environment, "GIT_TERMINAL_PROMPT", "0")
+    environment = SetEnvironment(environment, "LC_ALL", "C")
+    environment = SetEnvironment(environment, "PATH", searchPath)
+    const folder = text.Copy(directory)
+    const words = NulSeparated(arguments)
+    const variables = NulSeparated(environment)
+    discard RunWithResult<Result<CommandResult, String>>(
+        fn() Result<CommandResult, String> capture($folder, $executable, $words, $variables) {
+            const stop Option<concurrent.Cancellation> = .None
+            collectCommandIn(folder, executable, words, variables, commandCapture(), .None, stop)
+        },
+        fn(result Result<CommandResult, String>) void capture($done) { done(gitResultOf(result)) }
+    )
+}
+
+fn gitResultOf(result Result<CommandResult, String>) GitResult {
+    match result {
+        Ok(ended): GitResult {
+            Ok = ended.Succeeded
+            StdoutText = text.Copy(ended.Output)
+            StderrText = text.Copy(ended.ErrorOutput)
+            ExitCode = ended.ExitCode
+        }
+        Err(problem): GitResult { Ok = false StdoutText = "" StderrText = text.Copy(problem) ExitCode = -1 }
+    }
+}
+
+fn parseCommits(result GitResult) col.Vec<CommitInfo> {
+    var commits = col.NewVec<CommitInfo>()
+    if !result.Ok return commits
+    const records = texts.Split(result.StdoutText, 30)
+    var index = 0
+    while index < records.Len() {
+        const record = gio.StrStrip(records.At(index))
+        index += 1
+        if record == "" continue
+        const fields = texts.Split(record, 31)
+        if fields.Len() < 9 continue
+        const parents = gio.StrStrip(fields.At(2))
+        commits.Push(CommitInfo {
+            Hash = fields.At(0)
+            ShortHash = fields.At(1)
+            Subject = fields.At(8)
+            AuthorName = fields.At(3)
+            AuthorEmail = fields.At(4)
+            DateIso = fields.At(5)
+            RelativeDate = fields.At(6)
+            Parents = if parents == "" { texts.NewList() } else { texts.Split(parents, 32) }
+            Refs = parseGitRefs(fields.At(7))
+            Lane = 0
+        })
+    }
+    assignLanes(&commits)
+    commits
+}
+
+fn parseGitRefs(decoration String) texts.List {
+    var refs = texts.NewList()
+    const parts = texts.Split(decoration, 44)
+    var index = 0
+    while index < parts.Len() {
+        const part = gio.StrStrip(parts.At(index))
+        index += 1
+        if part == "" || part == "HEAD" continue
+        const length = text.ByteLen(part)
+        if text.StartsWith(part, "HEAD -> ") {
+            refs.Append(texts.Slice(part, 8, length))
+            continue
+        }
+        if text.StartsWith(part, "tag: ") {
+            refs.Append("🏷 " + texts.Slice(part, 5, length))
+            continue
+        }
+        refs.Append($part)
+    }
+    refs
+}
+
+fn assignLanes(&commits col.Vec<CommitInfo>) void {
+    var active = texts.NewList()
+    var index = 0
+    while index < commits.Len() {
+        commits.Edit(index, fn(&commit CommitInfo) void capture(&active) {
+            var lane = active.Find(commit.Hash)
+            if lane < 0 {
+                lane = active.Find("")
+                if lane < 0 {
+                    active.Append(text.Copy(commit.Hash))
+                    lane = active.Len() - 1
+                } else {
+                    active.Set(lane, text.Copy(commit.Hash))
+                }
+            }
+            commit.Lane = lane
+            if commit.Parents.Len() == 0 {
+                active.Set(lane, "")
+                return
+            }
+            active.Set(lane, commit.Parents.At(0))
+            var parent = 1
+            while parent < commit.Parents.Len() {
+                const free = active.Find("")
+                if free < 0 {
+                    active.Append(commit.Parents.At(parent))
+                } else {
+                    active.Set(free, commit.Parents.At(parent))
+                }
+                parent += 1
+            }
+        })
+        index += 1
+    }
+}
+
+fn parseBranches(result GitResult) col.Vec<BranchInfo> {
+    var branches = col.NewVec<BranchInfo>()
+    if !result.Ok return branches
+    const lines = texts.Split(result.StdoutText, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if gio.StrStrip(line) == "" continue
+        const fields = texts.Split(line, 31)
+        if fields.Len() < 7 || gio.StrStrip(fields.At(6)) != "" continue
+        const track = fields.At(4)
+        branches.Push(BranchInfo {
+            Name = fields.At(1)
+            IsRemote = text.StartsWith(fields.At(0), "refs/remotes/")
+            IsCurrent = gio.StrStrip(fields.At(2)) == "*"
+            Upstream = fields.At(3)
+            Ahead = trackCount(track, "ahead ")
+            Behind = trackCount(track, "behind ")
+            Tip = fields.At(5)
+        })
+    }
+    branches
+}
+
+fn trackCount(track String, word String) i32 {
+    var rest = text.Copy(track)
+    while true {
+        const at = text.Find(rest, word) else { return 0 }
+        rest = texts.Slice(rest, at + text.ByteLen(word), text.ByteLen(rest))
+        var digits u64 = 0
+        while digits < text.ByteLen(rest) && texts.ByteAt(rest, digits) >= 48 && texts.ByteAt(rest, digits) <= 57 { digits += 1 }
+        if digits > 0 return ParseInt(texts.Slice(rest, 0, digits))
+    }
+    0
+}
+
+fn emptyGitStatus() GitStatusReport {
+    GitStatusReport {
+        Staged = col.NewVec<GitFileChange>()
+        Unstaged = col.NewVec<GitFileChange>()
+        Untracked = col.NewVec<GitFileChange>()
+        Conflicts = col.NewVec<GitFileChange>()
+        Branch = ""
+        Ahead = 0
+        Behind = 0
+    }
+}
+
+fn parseGitStatus(result GitResult) GitStatusReport {
+    var report = emptyGitStatus()
+    if !result.Ok return report
+    const lines = texts.Split(result.StdoutText, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        const length = text.ByteLen(line)
+        if text.StartsWith(line, "## ") {
+            parseBranchHeader(&report, texts.Slice(line, 3, length))
+            continue
+        }
+        if length < 4 continue
+        const x = texts.ByteAt(line, 0)
+        const y = texts.ByteAt(line, 1)
+        var name = texts.Slice(line, 3, length)
+        var original = ""
+        if x == 82 || x == 67 {
+            match text.Find(name, " -> ") {
+                Some(arrow): {
+                    original = texts.Slice(name, 0, arrow)
+                    name = texts.Slice(name, arrow + 4, text.ByteLen(name))
+                }
+                None: {}
+            }
+        }
+        classifyChange(&report, x, y, name, original)
+    }
+    report
+}
+
+fn parseBranchHeader(&report GitStatusReport, header String) void {
+    var head = text.Copy(header)
+    match text.Find(header, " ") {
+        Some(space) if space > 0: { head = texts.Slice(header, 0, space) }
+        _: {}
+    }
+    match text.Find(head, "...") {
+        Some(dots) if dots > 0: { report.Branch = texts.Slice(head, 0, dots) }
+        _: { report.Branch = head }
+    }
+    report.Ahead = trackCount(header, "ahead ")
+    report.Behind = trackCount(header, "behind ")
+}
+
+fn fileChange(name String, original String, state GitFileState, staged bool) GitFileChange {
+    GitFileChange { Path = text.Copy(name) OrigPath = text.Copy(original) State = state Staged = staged Conflicted = false }
+}
+
+fn classifyChange(&report GitStatusReport, x u64, y u64, name String, original String) void {
+    if x == 63 && y == 63 {
+        report.Untracked.Push(fileChange(name, "", .Untracked, false))
+        return
+    }
+    if x == 85 || y == 85 || (x == 65 && y == 65) || (x == 68 && y == 68) {
+        var change = fileChange(name, "", .Conflicted, false)
+        change.Conflicted = true
+        report.Conflicts.Push($change)
+        return
+    }
+    if x != 32 && x != 63 { report.Staged.Push(fileChange(name, original, changeState(x), true)) }
+    if y != 32 && y != 63 { report.Unstaged.Push(fileChange(name, original, changeState(y), false)) }
+}
+
+fn changeState(code u64) GitFileState {
+    if code == 65 return .Added
+    if code == 68 return .Deleted
+    if code == 82 return .Renamed
+    if code == 84 return .TypeChange
+    .Modified
+}
