@@ -1,0 +1,691 @@
+package sinty
+
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import gvariant
+import std.text
+import texts
+
+fn hostActivateCode() u64 { 3489660928 }
+
+fn hostCommandCode() u64 { 3489660929 }
+
+fn hostSearchCode() u64 { 3489660930 }
+
+fn hostAgentCode() u64 { 3489660931 }
+
+fn hostCheckCode() u64 { 3489660932 }
+
+fn hostBootCode() u64 { 3489660936 }
+
+fn hostMigrationCode() u64 { 3489660944 }
+
+struct hostedIntent {
+    handler Callback<AgentCall>
+}
+
+struct hostRecord {
+    emitter Option<Emitter>
+    intents col.Map<hostedIntent>
+    agent Option<AppAgent>
+    context Option<fn() String>
+    holds i32
+    started bool
+    quitting bool
+    serving bool
+    boot Option<own Export>
+    calls Option<own Export>
+    migration Option<own MigrationExport>
+    search Option<own Export>
+}
+
+@threadlocal
+var hosts hostRecord = hostRecord {
+    emitter = .None
+    intents = col.NewMap<hostedIntent>()
+    agent = .None
+    context = .None
+    holds = 0
+    started = false
+    quitting = false
+    serving = false
+    boot = .None
+    calls = .None
+    migration = .None
+    search = .None
+}
+
+/// The running application as its state sees it: actions, intents, holds and quitting.
+struct AppHost {
+    Application Application
+
+    /// Posts application messages, which reach AppState.Message.
+    fn Emitter(self) Emitter {
+        self.Application.emitter
+    }
+
+    /// Adds a directory of icons from the data directories, such as "singularity-example/icons".
+    fn AddIcons(self, relative String) void {
+        const directory = FindData(relative)
+        if directory == "" return
+        const display = sit.DisplayGetDefault() else { return }
+        sit.IconThemeGetForDisplay(display).AddSearchPath(directory)
+    }
+
+    /// Adds an "app." action that runs a handler.
+    fn AddCommand(self, name String, $handler fn() void) sit.SimpleAction {
+        addCommand(self.Application.Native, name, $handler)
+    }
+
+    /// Adds an "app." action that takes a value of a variant type, such as "s".
+    fn AddValueCommand(self, name String, kind String, $handler fn(Variant) void) sit.SimpleAction {
+        addValueCommand(self.Application.Native, name, kind, $handler)
+    }
+
+    /// Creates a window of the application; closing it destroys it, unless a close request handler answers true.
+    fn NewWindow(self, title String, width i32, height i32) AppWindow {
+        const native = sit.NewApplicationWindow(self.Application.Native)
+        native.SetShowMenubar(false)
+        const window = native.AsWindow() else { panic("application window has no window handle") }
+        const app = buildAppWindow(window, .Some(native), title, width, height)
+        discard window.OnCloseRequest(fn() bool capture(app) {
+            app.saveWindowState()
+            false
+        })
+        app
+    }
+
+    /// Adds an intent for the system agent; the handler answers with ReplyIntent or FailIntent. Adding a name again replaces it.
+    fn AddIntent(
+        self,
+        name String,
+        description String,
+        schema String,
+        risk IntentRisk,
+        $handler fn(AgentCall) void
+    ) void {
+        const hosted = hostedIntent { handler = NewCallback<AgentCall>($handler) }
+        var pending Option<hostedIntent> = .Some(hosted)
+        hosts.Edit(fn(&host hostRecord) void capture(name, description, schema, risk, &pending) {
+            match replace pending with .None {
+                Some(found): { host.intents.Set(name, $found) }
+                None: {}
+            }
+            const taken = replace host.agent with .None
+            match taken {
+                Some(agent): {
+                    var grown = agent
+                    grown.removeIntent(name)
+                    grown.AddIntent(name, description, schema, risk)
+                    host.agent = .Some($grown)
+                }
+                None: {}
+            }
+        })
+    }
+
+    /// Sets what Context answers beside the active window, as JSON.
+    fn SetContextProvider(self, $provider fn() String) void {
+        var pending Option<fn() String> = .Some(provider)
+        hosts.Edit(fn(&host hostRecord) void capture(&pending) {
+            host.context = replace pending with .None
+        })
+    }
+
+    /// Tells the system agent that something happened; data is JSON, or empty for null.
+    fn EmitIntentEvent(self, name String, data String) void {
+        const bus = self.Application.Bus() else { return }
+        const payload = if data == "" { "null" } else { text.Copy(data) }
+        bus.Emit(
+            self.Application.ObjectPath(),
+            "dev.sinty.AppAgent1",
+            "IntentEvent",
+            VariantTuple2(VariantText(name), VariantText(payload))
+        )
+    }
+
+    /// Keeps the application running without windows.
+    fn Hold(self) void {
+        hosts.Edit(fn(&host hostRecord) void { host.holds += 1 })
+        self.Application.Native.Hold()
+    }
+
+    /// Undoes one Hold.
+    fn Release(self) void {
+        const held = hosts.Edit(fn(&host hostRecord) bool {
+            if host.holds == 0 return false
+            host.holds -= 1
+            true
+        })
+        if !held return
+        self.Application.Native.Release()
+        self.Emitter().Emit(hostCheckCode())
+    }
+
+    /// Ends the application once the current message is handled.
+    fn Quit(self) void {
+        QuitApplication()
+    }
+}
+
+/// The state of an application run by RunApp: how it starts, moves to another device, and answers the desktop.
+contract AppState<A> extends StartupBootable<A>, Migratable<A> {
+    /// Adds the style, actions, menus, shortcuts and intents; runs once, before the first request.
+    fn Startup(&self, host AppHost) void
+
+    /// Turns a command line into a start-up request, or nothing when the arguments were dealt with here.
+    fn CommandLine(&self, arguments texts.List, directory String) Option<StartupRequest> {
+        CommandLineRequest(arguments, directory)
+    }
+
+    /// Answers one call of the desktop search.
+    fn Search(&self, call SearchCall) void {
+        call.Call.Invocation.Fail(BusErrorUnknownMethod(), "this application has no search")
+    }
+
+    /// Tells whether the application offers results to the desktop search.
+    fn HasSearch(self) bool {
+        false
+    }
+
+    /// Tells whether the application can move to another device.
+    fn HasMigration(self) bool {
+        true
+    }
+
+    /// Handles a message posted with the emitter of the host.
+    fn Message(&self, code u64, $item Option<EventItem>) void {
+        discard code
+        discard item
+    }
+
+    /// Runs once when the application ends.
+    fn Shutdown(&self) void {}
+
+    fn MovedAway(&self) void {}
+
+    fn ShowStartupError(
+        &self,
+        $window Option<sit.Window>,
+        $entry StartupTask,
+        $error StartupError
+    ) void {
+        discard entry
+        const application = DefaultApplication() else { return }
+        ShowStartupErrorDialog(application, window, error)
+    }
+}
+
+/// Ends the application run by RunApp once the current message is handled.
+fn QuitApplication() void {
+    const waiting = hosts.Edit(fn(&host hostRecord) Option<Emitter> {
+        host.quitting = true
+        host.emitter
+    }) else { return }
+    waiting.Emit(hostCheckCode())
+}
+
+/// Reads the files among command line arguments as an open request, or an activation when there are none.
+fn CommandLineRequest(arguments texts.List, directory String) Option<StartupRequest> {
+    var files = texts.NewList()
+    var index = 1
+    var literal = false
+    while index < arguments.Len() {
+        const argument = arguments.At(index)
+        index += 1
+        if !literal && argument == "--" {
+            literal = true
+            continue
+        }
+        if !literal && text.StartsWith(argument, "-") && argument != "-" { continue }
+        files.Append(argumentUri(argument, directory))
+    }
+    if files.Len() > 0 return .Some(NewStartupRequest(.Open, files, ""))
+    .Some(NewStartupRequest(.Activate, texts.NewList(), ""))
+}
+
+fn argumentUri(argument String, directory String) String {
+    match text.Find(argument, "://") {
+        Some(at): {
+            discard at
+            return text.Copy(argument)
+        }
+        None: {}
+    }
+    if text.StartsWith(argument, "/") return gio.LocalFileUri(argument)
+    gio.LocalFileUri(directory + "/" + argument)
+}
+
+/// Runs an application to its end: one instance owns the name, serves the desktop and leaves when its last window closes.
+fn RunApp<A AppState<A>>(
+    identifier String,
+    program String,
+    name String,
+    single bool,
+    args [String],
+    $make fn(AppHost) A
+) i32 {
+    var arguments = texts.NewList()
+    arguments.Append(text.Copy(program))
+    var at usize = 0
+    while at < len(args) {
+        arguments.Append(text.Copy(args[at]))
+        at += 1
+    }
+    const runtime = Start(identifier, name)
+    const emitter = runtime.Emitter()
+    const application = NewApplication(identifier, emitter, single, hostActivateCode(), hostCommandCode())
+    application.Native.SetFlags(application.Native.GetFlags() | sit.ApplicationFlagsHandlesOpen())
+    discard application.Native.OnOpen(fn(request sit.ApplicationCommandLine) void capture(emitter) {
+        emitter.EmitWith(hostCommandCode(), openedPayload(request))
+    })
+    const early = ApplicationHandle(application)
+    discard application.Native.OnStartup(fn() void capture($early) { exportHost(early) })
+    RunApplication($application, arguments, fn(application Application) i32 capture($runtime, $make) {
+        const host = AppHost { Application = ApplicationHandle(application) }
+        const state = make(host)
+        serveApp<A>(runtime, host, $state)
+    })
+}
+
+fn openedPayload(request sit.ApplicationCommandLine) EventItem {
+    var files = request.GetFiles()
+    var arguments = texts.NewList()
+    arguments.Append("")
+    arguments.Append("--")
+    while true {
+        const file = files.PopFront() else { break }
+        arguments.Append($file)
+    }
+    .CommandLine(commandLineItem { arguments = arguments directory = "/" })
+}
+
+fn exportHost(application Application) void {
+    const emitter = application.emitter
+    var agent Option<AppAgent> = .Some(NewAppAgent(application))
+    var calls Option<own Export> = .None
+    match ExportAppAgent(application, emitter, hostAgentCode()) {
+        Ok(held): { calls = .Some($held) }
+        Err(message): { appActionWarn("AppAgent: cannot export: " + message) }
+    }
+    var boot Option<own Export> = .None
+    match application.Bus() {
+        Some(bus): {
+            match ExportStartupBoot(application.Native, bus, application.ObjectPath()) {
+                Ok(held): { boot = .Some($held) }
+                Err(message): { appActionWarn("Startup: cannot export: " + message) }
+            }
+        }
+        None: {}
+    }
+    var migration Option<own MigrationExport> = .None
+    match ExportMigration(application, emitter, hostMigrationCode()) {
+        Ok(held): { migration = .Some($held) }
+        Err(message): { appActionWarn("Migration: cannot export: " + message) }
+    }
+    var search Option<own Export> = .None
+    match ExportSearchProvider(application, emitter, hostSearchCode()) {
+        Ok(held): { search = .Some($held) }
+        Err(message): { appActionWarn("Search: cannot export: " + message) }
+    }
+    hosts.Edit(fn(&host hostRecord) void capture(emitter, &agent, &calls, &boot, &migration, &search) {
+        host.emitter = .Some(emitter)
+        host.agent = replace agent with .None
+        host.calls = replace calls with .None
+        host.boot = replace boot with .None
+        host.migration = replace migration with .None
+        host.search = replace search with .None
+    })
+}
+
+fn releaseHost() void {
+    hosts.Edit(fn(&host hostRecord) void {
+        host.calls = .None
+        host.boot = .None
+        host.migration = .None
+        host.search = .None
+        host.agent = .None
+        host.context = .None
+        host.intents.Clear()
+    })
+}
+
+fn startState<A AppState<A>>(&state A, host AppHost) void {
+    state.Startup(host)
+}
+
+fn stopState<A AppState<A>>(&state A) void {
+    state.Shutdown()
+}
+
+fn serveApp<A AppState<A>>(runtime Runtime, host AppHost, $state A) i32 {
+    const native = host.Application.Native
+    const emitter = host.Emitter()
+    var current = state
+    var boot = NewStartupBoot<A>(native, emitter, hostBootCode())
+    var migration = NewMigrationService<A>(host.Application, emitter, hostMigrationCode())
+    if !current.HasSearch() {
+        hosts.Edit(fn(&record hostRecord) void { record.search = .None })
+    }
+    if !current.HasMigration() {
+        hosts.Edit(fn(&record hostRecord) void { record.migration = .None })
+    }
+    addHostActions(host)
+    startState<A>(&current, host)
+    discard native.OnWindowRemoved(fn(window sit.Window) void capture(emitter) {
+        discard window
+        emitter.Emit(hostCheckCode())
+    })
+    while true {
+        const next = nextHostEvent(runtime, native) else { break }
+        const Event { Code Item } = next
+        if boot.Owns(Code) {
+            discard boot.Handle(&current, Code)
+        } else {
+            if migration.Owns(Code) {
+                discard migration.Handle(&current, Code, $Item)
+            } else {
+                serveHostMessage<A>(host, &boot, &current, Code, $Item)
+            }
+        }
+        if hostFinished(host) { break }
+    }
+    boot.Cancel()
+    stopState<A>(&current)
+    UnexportStartupBoot(native)
+    releaseHost()
+    closeHostWindows(native)
+    0
+}
+
+fn nextHostEvent(runtime Runtime, native sit.Application) Option<Event> {
+    while !native.Quitting() {
+        const waiting = runtime.queue.Next() else {
+            if runtime.queue.Stopped() return .None
+            discard sit.Iterate(true)
+            continue
+        }
+        return .Some(waiting)
+    }
+    .None
+}
+
+fn closeHostWindows(native sit.Application) void {
+    var windows = ApplicationWindows(native)
+    while windows.Len() > 0 {
+        windows.RemoveAt(0).Destroy()
+    }
+}
+
+fn addHostActions(host AppHost) void {
+    const native = host.Application.Native
+    const command = sit.NewSimpleAction("quit", .None)
+    discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(native) {
+        discard parameter
+        var windows = ApplicationWindows(native)
+        while windows.Len() > 0 {
+            windows.RemoveAt(0).Close()
+        }
+    })
+    native.AddAction(command)
+    native.SetAccelsForAction("app.quit", ["<Ctrl>q", "<Alt>F4"])
+}
+
+fn serveHostMessage<A AppState<A>>(
+    host AppHost,
+    &boot StartupBoot<A>,
+    &state A,
+    code u64,
+    $item Option<EventItem>
+) void {
+    if code == hostActivateCode() {
+        markHostStarted()
+        boot.Request(&state, NewStartupRequest(.Activate, texts.NewList(), ""))
+        return
+    }
+    if code == hostCheckCode() {
+        return
+    }
+    if code < hostActivateCode() || code > hostMigrationCode() + 1 {
+        state.Message(code, $item)
+        return
+    }
+    const received = $item else { return }
+    if code == hostCommandCode() {
+        const arguments = CommandLineArguments(received)
+        const directory = CommandLineDirectory(received)
+        if arguments.Contains("--gapplication-service") {
+            hosts.Edit(fn(&record hostRecord) void { record.serving = true })
+            return
+        }
+        markHostStarted()
+        match state.CommandLine(arguments, directory) {
+            Some(request): boot.Request(&state, request)
+            None: {}
+        }
+        return
+    }
+    if code == hostSearchCode() {
+        state.Search(SearchCallOf($received))
+        markHostStarted()
+        return
+    }
+    if code == hostAgentCode() {
+        answerHostAgent(AgentCallOf($received))
+        markHostStarted()
+    }
+}
+
+fn answerHostAgent(call AgentCall) void {
+    var agent Option<AppAgent> = .None
+    var context Option<fn() String> = .None
+    var intent Option<Callback<AgentCall>> = .None
+    hosts.Edit(fn(&host hostRecord) void capture(call, &agent, &context, &intent) {
+        agent = replace host.agent with .None
+        context = replace host.context with .None
+        discard host.intents.Visit(call.Intent, fn(found hostedIntent) void capture(&intent) {
+            intent = .Some(found.handler.Clone())
+        })
+    })
+    const offered = agent else { return }
+    const extra = match context {
+        Some(provider): provider()
+        None: ""
+    }
+    if offered.Admit(call) {
+        answerAdmitted(offered, call, extra, intent)
+    }
+    var keptAgent Option<AppAgent> = .Some($offered)
+    hosts.Edit(fn(&host hostRecord) void capture(&keptAgent, &context) {
+        if !isPresent(host.agent) { host.agent = replace keptAgent with .None }
+        if !isPresent(host.context) { host.context = replace context with .None }
+    })
+}
+
+fn answerAdmitted(agent AppAgent, call AgentCall, extra String, intent Option<Callback<AgentCall>>) void {
+    if call.Method == "ListIntents" {
+        agent.ReplyList(call)
+        return
+    }
+    if call.Method == "Context" {
+        agent.ReplyContext(call, extra)
+        return
+    }
+    match intent {
+        Some(handler): {
+            handler.Call(call)
+            return
+        }
+        None: {}
+    }
+    if agent.HandleBuiltin(call) return
+    FailUnknownIntent(call)
+}
+
+fn markHostStarted() void {
+    hosts.Edit(fn(&record hostRecord) void { record.started = true })
+}
+
+fn hostFinished(host AppHost) bool {
+    var held = false
+    var started = false
+    var serving = false
+    const quitting = hosts.Edit(fn(&record hostRecord) bool capture(&held, &started, &serving) {
+        held = record.holds > 0
+        started = record.started
+        serving = record.serving
+        record.quitting
+    })
+    if quitting return true
+    if held || serving || !started return false
+    if bootState(host.Application.Native) == "running" return false
+    ApplicationWindows(host.Application.Native).Len() == 0
+}
+
+fn addCommand(group sit.IsActionGroup, name String, $handler fn() void) sit.SimpleAction {
+    const command = sit.NewSimpleAction(name, .None)
+    discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($handler) {
+        discard parameter
+        handler()
+    })
+    group.AddAction(command)
+    command
+}
+
+fn addValueCommand(
+    group sit.IsActionGroup,
+    name String,
+    kind String,
+    $handler fn(Variant) void
+) sit.SimpleAction {
+    const command = sit.NewSimpleAction(name, .Some(text.Copy(kind)))
+    discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($handler) {
+        match parameter {
+            Some(value): {
+                const taken = VariantFromFoundation(value) else { return }
+                handler(taken)
+            }
+            None: {}
+        }
+    })
+    group.AddAction(command)
+    command
+}
+
+methods AppWindow {
+    /// Adds a "win." action that runs a handler.
+    fn AddCommand(self, name String, $handler fn() void) void {
+        const group = self.ApplicationWindow() else { return }
+        discard addCommand(group, name, $handler)
+    }
+
+    /// Adds a "win." action that takes a value of a variant type, such as "s".
+    fn AddValueCommand(self, name String, kind String, $handler fn(Variant) void) void {
+        const group = self.ApplicationWindow() else { return }
+        discard addValueCommand(group, name, kind, $handler)
+    }
+
+    /// Adds a "win." action that holds one choice of text, as SimpleAction.stateful does with a string.
+    fn AddChoiceCommand(self, name String, initial String, $handler fn(String) void) void {
+        const group = self.ApplicationWindow() else { return }
+        const command = sit.NewSimpleActionStateful(name, .Some("s"), gvariant.String(initial))
+        discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($handler) {
+            match parameter {
+                Some(value): {
+                    const taken = VariantFromFoundation(value) else { return }
+                    handler(taken.Text())
+                }
+                None: {}
+            }
+        })
+        group.AddAction(command)
+    }
+
+    /// Sets the choice an action holds, which its menu items show as selected.
+    fn SetChoice(self, name String, value String) void {
+        const command = self.Command(name) else { return }
+        command.SetState(gvariant.String(value))
+    }
+
+    /// Finds a "win." action by name.
+    fn Command(self, name String) Option<sit.SimpleAction> {
+        const group = self.ApplicationWindow() else { return .None }
+        group.LookupAction(name)
+    }
+
+    /// Enables or disables a "win." action.
+    fn EnableCommand(self, name String, enabled bool) void {
+        const command = self.Command(name) else { return }
+        command.SetEnabled(enabled)
+    }
+
+    /// Runs a "win." action that takes no value.
+    fn RunCommand(self, name String) void {
+        const command = self.Command(name) else { return }
+        if command.GetEnabled() { command.Activate(.None) }
+    }
+}
+
+/// One line of a menu: a label and the action it runs.
+struct MenuLine {
+    Label String
+    Action String
+}
+
+/// Makes a menu line from a label and a detailed action such as "win.open".
+fn NewMenuLine(label String, command String) MenuLine {
+    MenuLine { Label = text.Copy(label) Action = text.Copy(command) }
+}
+
+/// Builds a menu, or a menu section, from its lines.
+fn MenuOf(lines [MenuLine]) sit.Menu {
+    const menu = sit.NewMenu()
+    var at usize = 0
+    while at < len(lines) {
+        menu.Append(.Some(text.Copy(lines[at].Label)), .Some(text.Copy(lines[at].Action)))
+        at += 1
+    }
+    menu
+}
+
+/// Adds one main thread task that reaches every milestone: the whole start-up of an application that has a single step.
+fn SingleTaskPlan<A>(
+    version String,
+    id String,
+    category StartupCategory,
+    $work fn(&A, StartupContext) Result<void, StartupError>
+) StartupPlan<A> {
+    var plan = NewStartupPlan<A>(.Structured)
+    plan.Version = text.Copy(version)
+    var step = MainTask<A>(id, category, $work)
+    step.Reaches(.ShellReady)
+    step.Reaches(.ContentReady)
+    step.Reaches(.Interactive)
+    plan.Add($step)
+    plan
+}
+
+/// The plan of a start-up that shows nothing, for an application started to answer a service call.
+fn ServicePlan<A>(version String) StartupPlan<A> {
+    SingleTaskPlan<A>(version, "ready", .Prepare, fn(&state A, context StartupContext) Result<void, StartupError> {
+        discard context
+        .Ok
+    })
+}
+
+/// Tells whether a request comes from a service activation, which shows no window.
+fn IsServiceRequest(request StartupRequest) bool {
+    match request.Kind {
+        Service: true
+        _: false
+    }
+}
+
+/// Tells whether a request asks to open files.
+fn IsOpenRequest(request StartupRequest) bool {
+    match request.Kind {
+        Open: true
+        _: false
+    }
+}
