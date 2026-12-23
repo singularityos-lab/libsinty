@@ -1,0 +1,188 @@
+package sinty.media
+
+import sit
+import std.concurrent
+import texts
+
+/// The kinds of bus message, by their GStreamer name.
+enum MessageKind {
+    End
+    Error
+    Warning
+    AsyncDone
+    DurationChanged
+    Buffering
+    StateChanged
+    Tag
+    Element
+    DeviceAdded
+    DeviceRemoved
+    Other(name String)
+}
+
+/// The text of an error or warning message, its debug details and its code in the GStreamer domain.
+struct MessageProblem {
+    Text String
+    Debug String
+    Code i32
+}
+
+/// A message a pipeline or a device monitor posted.
+@concurrent.Transferable()
+struct Message {
+    handle u64
+
+    fn Name(self) String {
+        // SAFETY: the handle is live; the static name is copied.
+        unsafe { return texts.TextFromPointer(gstMessageKind(self.handle)) }
+    }
+
+    fn Kind(self) MessageKind {
+        const name = self.Name()
+        if name == "eos" return .End
+        if name == "error" return .Error
+        if name == "warning" return .Warning
+        if name == "async-done" return .AsyncDone
+        if name == "duration-changed" return .DurationChanged
+        if name == "buffering" return .Buffering
+        if name == "state-changed" return .StateChanged
+        if name == "tag" return .Tag
+        if name == "element" return .Element
+        if name == "device-added" return .DeviceAdded
+        if name == "device-removed" return .DeviceRemoved
+        .Other(name = name)
+    }
+
+    /// Whether element, or an element inside it, posted the message.
+    fn From(self, element Element) bool {
+        // SAFETY: both handles are live.
+        unsafe { return gstMessageFrom(self.handle, element.handle) != 0 }
+    }
+
+    /// The name of the element that posted the message.
+    fn Source(self) String {
+        // SAFETY: the handle is live while self is.
+        unsafe { return nativeTextOr(gstMessageSource(self.handle), "") }
+    }
+
+    /// The problem an error or warning message reports.
+    fn Problem(self) MessageProblem {
+        const name = self.Name()
+        if name != "error" && name != "warning" return MessageProblem { Text = "" Debug = "" Code = 0 }
+        var code i32 = 0
+        // SAFETY: the message carries a problem; both texts are taken once.
+        unsafe {
+            var debug = null<*u8>()
+            const found = gstMessageProblem(self.handle, 1 if name == "warning" else 0, addressOf(debug), addressOf(code))
+            const details = nativeTextOr(debug, "")
+            return MessageProblem { Text = nativeTextOr(found, "") Debug = details Code = code }
+        }
+    }
+
+    /// The fill level of a buffering message, 0 to 100.
+    fn Percent(self) i32 {
+        if self.Name() != "buffering" return 0
+        // SAFETY: the message is a buffering message.
+        unsafe { return gstMessagePercent(self.handle) }
+    }
+
+    /// The state a state-changed message arrived at.
+    fn NewState(self) ElementState {
+        if self.Name() != "state-changed" return .Null
+        var previous i32 = 0
+        var current i32 = 0
+        // SAFETY: the message is a state-changed message.
+        unsafe { discard gstMessageStates(self.handle, addressOf(previous), addressOf(current)) }
+        if current == 2 return .Ready
+        if current == 3 return .Paused
+        if current == 4 return .Playing
+        .Null
+    }
+
+    /// The tags of a tag message.
+    fn Tags(self) Option<TagList> {
+        if self.Name() != "tag" return .None
+        // SAFETY: the message is a tag message; the result carries its own reference.
+        unsafe { return tagListOf(gstMessageTags(self.handle)) }
+    }
+
+    /// One field of an element message as text, or the name of its structure for an empty name.
+    fn Field(self, name String) Option<String> {
+        const native = texts.NewCText(name)
+        // SAFETY: the handle is live and the text outlives the call.
+        unsafe { return takeNativeText(gstMessageField(self.handle, native.Pointer())) }
+    }
+
+    fn drop(&self) void {
+        // SAFETY: each handle holds one reference, given back once here.
+        unsafe { gstMiniUnref(self.handle) }
+        self.handle = 0
+    }
+}
+
+/// The queue a pipeline posts its messages to.
+@concurrent.Transferable()
+struct Bus {
+    handle u64
+
+    /// The next message, waiting up to wait nanoseconds.
+    fn Pop(self, wait i64) Option<Message> {
+        const limit = u64.From(wait) else { 0 }
+        // SAFETY: the handle is live; the result carries its own reference.
+        unsafe {
+            const found = gstBusPop(self.handle, limit)
+            if found == 0 return .None
+            return .Some(Message { handle = found })
+        }
+    }
+
+    /// The first error, end or async-done message within wait nanoseconds; the others are let go.
+    fn PopOutcome(self, wait i64) Option<Message> {
+        while true {
+            const message = self.Pop(wait) else { return .None }
+            const name = message.Name()
+            if name == "eos" || name == "error" || name == "async-done" return .Some(message)
+        }
+        .None
+    }
+
+    fn drop(&self) void {
+        // SAFETY: each handle holds one reference, given back once here.
+        unsafe { gstUnref(self.handle) }
+        self.handle = 0
+    }
+}
+
+fn busOf(handle u64) Option<Bus> {
+    if handle == 0 return .None
+    .Some(Bus { handle = handle })
+}
+
+/// Runs a handler on the UI loop for every message of a bus, until it is dropped or stopped.
+struct BusWatch {
+    source u32
+
+    fn Stop(&self) void {
+        if self.source == 0 return
+        discard sit.RemoveSource(self.source)
+        self.source = 0
+    }
+
+    fn drop(&self) void {
+        self.Stop()
+    }
+}
+
+fn WatchBus($bus Bus, $handler fn(Message) void) BusWatch {
+    var descriptor i32 = -1
+    // SAFETY: the descriptor belongs to the bus, which the source keeps.
+    unsafe { descriptor = gstBusFd(bus.handle) }
+    if descriptor < 0 return BusWatch { source = 0 }
+    const source = sit.AddFd(sit.PriorityDefault(), descriptor, 1, $fn(ready u32) bool capture($bus, $handler) {
+        discard ready
+        const message = bus.Pop(0) else { return true }
+        handler(message)
+        true
+    })
+    BusWatch { source = source }
+}

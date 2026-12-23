@@ -1,0 +1,137 @@
+package sinty.media
+
+import sit
+
+/// Runs a handler on the UI loop with the newest sample of an appsink whenever one arrives; dropping it stops it.
+struct FrameWatch {
+    source u32
+    descriptor i32
+
+    fn Stop(&self) void {
+        if self.source != 0 {
+            discard sit.RemoveSource(self.source)
+            self.source = 0
+        }
+        if self.descriptor >= 0 {
+            // SAFETY: the source that polled the descriptor is gone and the sink writes to a duplicate.
+            unsafe { gstEventClose(self.descriptor) }
+            self.descriptor = -1
+        }
+    }
+
+    fn drop(&self) void {
+        self.Stop()
+    }
+}
+
+/// Watches an appsink. Samples that arrive while the loop is busy are skipped; only the newest is handed over.
+fn WatchFrames(sink Element, $handler fn(Sample) void) FrameWatch {
+    var descriptor i32 = -1
+    // SAFETY: the sink is live; the descriptor is closed with the watch.
+    unsafe { descriptor = gstSinkWatch(sink.handle) }
+    if descriptor < 0 return FrameWatch { source = 0 descriptor = -1 }
+    const frames = sink.Share()
+    const source = sit.AddFd(sit.PriorityHighIdle(), descriptor, 1, $fn(ready u32) bool capture($frames, $handler, descriptor) {
+        discard ready
+        // SAFETY: the descriptor stays open while this source runs.
+        unsafe { gstEventClear(descriptor) }
+        const frame = newestFrame(frames) else { return true }
+        handler(frame)
+        true
+    })
+    FrameWatch { source = source descriptor = descriptor }
+}
+
+/// The newest frame an appsink holds: the last one queued, or the one it prerolled with.
+fn newestFrame(sink Element) Option<Sample> {
+    var newest Option<Sample> = .None
+    while true {
+        const next = sink.Pull(0) else { break }
+        newest = .Some(next)
+    }
+    match newest {
+        Some(found): .Some(found)
+        None: sink.PullPreroll(0)
+    }
+}
+
+/// Shows an RGBA video sample in paintable; false when the sample holds no picture.
+fn ShowSample(sample Sample, paintable sit.LivePaintable) bool {
+    const picture = sample.Picture() else { return false }
+    const width = picture.Width
+    const height = picture.Height
+    const rows = u64.From(height) else { return false }
+    sample.WithData(fn(address u64, size u64) bool capture(paintable, width, height, rows) {
+        if rows == 0 return false
+        const stride = size / rows
+        paintable.SetFrameFromMemory(width, height, address, stride)
+    })
+}
+
+/// The picture of an RGBA video sample as a texture of its own; give it back with sit.ReleasePaintable.
+fn SampleTexture(sample Sample) Option<sit.Texture> {
+    const picture = sample.Picture() else { return .None }
+    const rows = u64.From(picture.Height) else { return .None }
+    if rows == 0 return .None
+    const data = sample.Data()
+    const size = data.Len() else { return .None }
+    const stride = size / rows
+    if stride == 0 return .None
+    .Some(sit.NewMemoryTexture(picture.Width, picture.Height, .R8G8B8A8, data, stride))
+}
+
+/// Shows the frames of a pipeline in any number of widgets.
+///
+/// Use Sink as the video-sink of a playbin, or link it at the end of a pipeline, and show Paintable in a picture.
+/// Frames arrive on the UI loop as soon as the sink receives them, and replace each other in place.
+struct VideoOutput {
+    /// The bin that receives the video.
+    Sink Element
+    /// The appsink inside the bin.
+    Frames Element
+    /// Draws the current frame.
+    Paintable sit.LivePaintable
+    watch FrameWatch
+
+    /// Whether a frame arrived since the last Clear.
+    fn HasFrame(self) bool {
+        self.Paintable.HasFrame()
+    }
+
+    /// Removes the frame on screen, for example before another file opens.
+    fn Clear(self) void {
+        discard newestFrame(self.Frames)
+        self.Paintable.Clear()
+    }
+
+    fn drop(&self) void {
+        self.watch.Stop()
+        sit.ReleasePaintable(self.Paintable)
+    }
+}
+
+/// Creates a video output, or nothing when the videoconvert and appsink elements are missing.
+///
+/// arrived runs on the UI loop after each frame, with true for the first one since the output was cleared.
+fn NewVideoOutput($arrived fn(bool) void) Option<VideoOutput> {
+    const bin = ParseBin("videoconvert ! appsink name=frames caps=video/x-raw,format=RGBA max-buffers=2 drop=true") else error {
+        discard error
+        return .None
+    }
+    const sink = bin.Find("frames") else { return .None }
+    .Some(newOutput($bin, $sink, $arrived))
+}
+
+/// Shows what an RGBA appsink of a pipeline receives.
+fn NewAppSinkOutput(sink Element, $arrived fn(bool) void) VideoOutput {
+    newOutput(sink.Share(), sink.Share(), $arrived)
+}
+
+fn newOutput($bin Element, $sink Element, $arrived fn(bool) void) VideoOutput {
+    const paintable = sit.NewLivePaintable()
+    const watch = WatchFrames(sink, fn(frame Sample) void capture($arrived, paintable) {
+        const first = !paintable.HasFrame()
+        if ShowSample(frame, paintable) { arrived(first) }
+    })
+    VideoOutput { Sink = bin Frames = sink Paintable = paintable watch = watch }
+}

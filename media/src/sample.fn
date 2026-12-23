@@ -1,0 +1,200 @@
+package sinty.media
+
+import std.bytes
+import std.concurrent
+import std.text
+import texts
+
+/// The size and frame rate a video sample carries.
+struct SamplePicture {
+    Width i32
+    Height i32
+    RateNum i32
+    RateDen i32
+}
+
+/// One decoded or encoded buffer with its format and times. Clones share the data.
+@concurrent.Transferable()
+struct Sample {
+    handle u64
+
+    fn Clone(self) Sample {
+        // SAFETY: the handle is live while self is.
+        unsafe { return Sample { handle = gstMiniRef(self.handle) } }
+    }
+
+    /// The number of bytes the sample holds.
+    fn Size(self) u64 {
+        // SAFETY: the handle is live while self is.
+        unsafe { return u64.From(gstSampleSize(self.handle)) }
+    }
+
+    /// The presentation time of the buffer, NoTime when unset.
+    fn Pts(self) u64 {
+        self.times()[0]
+    }
+
+    /// The duration of the buffer, NoTime when unset.
+    fn Duration(self) u64 {
+        self.times()[1]
+    }
+
+    fn times(self) [2]u64 {
+        var pts = NoTime()
+        var duration = NoTime()
+        // SAFETY: the handle is live and both numbers outlive the call.
+        unsafe { discard gstSampleTimes(self.handle, addressOf(pts), addressOf(duration)) }
+        [pts, duration]
+    }
+
+    /// The part of start to stop the sample's segment plays, or nothing outside of it.
+    fn Clip(self, start u64, stop u64) Option<[2]u64> {
+        var first u64 = 0
+        var last u64 = 0
+        // SAFETY: the handle is live and both numbers outlive the call.
+        unsafe {
+            if gstSampleClip(self.handle, start, stop, addressOf(first), addressOf(last)) == 0 return .None
+        }
+        .Some([first, last])
+    }
+
+    /// A buffer time as time in the file.
+    fn StreamTime(self, time u64) u64 {
+        // SAFETY: the handle is live while self is.
+        unsafe { return gstSampleTime(self.handle, time, 1) }
+    }
+
+    /// A buffer time as time since playback began.
+    fn RunningTime(self, time u64) u64 {
+        // SAFETY: the handle is live while self is.
+        unsafe { return gstSampleTime(self.handle, time, 0) }
+    }
+
+    /// The size and rate of a video sample.
+    fn Picture(self) Option<SamplePicture> {
+        var width i32 = 0
+        var height i32 = 0
+        var rateNum i32 = 0
+        var rateDen i32 = 1
+        // SAFETY: the handle is live and the numbers outlive the call.
+        unsafe {
+            if gstSamplePicture(self.handle, addressOf(width), addressOf(height), addressOf(rateNum), addressOf(rateDen)) == 0 return .None
+        }
+        .Some(SamplePicture { Width = width Height = height RateNum = rateNum RateDen = rateDen })
+    }
+
+    /// The format of the sample as caps text.
+    fn Caps(self) String {
+        // SAFETY: the handle is live while self is.
+        unsafe { return nativeTextOr(gstSampleCaps(self.handle), "") }
+    }
+
+    /// One field of the format, or the media type for an empty name.
+    fn Field(self, name String) Option<String> {
+        const native = texts.NewCText(name)
+        // SAFETY: the handle is live and the text outlives the call.
+        unsafe { return takeNativeText(gstSampleField(self.handle, native.Pointer())) }
+    }
+
+    /// Lends the data of the sample as memory: its address and its size in bytes. False when it cannot be
+    /// read, else what use returns.
+    fn WithData(self, use fn(u64, u64) bool) bool {
+        // SAFETY: the mapping stays valid until it is given back after use returns.
+        unsafe {
+            var data = null<*const u8>()
+            var size usize = 0
+            const map = gstSampleMap(self.handle, addressOf(data), addressOf(size))
+            if map == 0 return false
+            const result = use(u64.From(pointerAddress(data)), u64.From(size))
+            gstSampleUnmap(self.handle, map)
+            return result
+        }
+    }
+
+    /// A copy of the data of the sample.
+    fn Data(self) own bytes.Bytes {
+        var copied = bytes.FromText("")
+        discard self.WithData(fn(address u64, size u64) bool capture(&copied) {
+            // SAFETY: address holds size bytes while the sample is mapped.
+            unsafe {
+                const fresh = bytes.CopyFromRaw(pointerFromAddress<*const u8>(usize.From(address)), size) else { return false }
+                copied = fresh
+            }
+            true
+        })
+        copied
+    }
+
+    fn drop(&self) void {
+        // SAFETY: each handle holds one reference, given back once here.
+        unsafe { gstMiniUnref(self.handle) }
+        self.handle = 0
+    }
+}
+
+fn sampleOf(handle u64) Option<Sample> {
+    if handle == 0 return .None
+    .Some(Sample { handle = handle })
+}
+
+/// The tags of a stream or a file, by GStreamer tag name such as "title" or "image".
+@concurrent.Transferable()
+struct TagList {
+    handle u64
+
+    fn Clone(self) TagList {
+        // SAFETY: the handle is live while self is.
+        unsafe { return TagList { handle = gstMiniRef(self.handle) } }
+    }
+
+    /// The names of the tags in the list.
+    fn Names(self) texts.List {
+        var names = texts.NewList()
+        // SAFETY: the handle is live; every name is copied at once.
+        unsafe {
+            const count = gstTagsCount(self.handle)
+            var index i32 = 0
+            while index < count {
+                names.Append(texts.TextFromPointer(gstTagsName(self.handle, index)))
+                index += 1
+            }
+        }
+        names
+    }
+
+    /// How many values tag has.
+    fn Count(self, tag String) i32 {
+        const native = texts.NewCText(tag)
+        // SAFETY: the handle is live and the text outlives the call.
+        unsafe { return gstTagsValues(self.handle, native.Pointer()) }
+    }
+
+    /// The first value of tag as text; numbers and dates are spelled out.
+    fn Text(self, tag String) Option<String> {
+        self.TextAt(tag, 0)
+    }
+
+    fn TextAt(self, tag String, index i32) Option<String> {
+        const native = texts.NewCText(tag)
+        // SAFETY: the handle is live and the text outlives the call.
+        unsafe { return takeNativeText(gstTagsText(self.handle, native.Pointer(), index)) }
+    }
+
+    /// A picture or attachment of the list.
+    fn Sample(self, tag String, index i32) Option<Sample> {
+        const native = texts.NewCText(tag)
+        // SAFETY: the handle is live; the result carries its own reference.
+        unsafe { return sampleOf(gstTagsSample(self.handle, native.Pointer(), index)) }
+    }
+
+    fn drop(&self) void {
+        // SAFETY: each handle holds one reference, given back once here.
+        unsafe { gstMiniUnref(self.handle) }
+        self.handle = 0
+    }
+}
+
+fn tagListOf(handle u64) Option<TagList> {
+    if handle == 0 return .None
+    .Some(TagList { handle = handle })
+}
