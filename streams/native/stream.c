@@ -35,6 +35,7 @@ typedef struct {
 
 typedef struct stream {
     atomic_int owners;
+    atomic_int waiting;
     pthread_mutex_t lock;
     int kind;
     int input;
@@ -272,6 +273,9 @@ static void drop_descriptors(stream *s) {
     int input = s->input;
     int output = s->output;
     s->input = s->output = -1;
+    if (s->kind == KIND_SOCKET && input >= 0 && atomic_load(&s->waiting) > 0) {
+        shutdown(input, SHUT_RDWR);
+    }
     if (input >= 0) {
         close(input);
     }
@@ -695,6 +699,14 @@ int32_t sinty_streams_descriptor(uint64_t handle, int32_t output) {
         s = of(s->base);
     }
     return output ? s->output : s->input;
+}
+
+void sinty_streams_waiting(uint64_t handle, int32_t change) {
+    stream *s = of(handle);
+    while (s->base != 0) {
+        s = of(s->base);
+    }
+    atomic_fetch_add(&s->waiting, change);
 }
 
 int32_t sinty_streams_code(uint64_t handle) { return of(handle)->code; }

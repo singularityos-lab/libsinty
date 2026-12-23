@@ -3,6 +3,7 @@ package sinty.streams
 import sinty.cells
 import sinty.fibers
 import sinty.values
+import sit
 import std.shared
 import std.text
 
@@ -293,11 +294,11 @@ fn UnixAddress(path String) Address { Address { Host = "" Port = 0 Path = text.C
 
 fn NoAddress() Address { UnixAddress("") }
 
-/// Opens connections, giving up after some seconds; 0 waits for ever.
 struct clientOptions {
     patience u32
 }
 
+/// Opens connections, giving up after some seconds; 0 waits for ever.
 struct SocketClient {
     options cells.Cell<clientOptions>
 
@@ -383,12 +384,20 @@ fn resolveAddresses(host String, port u16) u64 {
     fibers.InWorker<u64>(fn() u64 capture($name, port) { addressesResolve(name, port) })
 }
 
+struct serving {
+    watch u32
+    timer u32
+}
+
 /// Waits for connections. Clones are the same listener.
 struct SocketListener {
     handle u64
     ending Cancellable
+    sources cells.Cell<serving>
 
-    fn Clone(self) SocketListener { SocketListener { handle = streamRetain(self.handle) ending = self.ending.Clone() } }
+    fn Clone(self) SocketListener {
+        SocketListener { handle = streamRetain(self.handle) ending = self.ending.Clone() sources = self.sources.Clone() }
+    }
 
     fn Same(self, other SocketListener) bool { self.handle == other.handle }
 
@@ -414,34 +423,71 @@ struct SocketListener {
     }
 
     /// Hands every connection to a function, each in work of its own, until the listener is stopped.
-    fn Serve(self, $incoming fn(IOStream) void) void {
+    fn Serve(self, $incoming fn(IOStream) void) void { self.serve(shared.New<fn(IOStream) void>($incoming)) }
+
+    fn serve(self, share shared.Shared<fn(IOStream) void>) void {
+        const listening = streamDescriptor(self.handle, 0)
+        if self.ending.IsCancelled() || listening < 0 return
         const mine = self.Clone()
-        const share = shared.New<fn(IOStream) void>($incoming)
-        fibers.Start(fn() void capture($mine, $share) {
-            while true {
-                const connection = mine.Accept(NoCancellable()) else fault {
-                    if fault.Matches("GLib.IOError.CANCELLED") break
-                    fibers.Sleep(100)
-                    continue
-                }
-                const each = share.Clone()
-                fibers.Start(fn() void capture($each, $connection) {
-                    each.With(fn(call fn(IOStream) void) void capture(connection) { call(connection) })
-                })
-            }
-        })
+        const each = share.Clone()
+        const watch = sit.AddFd(
+            sit.PriorityDefault(),
+            listening,
+            readable(),
+            fn(_ready u32) bool capture($mine, $each) { mine.takeNext(each) }
+        )
+        self.sources.Edit(fn(&held serving) void capture(watch) { held.watch = watch })
     }
 
-    /// Stops listening and frees the address.
+    fn takeNext(self, share shared.Shared<fn(IOStream) void>) bool {
+        if self.ending.IsCancelled() return false
+        var code = 0
+        const descriptor = socketAccept(streamDescriptor(self.handle, 0), &code)
+        if descriptor >= 0 {
+            hand(share, ConnectionFromDescriptor(descriptor))
+            return !self.ending.IsCancelled()
+        }
+        if code <= 0 return true
+        self.serveLater(share)
+        false
+    }
+
+    fn serveLater(self, share shared.Shared<fn(IOStream) void>) void {
+        const mine = self.Clone()
+        const each = share.Clone()
+        const timer = sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture($mine, $each) {
+            mine.serve(each)
+            false
+        })
+        self.sources.Edit(fn(&held serving) void capture(timer) { held.timer = timer })
+    }
+
+    /// Stops listening at once and frees the address.
     fn Stop(self) void {
         self.ending.Cancel()
+        const watch = cells.Read(self.sources, fn(held serving) u32 { held.watch })
+        const timer = cells.Read(self.sources, fn(held serving) u32 { held.timer })
+        self.sources.Edit(fn(&held serving) void { held = serving { watch = 0 timer = 0 } })
+        discard sit.RemoveSource(watch)
+        discard sit.RemoveSource(timer)
         discard streamClose(self.handle, 1, 1)
     }
 
     fn drop(&self) void { streamRelease(self.handle) }
 }
 
-fn NoSocketListener() SocketListener { SocketListener { handle = 0 ending = NoCancellable() } }
+fn hand(share shared.Shared<fn(IOStream) void>, $connection IOStream) void {
+    const each = share.Clone()
+    fibers.Start(fn() void capture($each, $connection) {
+        each.With(fn(call fn(IOStream) void) void capture(connection) { call(connection) })
+    })
+}
+
+fn noSources() cells.Cell<serving> { cells.NewCell(serving { watch = 0 timer = 0 }) }
+
+fn NoSocketListener() SocketListener {
+    SocketListener { handle = 0 ending = NoCancellable() sources = noSources() }
+}
 
 fn listen(found u64) Result<SocketListener, values.Fault> {
     if addressesCount(found) == 0 {
@@ -453,7 +499,9 @@ fn listen(found u64) Result<SocketListener, values.Fault> {
     const descriptor = addressesListen(found, &code)
     addressesFree(found)
     if descriptor < 0 return .Err(systemFault(code, "Error binding to address"))
-    .Ok(SocketListener { handle = streamAdopt(descriptor, descriptor, 1) ending = NewCancellable() })
+    .Ok(
+        SocketListener { handle = streamAdopt(descriptor, descriptor, 1) ending = NewCancellable() sources = noSources() }
+    )
 }
 
 /// Returns a port of this computer that nothing uses now.
