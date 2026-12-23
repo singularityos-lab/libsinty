@@ -1,0 +1,518 @@
+package sinty.sharinghost
+
+import sinty
+import sinty.collections as col
+import sit
+import std.bytes
+import std.format
+import texts
+
+extern c fn netListen(address *const u8, port u16, actual *u16, failure **u8) i32 as rd_net_listen
+extern c fn netAccept(fd i32, peer **u8) i32 as rd_net_accept
+extern c fn netIsStream(fd i32) bool as rd_net_is_stream
+extern c fn netClose(fd i32) i32 as close
+extern c fn credentialsNew(cert *const u8, key *const u8, failure **u8) *void as rd_credentials_new
+extern c fn credentialsFree(credentials *void) void as rd_credentials_free
+extern c fn credentialsFingerprint(credentials *void) *u8 as rd_credentials_fingerprint
+extern c fn streamNew(fd i32) *void as rd_stream_new
+extern c fn streamFd(stream *void) i32 as rd_stream_fd
+extern c fn streamStartTls(stream *void, credentials *void) bool as rd_stream_start_tls
+extern c fn streamHandshake(stream *void) i32 as rd_stream_handshake
+extern c fn streamWantsWrite(stream *void) bool as rd_stream_wants_write
+extern c fn streamPending(stream *void) usize as rd_stream_pending
+extern c fn streamRead(stream *void, data *u8, size usize) isize as rd_stream_read
+extern c fn streamWrite(stream *void, data *const u8, size usize) isize as rd_stream_write
+extern c fn streamFree(stream *void) void as rd_stream_free
+extern c fn bufferNew(size usize) *void as malloc
+extern c fn bufferFree(buffer *void) void as free
+
+fn noText() *u8 {
+    // SAFETY: the null pointer only fills a result slot until the call writes it.
+    unsafe { return null<*u8>() }
+}
+
+fn readSize() usize { 65536 }
+
+fn pollIn() u32 { 1 }
+
+fn pollOut() u32 { 4 }
+
+/// The certificate and key a server shows to its clients.
+struct Credentials {
+    pointer *void
+    /// Holds the SHA-256 of the certificate, in pairs of digits split by colons.
+    Fingerprint String
+
+    fn drop(&self) void {
+        // SAFETY: the pointer came from credentialsNew and this value is its only owner.
+        unsafe { credentialsFree(self.pointer) }
+    }
+}
+
+/// Reads a certificate and its key from PEM files.
+fn LoadCredentials(certificate String, key String) Result<own Credentials, String> {
+    const cert = texts.NewCText(certificate)
+    const secret = texts.NewCText(key)
+    var failure = noText()
+    // SAFETY: both paths and the failure slot live through the call; returned texts are owned by the caller.
+    unsafe {
+        const pointer = credentialsNew(cert.Pointer(), secret.Pointer(), addressOf(failure))
+        if isNull(pointer) return .Err(texts.TextFromMalloc(failure))
+        return .Ok(own Credentials { pointer = pointer Fingerprint = texts.TextFromMalloc(credentialsFingerprint(pointer)) })
+    }
+}
+
+/// Listens for connections until it is closed.
+struct Listener {
+    fd i32
+    watch u32
+    /// Holds the port that was really taken.
+    Port u32
+
+    /// Stops listening.
+    fn Close(self) void {
+        discard sit.RemoveSource(self.watch)
+        // SAFETY: the descriptor belongs to this listener and its watch has ended.
+        unsafe { discard netClose(self.fd) }
+    }
+}
+
+/// Listens on an address, or on every address when it is empty; the handler gets each connection and where it comes from.
+fn Listen(address String, port u32, $incoming fn(Stream, String) void) Result<Listener, String> {
+    const place = texts.NewCText(address)
+    const wanted = u16.From(port) else { return .Err("invalid port") }
+    var actual u16 = 0
+    var failure = noText()
+    var fd i32 = -1
+    var problem = ""
+    // SAFETY: the address and both result slots live through the call.
+    unsafe {
+        fd = netListen(place.Pointer(), wanted, addressOf(actual), addressOf(failure))
+        if fd < 0 { problem = texts.TextFromMalloc(failure) }
+    }
+    if fd < 0 return .Err(problem)
+    const watch = sit.AddFd(sit.PriorityDefault(), fd, pollIn(), fn(condition u32) bool capture(fd, $incoming) {
+        discard condition
+        acceptWaiting(fd, incoming)
+        true
+    })
+    .Ok(Listener { fd = fd watch = watch Port = u32.From(actual) })
+}
+
+fn acceptWaiting(fd i32, incoming fn(Stream, String) void) void {
+    while true {
+        var peer = noText()
+        var taken i32 = -1
+        var name = ""
+        // SAFETY: the listening descriptor is open while its watch runs; the peer text is owned here.
+        unsafe {
+            taken = netAccept(fd, addressOf(peer))
+            if taken >= 0 { name = texts.TextFromMalloc(peer) }
+        }
+        if taken < 0 return
+        incoming(NewStream(taken), name)
+    }
+}
+
+/// Tells whether a descriptor is a connected stream socket.
+fn IsStreamSocket(fd i32) bool {
+    // SAFETY: only options of the descriptor are read.
+    unsafe { return netIsStream(fd) }
+}
+
+struct streamState {
+    pointer *void
+    reading u32
+    writing u32
+    paused bool
+    greeting bool
+    closing bool
+    output col.Vec<own bytes.Bytes>
+    queued u64
+    data Option<fn(bytes.Bytes) void>
+    closed Option<fn() void>
+    greeted Option<fn(bool) void>
+    drained Option<fn() void>
+}
+
+@threadlocal
+var streams col.Map<streamState> = col.NewMap<streamState>()
+
+/// A connection that is read and written without waiting, plain at first and with TLS after StartTls.
+struct Stream {
+    id u64
+
+    fn key(self) String { format.U64(self.id) }
+
+    fn again(self) Stream { Stream { id = self.id } }
+
+    /// Tells whether the connection is still open.
+    fn IsOpen(self) bool {
+        const key = self.key()
+        streams.With(fn(table col.Map<streamState>) bool capture(key) { table.Has(key) })
+    }
+
+    fn change(self, apply fn(&streamState) void) void {
+        const key = self.key()
+        streams.Edit(fn(&table col.Map<streamState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Sets what happens with the bytes that arrive, and when the other side goes away.
+    fn OnData(self, $data fn(bytes.Bytes) void, $closed fn() void) void {
+        var first Option<fn(bytes.Bytes) void> = .Some(data)
+        var second Option<fn() void> = .Some(closed)
+        self.change(fn(&state streamState) void capture(&first, &second) {
+            state.data = replace first with .None
+            state.closed = replace second with .None
+        })
+        self.watchInput()
+    }
+
+    /// Stops reading until Resume.
+    fn Pause(self) void {
+        var watch u32 = 0
+        self.change(fn(&state streamState) void capture(&watch) {
+            state.paused = true
+            watch = state.reading
+            state.reading = 0
+        })
+        if watch != 0 { discard sit.RemoveSource(watch) }
+    }
+
+    /// Reads again after Pause.
+    fn Resume(self) void {
+        self.change(fn(&state streamState) void { state.paused = false })
+        self.watchInput()
+        const stream = self.again()
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture(stream) {
+            stream.readReady()
+            false
+        })
+    }
+
+    fn watchInput(self) void {
+        const stream = self.again()
+        self.change(fn(&state streamState) void capture(stream) {
+            if state.paused || state.closing || state.reading != 0 return
+            // SAFETY: the stream is open while its state is in the table.
+            unsafe {
+                const fd = streamFd(state.pointer)
+                state.reading = sit.AddFd(sit.PriorityDefault(), fd, pollIn(), fn(condition u32) bool capture(stream) {
+                    discard condition
+                    stream.inputReady()
+                })
+            }
+        })
+    }
+
+    fn watchOutput(self) void {
+        const stream = self.again()
+        self.change(fn(&state streamState) void capture(stream) {
+            if state.writing != 0 return
+            // SAFETY: the stream is open while its state is in the table.
+            unsafe {
+                const fd = streamFd(state.pointer)
+                state.writing = sit.AddFd(sit.PriorityDefault(), fd, pollOut(), fn(condition u32) bool capture(stream) {
+                    discard condition
+                    stream.outputReady()
+                })
+            }
+        })
+    }
+
+    fn inputReady(self) bool {
+        if self.isGreeting() {
+            self.greet()
+        } else {
+            self.readReady()
+        }
+        self.watches(true)
+    }
+
+    fn outputReady(self) bool {
+        if self.isGreeting() {
+            self.greet()
+            const waits = self.isGreeting() && self.wantsWrite()
+            if !waits { self.forgetOutput() }
+            return waits
+        }
+        const more = self.flush()
+        if !more { self.forgetOutput() }
+        more
+    }
+
+    fn forgetOutput(self) void { self.change(fn(&state streamState) void { state.writing = 0 }) }
+
+    fn watches(self, input bool) bool {
+        var held = false
+        self.change(fn(&state streamState) void capture(input, &held) {
+            held = if input { state.reading != 0 } else { state.writing != 0 }
+        })
+        held
+    }
+
+    fn isGreeting(self) bool {
+        var held = false
+        self.change(fn(&state streamState) void capture(&held) { held = state.greeting })
+        held
+    }
+
+    fn wantsWrite(self) bool {
+        var wanted = false
+        self.change(fn(&state streamState) void capture(&wanted) {
+            // SAFETY: the stream is open while its state is in the table.
+            unsafe { wanted = streamWantsWrite(state.pointer) }
+        })
+        wanted
+    }
+
+    fn readReady(self) void {
+        while true {
+            var result isize = -1
+            var chunk Option<own bytes.Bytes> = .None
+            var open = false
+            self.change(fn(&state streamState) void capture(&result, &chunk, &open) {
+                if state.paused || state.closing || state.data.IsNone() return
+                open = true
+                // SAFETY: the buffer holds readSize bytes and only the bytes read are copied from it.
+                unsafe {
+                    const memory = bufferNew(readSize())
+                    const buffer = pointerCast<*u8>(memory)
+                    result = streamRead(state.pointer, buffer, readSize())
+                    if result > 0 {
+                        const size = u64.From(result) else { 0 }
+                        match bytes.CopyFromRaw(pointerCast<*const u8>(buffer), size) {
+                            Ok(copied): { chunk = .Some(copied) }
+                            Err(_): { result = -2 }
+                        }
+                    }
+                    bufferFree(memory)
+                }
+            })
+            if !open || result == -1 return
+            if result <= 0 {
+                self.fail()
+                return
+            }
+            const arrived = replace chunk with .None else { return }
+            self.deliver(arrived)
+        }
+    }
+
+    fn deliver(self, chunk bytes.Bytes) void {
+        var taken Option<fn(bytes.Bytes) void> = .None
+        self.change(fn(&state streamState) void capture(&taken) { taken = replace state.data with .None })
+        match replace taken with .None {
+            Some(run): {
+                run(chunk)
+                var back Option<fn(bytes.Bytes) void> = .Some(run)
+                self.change(fn(&state streamState) void capture(&back) {
+                    if state.data.IsNone() { state.data = replace back with .None }
+                })
+            }
+            None: {}
+        }
+    }
+
+    /// Queues bytes for the other side.
+    fn Write(self, data bytes.Bytes) void {
+        const copied = data.Copy() else { return }
+        const size = data.Len() else { 0 }
+        var pending Option<own bytes.Bytes> = .Some(copied)
+        self.change(fn(&state streamState) void capture(size, &pending) {
+            if state.closing return
+            state.queued += size
+            match replace pending with .None {
+                Some(chunk): state.output.Push($chunk)
+                None: {}
+            }
+        })
+        if self.isGreeting() return
+        if self.flush() { self.watchOutput() }
+    }
+
+    /// Counts the bytes that still wait to be sent.
+    fn Queued(self) u64 {
+        var total u64 = 0
+        self.change(fn(&state streamState) void capture(&total) {
+            total = state.queued + 0
+        })
+        total
+    }
+
+    /// Runs once everything queued has been sent.
+    fn OnDrained(self, $done fn() void) void {
+        if self.Queued() == 0 {
+            discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture($done) {
+                done()
+                false
+            })
+            return
+        }
+        var pending Option<fn() void> = .Some(done)
+        self.change(fn(&state streamState) void capture(&pending) { state.drained = replace pending with .None })
+    }
+
+    /// Sends what the socket takes now; true when some bytes still wait.
+    fn flush(self) bool {
+        while true {
+            var result isize = -1
+            var left = false
+            self.change(fn(&state streamState) void capture(&result, &left) {
+                if state.output.Len() == 0 return
+                left = true
+                sendFirst(&state, &result)
+            })
+            if !left {
+                self.finishOutput()
+                return false
+            }
+            if result == -1 return true
+            if result <= 0 {
+                self.fail()
+                return false
+            }
+        }
+        false
+    }
+
+    fn finishOutput(self) void {
+        var done Option<fn() void> = .None
+        var closing = false
+        self.change(fn(&state streamState) void capture(&done, &closing) {
+            done = replace state.drained with .None
+            closing = state.closing
+        })
+        match replace done with .None {
+            Some(run): run()
+            None: {}
+        }
+        if closing { self.Close() }
+    }
+
+    /// Starts the TLS handshake as the server; the answer tells whether it worked. Reading has to be paused before the client is told to start.
+    fn StartTls(self, credentials Credentials, $done fn(bool) void) void {
+        var started = false
+        var pending Option<fn(bool) void> = .Some(done)
+        const pointer = credentials.pointer
+        self.change(fn(&state streamState) void capture(pointer, &started, &pending) {
+            // SAFETY: the stream and the credentials are alive; the stream keeps its own reference to them.
+            unsafe { started = streamStartTls(state.pointer, pointer) }
+            state.greeting = started
+            state.greeted = replace pending with .None
+            state.paused = false
+        })
+        if !started {
+            self.finishGreeting(false)
+            return
+        }
+        self.watchInput()
+        self.greet()
+    }
+
+    fn greet(self) void {
+        var result i32 = -2
+        self.change(fn(&state streamState) void capture(&result) {
+            // SAFETY: the stream is open and has a TLS session while it is greeting.
+            unsafe { result = streamHandshake(state.pointer) }
+        })
+        if result == -1 {
+            if self.wantsWrite() { self.watchOutput() }
+            return
+        }
+        self.finishGreeting(result == 1)
+    }
+
+    fn finishGreeting(self, worked bool) void {
+        var done Option<fn(bool) void> = .None
+        self.change(fn(&state streamState) void capture(&done) {
+            state.greeting = false
+            done = replace state.greeted with .None
+        })
+        match replace done with .None {
+            Some(run): run(worked)
+            None: {}
+        }
+        if !worked {
+            self.fail()
+            return
+        }
+        self.readReady()
+        if self.IsOpen() && self.flush() { self.watchOutput() }
+    }
+
+    fn fail(self) void {
+        var gone Option<fn() void> = .None
+        self.change(fn(&state streamState) void capture(&gone) { gone = replace state.closed with .None })
+        self.Close()
+        match replace gone with .None {
+            Some(run): run()
+            None: {}
+        }
+    }
+
+    /// Closes the connection once everything queued has been sent.
+    fn CloseAfterOutput(self) void {
+        self.Pause()
+        self.change(fn(&state streamState) void { state.closing = true })
+        if self.flush() { self.watchOutput() }
+    }
+
+    /// Closes the connection now, without calling the closed handler.
+    fn Close(self) void {
+        const key = self.key()
+        const removed = streams.Edit(fn(&table col.Map<streamState>) Option<streamState> capture(key) { table.Remove(key) })
+        const state = removed else { return }
+        if state.reading != 0 { discard sit.RemoveSource(state.reading) }
+        if state.writing != 0 { discard sit.RemoveSource(state.writing) }
+        // SAFETY: the state left the table, so nothing reaches the stream after this.
+        unsafe { streamFree(state.pointer) }
+    }
+}
+
+fn sendFirst(&state streamState, &result isize) void {
+    const chunk = state.output.RemoveAt(0)
+    const size = chunk.Len() else { 0 }
+    if size == 0 {
+        result = 1
+        return
+    }
+    var sent isize = -2
+    const room = usize.From(size)
+    // SAFETY: the buffer holds the whole chunk and is released before leaving; TLS keeps its own copy of unsent records.
+    unsafe {
+        const memory = bufferNew(room)
+        const buffer = pointerCast<*u8>(memory)
+        match chunk.CopyToRaw(buffer, size) {
+            Ok: { sent = streamWrite(state.pointer, pointerCast<*const u8>(buffer), room) }
+            Err(_): {}
+        }
+        bufferFree(memory)
+    }
+    result = sent
+    if sent < 0 {
+        state.output.Insert(0, $chunk)
+        return
+    }
+    const done = u64.From(sent) else { 0 }
+    state.queued -= done
+    if done >= size return
+    const rest = chunk.Slice(done, size) else { return }
+    state.output.Insert(0, $rest)
+}
+
+/// Takes over a connected socket.
+fn NewStream(fd i32) Stream {
+    const stream = Stream { id = sinty.NewStateId() }
+    const key = stream.key()
+    streams.Edit(fn(&table col.Map<streamState>) void capture(key, fd) {
+        // SAFETY: the descriptor is a connected socket that the stream owns from here on.
+        unsafe {
+            table.Set(key, streamState {
+                pointer = streamNew(fd) reading = 0 writing = 0 paused = false greeting = false closing = false
+                output = col.NewVec<own bytes.Bytes>() queued = 0 data = .None closed = .None greeted = .None drained = .None
+            })
+        }
+    })
+    stream
+}

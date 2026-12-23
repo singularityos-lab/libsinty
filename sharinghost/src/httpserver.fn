@@ -1,0 +1,854 @@
+package sinty.sharinghost
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+extern c fn fileOpen(path *const u8, size *u64) i32 as rd_file_open
+extern c fn fileRead(fd i32, data *u8, size usize, offset u64) isize as rd_file_read
+
+fn headLimit() u64 { 65536 }
+
+fn fileChunk() u64 { 262144 }
+
+struct serverState {
+    listener Option<Listener>
+    credentials Option<own Credentials>
+    realm String
+    connections texts.List
+    allowed Option<fn(Exchange) bool>
+    started Option<fn(Exchange) void>
+    request Option<fn(Exchange) void>
+    finished Option<fn(Exchange) void>
+}
+
+enum readPhase {
+    Head
+    Body
+    ChunkSize
+    ChunkEnd
+    Trailer
+    Answer
+}
+
+struct connectionState {
+    stream Stream
+    server u64
+    peer String
+    input own bytes.Bytes
+    phase readPhase
+    left u64
+    exchange u64
+}
+
+struct exchangeState {
+    connection u64
+    server u64
+    peer String
+    method String
+    target String
+    version String
+    headers col.Map<String>
+    keep bool
+    chunked bool
+    length u64
+    refused bool
+    body col.Vec<own bytes.Bytes>
+    chunk Option<fn(bytes.Bytes) void>
+    status i32
+    reason String
+    reply col.Map<String>
+    answer Option<own bytes.Bytes>
+    file String
+    held bool
+    sent bool
+    complete bool
+}
+
+@threadlocal
+var servers col.Map<serverState> = col.NewMap<serverState>()
+
+@threadlocal
+var connections col.Map<connectionState> = col.NewMap<connectionState>()
+
+@threadlocal
+var exchanges col.Map<exchangeState> = col.NewMap<exchangeState>()
+
+/// One request and the answer to it.
+struct Exchange {
+    id u64
+
+    /// Returns the number that tells this exchange from the others.
+    fn Id(self) u64 { self.id }
+
+    fn key(self) String { format.U64(self.id) }
+
+    fn change(self, apply fn(&exchangeState) void) void {
+        const key = self.key()
+        exchanges.Edit(fn(&table col.Map<exchangeState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn read(self, visit fn(exchangeState) String) String {
+        var found = ""
+        const key = self.key()
+        exchanges.With(fn(table col.Map<exchangeState>) void capture(key, visit, &found) {
+            discard table.Visit(key, fn(state exchangeState) void capture(visit, &found) { found = visit(state) })
+        })
+        found
+    }
+
+    /// Returns the method, in capitals.
+    fn Method(self) String { self.read(fn(state exchangeState) String { text.Copy(state.method) }) }
+
+    /// Returns the address the client connects from.
+    fn Peer(self) String { self.read(fn(state exchangeState) String { text.Copy(state.peer) }) }
+
+    /// Returns the path as it was sent, still escaped and without the query.
+    fn Path(self) String {
+        const target = self.read(fn(state exchangeState) String { text.Copy(state.target) })
+        const end = firstOf(target, 63)
+        texts.Slice(target, 0, end)
+    }
+
+    /// Returns the query as it was sent, without the question mark.
+    fn Query(self) String {
+        const target = self.read(fn(state exchangeState) String { text.Copy(state.target) })
+        const start = firstOf(target, 63)
+        const length = text.ByteLen(target)
+        if start >= length { "" } else { texts.Slice(target, start + 1, length) }
+    }
+
+    /// Returns a header of the request, when it was sent.
+    fn Header(self, name String) Option<String> {
+        const wanted = texts.Lower(name)
+        var found Option<String> = .None
+        self.change(fn(&state exchangeState) void capture(wanted, &found) {
+            discard state.headers.Visit(wanted, fn(value String) void capture(&found) { found = .Some(text.Copy(value)) })
+        })
+        found
+    }
+
+    /// Takes the body in pieces as they arrive instead of gathering it; set it when the exchange starts.
+    fn OnChunk(self, $chunk fn(bytes.Bytes) void) void {
+        var pending Option<fn(bytes.Bytes) void> = .Some(chunk)
+        self.change(fn(&state exchangeState) void capture(&pending) { state.chunk = replace pending with .None })
+    }
+
+    /// Returns the body that was gathered.
+    fn Body(self) own bytes.Bytes {
+        var pieces = col.NewVec<own bytes.Bytes>()
+        self.change(fn(&state exchangeState) void capture(&pieces) {
+            pieces = replace state.body with col.NewVec<own bytes.Bytes>()
+        })
+        const whole = joinPieces(&pieces)
+        const kept = whole.Copy() else { bytes.FromText("") }
+        var pending Option<own bytes.Bytes> = .Some(kept)
+        self.change(fn(&state exchangeState) void capture(&pending) {
+            match replace pending with .None {
+                Some(piece): state.body.Push($piece)
+                None: {}
+            }
+        })
+        whole
+    }
+
+    /// Sets the status of the answer; an empty reason takes the usual one.
+    fn SetStatus(self, status i32, reason String) void {
+        const why = if reason == "" { StatusReason(status) } else { text.Copy(reason) }
+        self.change(fn(&state exchangeState) void capture(status, why) {
+            state.status = status
+            state.reason = text.Copy(why)
+        })
+    }
+
+    /// Returns the status set so far.
+    fn Status(self) i32 {
+        var status i32 = 0
+        self.change(fn(&state exchangeState) void capture(&status) { status = state.status })
+        status
+    }
+
+    /// Sets a header of the answer.
+    fn SetHeader(self, name String, value String) void {
+        self.change(fn(&state exchangeState) void capture(name, value) { state.reply.Set(text.Copy(name), text.Copy(value)) })
+    }
+
+    /// Sets the body of the answer and its type.
+    fn SetResponse(self, kind String, data bytes.Bytes) void {
+        const copied = data.Copy() else { return }
+        var pending Option<own bytes.Bytes> = .Some(copied)
+        self.change(fn(&state exchangeState) void capture(kind, &pending) {
+            state.reply.Set("Content-Type", text.Copy(kind))
+            state.answer = replace pending with .None
+            state.file = ""
+        })
+    }
+
+    /// Answers with the contents of a file.
+    fn SetFile(self, kind String, path String) void {
+        self.change(fn(&state exchangeState) void capture(kind, path) {
+            if !text.Equal(kind, "") { state.reply.Set("Content-Type", text.Copy(kind)) }
+            state.answer = .None
+            state.file = text.Copy(path)
+        })
+    }
+
+    /// Keeps the answer back until Respond, for work that takes time.
+    fn Hold(self) void { self.change(fn(&state exchangeState) void { state.held = true }) }
+
+    /// Tells whether the client still waits for the answer.
+    fn IsOpen(self) bool {
+        const key = self.key()
+        exchanges.With(fn(table col.Map<exchangeState>) bool capture(key) { table.Has(key) })
+    }
+
+    /// Sends the answer.
+    fn Respond(self) void {
+        self.change(fn(&state exchangeState) void { state.held = false })
+        sendAnswer(Exchange { id = self.id })
+    }
+}
+
+/// A server for HTTP/1.1, with TLS when it is given a certificate.
+struct HttpServer {
+    id u64
+
+    fn key(self) String { format.U64(self.id) }
+
+    fn change(self, apply fn(&serverState) void) void {
+        const key = self.key()
+        servers.Edit(fn(&table col.Map<serverState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    /// Sets the check that lets a request in; the others are told to give a name and password for the realm.
+    fn SetAuthorization(self, realm String, $allowed fn(Exchange) bool) void {
+        var pending Option<fn(Exchange) bool> = .Some(allowed)
+        self.change(fn(&state serverState) void capture(realm, &pending) {
+            state.realm = text.Copy(realm)
+            state.allowed = replace pending with .None
+        })
+    }
+
+    /// Runs when the headers of a request are in, before its body.
+    fn OnStarted(self, $run fn(Exchange) void) void {
+        var pending Option<fn(Exchange) void> = .Some(run)
+        self.change(fn(&state serverState) void capture(&pending) { state.started = replace pending with .None })
+    }
+
+    /// Runs when a request is complete; the answer goes out when it returns, unless it is held.
+    fn OnRequest(self, $run fn(Exchange) void) void {
+        var pending Option<fn(Exchange) void> = .Some(run)
+        self.change(fn(&state serverState) void capture(&pending) { state.request = replace pending with .None })
+    }
+
+    /// Runs when an exchange is over, also when the client went away in the middle.
+    fn OnFinished(self, $run fn(Exchange) void) void {
+        var pending Option<fn(Exchange) void> = .Some(run)
+        self.change(fn(&state serverState) void capture(&pending) { state.finished = replace pending with .None })
+    }
+
+    /// Listens on an address, or on every address when it is empty, and returns the port taken.
+    fn Listen(self, address String, port u32) Result<u32, String> {
+        const server = HttpServer { id = self.id }
+        const listener = Listen(address, port, fn(stream Stream, peer String) void capture(server) {
+            server.take(stream, peer)
+        }) else problem { return .Err(problem) }
+        const taken = listener.Port
+        self.change(fn(&state serverState) void capture(listener) { state.listener = .Some(listener) })
+        .Ok(taken)
+    }
+
+    /// Stops listening and closes every connection.
+    fn Close(self) void {
+        const key = self.key()
+        const removed = servers.Edit(fn(&table col.Map<serverState>) Option<serverState> capture(key) { table.Remove(key) })
+        const state = removed else { return }
+        match state.listener {
+            Some(listener): listener.Close()
+            None: {}
+        }
+        var index = 0
+        while index < state.connections.Len() {
+            dropConnection(state.connections.At(index))
+            index += 1
+        }
+    }
+
+    fn take(self, stream Stream, peer String) void {
+        const id = sinty.NewStateId()
+        const key = format.U64(id)
+        const server = self.id
+        connections.Edit(fn(&table col.Map<connectionState>) void capture(key, stream, peer, server) {
+            table.Set(key, connectionState {
+                stream = stream server = server peer = text.Copy(peer) input = bytes.FromText("") phase = .Head left = 0 exchange = 0
+            })
+        })
+        var secure = false
+        self.change(fn(&state serverState) void capture(key, stream, &secure) {
+            state.connections.Append(text.Copy(key))
+            secure = startSecure(stream, state.credentials)
+        })
+        discard secure
+        stream.OnData(fn(chunk bytes.Bytes) void capture(id) { receive(id, chunk) },
+            fn() void capture($key) { dropConnection(key) })
+    }
+}
+
+fn startSecure(stream Stream, credentials Option<own Credentials>) bool {
+    match credentials {
+        Some(held): {
+            stream.StartTls(held, fn(worked bool) void { discard worked })
+            true
+        }
+        None: false
+    }
+}
+
+/// Makes a server; with credentials its connections use TLS.
+fn NewHttpServer($credentials Option<own Credentials>) HttpServer {
+    const server = HttpServer { id = sinty.NewStateId() }
+    const key = server.key()
+    var pending Option<own Credentials> = credentials
+    servers.Edit(fn(&table col.Map<serverState>) void capture(key, &pending) {
+        const held = replace pending with .None
+        table.Set(key, serverState {
+            listener = .None credentials = held realm = "" connections = texts.NewList()
+            allowed = .None started = .None request = .None finished = .None
+        })
+    })
+    server
+}
+
+/// Returns the usual words for a status.
+fn StatusReason(status i32) String {
+    if status == 100 { return "Continue" }
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 207 { return "Multi-Status" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 409 { return "Conflict" }
+    if status == 412 { return "Precondition Failed" }
+    if status == 413 { return "Request Entity Too Large" }
+    if status == 422 { return "Unprocessable Entity" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 503 { return "Service Unavailable" }
+    "Unknown"
+}
+
+fn firstOf(value String, wanted u64) u64 {
+    const length = text.ByteLen(value)
+    var at u64 = 0
+    while at < length && texts.ByteAt(value, at) != wanted { at += 1 }
+    at
+}
+
+fn byteCount(data bytes.Bytes) u64 {
+    const size = byteCount(data)
+    size
+}
+
+fn joinPieces(&pieces col.Vec<own bytes.Bytes>) own bytes.Bytes {
+    const builder = bytes.NewBuilder(1099511627776) else { return bytes.FromText("") }
+    var whole = builder
+    while pieces.Len() > 0 {
+        const piece = pieces.RemoveAt(0)
+        discard whole.Write(piece)
+    }
+    const result = whole.Finish() else { return bytes.FromText("") }
+    result
+}
+
+fn changeConnection(id u64, apply fn(&connectionState) void) void {
+    const key = format.U64(id)
+    connections.Edit(fn(&table col.Map<connectionState>) void capture(key, apply) { discard table.Edit(key, apply) })
+}
+
+fn phaseOf(id u64) Option<readPhase> {
+    var found Option<readPhase> = .None
+    changeConnection(id, fn(&state connectionState) void capture(&found) { found = .Some(state.phase) })
+    found
+}
+
+fn receive(id u64, chunk bytes.Bytes) void {
+    changeConnection(id, fn(&state connectionState) void capture(chunk) {
+        const builder = bytes.NewBuilder(1099511627776) else { return }
+        var whole = builder
+        discard whole.Write(state.input)
+        discard whole.Write(chunk)
+        const joined = whole.Finish() else { return }
+        state.input = joined
+    })
+    while advance(id) {}
+}
+
+/// Works on what has arrived; false when more bytes are needed first.
+fn advance(id u64) bool {
+    const phase = phaseOf(id) else { return false }
+    match phase {
+        Head: readHead(id)
+        Body: readBody(id)
+        ChunkSize: readChunkSize(id)
+        ChunkEnd: {
+            const line = takeLine(id) else { return false }
+            discard line
+            setPhase(id, .ChunkSize, 0)
+            true
+        }
+        Trailer: {
+            const line = takeLine(id) else { return false }
+            if line == "" { completeBody(id) }
+            true
+        }
+        Answer: false
+    }
+}
+
+fn setPhase(id u64, phase readPhase, left u64) void {
+    changeConnection(id, fn(&state connectionState) void capture(phase, left) {
+        state.phase = phase
+        state.left = left
+    })
+}
+
+fn takeInput(id u64, size u64) own bytes.Bytes {
+    var taken Option<own bytes.Bytes> = .None
+    changeConnection(id, fn(&state connectionState) void capture(size, &taken) {
+        const length = byteCount(state.input)
+        const first = state.input.Slice(0, size) else { return }
+        const rest = state.input.Slice(size, length) else { return }
+        taken = .Some(first)
+        state.input = rest
+    })
+    match replace taken with .None {
+        Some(data): data
+        None: bytes.FromText("")
+    }
+}
+
+/// Finds where the empty line after the headers ends, or a line ends.
+fn endOf(id u64, wholeHead bool) Option<u64> {
+    var found Option<u64> = .None
+    changeConnection(id, fn(&state connectionState) void capture(wholeHead, &found) {
+        const length = byteCount(state.input)
+        var at u64 = 0
+        var blank = true
+        while at < length {
+            const byte = state.input.At(at) else { 0 }
+            at += 1
+            if byte == 10 {
+                if !wholeHead || (blank && at > 2) {
+                    found = .Some(at)
+                    return
+                }
+                blank = true
+            }
+            if byte != 10 && byte != 13 { blank = false }
+        }
+    })
+    found
+}
+
+fn takeLine(id u64) Option<String> {
+    const end = endOf(id, false) else { return .None }
+    const line = takeInput(id, end).Text() else { "" }
+    .Some(texts.TrimSpace(line))
+}
+
+fn waitingInput(id u64) u64 {
+    var length u64 = 0
+    changeConnection(id, fn(&state connectionState) void capture(&length) { length = byteCount(state.input) })
+    length
+}
+
+fn readHead(id u64) bool {
+    const end = endOf(id, true) else {
+        if waitingInput(id) > headLimit() { dropConnection(format.U64(id)) }
+        return false
+    }
+    const head = takeInput(id, end).Text() else {
+        dropConnection(format.U64(id))
+        return false
+    }
+    const lines = texts.Split(texts.TrimSpace(head), 10)
+    const first = texts.Split(texts.TrimSpace(lines.At(0)), 32)
+    if first.Len() != 3 || !text.StartsWith(first.At(2), "HTTP/1.") {
+        dropConnection(format.U64(id))
+        return false
+    }
+    var headers = col.NewMap<String>()
+    var index = 1
+    while index < lines.Len() {
+        const line = texts.TrimSpace(lines.At(index))
+        const colon = firstOf(line, 58)
+        if colon < text.ByteLen(line) {
+            const name = texts.Lower(texts.Slice(line, 0, colon))
+            const value = texts.TrimSpace(texts.Slice(line, colon + 1, text.ByteLen(line)))
+            var before = ""
+            discard headers.Visit(name, fn(held String) void capture(&before) { before = held + ", " })
+            headers.Set(name, before + value)
+        }
+        index += 1
+    }
+    startExchange(id, text.Copy(first.At(0)), plainTarget(first.At(1)), text.Copy(first.At(2)), $headers)
+}
+
+/// Drops the scheme and host of a request that names the whole address.
+fn plainTarget(target String) String {
+    if !text.StartsWith(target, "http://") && !text.StartsWith(target, "https://") { return text.Copy(target) }
+    const length = text.ByteLen(target)
+    const host = texts.Slice(target, if text.StartsWith(target, "https://") { 8 } else { 7 }, length)
+    const start = firstOf(host, 47)
+    if start >= text.ByteLen(host) { "/" } else { texts.Slice(host, start, text.ByteLen(host)) }
+}
+
+fn headerValue(headers col.Map<String>, name String) String {
+    var found = ""
+    discard headers.Visit(name, fn(value String) void capture(&found) { found = text.Copy(value) })
+    found
+}
+
+fn startExchange(id u64, method String, target String, version String, $headers col.Map<String>) bool {
+    const connection = texts.Lower(headerValue(headers, "connection"))
+    const keep = if version == "HTTP/1.0" { text.Contains(connection, "keep-alive") } else { !text.Contains(connection, "close") }
+    const chunked = text.Contains(texts.Lower(headerValue(headers, "transfer-encoding")), "chunked")
+    const written = headerValue(headers, "content-length")
+    const length = texts.ParseUnsigned(written, 10, 64) else { 0 }
+    const expects = texts.Lower(headerValue(headers, "expect")) == "100-continue"
+    var server u64 = 0
+    var peer = ""
+    const exchange = Exchange { id = sinty.NewStateId() }
+    changeConnection(id, fn(&state connectionState) void capture(exchange, &server, &peer) {
+        server = state.server
+        peer = text.Copy(state.peer)
+        state.exchange = exchange.id
+    })
+    const key = exchange.key()
+    var given Option<col.Map<String>> = .Some(headers)
+    exchanges.Edit(fn(&table col.Map<exchangeState>) void capture(key, id, server, peer, method, target, version, keep, chunked, length, &given) {
+        const held = replace given with .None else { return }
+        table.Set(key, exchangeState {
+            connection = id server = server peer = text.Copy(peer) method = text.Copy(method) target = text.Copy(target)
+            version = text.Copy(version) headers = held keep = keep chunked = chunked length = length refused = false
+            body = col.NewVec<own bytes.Bytes>() chunk = .None status = 0 reason = "" reply = col.NewMap<String>()
+            answer = .None file = "" held = false sent = false complete = false
+        })
+    })
+    const allowed = authorize(server, exchange)
+    if !allowed {
+        exchange.change(fn(&state exchangeState) void { state.refused = true })
+        if expects && (chunked || length > 0) {
+            exchange.change(fn(&state exchangeState) void { state.keep = false })
+            setPhase(id, .Answer, 0)
+            refuse(server, exchange)
+            return false
+        }
+    } else {
+        runHandler(server, exchange, 0)
+        if expects && (chunked || length > 0) { writeText(id, "HTTP/1.1 100 Continue\r\n\r\n") }
+    }
+    if chunked {
+        setPhase(id, .ChunkSize, 0)
+        return true
+    }
+    if length == 0 {
+        completeBody(id)
+        return true
+    }
+    setPhase(id, .Body, length)
+    true
+}
+
+fn writeText(id u64, value String) void {
+    const stream = streamOf(id) else { return }
+    stream.Write(bytes.FromText(value))
+}
+
+fn streamOf(id u64) Option<Stream> {
+    var found Option<Stream> = .None
+    changeConnection(id, fn(&state connectionState) void capture(&found) { found = .Some(state.stream) })
+    found
+}
+
+fn exchangeOf(id u64) Exchange {
+    var exchange = Exchange { id = 0 }
+    changeConnection(id, fn(&state connectionState) void capture(&exchange) { exchange = Exchange { id = state.exchange } })
+    exchange
+}
+
+fn readBody(id u64) bool {
+    var left u64 = 0
+    changeConnection(id, fn(&state connectionState) void capture(&left) { left = state.left })
+    const waiting = waitingInput(id)
+    if waiting == 0 return false
+    const size = if waiting < left { waiting } else { left }
+    giveChunk(exchangeOf(id), takeInput(id, size))
+    if phaseOf(id).IsNone() return false
+    left -= size
+    const exchange = exchangeOf(id)
+    var chunked = false
+    exchange.change(fn(&state exchangeState) void capture(&chunked) { chunked = state.chunked })
+    if left > 0 {
+        setPhase(id, .Body, left)
+        return true
+    }
+    if chunked {
+        setPhase(id, .ChunkEnd, 0)
+        return true
+    }
+    completeBody(id)
+    true
+}
+
+fn readChunkSize(id u64) bool {
+    const line = takeLine(id) else { return false }
+    const digits = texts.TrimSpace(texts.Slice(line, 0, firstOf(line, 59)))
+    const size = texts.ParseUnsigned(digits, 16, 64) else {
+        dropConnection(format.U64(id))
+        return false
+    }
+    if size == 0 { setPhase(id, .Trailer, 0) } else { setPhase(id, .Body, size) }
+    true
+}
+
+fn giveChunk(exchange Exchange, $data own bytes.Bytes) void {
+    var taken Option<fn(bytes.Bytes) void> = .None
+    var pending Option<own bytes.Bytes> = .Some(data)
+    exchange.change(fn(&state exchangeState) void capture(&taken, &pending) {
+        if state.refused { return }
+        if state.chunk.IsNone() {
+            match replace pending with .None {
+                Some(piece): state.body.Push($piece)
+                None: {}
+            }
+            return
+        }
+        taken = replace state.chunk with .None
+    })
+    const run = replace taken with .None else { return }
+    const piece = replace pending with .None else { return }
+    run(piece)
+    var back Option<fn(bytes.Bytes) void> = .Some(run)
+    exchange.change(fn(&state exchangeState) void capture(&back) { state.chunk = replace back with .None })
+}
+
+fn completeBody(id u64) void {
+    setPhase(id, .Answer, 0)
+    const exchange = exchangeOf(id)
+    var server u64 = 0
+    var refused = false
+    exchange.change(fn(&state exchangeState) void capture(&server, &refused) {
+        state.complete = true
+        server = state.server
+        refused = state.refused
+    })
+    if refused {
+        refuse(server, exchange)
+        return
+    }
+    runHandler(server, exchange, 1)
+    var held = false
+    exchange.change(fn(&state exchangeState) void capture(&held) { held = state.held })
+    if !held { sendAnswer(exchange) }
+}
+
+fn refuse(server u64, exchange Exchange) void {
+    var realm = ""
+    HttpServer { id = server }.change(fn(&state serverState) void capture(&realm) { realm = text.Copy(state.realm) })
+    exchange.SetStatus(401, "")
+    exchange.SetHeader("WWW-Authenticate", "Basic realm=\"" + realm + "\", charset=\"UTF-8\"")
+    sendAnswer(exchange)
+}
+
+fn authorize(server u64, exchange Exchange) bool {
+    var check Option<fn(Exchange) bool> = .None
+    const owner = HttpServer { id = server }
+    owner.change(fn(&state serverState) void capture(&check) { check = replace state.allowed with .None })
+    const run = replace check with .None else { return true }
+    const allowed = run(exchange)
+    var back Option<fn(Exchange) bool> = .Some(run)
+    owner.change(fn(&state serverState) void capture(&back) {
+        if state.allowed.IsNone() { state.allowed = replace back with .None }
+    })
+    allowed
+}
+
+/// Runs the handler for a moment of an exchange: 0 started, 1 complete, 2 over.
+fn runHandler(server u64, exchange Exchange, moment i32) void {
+    var taken Option<fn(Exchange) void> = .None
+    const owner = HttpServer { id = server }
+    owner.change(fn(&state serverState) void capture(moment, &taken) {
+        if moment == 0 { taken = replace state.started with .None }
+        if moment == 1 { taken = replace state.request with .None }
+        if moment == 2 { taken = replace state.finished with .None }
+    })
+    const run = replace taken with .None else { return }
+    run(exchange)
+    var back Option<fn(Exchange) void> = .Some(run)
+    owner.change(fn(&state serverState) void capture(moment, &back) {
+        if moment == 0 && state.started.IsNone() { state.started = replace back with .None }
+        if moment == 1 && state.request.IsNone() { state.request = replace back with .None }
+        if moment == 2 && state.finished.IsNone() { state.finished = replace back with .None }
+    })
+}
+
+fn joinAnswer($answer Option<own bytes.Bytes>) own bytes.Bytes {
+    match answer {
+        Some(data): data
+        None: bytes.FromText("")
+    }
+}
+
+fn httpDate() String {
+    const now = gio.NewDateTimeNowUtc() else { return "" }
+    const written = now.Format("%a, %d %b %Y %H:%M:%S GMT") else { return "" }
+    written
+}
+
+fn sendAnswer(exchange Exchange) void {
+    var connection u64 = 0
+    var head = ""
+    var body Option<own bytes.Bytes> = .None
+    var file = ""
+    var keep = false
+    var ready = false
+    var bare = false
+    var given = false
+    exchange.change(fn(&state exchangeState) void capture(&connection, &head, &body, &file, &keep, &ready, &bare, &given) {
+        if state.sent { return }
+        state.sent = true
+        ready = true
+        connection = state.connection
+        keep = state.keep
+        bare = state.method == "HEAD"
+        file = text.Copy(state.file)
+        body = replace state.answer with .None
+        if state.status == 0 {
+            state.status = 500
+            state.reason = StatusReason(500)
+        }
+        head = "HTTP/1.1 " + format.I64(i64.From(state.status)) + " " + state.reason + "\r\n"
+        state.reply.Each(fn(name String, value String) void capture(&head) { head += name + ": " + value + "\r\n" })
+        if !keep { head += "Connection: close\r\n" }
+        given = state.reply.Has("Content-Length")
+    })
+    if !ready return
+    const stream = streamOf(connection) else { return }
+    const written = httpDate()
+    head += "Server: Singularity\r\nDate: " + written + "\r\n"
+    if file != "" && !bare {
+        sendFile(exchange, stream, head, file, keep)
+        return
+    }
+    var size u64 = 0
+    const data = joinAnswer($body)
+    size = byteCount(data)
+    const silent = exchange.Status() == 204 || given
+    if !silent { head += "Content-Length: " + format.U64(size) + "\r\n" }
+    stream.Write(bytes.FromText(head + "\r\n"))
+    if !bare && size > 0 { stream.Write(data) }
+    finishExchange(exchange, stream, keep)
+}
+
+fn sendFile(exchange Exchange, stream Stream, head String, path String, keep bool) void {
+    const name = texts.NewCText(path)
+    var size u64 = 0
+    var fd i32 = -1
+    // SAFETY: the path and the size slot live through the call.
+    unsafe { fd = fileOpen(name.Pointer(), addressOf(size)) }
+    if fd < 0 {
+        stream.Write(bytes.FromText("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        finishExchange(exchange, stream, false)
+        return
+    }
+    stream.Write(bytes.FromText(head + "Content-Length: " + format.U64(size) + "\r\n\r\n"))
+    sendPart(exchange, stream, fd, 0, size, keep)
+}
+
+fn sendPart(exchange Exchange, stream Stream, fd i32, offset u64, size u64, keep bool) void {
+    const open = exchange.IsOpen()
+    if !open || offset >= size {
+        // SAFETY: the descriptor was opened for this answer and is not used after this.
+        unsafe { discard netClose(fd) }
+        if open { finishExchange(exchange, stream, keep) }
+        return
+    }
+    const left = size - offset
+    const wanted = if left < fileChunk() { left } else { fileChunk() }
+    var taken u64 = 0
+    // SAFETY: the buffer holds the wanted bytes and only the bytes read are copied from it.
+    unsafe {
+        const memory = bufferNew(usize.From(wanted))
+        const buffer = pointerCast<*u8>(memory)
+        const got = fileRead(fd, buffer, usize.From(wanted), offset)
+        if got > 0 {
+            const real = u64.From(got) else { 0 }
+            taken = real
+            match bytes.CopyFromRaw(pointerCast<*const u8>(buffer), taken) {
+                Ok(data): stream.Write(data)
+                Err(_): { taken = 0 }
+            }
+        }
+        bufferFree(memory)
+    }
+    if taken == 0 {
+        // SAFETY: the descriptor was opened for this answer and is not used after this.
+        unsafe { discard netClose(fd) }
+        finishExchange(exchange, stream, false)
+        return
+    }
+    const rest = Exchange { id = exchange.id }
+    const next = offset + taken
+    const route = Stream { id = stream.id }
+    stream.OnDrained(fn() void capture(rest, route, fd, next, size, keep) { sendPart(rest, route, fd, next, size, keep) })
+}
+
+fn finishExchange(exchange Exchange, stream Stream, keep bool) void {
+    var connection u64 = 0
+    exchange.change(fn(&state exchangeState) void capture(&connection) { connection = state.connection })
+    endExchange(exchange)
+    if !keep {
+        const key = format.U64(connection)
+        connections.Edit(fn(&table col.Map<connectionState>) void capture(key) { discard table.Remove(key) })
+        stream.CloseAfterOutput()
+        return
+    }
+    changeConnection(connection, fn(&state connectionState) void {
+        state.phase = .Head
+        state.exchange = 0
+    })
+    if waitingInput(connection) > 0 {
+        discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture(connection) {
+            while advance(connection) {}
+            false
+        })
+    }
+}
+
+fn endExchange(exchange Exchange) void {
+    var server u64 = 0
+    exchange.change(fn(&state exchangeState) void capture(&server) { server = state.server })
+    runHandler(server, exchange, 2)
+    const key = exchange.key()
+    exchanges.Edit(fn(&table col.Map<exchangeState>) void capture(key) { discard table.Remove(key) })
+}
+
+fn dropConnection(key String) void {
+    const removed = connections.Edit(fn(&table col.Map<connectionState>) Option<connectionState> capture(key) { table.Remove(key) })
+    const state = removed else { return }
+    state.stream.Close()
+    HttpServer { id = state.server }.change(fn(&server serverState) void capture(key) {
+        server.connections = server.connections.Without(key)
+    })
+    if state.exchange != 0 { endExchange(Exchange { id = state.exchange }) }
+}

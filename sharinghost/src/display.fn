@@ -1,0 +1,548 @@
+package sinty.sharinghost
+
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import std.text
+import texts
+
+extern c fn displayNew() *void as rd_display_new
+extern c fn displayFree(display *void) void as rd_display_free
+extern c fn displayFd(display *void) i32 as rd_display_fd
+extern c fn displayReady(display *void, condition u32) bool as rd_display_ready
+extern c fn displayOnIdle(display *void, handler extern c fn(*void) void, user *void) void as rd_display_on_idle
+extern c fn displayRunIdle(display *void) void as rd_display_run_idle
+extern c fn displayCanCapture(display *void) bool as rd_display_can_capture
+extern c fn displayCanInject(display *void) bool as rd_display_can_inject
+extern c fn displayCanClipboard(display *void) bool as rd_display_can_clipboard
+extern c fn displayOutputs(display *void) **u8 as rd_display_get_outputs
+extern c fn displayOutputInfo(
+    display *void,
+    name *const u8,
+    description **u8,
+    x *i32,
+    y *i32,
+    width *i32,
+    height *i32,
+    scale *f64
+) bool as rd_display_get_output_info
+extern c fn displayWatchOutputs(display *void, handler extern c fn(*void) void, user *void) void as rd_display_watch_outputs
+extern c fn displayMotionOutput(display *void, output *const u8, x f64, y f64) void as rd_display_pointer_motion_output
+extern c fn displayMotion(display *void, dx f64, dy f64) void as rd_display_pointer_motion
+extern c fn displayButton(display *void, button u32, pressed bool) void as rd_display_pointer_button
+extern c fn displayAxis(display *void, axis u32, value f64) void as rd_display_pointer_axis
+extern c fn displayAxisDiscrete(display *void, axis u32, steps i32) void as rd_display_pointer_axis_discrete
+extern c fn displayKeysym(display *void, keysym u32, pressed bool) bool as rd_display_keysym
+extern c fn displayKeycode(display *void, keycode u32, pressed bool) void as rd_display_keycode
+extern c fn displayReleaseAll(display *void) void as rd_display_release_all
+extern c fn displayLayouts(display *void) *u8 as rd_display_get_keymap_layouts
+extern c fn displayWatchClipboard(
+    display *void,
+    handler extern c fn(*void, **u8, bool) void,
+    user *void
+) void as rd_display_watch_clipboard
+extern c fn displayOfferClipboard(
+    display *void,
+    types *const u8,
+    handler extern c fn(*void, *const u8, i32) void,
+    user *void
+) void as rd_display_offer_clipboard_lines
+extern c fn displaySetClipboardText(display *void, content *const u8) void as rd_display_set_clipboard_text
+extern c fn displayReceiveClipboard(display *void, mime *const u8, fd i32) bool as rd_display_receive_clipboard
+extern c fn displayTextMime(display *void) *u8 as rd_display_text_mime_type
+extern c fn freeTexts(list **u8) void as rd_free_texts
+extern c fn screenNew(
+    display *void,
+    output *const u8,
+    paintCursor bool,
+    frame extern c fn(*void, *const u8, i32, i32, i32, *const i32, i32) void,
+    frameUser *void,
+    stopped extern c fn(*void) void,
+    stoppedUser *void
+) *void as rd_screen_new
+extern c fn screenFree(screen *void) void as rd_screen_free
+extern c fn screenMotion(screen *void, x f64, y f64) void as rd_screen_pointer_motion
+
+/// Describes a screen of the session in the coordinates of the desktop.
+struct OutputInfo {
+    Name String
+    Description String
+    X i32
+    Y i32
+    Width i32
+    Height i32
+    Scale f64
+}
+
+struct displayState {
+    pointer *void
+    watch u32
+    idle bool
+    outputs sinty.Handlers
+    clipboard Option<fn(texts.List, bool) void>
+    send Option<fn(String, i32) void>
+}
+
+struct screenState {
+    pointer *void
+    frame Option<fn(Frame, col.Vec<i32>) void>
+    stopped Option<fn() void>
+}
+
+@threadlocal
+var displays col.Map<displayState> = col.NewMap<displayState>()
+
+@threadlocal
+var captures col.Map<screenState> = col.NewMap<screenState>()
+
+fn userData(id u64) *void {
+    // SAFETY: the native side only hands the value back and never follows it.
+    unsafe { return pointerFromAddress<*void>(usize.From(id)) }
+}
+
+fn userKey(user *void) String {
+    // SAFETY: only the number stored in the pointer is read.
+    unsafe { return format.U64(u64.From(pointerAddress(user))) }
+}
+
+/// A connection to the compositor that captures screens, moves the pointer, types and shares the clipboard.
+struct Display {
+    id u64
+
+    fn key(self) String { format.U64(self.id) }
+
+    fn pointer(self) Option<*void> {
+        var found Option<*void> = .None
+        const key = self.key()
+        discard displays.With(fn(table col.Map<displayState>) bool capture(key, &found) {
+            table.Visit(key, fn(state displayState) void capture(&found) { found = .Some(state.pointer) })
+        })
+        found
+    }
+
+    fn change(self, apply fn(&displayState) void) void {
+        const key = self.key()
+        displays.Edit(fn(&table col.Map<displayState>) void capture(key, apply) { discard table.Edit(key, apply) })
+    }
+
+    fn CanCapture(self) bool {
+        const pointer = self.pointer() else { return false }
+        // SAFETY: the display is alive while its state is in the table; the same holds for every call below.
+        unsafe { return displayCanCapture(pointer) }
+    }
+
+    fn CanInject(self) bool {
+        const pointer = self.pointer() else { return false }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { return displayCanInject(pointer) }
+    }
+
+    fn CanClipboard(self) bool {
+        const pointer = self.pointer() else { return false }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { return displayCanClipboard(pointer) }
+    }
+
+    /// Lists the names of the screens.
+    fn Outputs(self) texts.List {
+        const pointer = self.pointer() else { return texts.NewList() }
+        // SAFETY: the returned list is copied and then released here.
+        unsafe {
+            const names = displayOutputs(pointer)
+            const copied = copyTexts(names)
+            freeTexts(names)
+            return copied
+        }
+    }
+
+    /// Describes one screen.
+    fn OutputInfo(self, name String) Option<OutputInfo> {
+        const pointer = self.pointer() else { return .None }
+        const wanted = texts.NewCText(name)
+        var info = OutputInfo { Name = text.Copy(name) Description = "" X = 0 Y = 0 Width = 0 Height = 0 Scale = 1.0 }
+        var x = 0
+        var y = 0
+        var width = 0
+        var height = 0
+        var scale = 1.0
+        var description = noText()
+        // SAFETY: every result slot lives through the call and the description is owned here.
+        unsafe {
+            const known = displayOutputInfo(pointer, wanted.Pointer(), addressOf(description), addressOf(x),
+                addressOf(y), addressOf(width), addressOf(height), addressOf(scale))
+            if !known return .None
+            info.Description = texts.TextFromMalloc(description)
+        }
+        info.X = x
+        info.Y = y
+        info.Width = width
+        info.Height = height
+        info.Scale = scale
+        .Some(info)
+    }
+
+    /// Runs a handler whenever a screen comes, goes or changes.
+    fn OnOutputs(self, $changed fn() void) void {
+        const pointer = self.pointer() else { return }
+        var pending Option<fn() void> = .Some(changed)
+        self.change(fn(&state displayState) void capture(&pending) {
+            match replace pending with .None {
+                Some(handler): { discard state.outputs.Add($handler) }
+                None: {}
+            }
+        })
+        // SAFETY: the user value is the id of this display, looked up on every call.
+        unsafe { displayWatchOutputs(pointer, outputsChanged, userData(self.id)) }
+    }
+
+    /// Moves the pointer to a place of one screen.
+    fn MovePointerOn(self, output String, x f64, y f64) void {
+        const pointer = self.pointer() else { return }
+        const name = texts.NewCText(output)
+        // SAFETY: the name lives through the call.
+        unsafe { displayMotionOutput(pointer, name.Pointer(), x, y) }
+    }
+
+    fn MovePointer(self, dx f64, dy f64) void {
+        const pointer = self.pointer() else { return }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { displayMotion(pointer, dx, dy) }
+    }
+
+    fn PointerButton(self, button u32, pressed bool) void {
+        const pointer = self.pointer() else { return }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { displayButton(pointer, button, pressed) }
+    }
+
+    fn PointerAxis(self, axis u32, value f64) void {
+        const pointer = self.pointer() else { return }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { displayAxis(pointer, axis, value) }
+    }
+
+    fn PointerAxisDiscrete(self, axis u32, steps i32) void {
+        const pointer = self.pointer() else { return }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { displayAxisDiscrete(pointer, axis, steps) }
+    }
+
+    /// Presses or releases the key that types a symbol; false when no key does.
+    fn Keysym(self, keysym u32, pressed bool) bool {
+        const pointer = self.pointer() else { return false }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { return displayKeysym(pointer, keysym, pressed) }
+    }
+
+    fn Keycode(self, keycode u32, pressed bool) void {
+        const pointer = self.pointer() else { return }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { displayKeycode(pointer, keycode, pressed) }
+    }
+
+    /// Releases every key and button that is still held.
+    fn ReleaseAll(self) void {
+        const pointer = self.pointer() else { return }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { displayReleaseAll(pointer) }
+    }
+
+    /// Names the keyboard layouts in use, split by commas.
+    fn KeymapLayouts(self) String {
+        const pointer = self.pointer() else { return "" }
+        // SAFETY: the returned text is owned here.
+        unsafe { return texts.TextFromMalloc(displayLayouts(pointer)) }
+    }
+
+    /// Runs a handler with the types of each new clipboard, and whether this program set it.
+    fn OnClipboard(self, $changed fn(texts.List, bool) void) void {
+        const pointer = self.pointer() else { return }
+        var pending Option<fn(texts.List, bool) void> = .Some(changed)
+        self.change(fn(&state displayState) void capture(&pending) { state.clipboard = replace pending with .None })
+        // SAFETY: the user value is the id of this display, looked up on every call.
+        unsafe { displayWatchClipboard(pointer, clipboardChanged, userData(self.id)) }
+    }
+
+    /// Offers a clipboard whose contents a handler writes; the handler gets the type and a descriptor it has to close.
+    fn OfferClipboard(self, types texts.List, $send fn(String, i32) void) void {
+        const pointer = self.pointer() else { return }
+        var pending Option<fn(String, i32) void> = .Some(send)
+        self.change(fn(&state displayState) void capture(&pending) { state.send = replace pending with .None })
+        const names = texts.NewCText(texts.Join(types, "\n"))
+        // SAFETY: the text lives through the call and is copied into the offer.
+        unsafe { displayOfferClipboard(pointer, names.Pointer(), clipboardWanted, userData(self.id)) }
+    }
+
+    fn SetClipboardText(self, content String) void {
+        const pointer = self.pointer() else { return }
+        const copied = texts.NewCText(content)
+        // SAFETY: the text is copied by the call.
+        unsafe { displaySetClipboardText(pointer, copied.Pointer()) }
+    }
+
+    /// Writes the clipboard to a descriptor, which is closed here in any case.
+    fn ReceiveClipboard(self, mime String, fd i32) bool {
+        const pointer = self.pointer() else { return false }
+        const name = texts.NewCText(mime)
+        // SAFETY: the descriptor is handed over and the name lives through the call.
+        unsafe { return displayReceiveClipboard(pointer, name.Pointer(), fd) }
+    }
+
+    /// Returns the best text type the clipboard offers, or nothing.
+    fn TextMimeType(self) String {
+        const pointer = self.pointer() else { return "" }
+        // SAFETY: a returned text is owned here.
+        unsafe {
+            const mime = displayTextMime(pointer)
+            if isNull(mime) return ""
+            return texts.TextFromMalloc(mime)
+        }
+    }
+
+    /// Captures one screen, or all of them for "all"; each frame lends its pixels and the changed rectangles.
+    fn CaptureScreen(
+        self,
+        output String,
+        paintCursor bool,
+        $frame fn(Frame, col.Vec<i32>) void,
+        $stopped fn() void
+    ) Option<Capture> {
+        const pointer = self.pointer() else { return .None }
+        const started = Capture { id = sinty.NewStateId() }
+        const name = texts.NewCText(output)
+        const user = userData(started.id)
+        var created = user
+        // SAFETY: the callbacks look the id up in the table, which is filled before the event loop runs again.
+        unsafe { created = screenNew(pointer, name.Pointer(), paintCursor, frameArrived, user, captureStopped, user) }
+        if isNull(created) return .None
+        const key = format.U64(started.id)
+        var first Option<fn(Frame, col.Vec<i32>) void> = .Some(frame)
+        var second Option<fn() void> = .Some(stopped)
+        captures.Edit(fn(&table col.Map<screenState>) void capture(key, created, &first, &second) {
+            const onFrame = replace first with .None
+            const onStopped = replace second with .None
+            table.Set(key, screenState { pointer = created frame = onFrame stopped = onStopped })
+        })
+        .Some(started)
+    }
+
+    /// Closes the connection.
+    fn Close(self) void {
+        const key = self.key()
+        const removed = displays.Edit(fn(&table col.Map<displayState>) Option<displayState> capture(key) { table.Remove(key) })
+        const state = removed else { return }
+        discard sit.RemoveSource(state.watch)
+        // SAFETY: the state left the table, so nothing reaches the display after this.
+        unsafe { displayFree(state.pointer) }
+    }
+}
+
+/// A running capture of a screen.
+struct Capture {
+    id u64
+
+    /// Moves the pointer to a place of the captured picture.
+    fn MovePointer(self, x f64, y f64) void {
+        const key = format.U64(self.id)
+        captures.With(fn(table col.Map<screenState>) void capture(key, x, y) {
+            discard table.Visit(key, fn(state screenState) void capture(x, y) {
+                // SAFETY: the capture is alive while its state is in the table.
+                unsafe { screenMotion(state.pointer, x, y) }
+            })
+        })
+    }
+
+    /// Ends the capture.
+    fn Close(self) void {
+        const key = format.U64(self.id)
+        const removed = captures.Edit(fn(&table col.Map<screenState>) Option<screenState> capture(key) { table.Remove(key) })
+        const state = removed else { return }
+        // SAFETY: the state left the table; a capture closed from its own handler is released when the handler returns.
+        unsafe { screenFree(state.pointer) }
+    }
+}
+
+/// Connects to the compositor of the session.
+fn OpenDisplay() Result<Display, String> {
+    const display = Display { id = sinty.NewStateId() }
+    var problem = ""
+    // SAFETY: a new display is owned by the table entry made here.
+    unsafe {
+        const pointer = displayNew()
+        if isNull(pointer) {
+            problem = "Cannot connect to the Wayland compositor"
+        } else {
+            displayOnIdle(pointer, displayWantsIdle, userData(display.id))
+            const watch = sit.AddFd(sit.PriorityDefault(), displayFd(pointer), 25, fn(condition u32) bool capture(display) {
+                display.dispatch(condition)
+            })
+            const key = display.key()
+            displays.Edit(fn(&table col.Map<displayState>) void capture(key, pointer, watch) {
+                table.Set(key, displayState {
+                    pointer = pointer watch = watch idle = false outputs = sinty.NewHandlers() clipboard = .None send = .None
+                })
+            })
+        }
+    }
+    if problem != "" return .Err(problem)
+    .Ok(display)
+}
+
+methods Display {
+    fn dispatch(self, condition u32) bool {
+        const pointer = self.pointer() else { return false }
+        // SAFETY: the display is alive while its state is in the table.
+        unsafe { return displayReady(pointer, condition) }
+    }
+}
+
+extern c fn displayWantsIdle(user *void) void as sinty_sharing_wants_idle {
+    const key = userKey(user)
+    var first = false
+    displays.Edit(fn(&table col.Map<displayState>) void capture(key, &first) {
+        discard table.Edit(key, fn(&state displayState) void capture(&first) {
+            first = !state.idle
+            state.idle = true
+        })
+    })
+    if !first return
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($key) {
+        var pointer Option<*void> = .None
+        displays.Edit(fn(&table col.Map<displayState>) void capture(key, &pointer) {
+            discard table.Edit(key, fn(&state displayState) void capture(&pointer) {
+                state.idle = false
+                pointer = .Some(state.pointer)
+            })
+        })
+        match pointer {
+            Some(found): {
+                // SAFETY: the display was in the table just now and this thread is the only one that closes it.
+                unsafe { displayRunIdle(found) }
+            }
+            None: {}
+        }
+        false
+    })
+}
+
+extern c fn outputsChanged(user *void) void as sinty_sharing_outputs_changed {
+    const key = userKey(user)
+    var batch Option<sinty.HandlerBatch> = .None
+    displays.Edit(fn(&table col.Map<displayState>) void capture(key, &batch) {
+        discard table.Edit(key, fn(&state displayState) void capture(&batch) { batch = .Some(state.outputs.Take()) })
+    })
+    match replace batch with .None {
+        Some(held): held.Call()
+        None: {}
+    }
+}
+
+extern c fn clipboardChanged(user *void, types **u8, fromHere bool) void as sinty_sharing_clipboard_changed {
+    const key = userKey(user)
+    var names = texts.NewList()
+    // SAFETY: the list of types is lent until this callback returns.
+    unsafe { names = copyTexts(types) }
+    var taken Option<fn(texts.List, bool) void> = .None
+    displays.Edit(fn(&table col.Map<displayState>) void capture(key, &taken) {
+        discard table.Edit(key, fn(&state displayState) void capture(&taken) { taken = replace state.clipboard with .None })
+    })
+    match replace taken with .None {
+        Some(run): {
+            run(names, fromHere)
+            var back Option<fn(texts.List, bool) void> = .Some(run)
+            displays.Edit(fn(&table col.Map<displayState>) void capture(key, &back) {
+                discard table.Edit(key, fn(&state displayState) void capture(&back) {
+                    if state.clipboard.IsNone() { state.clipboard = replace back with .None }
+                })
+            })
+        }
+        None: {}
+    }
+}
+
+extern c fn clipboardWanted(user *void, mime *const u8, fd i32) void as sinty_sharing_clipboard_wanted {
+    const key = userKey(user)
+    var name = ""
+    // SAFETY: the type is lent until this callback returns.
+    unsafe { name = texts.TextFromPointer(mime) }
+    var taken Option<fn(String, i32) void> = .None
+    displays.Edit(fn(&table col.Map<displayState>) void capture(key, &taken) {
+        discard table.Edit(key, fn(&state displayState) void capture(&taken) { taken = replace state.send with .None })
+    })
+    match replace taken with .None {
+        Some(run): {
+            run(name, fd)
+            var back Option<fn(String, i32) void> = .Some(run)
+            displays.Edit(fn(&table col.Map<displayState>) void capture(key, &back) {
+                discard table.Edit(key, fn(&state displayState) void capture(&back) {
+                    if state.send.IsNone() { state.send = replace back with .None }
+                })
+            })
+        }
+        None: {
+            // SAFETY: nobody else takes the descriptor.
+            unsafe { discard netClose(fd) }
+        }
+    }
+}
+
+extern c fn frameArrived(
+    user *void,
+    data *const u8,
+    width i32,
+    height i32,
+    stride i32,
+    damage *const i32,
+    count i32
+) void as sinty_sharing_frame_arrived {
+    discard stride
+    const key = userKey(user)
+    var changed = col.NewVec<i32>()
+    var index usize = 0
+    const total = usize.From(count) else { 0 }
+    while index < total {
+        // SAFETY: damage holds count numbers until this callback returns.
+        unsafe { changed.Push(*(damage + index)) }
+        index += 1
+    }
+    var taken Option<fn(Frame, col.Vec<i32>) void> = .None
+    captures.Edit(fn(&table col.Map<screenState>) void capture(key, &taken) {
+        discard table.Edit(key, fn(&state screenState) void capture(&taken) { taken = replace state.frame with .None })
+    })
+    match replace taken with .None {
+        Some(run): {
+            run(Frame { Pixels = data Width = width Height = height }, changed)
+            var back Option<fn(Frame, col.Vec<i32>) void> = .Some(run)
+            captures.Edit(fn(&table col.Map<screenState>) void capture(key, &back) {
+                discard table.Edit(key, fn(&state screenState) void capture(&back) { state.frame = replace back with .None })
+            })
+        }
+        None: {}
+    }
+}
+
+extern c fn captureStopped(user *void) void as sinty_sharing_startedstopped {
+    const key = userKey(user)
+    var taken Option<fn() void> = .None
+    captures.Edit(fn(&table col.Map<screenState>) void capture(key, &taken) {
+        discard table.Edit(key, fn(&state screenState) void capture(&taken) { taken = replace state.stopped with .None })
+    })
+    match replace taken with .None {
+        Some(run): run()
+        None: {}
+    }
+}
+
+fn copyTexts(list **u8) texts.List {
+    var copied = texts.NewList()
+    var index usize = 0
+    // SAFETY: the list ends with a null pointer and every text before it is terminated.
+    unsafe {
+        while !isNull(list) && !isNull(*(list + index)) {
+            copied.Append(texts.TextFromPointer(pointerCast<*const u8>(*(list + index))))
+            index += 1
+        }
+    }
+    copied
+}

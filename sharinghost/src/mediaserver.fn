@@ -1,0 +1,149 @@
+package sinty.sharinghost
+
+import sinty
+import sinty.i18n
+import sit.gio as gio
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import texts
+
+struct mediaServerState {
+    process Option<sinty.CommandProcess>
+    active bool
+    problem String
+    round u64
+    changed sinty.Handlers
+}
+
+@threadlocal
+var mediaServer mediaServerState = mediaServerState {
+    process = .None active = false problem = "" round = 0 changed = sinty.NewHandlers()
+}
+
+/// Returns the port the media server listens on.
+fn MediaServerPort() u32 { 8200 }
+
+/// Shares folders with media players through a separate program.
+struct MediaServer {
+    /// Holds the path of the program; empty when there is none.
+    Program String
+    StateDir String
+
+    /// Tells whether there is a program to share media with.
+    fn Available(self) bool { self.Program != "" }
+
+    /// Names the program that shares media; empty when there is none.
+    fn Backend(self) String { if self.Program != "" { "rygel" } else { "" } }
+
+    /// Tells whether media are shared now.
+    fn Active(self) bool { mediaServer.With(fn(state mediaServerState) bool { state.active }) }
+
+    /// Tells why media are not shared; empty when nothing went wrong.
+    fn Error(self) String { mediaServer.With(fn(state mediaServerState) String { text.Copy(state.problem) }) }
+
+    /// Runs a handler whenever sharing starts, stops or fails.
+    fn OnChanged(self, $changed fn() void) void {
+        var pending Option<fn() void> = .Some(changed)
+        mediaServer.Edit(fn(&state mediaServerState) void capture(&pending) {
+            const handler = replace pending with .None else { return }
+            discard state.changed.Add($handler)
+        })
+    }
+
+    /// Shares the folders, or the usual ones when the list is empty.
+    fn Start(self, folders texts.List, name String) void {
+        const running = mediaServer.With(fn(state mediaServerState) bool { state.process.IsSome() })
+        if self.Program == "" || running return
+        const path = gio.BuildFilename(self.StateDir, "rygel.conf")
+        discard gio.MkdirWithParents(self.StateDir, 448)
+        const shared = if folders.Len() > 0 { folders.Copy() } else { DefaultMediaFolders() }
+        match gio.FileSetContents(path, bytes.FromText(MediaServerConfig(shared, name))) {
+            Ok: {}
+            Err(problem): {
+                noteMedia(false, problem.Message)
+                return
+            }
+        }
+        var argv = collections.NewList<String>()
+        argv.PushFront(text.Copy(path))
+        argv.PushFront("--config")
+        argv.PushFront(text.Copy(self.Program))
+        match sinty.LaunchCommand($argv, .Inherit) {
+            Ok(process): {
+                const round = mediaServer.Edit(fn(&state mediaServerState) u64 {
+                    state.round += 1
+                    state.round
+                })
+                process.WaitStatus(fn(code i32, reason String) void capture(round) {
+                    discard code
+                    discard reason
+                    mediaEnded(round)
+                })
+                var pending Option<sinty.CommandProcess> = .Some(process)
+                mediaServer.Edit(fn(&state mediaServerState) void capture(&pending) { state.process = replace pending with .None })
+                noteMedia(true, "")
+            }
+            Err(problem): noteMedia(false, problem)
+        }
+    }
+
+    /// Stops sharing.
+    fn Stop(self) void {
+        const held = mediaServer.Edit(fn(&state mediaServerState) Option<sinty.CommandProcess> {
+            state.round += 1
+            replace state.process with .None
+        })
+        match held {
+            Some(process): process.Terminate()
+            None: {}
+        }
+        if self.Active() { noteMedia(false, self.Error()) }
+    }
+}
+
+fn mediaEnded(round u64) void {
+    const current = mediaServer.Edit(fn(&state mediaServerState) bool capture(round) {
+        if state.round != round { return false }
+        state.process = .None
+        true
+    })
+    if current { noteMedia(false, i18n.TrIn("libsingularity", "The media server stopped.")) }
+}
+
+fn noteMedia(active bool, problem String) void {
+    var handlers = mediaServer.Edit(fn(&state mediaServerState) sinty.HandlerBatch capture(active, problem) {
+        state.active = active
+        state.problem = text.Copy(problem)
+        state.changed.Take()
+    })
+    handlers.Call()
+}
+
+/// Lists the music, pictures and video folders that exist.
+fn DefaultMediaFolders() texts.List {
+    var folders = texts.NewList()
+    addMediaFolder(&folders, .Music, "Music")
+    addMediaFolder(&folders, .Pictures, "Pictures")
+    addMediaFolder(&folders, .Videos, "Videos")
+    folders
+}
+
+fn addMediaFolder(&folders texts.List, directory gio.UserDirectory, name String) void {
+    const home = gio.HomeDirectory()
+    var path = ""
+    match gio.GetUserSpecialDir(directory) {
+        Some(found): { path = text.Copy(found) }
+        None: {}
+    }
+    if path == "" || path == home { path = gio.BuildFilename(home, name) }
+    if gio.FileTest(path, gio.FileTestIsDir()) { folders.Append(text.Copy(path)) }
+}
+
+/// Writes the settings of the media server.
+fn MediaServerConfig(folders texts.List, name String) String {
+    "[general]\nupnp-enabled=true\nport=" + format.U32(MediaServerPort()) + "\nlog-level=*:3\n\n" +
+        "[MediaExport]\nenabled=true\ntitle=" + name + "\nuris=" + texts.Join(folders, ";") + "\n\n" +
+        "[Tracker]\nenabled=false\n\n[Tracker3]\nenabled=false\n\n[Playbin]\nenabled=false\n"
+}
