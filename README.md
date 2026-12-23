@@ -21,6 +21,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.equations` | `equations` | Equation parsing, numbering and speech |
 | `sinty.xml` | `xml` | XML trees read the way GLib's markup parser reads them |
 | `sinty.json` | `json` | JSON values read and written the way json-glib reads and writes them |
+| `sinty.sqlite` | `sqlite` | SQLite connections, statements and functions |
 | `sinty.qr` | `qr` | QR code encoding and drawing |
 | `sinty.charts` | `charts` | Trend lines and statistics for charts |
 | `sinty.plugins` | `plugins` | The signed plugin catalog and per-app plugin folders |

@@ -1,0 +1,183 @@
+package sinty.sqlite
+
+import std.bytes
+import std.text
+
+extern c fn functionsNew() u64 as sinty_sqlite_functions
+extern c fn functionsCall(
+    handle u64,
+    call extern c fn(u64, i32, u64, *void) void,
+    data *void,
+    destroy extern c fn(*void) void
+) void as sinty_sqlite_functions_call
+extern c fn functionsStep(
+    handle u64,
+    step extern c fn(u64, i32, u64, *void) void,
+    data *void,
+    destroy extern c fn(*void) void
+) void as sinty_sqlite_functions_step
+extern c fn functionsFinal(
+    handle u64,
+    final extern c fn(u64, *void) void,
+    data *void,
+    destroy extern c fn(*void) void
+) void as sinty_sqlite_functions_final
+extern c fn createFunction(
+    handle u64,
+    name String,
+    arguments i32,
+    flags i32,
+    functions u64
+) i32 as sinty_sqlite_create_function
+extern c fn valueType(values u64, index i32) i32 as sinty_sqlite_value_type
+extern c fn valueLong(values u64, index i32) i64 as sinty_sqlite_value_int64
+extern c fn valueDouble(values u64, index i32) f64 as sinty_sqlite_value_double
+extern c fn valueText(values u64, index i32, &result String) i32 as sinty_sqlite_value_text
+extern c fn valueBlob(values u64, index i32) *u8 as sinty_sqlite_value_blob
+extern c fn valueBytes(values u64, index i32) i32 as sinty_sqlite_value_bytes
+extern c fn resultLong(context u64, value i64) void as sinty_sqlite_result_int64
+extern c fn resultDouble(context u64, value f64) void as sinty_sqlite_result_double
+extern c fn resultNull(context u64) void as sinty_sqlite_result_null
+extern c fn resultText(context u64, value String) void as sinty_sqlite_result_text
+extern c fn resultBlob(context u64, data *u8, length u64) void as sinty_sqlite_result_blob
+extern c fn resultError(context u64, message String, code i32) void as sinty_sqlite_result_error
+extern c fn resultValue(context u64, values u64, index i32) void as sinty_sqlite_result_value
+extern c fn contextConnection(context u64) u64 as sinty_sqlite_context_connection
+extern c fn contextAggregate(context u64, create i32) i64 as sinty_sqlite_aggregate
+
+/// The values given to a function; they live as long as the call.
+struct Values {
+    handle u64
+    count i32
+
+    /// Counts the values.
+    fn Len(self) i32 { self.count }
+
+    /// Returns the type of a value.
+    fn ToType(self, index i32) i32 { valueType(self.handle, self.checked(index)) }
+
+    /// Returns a value as a long whole number.
+    fn ToInt64(self, index i32) i64 { valueLong(self.handle, self.checked(index)) }
+
+    /// Returns a value as a real number.
+    fn ToDouble(self, index i32) f64 { valueDouble(self.handle, self.checked(index)) }
+
+    /// Returns a value as a text, or nothing when it is missing.
+    fn ToText(self, index i32) Option<String> {
+        var result = ""
+        if valueText(self.handle, self.checked(index), &result) == 0 return .None
+        .Some(result)
+    }
+
+    /// Returns a value as a text, empty when it is missing.
+    fn ToTextOrEmpty(self, index i32) String {
+        const found = self.ToText(index) else { return "" }
+        found
+    }
+
+    /// Returns the bytes of a value.
+    fn ToBlob(self, index i32) own bytes.Bytes {
+        // SAFETY: the address belongs to the value, which lives as long as the call.
+        unsafe {
+            const data = valueBlob(self.handle, self.checked(index))
+            return copyBytes(data, unsigned(valueBytes(self.handle, index)))
+        }
+    }
+
+    fn checked(self, index i32) i32 {
+        if index < 0 || index >= self.count { panic("function argument out of range") }
+        index
+    }
+}
+
+/// The call of a function, which takes its result.
+struct Context {
+    handle u64
+
+    /// Gives a whole number.
+    fn ResultInt(self, value i32) void { resultLong(self.handle, i64.From(value)) }
+
+    /// Gives a long whole number.
+    fn ResultInt64(self, value i64) void { resultLong(self.handle, value) }
+
+    /// Gives a real number.
+    fn ResultDouble(self, value f64) void { resultDouble(self.handle, value) }
+
+    /// Gives a text.
+    fn ResultText(self, value String) void { resultText(self.handle, value) }
+
+    /// Gives no value.
+    fn ResultNull(self) void { resultNull(self.handle) }
+
+    /// Gives bytes.
+    fn ResultBlob(self, value bytes.Bytes) void {
+        const length = value.Len() else { return }
+        // SAFETY: the buffer holds length bytes and SQLite frees it.
+        unsafe {
+            const buffer = nativeBuffer(length)
+            if pointerAddress(buffer) == 0 return
+            value.CopyToRaw(buffer, length) else { return }
+            resultBlob(self.handle, buffer, length)
+        }
+    }
+
+    /// Fails with a message and a code.
+    fn ResultError(self, message String, code i32) void { resultError(self.handle, message, code) }
+
+    /// Gives one of the values of the call.
+    fn ResultValue(self, values Values, index i32) void {
+        resultValue(self.handle, values.handle, values.checked(index))
+    }
+
+    /// Returns the connection that makes the call, which is not kept open.
+    fn DbHandle(self) Database { Database { handle = contextConnection(self.handle) } }
+
+    /// Returns a number that is the same for every call of one aggregation, making it when asked; 0 when there is
+    /// none.
+    fn Aggregate(self, create bool) i64 { contextAggregate(self.handle, 1 if create else 0) }
+}
+
+methods Database {
+    /// Adds a function that gives one result for each call. A negative count takes any number of values.
+    fn CreateFunction(self, name String, arguments i32, flags i32, $call fn(Context, Values) void) i32 {
+        const functions = functionsNew()
+        if functions == 0 return NoMem()
+        const callback = cCallback<extern c fn(u64, i32, u64, *void) void>(
+            fn(context u64, count i32, values u64) void capture($call) {
+                call(Context { handle = context }, Values { handle = values count = count })
+            }
+        )
+        const native = $callback.IntoNative()
+        // SAFETY: SQLite owns the callback from here and frees it with its destroy function.
+        unsafe { functionsCall(functions, native.Function, native.Data, native.Destroy) }
+        createFunction(self.handle, name, arguments, flags, functions)
+    }
+
+    /// Adds a function that gives one result for many rows.
+    fn CreateAggregate(
+        self,
+        name String,
+        arguments i32,
+        flags i32,
+        $step fn(Context, Values) void,
+        $final fn(Context) void
+    ) i32 {
+        const functions = functionsNew()
+        if functions == 0 return NoMem()
+        const stepper = cCallback<extern c fn(u64, i32, u64, *void) void>(
+            fn(context u64, count i32, values u64) void capture($step) {
+                step(Context { handle = context }, Values { handle = values count = count })
+            }
+        )
+        const nativeStep = $stepper.IntoNative()
+        // SAFETY: SQLite owns the callback from here and frees it with its destroy function.
+        unsafe { functionsStep(functions, nativeStep.Function, nativeStep.Data, nativeStep.Destroy) }
+        const finisher = cCallback<extern c fn(u64, *void) void>(
+            fn(context u64) void capture($final) { final(Context { handle = context }) }
+        )
+        const nativeFinal = $finisher.IntoNative()
+        // SAFETY: SQLite owns the callback from here and frees it with its destroy function.
+        unsafe { functionsFinal(functions, nativeFinal.Function, nativeFinal.Data, nativeFinal.Destroy) }
+        createFunction(self.handle, name, arguments, flags, functions)
+    }
+}
