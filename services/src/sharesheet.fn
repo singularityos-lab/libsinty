@@ -1,0 +1,692 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.qr
+import sit
+import sit.gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+/// The widgets of a share sheet.
+struct sheetParts {
+    dialog sinty.AppDialog
+    parent Option<sit.Window>
+    stack sit.Stack
+    holder sit.Box
+    pageTitle sit.Label
+    progressLabel sit.Label
+    progressDetail sit.Label
+    indicator sit.Stack
+    ring sinty.CircularProgress
+    percent sit.Label
+    status sinty.StatusPage
+}
+
+struct sheetRecord {
+    parts sheetParts
+    content ShareContent
+    working bool
+    hidden bool
+    work u64
+    cancelled bool
+    cancels sinty.Handlers
+    waiting bool
+}
+
+@threadlocal
+var shareSheets col.Map<sheetRecord> = col.NewMap<sheetRecord>()
+
+/// One piece of work of a share sheet, which the user may cancel.
+struct ShareWork {
+    sheet u64
+    serial u64
+
+    /// Tells whether the user cancelled the work or the sheet is gone.
+    fn Cancelled(self) bool {
+        const key = format.U64(self.sheet)
+        const serial = self.serial
+        shareSheets.With(fn(sheets col.Map<sheetRecord>) bool capture(key, serial) {
+            var gone = true
+            discard sheets.Visit(key, fn(record sheetRecord) void capture(serial, &gone) {
+                gone = record.work != serial || record.cancelled
+            })
+            gone
+        })
+    }
+
+    /// Runs a handler when the user cancels the work.
+    fn OnCancel(self, $handler fn() void) void {
+        const key = format.U64(self.sheet)
+        const serial = self.serial
+        var pending Option<fn() void> = .Some($handler)
+        shareSheets.Edit(fn(&sheets col.Map<sheetRecord>) void capture(key, serial, &pending) {
+            discard sheets.Edit(key, fn(&record sheetRecord) void capture(serial, &pending) {
+                if record.work != serial return
+                const kept = replace pending with .None else { return }
+                discard record.cancels.Add($kept)
+            })
+        })
+    }
+}
+
+/// The dialog that shares files, links or a text with other apps, devices and accounts.
+struct ShareSheet {
+    id u64
+
+    fn handle(self) ShareSheet { ShareSheet { id = self.id } }
+
+    fn change(self, use fn(&sheetRecord) void) void {
+        const key = format.U64(self.id)
+        shareSheets.Edit(fn(&sheets col.Map<sheetRecord>) void capture(key, use) { discard sheets.Edit(key, use) })
+    }
+
+    fn parts(self) Option<sheetParts> { readSheet<sheetParts>(self.id, fn(record sheetRecord) sheetParts { copyParts(record.parts) }) }
+
+    /// What the sheet shares.
+    fn Content(self) ShareContent {
+        const content = readSheet<ShareContent>(self.id, fn(record sheetRecord) ShareContent { record.content.Clone() }) else { return emptyShareContent() }
+        content
+    }
+
+    /// The window the sheet was opened from.
+    fn ParentWindow(self) Option<sit.Window> {
+        const parts = self.parts() else { return .None }
+        parts.parent
+    }
+
+    /// The window of the sheet itself.
+    fn Window(self) Option<sit.Window> {
+        const parts = self.parts() else { return .None }
+        .Some(parts.dialog.Window)
+    }
+
+    fn toastWindow(self) Option<sinty.AppWindow> {
+        const parent = self.ParentWindow() else { return .None }
+        sinty.AppWindowOf(parent)
+    }
+
+    fn Working(self) bool {
+        const working = readSheet<bool>(self.id, fn(record sheetRecord) bool { record.working }) else { return false }
+        working
+    }
+
+    /// Goes back to the targets.
+    fn ShowHome(self) void {
+        if self.Working() return
+        const parts = self.parts() else { return }
+        parts.stack.SetVisibleChildName("home")
+    }
+
+    /// Shows a page of a target, with a button that goes back.
+    fn ShowPage(self, title String, page sit.Widget) void {
+        const parts = self.parts() else { return }
+        parts.pageTitle.SetLabel(title)
+        clearChildren(parts.holder)
+        parts.holder.Append(page)
+        parts.stack.SetVisibleChildName("page")
+    }
+
+    fn ShowStatus(self, iconName String, title String, message String) void {
+        const parts = self.parts() else { return }
+        parts.status.SetIconName(iconName)
+        parts.status.SetTitle(title)
+        parts.status.SetDescription(message)
+        parts.stack.SetVisibleChildName("status")
+    }
+
+    fn ShowError(self, title String, message String) void {
+        self.change(fn(&record sheetRecord) void { record.working = false })
+        self.ShowStatus("dialog-warning", title, message)
+        self.revealAfterBackground()
+    }
+
+    /// Shows a spinner with a label until EndWork, and gives the work the user may cancel.
+    fn BeginWork(self, label String, detail String) ShareWork {
+        const serial = sinty.NewStateId()
+        self.change(fn(&record sheetRecord) void capture(serial) {
+            record.working = true
+            record.work = serial
+            record.cancelled = false
+            record.cancels = sinty.NewHandlers()
+        })
+        self.UpdateWork(label, detail)
+        match self.parts() {
+            Some(parts): {
+                parts.indicator.SetVisibleChildName("spinner")
+                parts.stack.SetVisibleChildName("progress")
+            }
+            None: {}
+        }
+        ShareWork { sheet = self.id serial = serial }
+    }
+
+    fn UpdateWork(self, label String, detail String) void {
+        const parts = self.parts() else { return }
+        parts.progressLabel.SetLabel(label)
+        parts.progressDetail.SetLabel(detail)
+        parts.progressDetail.SetVisible(detail != "")
+        self.retitleWaiting(label)
+    }
+
+    /// Shows how much of the work is done; an unknown total shows a spinner.
+    fn UpdateFraction(self, done i64, total i64) void {
+        const parts = self.parts() else { return }
+        if total <= 0 {
+            parts.indicator.SetVisibleChildName("spinner")
+            return
+        }
+        const kept = if done > total { total } else { done }
+        const percent = i32.From(kept * 100 / total) else { 100 }
+        const shown = format.I32(percent)
+        parts.ring.SetColor(sit.ThemeAccent())
+        parts.ring.SetFraction(shareOf(kept, total))
+        parts.percent.SetLabel(shown + "%")
+        parts.ring.Widget.SetTooltipText(texts.Replace(i18n.Fill1(i18n.Tr("%d%% uploaded"), shown), "%%", "%"))
+        parts.indicator.SetVisibleChildName("ring")
+        self.retitleWaiting(parts.progressLabel.GetLabel() + " " + shown + "%")
+    }
+
+    fn retitleWaiting(self, label String) void {
+        const waiting = readSheet<bool>(self.id, fn(record sheetRecord) bool { record.waiting }) else { false }
+        if !waiting return
+        const window = self.toastWindow() else { return }
+        window.RetitleToast(label)
+    }
+
+    fn dropWaiting(self) void {
+        const waiting = readSheet<bool>(self.id, fn(record sheetRecord) bool { record.waiting }) else { false }
+        if !waiting return
+        self.change(fn(&record sheetRecord) void { record.waiting = false })
+        const window = self.toastWindow() else { return }
+        window.DismissToast()
+    }
+
+    fn EndWork(self) void {
+        self.change(fn(&record sheetRecord) void {
+            record.working = false
+            record.work = 0
+        })
+        self.dropWaiting()
+    }
+
+    /// Cancels the work in progress.
+    fn CancelWork(self) void {
+        const key = format.U64(self.id)
+        const batch = shareSheets.Edit(fn(&sheets col.Map<sheetRecord>) Option<sinty.HandlerBatch> capture(key) {
+            var taken Option<sinty.HandlerBatch> = .None
+            discard sheets.Edit(key, fn(&record sheetRecord) void capture(&taken) {
+                if record.work == 0 || record.cancelled return
+                record.cancelled = true
+                taken = .Some(record.cancels.Take())
+            })
+            taken
+        }) else { return }
+        batch.Call()
+    }
+
+    fn hideWhileWorking(self) void {
+        self.change(fn(&record sheetRecord) void { record.hidden = true })
+        const parts = self.parts() else { return }
+        parts.dialog.Window.SetVisible(false)
+        const window = self.toastWindow() else { return }
+        self.change(fn(&record sheetRecord) void { record.waiting = true })
+        const sheet = self.handle()
+        window.AddActionToast(parts.progressLabel.GetLabel(), i18n.Tr("Cancel"), 0, fn() void capture($sheet) {
+            sheet.change(fn(&record sheetRecord) void { record.waiting = false })
+            sheet.CancelWork()
+        })
+    }
+
+    fn revealAfterBackground(self) void {
+        const hidden = readSheet<bool>(self.id, fn(record sheetRecord) bool { record.hidden }) else { false }
+        if !hidden return
+        self.change(fn(&record sheetRecord) void { record.hidden = false })
+        self.dropWaiting()
+        const parts = self.parts() else { return }
+        parts.dialog.Window.Present()
+    }
+
+    /// Tells whether the parent window can show a toast.
+    fn CanToast(self) bool { self.toastWindow().IsSome() }
+
+    fn ShowToast(self, title String) void {
+        const window = self.toastWindow() else { return }
+        window.AddToast(sinty.NewToast(title))
+    }
+
+    /// Closes the sheet once its target did its work.
+    fn Finish(self) void {
+        self.change(fn(&record sheetRecord) void { record.working = false })
+        self.CancelWork()
+        const parts = self.parts() else { return }
+        parts.dialog.Window.Destroy()
+    }
+
+    /// Keeps the application alive for two minutes, so what it copied can still be pasted.
+    fn HoldClipboard(self) void {
+        const parts = self.parts() else { return }
+        const application = parts.dialog.Window.GetApplication() else { return }
+        application.Hold()
+        discard sit.AddTimeoutSeconds(200, 120, fn() bool capture(application) {
+            application.Release()
+            false
+        })
+    }
+
+    /// Shows a text as a QR code to scan, save or copy.
+    fn ShowQr(self, value String) void {
+        const code = qr.EncodeText(value, .Medium, -1) else problem {
+            self.ShowError(i18n.Tr("No QR Code"), qr.DescribeError(problem))
+            return
+        }
+        const module = atLeastTwo(216 / (code.Size + 8))
+        const box = sit.NewBox(.Vertical, 12)
+        box.SetHalign(.Center)
+        const texture = qr.ToSurface(code, module).Texture()
+        const picture = sit.NewImageFromPaintable(texture)
+        picture.SetPixelSize(texture.GetWidth())
+        picture.SetHalign(.Center)
+        picture.AddCssClass("share-qr")
+        sit.UpdateAccessibleText(picture, .Label, i18n.Fill1(i18n.Tr("QR code for %s"), value))
+        box.Append(picture)
+        const label = sit.NewLabel(value)
+        label.SetSelectable(true)
+        label.SetWrap(true)
+        label.SetWrapMode(.Char)
+        label.SetMaxWidthChars(40)
+        label.SetJustify(.Center)
+        label.AddCssClass("dim-label")
+        box.Append(label)
+        const actions = sit.NewBox(.Horizontal, 12)
+        actions.SetHalign(.Center)
+        const save = pillButton(i18n.Tr("Save Image…"))
+        const saving = self.handle()
+        const saved = text.Copy(value)
+        discard save.OnClicked(fn() void capture($saving, $saved) { saveQr(saving, saved) })
+        actions.Append(save)
+        const copy = pillButton(i18n.Tr("Copy Image"))
+        copy.AddCssClass("suggested-action")
+        const copied = text.Copy(value)
+        discard copy.OnClicked(fn() void capture(copy, $copied) {
+            const again = qr.EncodeText(copied, .Medium, -1) else { return }
+            copy.GetClipboard().SetTexture(qr.ToSurface(again, 10).Texture())
+            copy.SetLabel(i18n.Tr("Copied"))
+        })
+        actions.Append(copy)
+        box.Append(actions)
+        self.ShowPage(i18n.Tr("QR Code"), box)
+    }
+
+    /// Runs a target by its id, when it takes the content.
+    fn RunTarget(self, id String) void {
+        const content = self.Content()
+        var targets = shareTargetsFor(content)
+        var index = 0
+        while index < targets.Len() {
+            const target = targets.RemoveAt(0)
+            if target.id == id {
+                target.activate(self.handle(), content)
+                return
+            }
+        }
+    }
+}
+
+fn readSheet<T>(id u64, use fn(sheetRecord) T) Option<T> {
+    const key = format.U64(id)
+    shareSheets.With(fn(sheets col.Map<sheetRecord>) Option<T> capture(key, use) {
+        var found Option<T> = .None
+        discard sheets.Visit(key, fn(record sheetRecord) void capture(use, &found) { found = .Some(use(record)) })
+        found
+    })
+}
+
+fn copyParts(parts sheetParts) sheetParts {
+    sheetParts {
+        dialog = parts.dialog
+        parent = parts.parent
+        stack = parts.stack
+        holder = parts.holder
+        pageTitle = parts.pageTitle
+        progressLabel = parts.progressLabel
+        progressDetail = parts.progressDetail
+        indicator = parts.indicator
+        ring = parts.ring
+        percent = parts.percent
+        status = parts.status
+    }
+}
+
+fn atLeastTwo(value i32) i32 {
+    if value < 2 return 2
+    value
+}
+
+fn shareOf(done i64, total i64) f64 {
+    const reached = i32.From(done * 10000 / total) else { 10000 }
+    f64.From(reached) / 10000.0
+}
+
+fn clearChildren(box sit.Box) void {
+    while true {
+        const child = box.GetFirstChild() else { break }
+        box.Remove(child)
+    }
+}
+
+fn pillButton(label String) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("pill")
+    button
+}
+
+fn saveQr(sheet ShareSheet, value String) void {
+    const window = sheet.Window() else { return }
+    const dialog = sit.NewFileDialog()
+    dialog.SetInitialName(i18n.Tr("QR Code") + ".png")
+    const owner = sheet.handle()
+    const kept = text.Copy(value)
+    dialog.SaveAsync(.Some(window), .None, fn(source sit.FileDialog, $result sit.FileDialogResult) void capture($owner, $kept) {
+        const file = source.SaveFinish($result) else problem {
+            match problem {
+                Dismissed: {}
+                Cancelled: {}
+                Failed(_): owner.ShowError(i18n.Tr("Could Not Save"), "")
+            }
+            return
+        }
+        const code = qr.EncodeText(kept, .Medium, -1) else { return }
+        const data = qr.ToSurface(code, 12).Texture().SaveToPngBytes() else { return }
+        gio.FileSetContents(file, data) else problem {
+            owner.ShowError(i18n.Tr("Could Not Save"), problem.Message)
+            return
+        }
+    })
+}
+
+fn sharePreview(content ShareContent) sit.WidgetRef {
+    if content.Files.Len() == 1 {
+        const file = sharedFilePath(content.Files.At(0))
+        if file != "" && text.StartsWith(sharedFileType(content.Files.At(0)), "image/") {
+            match sinty.LoadScaledTexture(file, 96, 96, true) {
+                Ok(texture): {
+                    const thumb = sit.NewImageFromPaintable(texture)
+                    thumb.SetPixelSize(48)
+                    thumb.AddCssClass("share-preview")
+                    return thumb.AsWidget()
+                }
+                Err(_): {}
+            }
+        }
+    }
+    const image = sit.NewImageFromGicon(content.Icon())
+    image.SetPixelSize(48)
+    image.AsWidget()
+}
+
+fn shareSummary(content ShareContent) sit.Box {
+    const summary = sit.NewBox(.Horizontal, 14)
+    summary.SetMarginStart(22)
+    summary.SetMarginEnd(22)
+    summary.SetMarginTop(2)
+    summary.SetMarginBottom(16)
+    summary.Append(sharePreview(content))
+    const labels = sit.NewBox(.Vertical, 2)
+    labels.SetValign(.Center)
+    labels.SetHexpand(true)
+    const name = sit.NewLabel(content.SummaryTitle())
+    name.AddCssClass("title-4")
+    name.SetXalign(0.0)
+    name.SetEllipsize(.Middle)
+    name.SetMaxWidthChars(32)
+    labels.Append(name)
+    const subtitle = content.SummarySubtitle()
+    const detail = sit.NewLabel(subtitle)
+    detail.AddCssClass("dim-label")
+    detail.AddCssClass("caption")
+    detail.SetXalign(0.0)
+    detail.SetEllipsize(.End)
+    detail.SetVisible(subtitle != "")
+    labels.Append(detail)
+    summary.Append(labels)
+    summary
+}
+
+fn tilesPerLine(count i32, parent Option<sit.Window>) i32 {
+    var fit = 7
+    match parent {
+        Some(window): { if window.GetWidth() > 0 { fit = (window.GetWidth() - 40 - 34) / 70 } }
+        None: {}
+    }
+    if fit < 3 { fit = 3 }
+    if fit > 7 { fit = 7 }
+    if count < 1 return 1
+    if count <= fit return count
+    const lines = (count + fit - 1) / fit
+    (count + lines - 1) / lines
+}
+
+fn buildShareHome(sheet ShareSheet, content ShareContent, parent Option<sit.Window>) sit.Box {
+    const box = sit.NewBox(.Vertical, 18)
+    box.SetMarginStart(18)
+    box.SetMarginEnd(18)
+    box.SetMarginBottom(20)
+    var targets = shareTargetsFor(content)
+    const line = u32.From(tilesPerLine(targets.Len(), parent)) else { 1 }
+    const tiles = sit.NewFlowBox()
+    tiles.SetSelectionMode(.None)
+    tiles.SetHomogeneous(true)
+    tiles.SetHalign(.Center)
+    tiles.SetMinChildrenPerLine(line)
+    tiles.SetMaxChildrenPerLine(line)
+    tiles.SetColumnSpacing(2)
+    tiles.SetRowSpacing(4)
+    tiles.AddCssClass("share-targets")
+    sit.UpdateAccessibleText(tiles, .Label, i18n.Tr("Share To"))
+    while targets.Len() > 0 {
+        const tile = shareTile(sheet, targets.RemoveAt(0), content)
+        tiles.Append(tile)
+        match tile.GetParent() {
+            Some(cell): cell.SetFocusable(false)
+            None: {}
+        }
+    }
+    box.Append(tiles)
+    box
+}
+
+fn shareTile(sheet ShareSheet, $target shareTarget, content ShareContent) sit.Button {
+    const button = sit.NewButton()
+    button.AddCssClass("share-tile")
+    button.SetSizeRequest(68, -1)
+    const inner = sit.NewBox(.Vertical, 6)
+    const icon = sit.NewImageFromGicon(target.icon(content))
+    icon.SetPixelSize(40)
+    inner.Append(icon)
+    const label = sit.NewLabel(target.label)
+    label.SetSingleLineMode(true)
+    label.SetEllipsize(.End)
+    label.SetMaxWidthChars(9)
+    label.AddCssClass("caption")
+    inner.Append(label)
+    button.SetChild(inner)
+    const full = if target.description == "" { text.Copy(target.label) } else { text.Copy(target.description) }
+    button.SetTooltipText(full)
+    sit.UpdateAccessibleText(button, .Label, full)
+    const owner = sheet.handle()
+    const shared = content.Clone()
+    discard button.OnClicked(fn() void capture($owner, $target, $shared) { target.activate(owner, shared) })
+    button
+}
+
+fn buildShareSheet(dialog sinty.AppDialog, parent Option<sit.Window>, content ShareContent) ShareSheet {
+    const sheet = ShareSheet { id = sinty.NewStateId() }
+    const window = dialog.Window
+    window.SetResizable(false)
+    window.AddCssClass("share-sheet")
+    dialog.Content.Append(shareSummary(content))
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    stack.SetVhomogeneous(false)
+    stack.SetInterpolateSize(true)
+    discard stack.AddNamed(buildShareHome(sheet, content, parent), "home")
+
+    const pageBox = sit.NewBox(.Vertical, 12)
+    pageBox.SetMarginStart(18)
+    pageBox.SetMarginEnd(18)
+    pageBox.SetMarginBottom(20)
+    const head = sit.NewBox(.Horizontal, 8)
+    const back = sinty.NewCircularButton("go-previous-symbolic", i18n.Tr("Back"), 16).Button
+    back.SetValign(.Center)
+    const home = sheet.handle()
+    discard back.OnClicked(fn() void capture($home) { home.ShowHome() })
+    head.Append(back)
+    const pageTitle = sit.NewLabel("")
+    pageTitle.AddCssClass("heading")
+    pageTitle.SetXalign(0.0)
+    pageTitle.SetHexpand(true)
+    head.Append(pageTitle)
+    pageBox.Append(head)
+    const holder = sit.NewBox(.Vertical, 12)
+    pageBox.Append(holder)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetPropagateNaturalHeight(true)
+    scroll.SetMaxContentHeight(480)
+    scroll.SetChild(pageBox)
+    discard stack.AddNamed(scroll, "page")
+
+    const progress = sit.NewBox(.Vertical, 12)
+    progress.SetValign(.Center)
+    progress.SetHalign(.Center)
+    progress.SetMarginTop(8)
+    progress.SetMarginBottom(24)
+    const spinner = sit.NewSpinner()
+    spinner.SetSizeRequest(48, 48)
+    spinner.SetSpinning(true)
+    const ring = sinty.NewCircularProgress(72)
+    const percent = sit.NewLabel("")
+    percent.AddCssClass("heading")
+    percent.AddCssClass("numeric")
+    const overlay = sit.NewOverlay()
+    overlay.SetChild(ring.Widget)
+    overlay.AddOverlay(percent)
+    const indicator = sit.NewStack()
+    indicator.SetHalign(.Center)
+    discard indicator.AddNamed(spinner, "spinner")
+    discard indicator.AddNamed(overlay, "ring")
+    progress.Append(indicator)
+    const progressLabel = sit.NewLabel("")
+    progressLabel.AddCssClass("title-4")
+    progressLabel.SetWrap(true)
+    progressLabel.SetJustify(.Center)
+    progressLabel.SetMaxWidthChars(36)
+    progress.Append(progressLabel)
+    const progressDetail = sit.NewLabel("")
+    progressDetail.AddCssClass("dim-label")
+    progressDetail.SetWrap(true)
+    progressDetail.SetJustify(.Center)
+    progress.Append(progressDetail)
+    const cancel = pillButton(i18n.Tr("Cancel"))
+    cancel.SetHalign(.Center)
+    cancel.SetMarginTop(12)
+    const working = sheet.handle()
+    discard cancel.OnClicked(fn() void capture($working) { working.CancelWork() })
+    progress.Append(cancel)
+    discard stack.AddNamed(progress, "progress")
+
+    const status = sinty.NewStatusPage("", "", "")
+    status.SetCompact(true)
+    const statusBox = sit.NewBox(.Vertical, 12)
+    statusBox.Append(status.Root)
+    const statusBack = pillButton(i18n.Tr("Back"))
+    statusBack.SetHalign(.Center)
+    statusBack.SetMarginBottom(22)
+    const returning = sheet.handle()
+    discard statusBack.OnClicked(fn() void capture($returning) { returning.ShowHome() })
+    statusBox.Append(statusBack)
+    discard stack.AddNamed(statusBox, "status")
+    dialog.Content.Append(stack)
+
+    var record Option<sheetRecord> = .Some(sheetRecord {
+        parts = sheetParts {
+            dialog = dialog
+            parent = parent
+            stack = stack
+            holder = holder
+            pageTitle = pageTitle
+            progressLabel = progressLabel
+            progressDetail = progressDetail
+            indicator = indicator
+            ring = ring
+            percent = percent
+            status = status
+        }
+        content = content.Clone()
+        working = false
+        hidden = false
+        work = 0
+        cancelled = false
+        cancels = sinty.NewHandlers()
+        waiting = false
+    })
+    const key = format.U64(sheet.id)
+    shareSheets.Edit(fn(&sheets col.Map<sheetRecord>) void capture(key, &record) {
+        const made = replace record with .None else { return }
+        sheets.Set(key, $made)
+    })
+    const closing = sheet.handle()
+    discard window.OnCloseRequest(fn() bool capture($closing) {
+        if closing.Working() {
+            closing.hideWhileWorking()
+            return true
+        }
+        closing.CancelWork()
+        false
+    })
+    discard window.OnDestroy(fn() void capture($key) {
+        shareSheets.Edit(fn(&sheets col.Map<sheetRecord>) void capture(key) { discard sheets.Remove(key) })
+    })
+    sheet
+}
+
+/// Opens the share sheet over a window.
+fn Share(parent sit.Window, content ShareContent) ShareSheet {
+    const dialog = sinty.NewAppDialog(parent, i18n.Tr("Share"), 460, true)
+    match parent.GetApplication() {
+        Some(application): dialog.Window.SetApplication(application)
+        None: {}
+    }
+    const sheet = buildShareSheet(dialog, .Some(parent), content)
+    dialog.OpenDialog()
+    sheet
+}
+
+/// Opens the share sheet of an application that has no window.
+fn ShareWithoutWindow(application Option<sit.Application>, content ShareContent) ShareSheet {
+    const owner = if application.IsSome() { application } else { sit.ApplicationGetDefault() }
+    const dialog = sinty.NewApplicationDialog(owner, i18n.Tr("Share"), 460, false)
+    const sheet = buildShareSheet(dialog, .None, content)
+    dialog.OpenDialog()
+    sheet
+}
+
+/// Shares files, given as paths or URIs.
+fn ShareFiles(parent sit.Window, files texts.List) ShareSheet { Share(parent, ShareContentForFiles(files)) }
+
+fn ShareUris(parent sit.Window, uris texts.List, title String) ShareSheet { Share(parent, ShareContentForUris(uris, title)) }
+
+fn ShareText(parent sit.Window, value String, title String) ShareSheet { Share(parent, ShareContentForText(value, title)) }
+
+/// Adds the "share" action to a window; the source gives what to share, or nothing.
+fn AddShareAction(window sinty.AppWindow, name String, $source fn() Option<ShareContent>) void {
+    const parent = window.Window
+    window.AddCommand(name, fn() void capture(parent, $source) {
+        const content = source() else { return }
+        if content.Count() > 0 { discard Share(parent, content) }
+    })
+}

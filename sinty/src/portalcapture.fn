@@ -1,0 +1,141 @@
+package sinty
+
+import linux
+import std.text
+
+/// Why the desktop portal gave no screenshot and no camera.
+enum PortalProblem {
+    /// The portal is missing, or does not offer the feature.
+    Unsupported
+    /// The user closed the request.
+    Cancelled
+    /// The system refused the call.
+    Denied
+    /// The portal ended the request without a result.
+    Refused
+    /// The portal answered without the file or the descriptor.
+    Missing
+    /// The call failed with this message.
+    Failed(String)
+}
+
+fn portalProblem(failure String) PortalProblem {
+    const name = RemoteErrorName(failure) else { "" }
+    const unsupported = ["ServiceUnknown", "NameHasNoOwner", "UnknownMethod", "UnknownInterface", "UnknownObject", "NotSupported"]
+    for kind in unsupported {
+        if text.EndsWith(name, "." + kind) return .Unsupported
+    }
+    if text.EndsWith(name, ".AccessDenied") return .Denied
+    .Failed(StripRemoteError(failure))
+}
+
+fn portalOutcome($reply portalReply) Result<Variant, PortalProblem> {
+    match reply {
+        Response(parameters): {
+            if parameters.Len() < 2 return .Err(.Refused)
+            const code = parameters.At(0).Uint32()
+            if code == 1 return .Err(.Cancelled)
+            if code != 0 return .Err(.Refused)
+            .Ok(parameters.At(1))
+        }
+        Failure(failure): .Err(portalProblem(failure))
+        Closed: .Err(.Cancelled)
+    }
+}
+
+methods PortalRequest {
+    fn ask(self, iface String, method String, parent Option<String>, $options VariantBuilder, $done fn($Result<Variant, PortalProblem>) void) void {
+        const bus = SessionBus() else {
+            done(.Err(.Unsupported))
+            return
+        }
+        const token = nextPortalToken("singularity_capture_")
+        self.subscribeResponse(bus, token, fn($reply portalReply) void capture($done) { done(portalOutcome($reply)) })
+        var filled = $options
+        filled.AddEntry("handle_token", VariantText(token))
+        const arguments = match parent {
+            Some(window): VariantTuple2(VariantText(window), filled.End())
+            None: VariantTuple1(filled.End())
+        }
+        const key = text.Copy(self.key)
+        bus.Call(portalDesktop(), "/org/freedesktop/portal/desktop", iface, method, arguments, -1, portalCallFinished(key, token))
+    }
+
+    /// Lets the user take a screenshot; the handler gets its URI.
+    fn Screenshot(self, parent String, $done fn($Result<String, PortalProblem>) void) void {
+        var options = NewVariantBuilder("a{sv}")
+        options.AddEntry("interactive", VariantBool(true))
+        options.AddEntry("modal", VariantBool(true))
+        self.ask("org.freedesktop.portal.Screenshot", "Screenshot", .Some(text.Copy(parent)), $options,
+            fn($answer Result<Variant, PortalProblem>) void capture($done) {
+                const results = answer else problem {
+                    done(.Err($problem))
+                    return
+                }
+                const uri = results.LookupText("uri", "")
+                if uri == "" {
+                    done(.Err(.Missing))
+                    return
+                }
+                done(.Ok($uri))
+            })
+    }
+
+    /// Asks for the cameras; the handler gets a PipeWire descriptor, which it must close with ClosePortalDescriptor.
+    fn OpenCamera(self, $done fn($Result<i32, PortalProblem>) void) void {
+        self.ask("org.freedesktop.portal.Camera", "AccessCamera", .None, NewVariantBuilder("a{sv}"),
+            fn($answer Result<Variant, PortalProblem>) void capture(var $done) {
+                const granted = answer else problem {
+                    done(.Err($problem))
+                    return
+                }
+                discard granted
+                const next = replace done with fn($ignored Result<i32, PortalProblem>) void { discard ignored }
+                openPipeWire($next)
+            })
+    }
+}
+
+fn openPipeWire($done fn($Result<i32, PortalProblem>) void) void {
+    const bus = SessionBus() else {
+        done(.Err(.Unsupported))
+        return
+    }
+    var options = NewVariantBuilder("a{sv}")
+    bus.CallTakingFile(portalDesktop(), "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Camera", "OpenPipeWireRemote",
+        VariantTuple1(options.End()), -1,
+        fn(reply Option<Variant>, descriptor i32, failure String) void capture($done) {
+            if reply.IsNone() {
+                done(.Err(portalProblem(failure)))
+                return
+            }
+            if descriptor < 0 {
+                done(.Err(.Missing))
+                return
+            }
+            done(.Ok(descriptor))
+        })
+}
+
+/// Closes a descriptor that OpenCamera gave.
+fn ClosePortalDescriptor(descriptor i32) void { linux.CloseDescriptor(descriptor) }
+
+/// Asks the desktop portal whether a camera is present.
+fn PortalCameraPresent($done fn(bool) void) void {
+    const bus = SessionBus() else {
+        done(false)
+        return
+    }
+    bus.Call(portalDesktop(), "/org/freedesktop/portal/desktop", "org.freedesktop.DBus.Properties", "Get",
+        VariantTuple2(VariantText("org.freedesktop.portal.Camera"), VariantText("IsCameraPresent")), 3000,
+        fn(reply Option<Variant>, failure String) void capture($done) {
+            discard failure
+            match reply {
+                Some(answer): {
+                    const value = answer.At(0).Unboxed()
+                    done(value.Is("b") && value.Bool())
+                }
+                None: done(false)
+            }
+        })
+}

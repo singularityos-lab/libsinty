@@ -1,0 +1,354 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.gio
+import std.bytes
+import std.text
+import texts
+
+enum shareTargetKind {
+    Nearby
+    QrCode
+    Clipboard
+    OpenWith
+    Declared(sinty.DeclarativeShareTarget)
+}
+
+/// One tile of the share sheet.
+struct shareTarget {
+    id String
+    label String
+    iconName String
+    description String
+    priority i32
+    kind shareTargetKind
+
+    fn accepts(self, content ShareContent) bool { kindAccepts(self.kind, content) }
+
+    fn icon(self, content ShareContent) gio.Icon { kindIcon(self.kind, self.iconName, content) }
+
+    fn activate(self, sheet ShareSheet, content ShareContent) void { activateKind(self.kind, sheet, content) }
+}
+
+fn kindAccepts(kind shareTargetKind, content ShareContent) bool {
+    match kind {
+        Nearby: nearbyAccepts(content)
+        QrCode: {
+            if content.HasFiles() return false
+            if content.HasUris() return content.Uris.Len() == 1
+            content.HasText() && text.ByteLen(content.Text) <= 2000
+        }
+        Clipboard: content.HasFiles() || content.HasUris() || content.HasText()
+        OpenWith: content.HasFiles() || content.Uris.Len() == 1
+        Declared(target): declaredAccepts(target, content)
+    }
+}
+
+fn kindIcon(kind shareTargetKind, name String, content ShareContent) gio.Icon {
+    match kind {
+        Nearby: .Themed(gio.NewThemedIcon(iconOr(name, "phone")))
+        QrCode: .Themed(gio.NewThemedIcon(iconOr(name, "singularity-share-qr")))
+        OpenWith: {
+            var apps = appsFor(content)
+            if apps.Len() > 0 {
+                match apps.RemoveAt(0).GetIcon() {
+                    Some(icon): { return icon }
+                    None: {}
+                }
+            }
+            .Themed(gio.NewThemedIcon(name))
+        }
+        _: .Themed(gio.NewThemedIcon(name))
+    }
+}
+
+fn activateKind(kind shareTargetKind, sheet ShareSheet, content ShareContent) void {
+    match kind {
+        Nearby: activateNearby(sheet, content)
+        QrCode: sheet.ShowQr(content.LinkOrText())
+        Clipboard: copyShared(sheet, content)
+        OpenWith: openSharedWith(sheet, content)
+        Declared(target): activateDeclared(sheet, target, content)
+    }
+}
+
+fn iconOr(name String, fallback String) String {
+    const display = sit.DisplayGetDefault() else { return text.Copy(fallback) }
+    if sit.IconThemeGetForDisplay(display).HasIcon(name) return text.Copy(name)
+    text.Copy(fallback)
+}
+
+fn builtInTargets() col.Vec<shareTarget> {
+    var targets = col.NewVec<shareTarget>()
+    targets.Push(shareTarget {
+        id = "qr-code"
+        label = i18n.Tr("QR Code")
+        iconName = "dev.sinty.qrcodes"
+        description = i18n.Tr("Show QR Code")
+        priority = 50
+        kind = .QrCode
+    })
+    targets.Push(shareTarget {
+        id = "clipboard"
+        label = i18n.Tr("Clipboard")
+        iconName = "singularity-share-clipboard"
+        description = i18n.Tr("Copy to Clipboard")
+        priority = 60
+        kind = .Clipboard
+    })
+    targets.Push(shareTarget {
+        id = "open-with"
+        label = i18n.Tr("Open With")
+        iconName = "singularity-share-open-with"
+        description = i18n.Tr("Open With…")
+        priority = 70
+        kind = .OpenWith
+    })
+    targets.Push(shareTarget {
+        id = "nearby"
+        label = i18n.Tr("Nearby")
+        iconName = "dev.sinty.Nearby"
+        description = i18n.Tr("Send to a Nearby Device")
+        priority = 15
+        kind = .Nearby
+    })
+    targets
+}
+
+/// The targets that take the content, most important first.
+fn shareTargetsFor(content ShareContent) col.Vec<shareTarget> {
+    var kept = col.NewVec<shareTarget>()
+    var built = builtInTargets()
+    while built.Len() > 0 {
+        const target = built.RemoveAt(0)
+        if target.accepts(content) { kept.Push($target) }
+    }
+    const declared = sinty.ShareTargetsDefault().List()
+    declared.Each(fn(index i32, item sinty.DeclarativeShareTarget) void capture(&kept, content) {
+        discard index
+        if isBuiltInTarget(item.Id) || !declaredAccepts(item, content) return
+        kept.Push(shareTarget {
+            id = text.Copy(item.Id)
+            label = text.Copy(item.Label)
+            iconName = text.Copy(item.IconName)
+            description = textOr(item.Description, "")
+            priority = item.Priority
+            kind = .Declared(item.Clone())
+        })
+    })
+    kept.Sort(fn(left shareTarget, right shareTarget) i32 {
+        if left.priority != right.priority return left.priority - right.priority
+        compareLabels(left.label, right.label)
+    })
+    kept
+}
+
+fn compareLabels(left String, right String) i32 {
+    gio.Utf8Collate(left, right)
+}
+
+fn textOr(value Option<String>, fallback String) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: text.Copy(fallback)
+    }
+}
+
+fn isBuiltInTarget(id String) bool {
+    id == "copy-link" || id == "online-account" || id == "qr-code" || id == "clipboard" || id == "open-with" || id == "nearby"
+}
+
+fn declaredAccepts(target sinty.DeclarativeShareTarget, content ShareContent) bool {
+    if content.HasFiles() {
+        if !target.Files return false
+        if !target.Multiple && content.Files.Len() > 1 return false
+        return content.AllMatch(target.MimeTypes)
+    }
+    if content.HasUris() && target.Uris {
+        return target.TextAction.IsSome() || target.FilesAction.IsSome() || target.CommandLine.IsSome()
+    }
+    content.HasText() && target.Text && target.TextAction.IsSome()
+}
+
+fn optionText(value Option<String>) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+}
+
+fn uriVec(list texts.List) col.Vec<String> {
+    var uris = col.NewVec<String>()
+    var index = 0
+    while index < list.Len() {
+        uris.Push(list.At(index))
+        index += 1
+    }
+    uris
+}
+
+fn shareLaunchContext() gio.AppLaunchContext {
+    const display = sit.DisplayGetDefault() else { return gio.NewAppLaunchContext() }
+    display.GetAppLaunchContext()
+}
+
+fn launchShared(app gio.AppInfo, uris texts.List) Result<void, String> {
+    app.LaunchUris(uriVec(uris), shareLaunchContext()) else problem { return .Err(text.Copy(problem.Message)) }
+    .Ok
+}
+
+fn activateDeclared(sheet ShareSheet, target sinty.DeclarativeShareTarget, content ShareContent) void {
+    const appId = optionText(target.AppId)
+    const asFiles = content.HasFiles() || (content.HasUris() && target.TextAction.IsNone())
+    if !asFiles {
+        sinty.ShareTargetsActivateAppAction(appId, optionText(target.TextAction), .Some(sinty.VariantText(content.LinkOrText())))
+        sheet.Finish()
+        return
+    }
+    const uris = if content.HasFiles() { content.Files.Copy() } else { content.Uris.Copy() }
+    launchDeclared(target, appId, uris) else problem {
+        sheet.ShowError(i18n.Tr("Could Not Share"), problem)
+        return
+    }
+    sheet.Finish()
+}
+
+fn launchDeclared(target sinty.DeclarativeShareTarget, appId String, uris texts.List) Result<void, String> {
+    const command = optionText(target.CommandLine)
+    if command != "" {
+        const takesUris = text.Contains(command, "%u") || text.Contains(command, "%U")
+        const app = gio.AppInfoCreateFromCommandline(command, .Some(text.Copy(target.Label)), if takesUris { 2 } else { 0 }) else problem {
+            return .Err(text.Copy(problem.Message))
+        }
+        return launchShared(app, uris)
+    }
+    if target.FilesAction.IsSome() {
+        sinty.ShareTargetsActivateAppAction(appId, optionText(target.FilesAction), .Some(sinty.VariantStrings(uris)))
+        return .Ok
+    }
+    const app = sinty.ShareTargetsFindAppInfo(appId) else {
+        return .Err(i18n.Fill1(i18n.Tr("%s is not installed"), target.Label))
+    }
+    launchShared(app, uris)
+}
+
+fn copyShared(sheet ShareSheet, content ShareContent) void {
+    const shown = sheet.Window() else { return }
+    const parent = sheet.ParentWindow()
+    const clipboard = match parent {
+        Some(window): window.GetClipboard()
+        None: shown.GetClipboard()
+    }
+    if content.HasFiles() {
+        discard clipboard.SetContent(filesProvider(content.Files))
+    } else {
+        clipboard.SetText(content.LinkOrText())
+    }
+    if parent.IsNone() { sheet.HoldClipboard() }
+    sheet.ShowToast(i18n.Tr("Copied to clipboard"))
+    sheet.Finish()
+}
+
+fn filesProvider(files texts.List) sit.ContentProvider {
+    var value = sit.ContentValueOfFiles([])
+    value.Uris = texts.Join(files, "\n")
+    sit.NewContentProviderUnion([
+        sit.NewContentProviderForValue(value),
+        sit.NewContentProviderForBytes("text/uri-list", bytes.FromText(texts.Join(files, "\r\n") + "\r\n")),
+        sit.NewContentProviderForBytes("text/plain;charset=utf-8", bytes.FromText(texts.Join(files, "\n")))
+    ])
+}
+
+fn appKey(app gio.AppInfo) String { textOr(app.GetId(), app.GetName()) }
+
+fn opensType(id String, kind String) bool {
+    var found = false
+    gio.AppInfoGetAllForType(kind).Each(fn(index i32, app gio.AppInfo) void capture(id, &found) {
+        discard index
+        if text.Equal(appKey(app), id) { found = true }
+    })
+    found
+}
+
+/// The applications that open everything in the content, recommended ones first.
+fn appsFor(content ShareContent) col.Vec<gio.AppInfo> {
+    var kinds = texts.NewList()
+    if content.HasFiles() {
+        kinds = content.ContentTypes()
+    } else {
+        const scheme = gio.UriPeekScheme(content.Uris.At(0)) else { "https" }
+        kinds.Append("x-scheme-handler/" + scheme)
+    }
+    const ownId = match sit.ApplicationGetDefault() {
+        Some(application): application.GetApplicationId() + ".desktop"
+        None: ".desktop"
+    }
+    var found = foundApps { seen = texts.NewList() apps = col.NewVec<gio.AppInfo>() }
+    gio.AppInfoGetRecommendedForType(kinds.At(0)).Each(fn(index i32, app gio.AppInfo) void capture(kinds, ownId, &found) {
+        discard index
+        takeApp(app, kinds, ownId, &found)
+    })
+    gio.AppInfoGetAllForType(kinds.At(0)).Each(fn(index i32, app gio.AppInfo) void capture(kinds, ownId, &found) {
+        discard index
+        takeApp(app, kinds, ownId, &found)
+    })
+    const foundApps { seen apps } = found
+    discard seen
+    apps
+}
+
+struct foundApps {
+    seen texts.List
+    apps col.Vec<gio.AppInfo>
+}
+
+fn takeApp(app gio.AppInfo, kinds texts.List, ownId String, &found foundApps) void {
+    const id = appKey(app)
+    if found.seen.Contains(id) || id == ownId return
+    var at = 1
+    while at < kinds.Len() {
+        if !opensType(id, kinds.At(at)) return
+        at += 1
+    }
+    const kept = sinty.AppById(id) else { return }
+    found.seen.Append(text.Copy(id))
+    found.apps.Push($kept)
+}
+
+fn shareRow(title String, subtitle String, $icon gio.Icon) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, subtitle)
+    const image = sit.NewImageFromGicon($icon)
+    image.SetPixelSize(32)
+    image.SetMarginEnd(12)
+    row.AddPrefix(image)
+    row
+}
+
+fn openSharedWith(sheet ShareSheet, content ShareContent) void {
+    var apps = appsFor(content)
+    if apps.Len() == 0 {
+        sheet.ShowStatus("application-x-executable", i18n.Tr("No Apps"), i18n.Tr("No installed app can open this."))
+        return
+    }
+    const group = sinty.NewPreferencesGroup(i18n.Tr("Apps"))
+    while apps.Len() > 0 {
+        const app = apps.RemoveAt(0)
+        const icon = app.GetIcon() else { gio.Icon.Themed(gio.NewThemedIcon("application-x-executable")) }
+        const detail = app.GetDescription() else { "" }
+        const row = shareRow(app.GetDisplayName(), detail, $icon)
+        const owner = sheet.handle()
+        const uris = if content.HasFiles() { content.Files.Copy() } else { content.Uris.Copy() }
+        row.OnActivated(fn() void capture($owner, $app, $uris) {
+            launchShared(app, uris) else problem {
+                owner.ShowError(i18n.Tr("Could Not Open"), problem)
+                return
+            }
+            owner.Finish()
+        })
+        group.AddRow(row.Row)
+    }
+    sheet.ShowPage(i18n.Tr("Open With"), group.Root)
+}
