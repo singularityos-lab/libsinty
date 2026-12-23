@@ -84,3 +84,12 @@ void sinty_i18n_general(double value, int precision, fdn_string *result)
     copy_result(result, output);
     free(output);
 }
+
+void sinty_i18n_fixed(double value, int decimals, fdn_string *result)
+{
+    char *output = NULL;
+    if (asprintf(&output, "%.*f", decimals, value) < 0)
+        return;
+    copy_result(result, output);
+    free(output);
+}
