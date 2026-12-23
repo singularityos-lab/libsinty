@@ -3,8 +3,6 @@
 #include <stdint.h>
 #include <string.h>
 
-void sinty_values_give(fdn_string *result, const char *data, size_t length);
-
 /* Returns the length of the character at the start of the data, or 0 when it is not a character. */
 static size_t whole_character(const unsigned char *data, size_t length)
 {
@@ -23,7 +21,8 @@ static size_t whole_character(const unsigned char *data, size_t length)
 void sinty_values_raw_text(const void *data, uint64_t from, uint64_t length, fdn_string *result)
 {
     const char *start = length ? (const char *)data + from : "";
-    sinty_values_give(result, start, strnlen(start, length));
+    fdn_string source = fdn_string_static(start, strnlen(start, length));
+    *result = foundation_runtime_string_copy(&source);
 }
 
 int32_t sinty_values_raw_compare(const void *left, uint64_t left_at, const void *right, uint64_t right_at, uint64_t count)

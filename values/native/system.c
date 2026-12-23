@@ -71,7 +71,7 @@ int32_t sinty_values_remove(const fdn_string *path)
     return done;
 }
 
-int32_t sinty_values_make_directories(const fdn_string *path)
+static int32_t make_directories(const fdn_string *path, mode_t mode)
 {
     char *name = path_of(path);
     int32_t done = 0;
@@ -82,7 +82,7 @@ int32_t sinty_values_make_directories(const fdn_string *path)
         if (kept != '/' && kept != 0)
             continue;
         *at = 0;
-        if (*name && mkdir(name, 0755) != 0) {
+        if (*name && mkdir(name, mode) != 0) {
             struct stat info;
             if (stat(name, &info) != 0 || !S_ISDIR(info.st_mode))
                 done = -1;
@@ -93,6 +93,25 @@ int32_t sinty_values_make_directories(const fdn_string *path)
     }
     free(name);
     return done;
+}
+
+int32_t sinty_values_make_directories(const fdn_string *path)
+{
+    return make_directories(path, 0755);
+}
+
+int32_t sinty_values_make_private_directories(const fdn_string *path)
+{
+    return make_directories(path, 0700);
+}
+
+int32_t sinty_values_file_mode(const fdn_string *path)
+{
+    struct stat info;
+    char *name = path_of(path);
+    int32_t mode = !name || stat(name, &info) != 0 ? -1 : (int32_t)(info.st_mode & 07777);
+    free(name);
+    return mode;
 }
 
 int32_t sinty_values_file_kind(const fdn_string *path)
