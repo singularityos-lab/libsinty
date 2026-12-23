@@ -1,0 +1,150 @@
+package sinty.media
+
+import sinty
+import sinty.cells
+import sit
+
+struct playerData {
+    playback Option<MediaPlayback>
+    events Option<own sinty.HostedEmitter>
+    finished cells.Signal<bool>
+    failed cells.Signal<String>
+}
+
+/// A playback several owners share, whose events arrive as handlers on the UI loop.
+struct Player implements cells.Handle<Player> {
+    cell cells.Cell<playerData>
+
+    /// Returns another owner of the same playback.
+    fn Clone(self) Player { Player { cell = self.cell.Clone() } }
+
+    /// Tells whether both are the same playback.
+    fn Same(self, other Player) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    /// Returns a reference that does not keep the playback.
+    fn Weak(self) WeakPlayer { WeakPlayer { cell = self.cell.Weak() } }
+
+    fn alter(self, change fn(&MediaPlayback) void) void {
+        self.cell.Edit(fn(&data playerData) void capture(change) {
+            const taken = replace data.playback with .None
+            const held = taken else { return }
+            var playback = held
+            change(&playback)
+            data.playback = .Some(playback)
+        })
+    }
+
+    /// Tells whether the pipeline could be created.
+    fn Available(self) bool { ofPlayer<bool>(self, fn(playback MediaPlayback) bool { playback.Available() }) }
+
+    fn Playing(self) bool { ofPlayer<bool>(self, fn(playback MediaPlayback) bool { playback.Playing }) }
+
+    /// Returns the duration in nanoseconds, or 0 when unknown.
+    fn Duration(self) i64 { ofPlayer<i64>(self, fn(playback MediaPlayback) i64 { playback.Duration }) }
+
+    /// Returns the position in nanoseconds.
+    fn Position(self) i64 { ofPlayer<i64>(self, fn(playback MediaPlayback) i64 { playback.Position }) }
+
+    /// Tells whether the video shows a frame.
+    fn HasFrame(self) bool { ofPlayer<bool>(self, fn(playback MediaPlayback) bool { playback.Video.HasFrame() }) }
+
+    /// Returns what draws the frames of the video.
+    fn Frames(self) sit.LivePaintable { ofPlayer<sit.LivePaintable>(self, fn(playback MediaPlayback) sit.LivePaintable { playback.Video.live }) }
+
+    fn SetLoop(self, loop bool) void { self.alter(fn(&playback MediaPlayback) void capture(loop) { playback.Loop = loop }) }
+
+    fn SetMuted(self, muted bool) void { self.alter(fn(&playback MediaPlayback) void capture(muted) { playback.SetMuted(muted) }) }
+
+    /// Sets the linear volume, kept between 0 and 1.
+    fn SetVolume(self, volume f64) void { self.alter(fn(&playback MediaPlayback) void capture(volume) { playback.SetVolume(volume) }) }
+
+    /// Opens a file or stream; without autoplay the first frame is shown and playback waits for Play.
+    fn Open(self, uri String, autoplay bool) void { self.alter(fn(&playback MediaPlayback) void capture(uri, autoplay) { playback.Open(uri, autoplay) }) }
+
+    fn Play(self) void { self.alter(fn(&playback MediaPlayback) void { playback.Play() }) }
+
+    fn Pause(self) void { self.alter(fn(&playback MediaPlayback) void { playback.Pause() }) }
+
+    fn Toggle(self) void { self.alter(fn(&playback MediaPlayback) void { playback.Toggle() }) }
+
+    /// Stops playback and releases the stream.
+    fn Stop(self) void { self.alter(fn(&playback MediaPlayback) void { playback.Stop() }) }
+
+    /// Seeks to a position in nanoseconds, on the exact frame.
+    fn Seek(self, target i64) void { self.alter(fn(&playback MediaPlayback) void capture(target) { playback.Seek(target, true) }) }
+
+    /// The end of the stream was reached and it does not start again.
+    fn OnFinished(self, $handler fn() void) u64 {
+        const signal = cells.Read(self.cell, fn(data playerData) cells.Signal<bool> { data.finished.Clone() })
+        signal.Connect(fn(ended bool) void capture($handler) {
+            discard ended
+            handler()
+        })
+    }
+
+    /// The stream cannot be played; the handler gets a readable message.
+    fn OnFailed(self, $handler fn(String) void) u64 {
+        cells.Read(self.cell, fn(data playerData) cells.Signal<String> { data.failed.Clone() }).Connect($handler)
+    }
+
+    /// A new frame is shown, or the frame went away.
+    fn OnFrame(self, $handler fn() void) sit.Subscription { self.Frames().OnInvalidateContents($handler) }
+
+    fn handle(self, $event sinty.Event) void {
+        var finished = false
+        var failure = ""
+        self.alter(fn(&playback MediaPlayback) void capture(event, &finished, &failure) {
+            const change = playback.Handle(event) else { return }
+            finished = change.Finished
+            failure = change.Failure + ""
+        })
+        if finished { cells.Read(self.cell, fn(data playerData) cells.Signal<bool> { data.finished.Clone() }).Emit(true) }
+        if failure != "" { cells.Read(self.cell, fn(data playerData) cells.Signal<String> { data.failed.Clone() }).Emit(failure) }
+    }
+}
+
+fn ofPlayer<R>(player Player, take fn(MediaPlayback) R) R {
+    cells.Read(player.cell, fn(data playerData) R capture(take) { ofPlayback<R>(data.playback, take) })
+}
+
+fn ofPlayback<R>(playback Option<MediaPlayback>, take fn(MediaPlayback) R) R {
+    match playback {
+        Some(held): take(held)
+        None: panic("player without playback")
+    }
+}
+
+/// Reaches a playback without keeping it.
+struct WeakPlayer {
+    cell cells.Weak<playerData>
+
+    /// Returns an owner of the playback, or none when it is gone.
+    fn Get(self) Player { Player { cell = self.cell.Get() } }
+}
+
+fn NoPlayer() Player { Player { cell = cells.NullCell<playerData>() } }
+
+/// Creates a playback that calls its handlers on the UI loop.
+fn NewPlayer() Player {
+    const made = Player {
+        cell = cells.NewCell(playerData {
+            playback = .None events = .None finished = cells.NewSignal<bool>() failed = cells.NewSignal<String>()
+        })
+    }
+    const back = made.Weak()
+    const events = sinty.NewHostedEmitter(fn($event sinty.Event) void capture($back) {
+        const owner = back.Get()
+        if owner.IsNull() return
+        owner.handle($event)
+    })
+    const playback = NewMediaPlayback(events.Emitter(), 0)
+    var held Option<own sinty.HostedEmitter> = .Some($events)
+    var started Option<MediaPlayback> = .Some(playback)
+    made.cell.Edit(fn(&data playerData) void capture(&held, &started) {
+        data.events = replace held with .None
+        data.playback = replace started with .None
+    })
+    made
+}
