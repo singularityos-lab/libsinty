@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -794,6 +795,11 @@ int sinty_gst_sample_times(void *sample, uint64_t *pts, uint64_t *duration) {
     return 1;
 }
 
+int sinty_gst_sample_delta(void *sample) {
+    const buffer_abi *buffer = p_gst_sample_get_buffer(sample);
+    return buffer != NULL && (buffer->mini.flags & (1u << 13)) != 0;
+}
+
 int sinty_gst_sample_clip(void *sample, uint64_t start, uint64_t stop, uint64_t *clipped_start, uint64_t *clipped_stop) {
     const void *segment = p_gst_sample_get_segment(sample);
     return segment != NULL && p_gst_segment_clip(segment, 3, start, stop, clipped_start, clipped_stop);
@@ -1210,6 +1216,7 @@ void *sinty_gst_device_element(void *device, const char *name) {
 
 /* Loudest values of a mono F32LE stream, one per group of samples. */
 typedef struct {
+    atomic_int owners;
     int64_t count;
     int64_t group;
     int64_t next;
@@ -1222,13 +1229,22 @@ void *sinty_gst_waveform_new(int64_t count, int64_t group) {
     waveform_store *store = calloc(1, sizeof(*store) + (size_t)count * sizeof(float));
     if (store == NULL)
         return NULL;
+    atomic_init(&store->owners, 1);
     store->count = count;
     store->group = group;
     return store;
 }
 
+void *sinty_gst_waveform_share(void *data) {
+    waveform_store *store = data;
+    atomic_fetch_add(&store->owners, 1);
+    return data;
+}
+
 void sinty_gst_waveform_free(void *data) {
-    free(data);
+    waveform_store *store = data;
+    if (atomic_fetch_sub(&store->owners, 1) == 1)
+        free(store);
 }
 
 void sinty_gst_waveform_add(void *data, void *sample, int64_t rate) {
