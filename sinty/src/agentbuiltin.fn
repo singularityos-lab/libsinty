@@ -1,0 +1,777 @@
+package sinty
+
+import sinty.collections as col
+import sinty.json as sjson
+import sit
+import std.json as tree
+import std.text
+import texts
+
+/// Tells whether an entry of the intents describes the intent with a name.
+fn entryNamed(entry String, name String) bool { text.StartsWith(entry, "{\"name\":" + texts.JSONText(name) + ",") }
+
+methods AppAgent {
+    /// Returns another description of the same application, for answers given later.
+    fn share(self) AppAgent {
+        var kept = texts.NewList()
+        var index = 0
+        while index < self.entries.Len() {
+            kept.Append(self.entries.At(index))
+            index += 1
+        }
+        AppAgent { native = self.native emitter = self.emitter entries = $kept }
+    }
+
+    fn entryOf(self, name String) Option<String> {
+        var index = 0
+        while index < self.entries.Len() {
+            const entry = self.entries.At(index)
+            if entryNamed(entry, name) { return .Some(entry) }
+            index += 1
+        }
+        .None
+    }
+
+    /// Refuses the arguments of a known intent that are not JSON; true when the call is answered.
+    fn refuseArguments(self, call AgentCall) bool {
+        if call.Method != "Invoke" || self.entryOf(call.Intent).IsNone() return false
+        const problem = agentArgumentsProblem(call.Arguments)
+        if problem == "" return false
+        call.Call.Invocation.Fail(BusErrorFailed(), problem)
+        true
+    }
+
+    /// Runs the intents about the document and the ribbon; false for any other intent.
+    fn handleContent(self, call AgentCall) bool {
+        if call.Intent == "app_read" {
+            self.readDocument(call)
+            return true
+        }
+        if call.Intent == "app_edit" {
+            self.editDocument(call)
+            return true
+        }
+        if call.Intent == "app_batch" {
+            startBatch(self, call)
+            return true
+        }
+        if call.Intent == "app_commands" {
+            self.listCommands(call)
+            return true
+        }
+        if call.Intent == "app_command" {
+            self.runCommand(call, false)
+            return true
+        }
+        if call.Intent == "app_command_confirmed" {
+            self.runCommand(call, true)
+            return true
+        }
+        false
+    }
+
+    /// Returns the window in front, or the first one of the application.
+    fn frontWindow(self) Option<sit.Window> {
+        match self.native.GetActiveWindow() {
+            Some(window): { return .Some(window) }
+            None: {}
+        }
+        var windows = self.native.GetWindows()
+        windows.At(0, fn(window sit.Window) sit.Window { window })
+    }
+
+    /// Finds the text the window shows: the text view with the focus, or the longest text.
+    fn document(self) Option<sit.WidgetRef> {
+        const window = self.frontWindow() else { return .None }
+        var focus = window.GetFocus()
+        while true {
+            const shown = focus else { break }
+            if shown.AsTextView().IsSome() { return .Some(shown) }
+            focus = shown.GetParent()
+        }
+        var found = col.NewVec<sit.WidgetRef>()
+        collectTexts(window.AsWidget(), &found)
+        var best Option<sit.WidgetRef> = .None
+        var size = -1
+        var index = 0
+        while index < found.Len() {
+            const candidate = formWidgetAt(found, index)
+            index += 1
+            const length = shownTextSize(candidate)
+            if length > size {
+                size = length
+                best = .Some(candidate)
+            }
+        }
+        best
+    }
+
+    fn readDocument(self, call AgentCall) void {
+        const widget = self.document() else {
+            FailIntent(call, .NotFound, "this app shows no text right now")
+            return
+        }
+        var arguments = AgentArguments(call)
+        const content = shownText(widget)
+        const total = i64.From(charactersOf(content))
+        const offset = clampLong(sjson.TakeInt(&arguments, "offset", 0), 0, total)
+        const limit = sjson.TakeInt(&arguments, "limit", 20000)
+        const end = clampLong(offset + limit, offset, total)
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("text")
+        writer.AddStringValue(texts.Slice(content, characterStart(content, offset), characterStart(content, end)))
+        writer.SetMemberName("offset")
+        writer.AddIntValue(offset)
+        writer.SetMemberName("length")
+        writer.AddIntValue(total)
+        writer.SetMemberName("more")
+        writer.AddBooleanValue(end < total)
+        writer.SetMemberName("editable")
+        writer.AddBooleanValue(textEditable(widget))
+        writer.EndObject()
+        ReplyIntent(call, writer.Text())
+    }
+
+    fn editDocument(self, call AgentCall) void {
+        const widget = self.document() else {
+            FailIntent(call, .NotFound, "this app shows no text right now")
+            return
+        }
+        var arguments = AgentArguments(call)
+        const wanted = AgentText(&arguments, "find")
+        const replacement = AgentText(&arguments, "replace")
+        const all = AgentBool(&arguments, "all")
+        const given = arguments.Take("text")
+        const whole = given.IsSome()
+        if !whole && wanted == "" {
+            FailIntent(call, .InvalidArgument, "give find and replace, or text to replace everything")
+            return
+        }
+        const before = shownText(widget)
+        var expected = ""
+        var count = 1
+        if whole {
+            match given {
+                Some(value): { expected = givenText(value) }
+                None: {}
+            }
+        } else {
+            const at = text.Find(before, wanted) else {
+                FailIntent(call, .NotFound, "the text has no \"" + wanted + "\"")
+                return
+            }
+            if all {
+                count = occurrences(before, wanted)
+                expected = texts.Replace(before, wanted, replacement)
+            } else {
+                expected = texts.Slice(before, 0, at) + replacement + texts.Slice(before, at + text.ByteLen(wanted), text.ByteLen(before))
+            }
+        }
+        if !textEditable(widget) {
+            FailIntent(call, .PermissionDenied, "this text cannot be edited")
+            return
+        }
+        match widget.AsTextView() {
+            Some(shown): {
+                const buffer = shown.GetBuffer()
+                buffer.BeginUserAction()
+                if whole { buffer.SetText(expected, -1) } else { replaceInBuffer(buffer, wanted, replacement, count) }
+                buffer.EndUserAction()
+            }
+            None: {
+                match widget.AsEditable() {
+                    Some(field): field.SetText(expected)
+                    None: {}
+                }
+            }
+        }
+        const after = shownText(widget)
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("replaced")
+        writer.AddIntValue(i64.From(count))
+        writer.SetMemberName("length")
+        writer.AddIntValue(i64.From(charactersOf(after)))
+        writer.SetMemberName("verified")
+        writer.AddBooleanValue(after == expected)
+        writer.SetMemberName("undo")
+        writer.AddStringValue("Ctrl+Z")
+        writer.EndObject()
+        ReplyIntent(call, writer.Text())
+    }
+
+    /// Returns the ribbons in the windows of the application, those of the active window first.
+    fn ribbons(self) col.Vec<sit.WidgetRef> {
+        var first = col.NewVec<sit.WidgetRef>()
+        var rest = col.NewVec<sit.WidgetRef>()
+        const active = match self.native.GetActiveWindow() {
+            Some(window): widgetKey(window)
+            None: ""
+        }
+        var windows = texts.NewList()
+        const all = ApplicationWindows(self.native)
+        var index = 0
+        while index < all.Len() {
+            const slot = index
+            index += 1
+            all.Visit(slot, fn(window sit.Window) void capture(&windows) { windows.Append(widgetKey(window)) })
+        }
+        const live = liveRibbons()
+        index = 0
+        while index < live.Len() {
+            const ribbon = formWidgetAt(live, index)
+            index += 1
+            const root = ribbon.GetRoot() else { continue }
+            const key = widgetKey(root)
+            if !windows.Contains(key) continue
+            if key == active { first.Push(ribbon) } else { rest.Push(ribbon) }
+        }
+        index = 0
+        while index < rest.Len() {
+            first.Push(formWidgetAt(rest, index))
+            index += 1
+        }
+        first
+    }
+
+    fn listCommands(self, call AgentCall) void {
+        var arguments = AgentArguments(call)
+        const tab = texts.Lower(AgentText(&arguments, "tab"))
+        var writer = sjson.NewWriter(false)
+        writer.BeginArray()
+        const live = self.ribbons()
+        var index = 0
+        while index < live.Len() {
+            const ribbon = contextRibbonOf(formWidgetAt(live, index))
+            index += 1
+            var at = 0
+            while at < ribbon.ContextCount() {
+                const context = ribbon.ContextAt(at)
+                at += 1
+                if !context.Shown() continue
+                if tab != "" && texts.Lower(context.Title()) != tab && context.Id() != tab continue
+                var slot = 0
+                while slot < context.ItemCount() {
+                    describeCommand(&writer, context, context.ItemAt(slot))
+                    slot += 1
+                }
+            }
+        }
+        writer.EndArray()
+        ReplyIntent(call, writer.Text())
+    }
+
+    fn command(self, id String) Option<RibbonItem> {
+        const live = self.ribbons()
+        var index = 0
+        while index < live.Len() {
+            const ribbon = contextRibbonOf(formWidgetAt(live, index))
+            index += 1
+            var at = 0
+            while at < ribbon.ContextCount() {
+                const context = ribbon.ContextAt(at)
+                at += 1
+                var slot = 0
+                while slot < context.ItemCount() {
+                    const item = context.ItemAt(slot)
+                    if item.Id() == id { return .Some(item) }
+                    slot += 1
+                }
+            }
+        }
+        .None
+    }
+
+    fn runCommand(self, call AgentCall, confirmed bool) void {
+        var arguments = AgentArguments(call)
+        const id = AgentText(&arguments, "id")
+        const item = self.command(id) else {
+            FailIntent(call, .NotFound, "no command " + id + "; list them with app_commands")
+            return
+        }
+        const label = commandLabel(item)
+        const entry = AgentText(&arguments, "entry")
+        const what = texts.Replace(label + " " + entry, " ", "-")
+        if !confirmed && riskyAction(what) {
+            FailIntent(call, .PermissionDenied, label + " changes things that cannot be undone: use app_command_confirmed")
+            return
+        }
+        if !item.Widget.GetSensitive() {
+            FailIntent(call, .Failed, label + " is disabled right now")
+            return
+        }
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("id")
+        writer.AddStringValue(id)
+        writer.SetMemberName("label")
+        writer.AddStringValue(label)
+        const kind = item.Kind()
+        var good = true
+        if kind == "toggle" {
+            const toggle = RibbonToggle { Item = item.copy() }
+            const wanted = match arguments.Take("on") {
+                Some(value): sjson.BoolOf(value)
+                None: !toggle.Active()
+            }
+            toggle.SetActive(wanted)
+            good = toggle.Active() == wanted
+            writer.SetMemberName("active")
+            writer.AddBooleanValue(toggle.Active())
+        }
+        if kind == "selector" {
+            const selector = RibbonSelector { Item = item.copy() }
+            const option = AgentText(&arguments, "option")
+            if !selector.Choose(option) {
+                FailIntent(call, .InvalidArgument, label + " has no option " + option)
+                return
+            }
+            writer.SetMemberName("selected")
+            writer.AddStringValue(selector.Selected())
+        }
+        if kind == "menu" {
+            const problem = pressMenu(RibbonMenu { Item = item.copy() }, label, entry)
+            match problem {
+                Some(refusal): {
+                    FailIntent(call, refusal.failure, refusal.message)
+                    return
+                }
+                None: {}
+            }
+            writer.SetMemberName("entry")
+            writer.AddStringValue(entry)
+        }
+        if kind == "button" || kind == "widget" {
+            const button = item.Widget.AsButton() else {
+                FailIntent(call, .NotSupported, label + " is a field, not a command")
+                return
+            }
+            button.Click()
+        }
+        if kind == "separator" {
+            FailIntent(call, .NotSupported, label + " is a field, not a command")
+            return
+        }
+        writer.SetMemberName("done")
+        writer.AddBooleanValue(good)
+        writer.SetMemberName("verified")
+        writer.AddBooleanValue(good)
+        writer.EndObject()
+        ReplyIntent(call, writer.Text())
+    }
+}
+
+/// Returns why the arguments of an intent cannot be read, or nothing.
+fn agentArgumentsProblem(raw String) String {
+    if texts.TrimSpace(raw) == "" return ""
+    match tree.Parse(raw) {
+        Ok(value): {
+            discard value
+            ""
+        }
+        Err(problem): sjson.ErrorText(raw, problem)
+    }
+}
+
+fn givenText(value tree.Value) String {
+    match sjson.TextOf(value) {
+        Some(found): found
+        None: ""
+    }
+}
+
+fn clampLong(value i64, low i64, high i64) i64 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+/// Counts the characters of a text.
+fn charactersOf(content String) i32 {
+    var count = 0
+    var index u64 = 0
+    const size = text.ByteLen(content)
+    while index < size {
+        if (texts.ByteAt(content, index) & 192) != 128 { count += 1 }
+        index += 1
+    }
+    count
+}
+
+/// Returns the byte a character starts at.
+fn characterStart(content String, wanted i64) u64 {
+    var passed i64 = -1
+    var index u64 = 0
+    const size = text.ByteLen(content)
+    while index < size {
+        if (texts.ByteAt(content, index) & 192) != 128 { passed += 1 }
+        if passed == wanted return index
+        index += 1
+    }
+    size
+}
+
+fn occurrences(content String, wanted String) i32 {
+    var count = 0
+    var from u64 = 0
+    const size = text.ByteLen(content)
+    while true {
+        const at = text.Find(texts.Slice(content, from, size), wanted) else { break }
+        count += 1
+        from = from + at + text.ByteLen(wanted)
+    }
+    count
+}
+
+fn collectTexts(widget sit.WidgetRef, &found col.Vec<sit.WidgetRef>) void {
+    if !widget.GetMapped() return
+    if widget.AsTextView().IsSome() || (widget.AsEditable().IsSome() && widget.AsText().IsNone()) {
+        found.Push(widget)
+        return
+    }
+    var child = widget.GetFirstChild()
+    while true {
+        const shown = child else { break }
+        collectTexts(shown, &found)
+        child = shown.GetNextSibling()
+    }
+}
+
+fn shownTextSize(widget sit.WidgetRef) i32 {
+    match widget.AsTextView() {
+        Some(shown): shown.GetBuffer().GetCharCount() + 1000000
+        None: charactersOf(shownText(widget))
+    }
+}
+
+fn shownText(widget sit.WidgetRef) String {
+    match widget.AsTextView() {
+        Some(shown): {
+            const buffer = shown.GetBuffer()
+            return sit.TextBufferRangeText(buffer, sit.TextBufferStartIter(buffer), sit.TextBufferEndIter(buffer), true)
+        }
+        None: {}
+    }
+    match widget.AsEditable() {
+        Some(field): field.GetText()
+        None: ""
+    }
+}
+
+fn textEditable(widget sit.WidgetRef) bool {
+    match widget.AsTextView() {
+        Some(shown): { return shown.GetEditable() }
+        None: {}
+    }
+    match widget.AsEditable() {
+        Some(field): field.GetEditable()
+        None: false
+    }
+}
+
+fn replaceInBuffer(buffer sit.TextBuffer, wanted String, replacement String, count i32) void {
+    var from u64 = 0
+    var done = 0
+    while done < count {
+        const now = sit.TextBufferRangeText(buffer, sit.TextBufferStartIter(buffer), sit.TextBufferEndIter(buffer), true)
+        const size = text.ByteLen(now)
+        const found = text.Find(texts.Slice(now, from, size), wanted) else { break }
+        const at = from + found
+        const start = charactersOf(texts.Slice(now, 0, at))
+        const end = start + charactersOf(wanted)
+        sit.TextBufferDeleteRange(buffer, sit.TextBufferIterAtOffset(buffer, start), sit.TextBufferIterAtOffset(buffer, end))
+        sit.TextBufferInsertAt(buffer, sit.TextBufferIterAtOffset(buffer, start), replacement)
+        from = at + text.ByteLen(replacement)
+        done += 1
+    }
+}
+
+/// Returns a label without its mnemonic and its ellipsis.
+fn plainLabel(value String) String { texts.TrimSpace(texts.Replace(texts.Replace(value, "_", ""), "…", "")) }
+
+fn commandLabel(item RibbonItem) String { plainLabel(if item.Label() != "" { item.Label() } else { item.Tooltip() }) }
+
+fn describeCommand(&writer sjson.Writer, context RibbonContext, item RibbonItem) void {
+    const kind = item.Kind()
+    if kind == "separator" return
+    writer.BeginObject()
+    writer.SetMemberName("id")
+    writer.AddStringValue(item.Id())
+    writer.SetMemberName("tab")
+    writer.AddStringValue(context.Title())
+    writer.SetMemberName("label")
+    writer.AddStringValue(commandLabel(item))
+    const tip = item.Tooltip()
+    if tip != "" && tip != item.Label() {
+        writer.SetMemberName("tip")
+        writer.AddStringValue(plainLabel(tip))
+    }
+    writer.SetMemberName("enabled")
+    writer.AddBooleanValue(item.Widget.GetSensitive())
+    writer.SetMemberName("kind")
+    if kind == "toggle" {
+        writer.AddStringValue("toggle")
+        writer.SetMemberName("active")
+        writer.AddBooleanValue(RibbonToggle { Item = item.copy() }.Active())
+        writer.EndObject()
+        return
+    }
+    if kind == "selector" {
+        const selector = RibbonSelector { Item = item.copy() }
+        writer.AddStringValue("choice")
+        writer.SetMemberName("selected")
+        writer.AddStringValue(if selector.Selected() != "" { selector.Selected() } else { selector.Text() })
+        writer.SetMemberName("options")
+        selector.describeOptions(&writer)
+        writer.EndObject()
+        return
+    }
+    if kind == "menu" {
+        writer.AddStringValue("menu")
+        match (RibbonMenu { Item = item.copy() }).detached() {
+            Some(menu): {
+                writer.SetMemberName("entries")
+                describeMenu(&writer, menu, 0)
+                menu.Popover.Unparent()
+            }
+            None: {}
+        }
+        writer.EndObject()
+        return
+    }
+    writer.AddStringValue(if kind == "widget" && item.Widget.AsButton().IsNone() { "field" } else { "button" })
+    writer.EndObject()
+}
+
+fn describeMenu(&writer sjson.Writer, menu ContextMenu, depth i32) void {
+    writer.BeginArray()
+    var index = 0
+    while index < menu.EntryCount() {
+        const row = menu.EntryRow(index)
+        writer.BeginObject()
+        writer.SetMemberName("label")
+        writer.AddStringValue(plainLabel(menu.EntryLabel(index)))
+        writer.SetMemberName("enabled")
+        writer.AddBooleanValue(row.GetSensitive())
+        if row.HasCssClass("checked") {
+            writer.SetMemberName("checked")
+            writer.AddBooleanValue(true)
+        }
+        if depth < 3 {
+            match menu.EntrySubmenu(index) {
+                Some(sub): {
+                    writer.SetMemberName("entries")
+                    describeMenu(&writer, sub, depth + 1)
+                }
+                None: {}
+            }
+        }
+        writer.EndObject()
+        index += 1
+    }
+    writer.EndArray()
+}
+
+/// Says why a command was not run.
+struct commandRefusal {
+    failure IntentFailure
+    message String
+}
+
+fn pressMenu(menu RibbonMenu, label String, entry String) Option<commandRefusal> {
+    const built = menu.detached() else {
+        menu.Popup()
+        return .None
+    }
+    if entry == "" {
+        built.Popover.Unparent()
+        return .Some(commandRefusal { failure = .InvalidArgument message = label + " is a menu: give entry, with submenus as \"Parent > Item\"" })
+    }
+    const pressed = pressEntry(built, texts.Split(entry, 62), 0)
+    built.Popover.Unparent()
+    if pressed { return .None }
+    .Some(commandRefusal { failure = .NotFound message = label + " has no enabled entry " + entry })
+}
+
+fn pressEntry(menu ContextMenu, path texts.List, at i32) bool {
+    const wanted = texts.Lower(texts.TrimSpace(path.At(at)))
+    var index = 0
+    while index < menu.EntryCount() {
+        const slot = index
+        index += 1
+        if texts.Lower(plainLabel(menu.EntryLabel(slot))) != wanted continue
+        if at + 1 < path.Len() {
+            const sub = menu.EntrySubmenu(slot) else { return false }
+            return pressEntry(sub, path, at + 1)
+        }
+        const row = menu.EntryRow(slot)
+        if !row.GetSensitive() return false
+        const button = row.AsButton() else { return false }
+        button.Click()
+        return true
+    }
+    false
+}
+
+/// One step of app_batch.
+struct batchStep {
+    intent String
+    arguments String
+}
+
+/// Runs the steps of app_batch one after the other; each answer starts the next step.
+struct batchRun {
+    call AgentCall
+    agent AppAgent
+    steps col.Vec<batchStep>
+    results texts.List
+    verified bool
+
+    fn finish(self, failed String) void {
+        var writer = sjson.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("results")
+        writer.AddRawValue("[" + texts.Join(self.results, ",") + "]")
+        writer.SetMemberName("done")
+        writer.AddIntValue(i64.From(if failed != "" { self.results.Len() - 1 } else { self.results.Len() }))
+        writer.SetMemberName("total")
+        writer.AddIntValue(i64.From(self.steps.Len()))
+        if failed != "" {
+            writer.SetMemberName("stopped_at")
+            writer.AddStringValue(failed)
+        }
+        writer.SetMemberName("verified")
+        writer.AddBooleanValue(failed == "" && self.verified)
+        writer.EndObject()
+        ReplyIntent(self.call, writer.Text())
+    }
+}
+
+/// Reads the steps of app_batch and runs them, or says what is wrong with them.
+fn startBatch(agent AppAgent, call AgentCall) void {
+    var arguments = AgentArguments(call)
+    const listed = sjson.TakeArray(&arguments, "steps") else {
+        FailIntent(call, .InvalidArgument, "give steps, a list of {intent, args}")
+        return
+    }
+    var given = listed
+    var steps = col.NewVec<batchStep>()
+    while true {
+        const item = given.PopFront() else { break }
+        match $item {
+            Object(found): {
+                var fields = found
+                const name = sjson.TakeText(&fields, "intent", "")
+                const raw = AgentRaw(&fields, "args")
+                steps.Push(batchStep { intent = $name arguments = if raw != "" { raw } else { "{}" } })
+            }
+            _: steps.Push(batchStep { intent = "" arguments = "{}" })
+        }
+    }
+    if steps.Len() > 50 {
+        FailIntent(call, .InvalidArgument, "at most 50 steps")
+        return
+    }
+    match batchRefusal(agent, steps) {
+        Some(problem): {
+            FailIntent(call, problem.failure, problem.message)
+            return
+        }
+        None: {}
+    }
+    nextBatchStep(batchRun { call = KeepAgentCall(call) agent = agent.share() steps = $steps results = texts.NewList() verified = true })
+}
+
+/// Finds the first step a batch may not run.
+fn batchRefusal(agent AppAgent, steps col.Vec<batchStep>) Option<commandRefusal> {
+    var index = 0
+    while index < steps.Len() {
+        const name = stepIntent(steps, index)
+        index += 1
+        const entry = agent.entryOf(name) else { return .Some(commandRefusal { failure = .NotFound message = "unknown intent " + name }) }
+        if name == "app_batch" || text.Contains(entry, "\",\"risk\":\"irreversible\",\"schema\":") {
+            return .Some(commandRefusal { failure = .PermissionDenied message = name + " cannot run in a batch: call it on its own" })
+        }
+    }
+    .None
+}
+
+fn stepIntent(steps col.Vec<batchStep>, index i32) String {
+    var name = ""
+    steps.Visit(index, fn(step batchStep) void capture(&name) { name = text.Copy(step.intent) })
+    name
+}
+
+fn stepArguments(steps col.Vec<batchStep>, index i32) String {
+    var given = ""
+    steps.Visit(index, fn(step batchStep) void capture(&given) { given = text.Copy(step.arguments) })
+    given
+}
+
+@threadlocal
+var waitingBatches col.Map<batchRun> = col.NewMap<batchRun>()
+
+/// Puts a batch aside while its step runs and returns the name to find it again.
+fn keepBatch($run batchRun) String {
+    const key = busResourceKey(busResourceId())
+    var pending Option<batchRun> = .Some(run)
+    waitingBatches.Edit(fn(&waiting col.Map<batchRun>) void capture(key, &pending) {
+        const kept = replace pending with .None else { return }
+        waiting.Set(text.Copy(key), $kept)
+    })
+    key
+}
+
+/// Runs the next step of a batch, or answers the batch when none is left.
+fn nextBatchStep($run batchRun) void {
+    const at = run.results.Len()
+    if at >= run.steps.Len() {
+        run.finish("")
+        return
+    }
+    const name = stepIntent(run.steps, at)
+    const given = stepArguments(run.steps, at)
+    const agent = run.agent.share()
+    const source = copyInvocation(run.call.Call.Invocation)
+    const named = text.Copy(name)
+    const key = keepBatch($run)
+    const local = localInvocation(source, "Invoke", fn(results Option<Variant>, problem String) void capture($key, $named) {
+        const taken = waitingBatches.Edit(fn(&waiting col.Map<batchRun>) Option<batchRun> capture(key) { waiting.Remove(key) }) else { return }
+        var going = $taken
+        const head = "{\"intent\":" + texts.JSONText(named)
+        match results {
+            Some(values): {
+                const answer = values.At(0).Text()
+                if saysUnverified(answer) { going.verified = false }
+                going.results.Append(head + ",\"result\":" + (if texts.TrimSpace(answer) == "" { "null" } else { answer }) + "}")
+                nextBatchStep($going)
+            }
+            None: {
+                going.results.Append(head + ",\"error\":" + texts.JSONText(problem) + "}")
+                going.finish(named)
+            }
+        }
+    })
+    const step = AgentCall {
+        Call = Call { Invocation = $local Parameters = VariantTuple2(VariantText(name), VariantText(given)) }
+        Method = "Invoke"
+        Intent = text.Copy(name)
+        Arguments = text.Copy(given)
+    }
+    agent.noteIntent(step)
+    runAdmittedIntent(agent, step)
+}
+
+/// Tells whether the answer of an intent says it could not be verified.
+fn saysUnverified(answer String) bool {
+    const parsed = tree.Parse(answer) else { return false }
+    match $parsed {
+        Object(found): {
+            var fields = found
+            const told = fields.Take("verified") else { return false }
+            !sjson.BoolOf(told)
+        }
+        _: false
+    }
+}
