@@ -1,0 +1,310 @@
+package sinty.webview
+
+import sinty.collections as col
+import std.fs as fs
+import std.text
+import sit
+import texts
+
+/// One hidden page and when it was hidden.
+struct hiddenPage {
+    page u64
+    since i64
+}
+
+@threadlocal
+var lifecycleTimer u32 = 0
+
+fn now() i64 {
+    // SAFETY: the clock is read from the loaded engine.
+    unsafe { return webNow() }
+}
+
+/// Checks every ten seconds which hidden pages can rest.
+fn trackPages() void {
+    const running = lifecycleTimer.With(fn(timer u32) bool { timer != 0 })
+    if running return
+    const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 10, fn() bool {
+        checkPages()
+        true
+    })
+    lifecycleTimer.Edit(fn(&kept u32) void capture(timer) { kept = timer })
+}
+
+/// A page that plays, records or is driven by a program has to keep running.
+fn isPageBusy(page u64) bool {
+    const kept = readPage<bool>(page, true, fn(state pageState) bool { state.keeps })
+    if kept return true
+    // SAFETY: the page is open.
+    unsafe {
+        return webPageNumber(page, 6) != 0.0 || webPageNumber(page, 11) != 0.0 || webPageNumber(page, 12) != 0.0 ||
+            webPageNumber(page, 13) != 0.0
+    }
+}
+
+fn hidePage(page u64) void {
+    const moment = now()
+    editPage(page, fn(&state pageState) void capture(moment) { state.hiddenAt = moment })
+}
+
+fn thawPage(page u64) void {
+    const frozen = readPage<bool>(page, false, fn(state pageState) bool { state.frozen })
+    if !frozen return
+    editPage(page, fn(&state pageState) void { state.frozen = false })
+    // SAFETY: the page is open.
+    unsafe { webPageSuspend(page, 0) }
+}
+
+fn wakePage(page u64) void {
+    editPage(page, fn(&state pageState) void { state.hiddenAt = 0 })
+    thawPage(page)
+    const asleep = readPage<bool>(page, false, fn(state pageState) bool { state.asleep })
+    if !asleep return
+    editPage(page, fn(&state pageState) void { state.asleep = false })
+    // SAFETY: the page is open.
+    unsafe { discard webPageWake(page) }
+}
+
+/// Keeps the session of the page and lets its document go; the last frame stays shown.
+fn sleepPage(page u64) void {
+    const known = readPage<bool>(page, true, fn(state pageState) bool { state.asleep || !state.live.HasFrame() })
+    if known return
+    thawPage(page)
+    editPage(page, fn(&state pageState) void { state.asleep = true })
+    // SAFETY: the page is open.
+    unsafe { webPageSleep(page) }
+}
+
+/// Stops the scripts of a page, unless it may show notifications.
+fn freezePage(page u64) void {
+    const skip = readPage<bool>(page, true, fn(state pageState) bool { state.frozen || state.asking || state.asleep })
+    if skip return
+    editPage(page, fn(&state pageState) void { state.asking = true })
+    const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture(page) {
+        editPage(page, fn(&state pageState) void { state.asking = false })
+        const hidden = readPage<bool>(page, false, fn(state pageState) bool { state.hiddenAt != 0 })
+        if event.first == "granted" || !hidden || isPageBusy(page) return
+        editPage(page, fn(&state pageState) void { state.frozen = true })
+        // SAFETY: the page is open, or it would not be hidden.
+        unsafe { webPageSuspend(page, 1) }
+    })
+    const script = texts.NewCText("typeof Notification==='undefined'?'none':Notification.permission")
+    // SAFETY: the page is open and the engine copies the script.
+    unsafe { webEvaluate(page, script.Pointer(), null<*const u8>(), null<*const u8>(), token) }
+}
+
+fn hiddenPages() col.Vec<hiddenPage> {
+    pages.Edit(fn(&table col.Map<pageState>) col.Vec<hiddenPage> {
+        var hidden = col.NewVec<hiddenPage>()
+        table.Each(fn(key String, state pageState) void capture(&hidden) {
+            discard key
+            if state.hiddenAt > 0 && !state.asleep {
+                hidden.Push(hiddenPage { page = state.page since = state.hiddenAt })
+            }
+        })
+        hidden.Sort(fn(first hiddenPage, second hiddenPage) i32 {
+            if first.since < second.since return -1
+            if first.since > second.since return 1
+            0
+        })
+        hidden
+    })
+}
+
+fn pageAt(hidden col.Vec<hiddenPage>, index i32) hiddenPage {
+    var found = hiddenPage { page = 0 since = 0 }
+    hidden.Visit(index, fn(entry hiddenPage) void capture(&found) { found = hiddenPage { page = entry.page since = entry.since } })
+    found
+}
+
+/// The registrable domain of the page.
+fn siteOf(page u64) String {
+    var uri = ""
+    // SAFETY: the page is open and the text is copied at once.
+    unsafe { uri = copyNative(webPageText(page, 0)) }
+    const host = HostOf(uri)
+    if host == "" return ""
+    const native = texts.NewCText(host)
+    // SAFETY: the engine is loaded; the text is owned by the caller.
+    unsafe { return takeNative(webSite(native.Pointer())) }
+}
+
+/// The host of an address in lower case, empty when it has none.
+fn HostOf(uri String) String {
+    const at = text.Find(uri, "://") else { return "" }
+    const rest = text.Slice(uri, at + 3, text.ByteLen(uri)) else { return "" }
+    var end = text.ByteLen(rest)
+    var start u64 = 0
+    var index u64 = 0
+    var bracket = false
+    while index < text.ByteLen(rest) {
+        const byte = text.ByteAt(rest, index) else { break }
+        if byte == 47 || byte == 63 || byte == 35 {
+            end = index
+            break
+        }
+        if byte == 64 {
+            start = index + 1
+        }
+        index += 1
+    }
+    index = start
+    while index < end {
+        const byte = text.ByteAt(rest, index) else { break }
+        if byte == 91 {
+            bracket = true
+        }
+        if byte == 93 {
+            bracket = false
+        }
+        if byte == 58 && !bracket {
+            end = index
+        }
+        index += 1
+    }
+    const host = text.Slice(rest, start, end) else { return "" }
+    texts.Lower(host)
+}
+
+/// How long a page may be hidden before its document goes, shorter while memory is scarce.
+fn shouldSleep(hidden i64, pressure f64) bool {
+    if hidden >= 1800000000 return true
+    hidden >= 300000000 && pressure >= 10.0
+}
+
+/// How many pages may stay loaded on a machine with that many kibibytes of memory.
+fn pageBudget(total u64) i32 {
+    const wanted = total / 786432
+    if wanted < 4 return 4
+    if wanted > 48 return 48
+    const budget = i32.From(wanted) else { return 48 }
+    budget
+}
+
+fn numberAfter(content String, label String) Option<f64> {
+    const at = text.Find(content, label) else { return .None }
+    var index = at + text.ByteLen(label)
+    var value = 0.0
+    var scale = 0.0
+    var seen = false
+    while index < text.ByteLen(content) {
+        const byte = text.ByteAt(content, index) else { break }
+        if byte == 46 && scale == 0.0 && seen {
+            scale = 1.0
+            index += 1
+            continue
+        }
+        if byte >= 48 && byte <= 57 {
+            seen = true
+            const digit = u32.From(byte - 48) else { break }
+            value = value * 10.0 + f64.From(digit)
+            if scale > 0.0 {
+                scale = scale * 10.0
+            }
+            index += 1
+            continue
+        }
+        if seen break
+        if byte != 32 && byte != 9 return .None
+        index += 1
+    }
+    if !seen return .None
+    if scale > 0.0 return .Some(value / scale)
+    .Some(value)
+}
+
+/// The share of time work waited for memory in the last ten seconds.
+fn memoryPressure() f64 {
+    const content = fs.ReadTextSync("/proc/pressure/memory", 65536) else { return 0.0 }
+    match numberAfter(content, "avg10=") {
+        Some(value): value
+        None: 0.0
+    }
+}
+
+fn totalMemory() u64 {
+    const content = fs.ReadTextSync("/proc/meminfo", 65536) else { return 6291456 }
+    match numberAfter(content, "MemTotal:") {
+        Some(value): {
+            const total = u64.From(value) else { return 6291456 }
+            total
+        }
+        None: 6291456
+    }
+}
+
+fn countPages() i32 {
+    pages.Edit(fn(&table col.Map<pageState>) i32 {
+        var awake = 0
+        table.Each(fn(key String, state pageState) void capture(&awake) {
+            discard key
+            if !state.asleep {
+                awake += 1
+            }
+        })
+        awake
+    })
+}
+
+/// Lets hidden pages rest: scripts stop after a while, documents go after a longer one, when there are too many, or
+/// when one site holds more than its share.
+fn checkPages() void {
+    const moment = now()
+    const pressure = memoryPressure()
+    const hidden = hiddenPages()
+    var index = 0
+    while index < hidden.Len() {
+        const entry = pageAt(hidden, index)
+        index += 1
+        if isPageBusy(entry.page) continue
+        const age = moment - entry.since
+        if shouldSleep(age, pressure) {
+            sleepPage(entry.page)
+            continue
+        }
+        if age >= 30000000 {
+            freezePage(entry.page)
+        }
+    }
+    limitPages(allowedPages())
+    limitMemory()
+    var limit = 2
+    if pressure >= 10.0 {
+        limit = 1
+    }
+    limitSites(limit)
+    pumpEngine()
+}
+
+fn limitPages(budget i32) void {
+    var awake = countPages()
+    if awake <= budget return
+    const hidden = hiddenPages()
+    var index = 0
+    while index < hidden.Len() && awake > budget {
+        const entry = pageAt(hidden, index)
+        index += 1
+        if isPageBusy(entry.page) continue
+        sleepPage(entry.page)
+        awake -= 1
+    }
+}
+
+fn limitSites(limit i32) void {
+    const hidden = hiddenPages()
+    var seen = col.NewMap<i32>()
+    var index = hidden.Len() - 1
+    while index >= 0 {
+        const entry = pageAt(hidden, index)
+        index -= 1
+        if isPageBusy(entry.page) continue
+        const site = siteOf(entry.page)
+        if site == "" continue
+        var count = 0
+        discard seen.Visit(site, fn(value i32) void capture(&count) { count = value })
+        seen.Set(site, count + 1)
+        if count >= limit {
+            sleepPage(entry.page)
+        }
+    }
+}

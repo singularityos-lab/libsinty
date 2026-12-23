@@ -1,0 +1,1014 @@
+package sinty.webview
+
+import sinty.collections as col
+import sit
+import std.bytes
+import std.format
+import std.text
+import texts
+
+/// Whether media may play before the user asks for it.
+enum WebAutoplay {
+    Default
+    Allow
+    AllowWithoutSound
+    Deny
+}
+
+/// The steps of a page load.
+enum WebLoadEvent {
+    Started
+    Redirected
+    Committed
+    Finished
+}
+
+/// What a page is created with; parts left at zero use the defaults of the engine.
+struct WebViewOptions {
+    Session WebSession
+    Context WebContext
+    Content WebContent
+    Settings WebSettings
+    /// The page this one opens from; they share the session and the process.
+    Related u64
+    Autoplay WebAutoplay
+    Automation bool
+}
+
+fn NewWebViewOptions() WebViewOptions {
+    WebViewOptions {
+        Session = WebSession { handle = 0 }
+        Context = WebContext { handle = 0 }
+        Content = WebContent { handle = 0 }
+        Settings = WebSettings { handle = 0 }
+        Related = 0
+        Autoplay = .Default
+        Automation = false
+    }
+}
+
+/// Why a load failed: the address, the message, the error domain and its code.
+struct WebLoadError {
+    Uri String
+    Message String
+    Domain String
+    Code i32
+
+    /// The load was stopped or replaced by another one.
+    fn IsCancelled(self) bool {
+        self.Domain == "WebKitNetworkError" && self.Code == 302
+    }
+
+    /// Nothing handles the scheme of the address.
+    fn IsUnknownProtocol(self) bool {
+        self.Domain == "WebKitNetworkError" && self.Code == 301
+    }
+
+    /// The policy turned the load into something else, such as a download.
+    fn IsInterrupted(self) bool {
+        self.Domain == "WebKitPolicyError" && self.Code == 102
+    }
+
+    fn IsUnshowable(self) bool {
+        self.Domain == "WebKitPolicyError" && self.Code == 101
+    }
+}
+
+struct pageState {
+    page u64
+    widget sit.CustomWidget
+    live sit.LivePaintable
+    input sit.InputMethodContext
+    options WebViewOptions
+    timer u32
+    waiting bool
+    acknowledging bool
+    mapped bool
+    composing bool
+    typing bool
+    transparent bool
+    fullscreen bool
+    pinchBase f64
+    swipeDistance f64
+    hiddenAt i64
+    frozen bool
+    asking bool
+    asleep bool
+    keeps bool
+    application String
+    choosing u64
+}
+
+@threadlocal
+var pages col.Map<pageState> = col.NewMap<pageState>()
+
+fn pageKey(page u64) String {
+    format.U64(page)
+}
+
+fn readPage<T>(page u64, $fallback T, read fn(pageState) T) T {
+    const key = pageKey(page)
+    var found Option<T> = .None
+    pages.Edit(fn(&table col.Map<pageState>) void capture(key, read, &found) {
+        discard table.Visit(key, fn(state pageState) void capture(read, &found) { found = .Some(read(state)) })
+    })
+    match found {
+        Some(value): value
+        None: fallback
+    }
+}
+
+fn editPage(page u64, change fn(&pageState) void) void {
+    const key = pageKey(page)
+    pages.Edit(fn(&table col.Map<pageState>) void capture(key, change) { discard table.Edit(key, change) })
+}
+
+fn pageLive(page u64) Option<sit.LivePaintable> {
+    readPage<Option<sit.LivePaintable>>(page, .None, fn(state pageState) Option<sit.LivePaintable> { .Some(state.live) })
+}
+
+fn pageWidget(page u64) Option<sit.CustomWidget> {
+    readPage<Option<sit.CustomWidget>>(page, .None, fn(state pageState) Option<sit.CustomWidget> { .Some(state.widget) })
+}
+
+/// The engine painted a frame: it takes the place of the one shown and is acknowledged once drawn.
+fn pageFrameReady(page u64) void {
+    const live = pageLive(page) else { return }
+    const held = readPage<bool>(page, false, fn(state pageState) bool { state.asleep || state.keeps })
+    const widget = pageWidget(page) else { return }
+    if !held {
+        var width i32 = 0
+        var height i32 = 0
+        var pixels u64 = 0
+        // SAFETY: the pixels stay valid until the next frame of the page is read; they are copied at once.
+        unsafe { pixels = webFrame(page, addressOf(width), addressOf(height)) }
+        if pixels != 0 {
+            const stride = u64.From(width) else { 0 }
+            discard live.SetFrameFromMemory(width, height, pixels, stride * 4)
+            widget.QueueDraw()
+        }
+    }
+    const pending = readPage<bool>(page, true, fn(state pageState) bool { state.waiting })
+    if pending return
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 100, fn() bool capture(page) {
+        editPage(page, fn(&state pageState) void { state.timer = 0 })
+        acknowledgeFrame(page)
+        false
+    })
+    editPage(page, fn(&state pageState) void capture(timer) {
+        state.waiting = true
+        state.timer = timer
+    })
+}
+
+fn acknowledgeFrame(page u64) void {
+    const waiting = readPage<bool>(page, false, fn(state pageState) bool { state.waiting })
+    if !waiting return
+    const timer = readPage<u32>(page, 0, fn(state pageState) u32 { state.timer })
+    if timer != 0 {
+        discard sit.RemoveSource(timer)
+    }
+    editPage(page, fn(&state pageState) void {
+        state.waiting = false
+        state.timer = 0
+        state.acknowledging = false
+    })
+    // SAFETY: page is open, or its state would be gone.
+    unsafe { webFrameShown(page) }
+    pumpEngine()
+}
+
+fn drawPage(page u64, snapshot sit.Snapshot, width i32, height i32) void {
+    const live = pageLive(page) else { return }
+    if live.HasFrame() {
+        snapshot.AppendPaintable(live, f64.From(width), f64.From(height))
+    }
+    const wanted = readPage<bool>(page, false, fn(state pageState) bool { state.waiting && !state.acknowledging })
+    if !wanted return
+    editPage(page, fn(&state pageState) void { state.acknowledging = true })
+    discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture(page) {
+        acknowledgeFrame(page)
+        false
+    })
+}
+
+/// A web page shown as a widget.
+struct WebView implements sit.Widget {
+    widget sit.CustomWidget
+    page u64
+
+    fn Id(self) sit.WidgetId {
+        self.widget.Id()
+    }
+
+    /// Identifies the page while it is open, as WebViewOptions.Related and the create handler want it.
+    fn Page(self) u64 {
+        self.page
+    }
+
+    /// Whether the engine is there; without it the widget stays empty.
+    fn IsLive(self) bool {
+        self.page != 0 && readPage<bool>(self.page, false, fn(state pageState) bool {
+            discard state
+            true
+        })
+    }
+
+    fn Settings(self) WebSettings {
+        WebSettings { handle = self.part(0) }
+    }
+
+    fn Content(self) WebContent {
+        WebContent { handle = self.part(1) }
+    }
+
+    fn Session(self) WebSession {
+        WebSession { handle = self.part(2) }
+    }
+
+    fn Context(self) WebContext {
+        WebContext { handle = self.part(3) }
+    }
+
+    fn part(self, index i32) u64 {
+        if !self.IsLive() return 0
+        // SAFETY: the page is open.
+        unsafe { return webPagePart(self.page, index) }
+    }
+
+    fn textOf(self, kind i32) String {
+        if !self.IsLive() return ""
+        // SAFETY: the page is open and the text is copied at once.
+        unsafe { return copyNative(webPageText(self.page, kind)) }
+    }
+
+    fn numberOf(self, kind i32) f64 {
+        if !self.IsLive() return 0.0
+        // SAFETY: the page is open.
+        unsafe { return webPageNumber(self.page, kind) }
+    }
+
+    fn assign(self, kind i32, value f64) void {
+        if !self.IsLive() return
+        // SAFETY: the page is open.
+        unsafe { webPageSet(self.page, kind, value) }
+        pumpEngine()
+    }
+
+    fn go(self, kind i32) void {
+        if !self.IsLive() return
+        // SAFETY: the page is open.
+        unsafe { webPageGo(self.page, kind) }
+        pumpEngine()
+    }
+
+    fn Uri(self) String {
+        self.textOf(0)
+    }
+
+    fn Title(self) String {
+        self.textOf(1)
+    }
+
+    /// The type of the document shown.
+    fn MimeType(self) String {
+        self.textOf(3)
+    }
+
+    /// How far the load is, from zero to one.
+    fn Progress(self) f64 {
+        self.numberOf(0)
+    }
+
+    fn IsLoading(self) bool {
+        self.numberOf(1) != 0.0
+    }
+
+    fn CanGoBack(self) bool {
+        self.numberOf(2) != 0.0
+    }
+
+    fn CanGoForward(self) bool {
+        self.numberOf(3) != 0.0
+    }
+
+    fn Zoom(self) f64 {
+        self.numberOf(4)
+    }
+
+    fn SetZoom(self, level f64) void {
+        self.assign(4, level)
+    }
+
+    fn IsMuted(self) bool {
+        self.numberOf(5) != 0.0
+    }
+
+    fn SetMuted(self, muted bool) void {
+        self.assign(5, f64.From(nativeFlag(muted)))
+    }
+
+    fn IsPlayingAudio(self) bool {
+        self.numberOf(6) != 0.0
+    }
+
+    fn IsEditable(self) bool {
+        self.numberOf(7) != 0.0
+    }
+
+    fn SetEditable(self, editable bool) void {
+        self.assign(7, f64.From(nativeFlag(editable)))
+    }
+
+    fn IsResponsive(self) bool {
+        self.numberOf(8) != 0.0
+    }
+
+    fn IsAutomated(self) bool {
+        self.numberOf(10) != 0.0
+    }
+
+    /// Whether the page is using the camera, the microphone or the screen.
+    fn IsCapturing(self) bool {
+        self.numberOf(11) != 0.0 || self.numberOf(12) != 0.0 || self.numberOf(13) != 0.0
+    }
+
+    /// The theme colour the page asks for: red, green, blue and alpha from zero to one.
+    fn ThemeColor(self) Option<[4]f64> {
+        const red = self.numberOf(14)
+        if red < 0.0 || !self.IsLive() return .None
+        .Some([red, self.numberOf(15), self.numberOf(16), self.numberOf(17)])
+    }
+
+    fn Load(self, uri String) void {
+        if !self.IsLive() return
+        const native = texts.NewCText(uri)
+        // SAFETY: the page is open and the engine copies the address.
+        unsafe { webPageLoad(self.page, native.Pointer()) }
+        pumpEngine()
+    }
+
+    /// Shows a document held in memory; its relative links start from base.
+    fn LoadHtml(self, html String, base Option<String>) void {
+        if !self.IsLive() return
+        const document = texts.NewCText(html)
+        const start = optionalText(base)
+        // SAFETY: the page is open and the engine copies the texts.
+        unsafe { webPageLoadHtml(self.page, document.Pointer(), start.Pointer()) }
+        pumpEngine()
+    }
+
+    /// Shows a document in place of the page at uri, such as an error page.
+    fn LoadAlternateHtml(self, html String, uri String, base Option<String>) void {
+        if !self.IsLive() return
+        const document = texts.NewCText(html)
+        const address = texts.NewCText(uri)
+        const start = optionalText(base)
+        // SAFETY: the page is open and the engine copies the texts.
+        unsafe { webPageLoadAlternate(self.page, document.Pointer(), address.Pointer(), start.Pointer()) }
+        pumpEngine()
+    }
+
+    fn Reload(self) void {
+        self.go(0)
+    }
+
+    fn ReloadBypassCache(self) void {
+        self.go(1)
+    }
+
+    fn Stop(self) void {
+        self.go(2)
+    }
+
+    fn GoBack(self) void {
+        self.go(3)
+    }
+
+    fn GoForward(self) void {
+        self.go(4)
+    }
+
+    /// Asks the page whether it may close; it answers with the close handler.
+    fn TryClose(self) void {
+        self.go(5)
+    }
+
+    fn TerminateProcess(self) void {
+        self.go(6)
+    }
+
+    /// The visited pages behind, from the nearest, or ahead.
+    fn History(self, forward bool, limit i32) col.Vec<WebVisit> {
+        var visits = col.NewVec<WebVisit>()
+        if !self.IsLive() return visits
+        var step = 1
+        while step <= limit {
+            var offset = step
+            if !forward {
+                offset = -step
+            }
+            const visit = self.visitAt(offset) else { return visits }
+            visits.Push($visit)
+            step += 1
+        }
+        visits
+    }
+
+    /// The entry of the history the page shows.
+    fn CurrentVisit(self) Option<WebVisit> {
+        if !self.IsLive() return .None
+        self.visitAt(0)
+    }
+
+    fn visitAt(self, offset i32) Option<WebVisit> {
+        var joined = ""
+        // SAFETY: the page is open; the text is owned by the caller.
+        unsafe { joined = takeNative(webPageHistory(self.page, offset)) }
+        if joined == "" return .None
+        const cut = text.Find(joined, "\n") else { return .None }
+        const uri = text.Slice(joined, 0, cut) else { "" }
+        const title = text.Slice(joined, cut + 1, text.ByteLen(joined)) else { "" }
+        .Some(WebVisit { Uri = text.Copy(uri) Title = text.Copy(title) Offset = offset })
+    }
+
+    fn GoTo(self, offset i32) void {
+        if !self.IsLive() return
+        // SAFETY: the page is open.
+        unsafe { webPageHistoryGo(self.page, offset) }
+        pumpEngine()
+    }
+
+    /// Runs an editing command such as Copy, SelectAll or InsertHTML.
+    fn Execute(self, command String) void {
+        self.execute(command, .None)
+    }
+
+    fn ExecuteWith(self, command String, argument String) void {
+        self.execute(command, .Some(text.Copy(argument)))
+    }
+
+    fn execute(self, command String, argument Option<String>) void {
+        if !self.IsLive() return
+        const name = texts.NewCText(command)
+        const value = optionalText(argument)
+        // SAFETY: the page is open and the engine copies the texts.
+        unsafe { webPageCommand(self.page, name.Pointer(), value.Pointer()) }
+        pumpEngine()
+    }
+
+    /// Lets the window show through the page where it paints nothing.
+    fn SetTransparent(self, transparent bool) void {
+        if !self.IsLive() return
+        editPage(self.page, fn(&state pageState) void capture(transparent) { state.transparent = transparent })
+        // SAFETY: the page is open.
+        unsafe { webPageTransparent(self.page, nativeFlag(transparent)) }
+        if transparent {
+            self.widget.AddCssClass("transparent")
+            return
+        }
+        self.widget.RemoveCssClass("transparent")
+    }
+
+    fn IsTransparent(self) bool {
+        readPage<bool>(self.page, false, fn(state pageState) bool { state.transparent })
+    }
+
+    /// The certificate of the page in PEM form with the flags of what is wrong with it; none on a plain connection.
+    fn Certificate(self) Option<WebCertificate> {
+        if !self.IsLive() return .None
+        var errors i32 = 0
+        var pem = ""
+        // SAFETY: the page is open; the text is owned by the caller.
+        unsafe { pem = takeNative(webPageTls(self.page, addressOf(errors))) }
+        if pem == "" return .None
+        .Some(WebCertificate { Pem = pem Errors = errors })
+    }
+
+    /// Accepts for host the certificate that failed the last load.
+    fn AllowCertificate(self, host String) void {
+        if !self.IsLive() return
+        const native = texts.NewCText(host)
+        // SAFETY: the page is open and the engine copies the name.
+        unsafe { webPageAllowCertificate(self.page, native.Pointer()) }
+    }
+
+    /// Keeps the page running while it is hidden: it is never frozen nor put to sleep.
+    fn SetKeepsRunning(self, keeps bool) void {
+        editPage(self.page, fn(&state pageState) void capture(keeps) { state.keeps = keeps })
+    }
+
+    /// Runs the page for an application: it is never put to sleep, and the desktop keeps its permissions.
+    fn SetApplicationId(self, application String) void {
+        const id = text.Copy(application)
+        editPage(self.page, fn(&state pageState) void capture(id) {
+            state.application = text.Copy(id)
+            state.keeps = id != ""
+        })
+    }
+
+    /// Ends the page and frees its memory; the widget stays empty.
+    fn Close(self) void {
+        closePage(self.page)
+    }
+
+    /// Follows the properties uri, title, estimated-load-progress, is-loading, is-playing-audio, is-muted, page-icons,
+    /// zoom-level, theme-color, camera-capture-state, microphone-capture-state and display-capture-state.
+    fn OnChanged(self, property String, $handler fn() void) u64 {
+        const wanted = text.Copy(property)
+        listen(self.page, eventNotify(), fn(event webEvent) i64 capture($wanted, $handler) {
+            if event.first == wanted {
+                handler()
+            }
+            0
+        })
+    }
+
+    fn OnLoad(self, $handler fn(WebLoadEvent) void) u64 {
+        listen(self.page, eventLoad(), fn(event webEvent) i64 capture($handler) {
+            handler(loadEventOf(event.integer(0)))
+            0
+        })
+    }
+
+    /// The handler returns true when it showed the failure itself.
+    fn OnLoadFailed(self, $handler fn(WebLoadError) bool) u64 {
+        listen(self.page, eventLoadFailed(), fn(event webEvent) i64 capture($handler) {
+            answerOf(handler(WebLoadError {
+                Uri = text.Copy(event.first)
+                Message = text.Copy(event.second)
+                Domain = text.Copy(event.third)
+                Code = event.integer(1)
+            }))
+        })
+    }
+
+    /// The address and the flags of what is wrong with the certificate; true when the handler showed the failure.
+    fn OnCertificateFailed(self, $handler fn(String, i32) bool) u64 {
+        listen(self.page, eventTlsFailed(), fn(event webEvent) i64 capture($handler) { answerOf(handler(event.first, event.integer(0))) })
+    }
+
+    fn OnTerminated(self, $handler fn(WebTermination) void) u64 {
+        listen(self.page, eventTerminated(), fn(event webEvent) i64 capture($handler) {
+            handler(terminationOf(event.integer(0)))
+            0
+        })
+    }
+
+    /// Decides what happens to a navigation, a new window or a response.
+    fn OnPolicy(self, $handler fn(WebPolicyRequest) WebPolicy) u64 {
+        listen(self.page, eventPolicy(), fn(event webEvent) i64 capture($handler) {
+            const answer = policyCode(handler(policyRequestOf(event)))
+            if answer == 0 return 0
+            // SAFETY: the decision is alive while its event is handled.
+            unsafe { webPolicy(event.objects[0], answer) }
+            1
+        })
+    }
+
+    /// The page wants another page: the handler returns the Page of a view created with this one as Related, or zero.
+    fn OnCreate(self, $handler fn(WebNavigation) u64) u64 {
+        listen(self.page, eventCreate(), fn(event webEvent) i64 capture($handler) {
+            const created = i64.From(handler(navigationOf(event))) else { return 0 }
+            created
+        })
+    }
+
+    fn OnPermission(self, $handler fn(WebPermission) bool) u64 {
+        listen(self.page, eventPermission(), fn(event webEvent) i64 capture($handler) { answerOf(handler(permissionOf(event))) })
+    }
+
+    /// The page enters or leaves full screen; true keeps the engine from showing it.
+    fn OnFullscreen(self, $handler fn(bool) bool) u64 {
+        listen(self.page, eventFullscreen(), fn(event webEvent) i64 capture($handler) { answerOf(handler(event.flag(0))) })
+    }
+
+    /// Changes the menu before it is shown; false shows none.
+    fn OnContextMenu(self, $handler fn(WebContextMenu) bool) u64 {
+        listen(self.page, eventContextMenu(), fn(event webEvent) i64 capture($handler) {
+            const menu = contextMenuOf(event)
+            if handler(menu) {
+                showContextMenu(event.owner, $menu)
+            }
+            1
+        })
+    }
+
+    fn OnClose(self, $handler fn() void) u64 {
+        listen(self.page, eventClose(), fn(event webEvent) i64 capture($handler) {
+            discard event
+            handler()
+            0
+        })
+    }
+
+    fn OnMouseTarget(self, $handler fn(WebHit) void) u64 {
+        listen(self.page, eventMouseTarget(), fn(event webEvent) i64 capture($handler) {
+            handler(hitOf(event))
+            0
+        })
+    }
+
+    fn OnHistoryChanged(self, $handler fn() void) u64 {
+        listen(self.page, eventHistory(), fn(event webEvent) i64 capture($handler) {
+            discard event
+            handler()
+            0
+        })
+    }
+
+    /// The engine counted or found the text searched for: the number of matches, none when it is missing.
+    fn OnFind(self, $handler fn(WebFindResult) void) u64 {
+        listen(self.page, eventFind(), fn(event webEvent) i64 capture($handler) {
+            const count = u32.From(event.integer(1)) else { 0 }
+            handler(WebFindResult { Counted = event.integer(0) == 1 Found = event.integer(0) != 0 Matches = count })
+            0
+        })
+    }
+
+    /// Stops the handler connected with id.
+    fn Disconnect(self, id u64) void {
+        discard self.page
+        unlisten(id)
+    }
+
+    /// Searches the page; the options are the WebFind values.
+    fn Find(self, wanted String, options u32, limit u32) void {
+        self.find(1, wanted, options, limit)
+    }
+
+    fn CountMatches(self, wanted String, options u32, limit u32) void {
+        self.find(4, wanted, options, limit)
+    }
+
+    fn FindNext(self) void {
+        self.find(2, "", 0, 0)
+    }
+
+    fn FindPrevious(self) void {
+        self.find(3, "", 0, 0)
+    }
+
+    fn FindFinish(self) void {
+        self.find(0, "", 0, 0)
+    }
+
+    fn find(self, kind i32, wanted String, options u32, limit u32) void {
+        if !self.IsLive() return
+        const native = texts.NewCText(wanted)
+        // SAFETY: the page is open and the engine copies the text.
+        unsafe { webFind(self.page, kind, native.Pointer(), options, limit) }
+        pumpEngine()
+    }
+
+    /// Runs a script in the world of the page, or in a world of its own, and hands over what it returns.
+    fn Evaluate(self, script String, world Option<String>, $done fn(WebResult) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture($done) { done(resultOf(event)) })
+        const source = texts.NewCText(script)
+        const name = optionalText(world)
+        // SAFETY: the page is open and the engine copies the texts.
+        unsafe { webEvaluate(self.page, source.Pointer(), name.Pointer(), null<*const u8>(), token) }
+        pumpEngine()
+    }
+
+    /// Runs a script whose result nobody waits for.
+    fn Run(self, script String) void {
+        self.Evaluate(script, .None, fn(result WebResult) void { discard result })
+    }
+
+    /// Runs the body of an asynchronous function; names and values are its text arguments.
+    fn Call(self, body String, names col.Vec<String>, values col.Vec<String>, world Option<String>, $done fn(WebResult) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture($done) { done(resultOf(event)) })
+        const source = texts.NewCText(body)
+        const keys = texts.NewCText(joinTexts(names, "\n"))
+        const arguments = texts.NewCText(joinTexts(values, texts.FromCode(31)))
+        const name = optionalText(world)
+        // SAFETY: the page is open and the engine copies the texts.
+        unsafe { webCall(self.page, source.Pointer(), keys.Pointer(), arguments.Pointer(), name.Pointer(), token) }
+        pumpEngine()
+    }
+
+    /// Draws the visible part of the page, or the whole document, into a texture.
+    fn Snapshot(self, whole bool, transparent bool, $done fn(Option<sit.Texture>) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventSnapshot(), fn(event webEvent) void capture($done) { done(textureOf(event)) })
+        // SAFETY: the page is open.
+        unsafe { webSnapshot(self.page, nativeFlag(whole), nativeFlag(transparent) * 2, token) }
+        pumpEngine()
+    }
+
+    /// The largest icon of the page.
+    fn Icon(self, $done fn(Option<sit.Texture>) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventIcons(), fn(event webEvent) void capture($done) { done(textureOf(event)) })
+        // SAFETY: the page is open.
+        unsafe { webPageIcon(self.page, token) }
+    }
+
+    /// The bytes and the type of the document shown.
+    fn Document(self, $done fn(Option<WebDocument>) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventResource(), fn(event webEvent) void capture($done) { done(documentOf(event)) })
+        var running = false
+        // SAFETY: the page is open.
+        unsafe { running = webResource(self.page, token) != 0 }
+        if !running {
+            failResult(token, eventResource())
+        }
+        pumpEngine()
+    }
+
+    /// Saves the page with everything it shows as one MHTML file.
+    fn SaveTo(self, path String, $done fn(Option<String>) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventResource(), fn(event webEvent) void capture($done) { done(failureOf(event)) })
+        const native = texts.NewCText(path)
+        // SAFETY: the page is open and the engine copies the path.
+        unsafe { webSave(self.page, native.Pointer(), token) }
+        pumpEngine()
+    }
+
+    fn CanExecute(self, command String, $done fn(bool) void) void {
+        if !self.IsLive() return
+        const token = awaitResult(eventResource(), fn(event webEvent) void capture($done) { done(event.flag(0)) })
+        const native = texts.NewCText(command)
+        // SAFETY: the page is open and the engine copies the name.
+        unsafe { webCanCommand(self.page, native.Pointer(), token) }
+        pumpEngine()
+    }
+
+    /// Downloads an address with the session of the page.
+    fn Download(self, uri String) Option<WebDownload> {
+        if !self.IsLive() return .None
+        const native = texts.NewCText(uri)
+        var handle u64 = 0
+        // SAFETY: the page is open and the engine copies the address.
+        unsafe { handle = webDownload(0, self.page, native.Pointer()) }
+        pumpEngine()
+        if handle == 0 return .None
+        .Some(WebDownload { handle = handle })
+    }
+
+    /// The session state of the page, to open it again as it is.
+    fn SessionState(self) Option<own bytes.Bytes> {
+        if !self.IsLive() return .None
+        var size u64 = 0
+        // SAFETY: the page is open; the state is copied and released at once.
+        unsafe {
+            const state = webPageState(self.page, addressOf(size))
+            if isNull(state) return .None
+            const copied = bytes.CopyFromRaw(state, size) else {
+                webFree(state)
+                return .None
+            }
+            webFree(state)
+            return .Some(copied)
+        }
+    }
+
+    fn RestoreSessionState(self, state bytes.Bytes) bool {
+        if !self.IsLive() return false
+        const copied = copyBytes(state)
+        var restored = false
+        // SAFETY: the page is open and the engine copies the state.
+        unsafe { restored = webPageRestore(self.page, pointerCast<*const u8>(copied.memory), copied.size) != 0 }
+        pumpEngine()
+        restored
+    }
+}
+
+/// An entry of the history of a page and how far it is from the one shown.
+struct WebVisit {
+    Uri String
+    Title String
+    Offset i32
+}
+
+/// The certificate of a page and the flags of what is wrong with it.
+struct WebCertificate {
+    Pem String
+    Errors i32
+}
+
+/// Why the process of a page ended.
+enum WebTermination {
+    Crashed
+    ExceededMemory
+    Requested
+}
+
+/// The outcome of a search.
+struct WebFindResult {
+    Counted bool
+    Found bool
+    Matches u32
+}
+
+/// The search options, combined by adding them.
+fn WebFindCaseInsensitive() u32 { 1 }
+fn WebFindAtWordStarts() u32 { 2 }
+fn WebFindMedialCapital() u32 { 4 }
+fn WebFindBackwards() u32 { 8 }
+fn WebFindWrapAround() u32 { 16 }
+
+fn answerOf(handled bool) i64 {
+    if handled return 1
+    0
+}
+
+fn loadEventOf(code i32) WebLoadEvent {
+    if code == 0 return .Started
+    if code == 1 return .Redirected
+    if code == 2 return .Committed
+    .Finished
+}
+
+fn terminationOf(code i32) WebTermination {
+    if code == 0 return .Crashed
+    if code == 1 return .ExceededMemory
+    .Requested
+}
+
+fn autoplayCode(autoplay WebAutoplay) i32 {
+    match autoplay {
+        Default: -1
+        Allow: 0
+        AllowWithoutSound: 1
+        Deny: 2
+    }
+}
+
+fn joinTexts(values col.Vec<String>, separator String) String {
+    var joined = ""
+    var index = 0
+    while index < values.Len() {
+        if index > 0 {
+            joined = joined + separator
+        }
+        joined = joined + col.TextAt(values, index)
+        index += 1
+    }
+    joined
+}
+
+/// Creates a page with the default session.
+fn NewWebView() WebView {
+    NewWebViewWith(NewWebViewOptions())
+}
+
+/// Creates a page.
+fn NewWebViewWith(options WebViewOptions) WebView {
+    const widget = sit.NewCustomWidget("webview")
+    widget.SetFocusable(true)
+    widget.SetHexpand(true)
+    widget.SetVexpand(true)
+    widget.SetOverflow(.Hidden)
+    widget.OnMeasure(fn(orientation sit.Orientation, extent i32) sit.CustomMeasure {
+        discard orientation
+        discard extent
+        sit.CustomMeasure { Minimum = 0 Natural = 0 MinimumBaseline = -1 NaturalBaseline = -1 }
+    })
+    if !startEngine() return WebView { widget = widget page = 0 }
+    var page u64 = 0
+    // SAFETY: the engine runs and every handle is one of its own or zero.
+    unsafe {
+        page = webPageNew(
+            options.Session.handle, options.Context.handle, options.Content.handle, options.Settings.handle, options.Related,
+            autoplayCode(options.Autoplay), nativeFlag(options.Automation)
+        )
+    }
+    if page == 0 return WebView { widget = widget page = 0 }
+    const input = sit.NewInputMethodContext(widget)
+    const key = pageKey(page)
+    pages.Edit(fn(&table col.Map<pageState>) void capture(key, page, widget, input, options) {
+        table.Set(key, pageState {
+            page = page
+            widget = widget
+            live = sit.NewLivePaintable()
+            input = input
+            options = options
+            timer = 0
+            waiting = false
+            acknowledging = false
+            mapped = false
+            composing = false
+            typing = false
+            transparent = false
+            fullscreen = false
+            pinchBase = 0.0
+            swipeDistance = 0.0
+            hiddenAt = 0
+            frozen = false
+            asking = false
+            asleep = false
+            keeps = options.Automation
+            application = ""
+            choosing = 0
+        })
+    })
+    widget.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture(page) { drawPage(page, snapshot, width, height) })
+    widget.OnAllocate(fn(width i32, height i32, baseline i32) void capture(page) {
+        discard baseline
+        sizePage(page, width, height)
+    })
+    discard widget.OnMap(fn() void capture(page) { mapPage(page) })
+    discard widget.OnUnmap(fn() void capture(page) { unmapPage(page) })
+    discard widget.OnMonitorChanged(fn(monitor sit.Monitor) void capture(page) { followMonitor(page, monitor) })
+    discard widget.OnDestroy(fn() void capture(page) { closePage(page) })
+    connectInput(widget, page)
+    connectDialogs(page)
+    trackPages()
+    WebView { widget = widget page = page }
+}
+
+fn closePage(page u64) void {
+    const key = pageKey(page)
+    const found = pages.Edit(fn(&table col.Map<pageState>) Option<pageState> capture(key) { table.Remove(key) })
+    const state = found else { return }
+    if state.timer != 0 {
+        discard sit.RemoveSource(state.timer)
+    }
+    sit.ReleasePaintable(state.live)
+    unlistenAll(page)
+    // SAFETY: the state is gone, so nothing uses the page after this.
+    unsafe { webPageClose(page) }
+    pumpEngine()
+}
+
+fn surfaceScale(widget sit.Widget) f64 {
+    const native = widget.GetNative() else { return 1.0 }
+    const scale = native.GetSurfaceScale()
+    if scale > 0.0 return scale
+    1.0
+}
+
+fn sizePage(page u64, width i32, height i32) void {
+    if width <= 0 || height <= 0 return
+    const widget = pageWidget(page) else { return }
+    const scale = surfaceScale(widget)
+    // SAFETY: the page is open.
+    unsafe { webPageSize(page, width, height, scale) }
+}
+
+fn followMonitor(page u64, monitor sit.Monitor) void {
+    const widget = pageWidget(page) else { return }
+    const area = monitor.GetGeometry()
+    const connector = optionalText(monitor.GetConnector())
+    const scale = surfaceScale(widget)
+    // SAFETY: the engine runs and copies the name.
+    unsafe { webDisplayScreen(area.Width, area.Height, scale, connector.Pointer(), monitor.GetRefreshRate()) }
+    sizePage(page, widget.GetWidth(), widget.GetHeight())
+}
+
+fn mapPage(page u64) void {
+    const widget = pageWidget(page) else { return }
+    editPage(page, fn(&state pageState) void { state.mapped = true })
+    match widget.GetNative() {
+        None: {}
+        Some(native): {
+            match native.GetMonitor() {
+                None: {}
+                Some(monitor): { followMonitor(page, monitor) }
+            }
+        }
+    }
+    sizePage(page, widget.GetWidth(), widget.GetHeight())
+    wakePage(page)
+    // SAFETY: the page is open.
+    unsafe {
+        webPageShow(page, 1)
+        webPageMap(page, 1)
+    }
+    pumpEngine()
+}
+
+fn unmapPage(page u64) void {
+    const known = readPage<bool>(page, false, fn(state pageState) bool { state.mapped })
+    if !known return
+    editPage(page, fn(&state pageState) void { state.mapped = false })
+    // SAFETY: the page is open.
+    unsafe {
+        webPageShow(page, 0)
+        webPageMap(page, 0)
+    }
+    hidePage(page)
+    pumpEngine()
+}
+
+/// The page asks its window to fill the screen.
+fn windowFullscreen(page u64, fullscreen bool) bool {
+    const widget = pageWidget(page) else { return false }
+    const root = widget.GetRoot() else { return false }
+    const window = root.AsWindow() else { return false }
+    if fullscreen {
+        window.Fullscreen()
+    }
+    if !fullscreen {
+        window.Unfullscreen()
+    }
+    // SAFETY: the page is open.
+    unsafe { webPageFullscreened(page, nativeFlag(fullscreen)) }
+    true
+}

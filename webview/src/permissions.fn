@@ -1,0 +1,210 @@
+package sinty.webview
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import std.text
+import std.time
+import std.format
+
+/// An entry of the permission store of the desktop portal.
+struct portalEntry {
+    table String
+    id String
+}
+
+fn cameraEntry() i32 { 1 }
+fn microphoneEntry() i32 { 2 }
+fn locationEntry() i32 { 3 }
+fn notificationsEntry() i32 { 4 }
+
+fn portalEntryOf(kind i32) portalEntry {
+    if kind == cameraEntry() return portalEntry { table = "devices" id = "camera" }
+    if kind == microphoneEntry() return portalEntry { table = "devices" id = "microphone" }
+    if kind == locationEntry() return portalEntry { table = "location" id = "location" }
+    portalEntry { table = "notifications" id = "notification" }
+}
+
+@threadlocal
+var grantedPermissions col.Map<bool> = col.NewMap<bool>()
+
+/// The question a request asks, with a place for the site, and the entries of the store it stands for.
+struct permissionQuestion {
+    message String
+    first i32
+    second i32
+}
+
+fn questionOf(request WebPermission) Option<permissionQuestion> {
+    match request.Kind {
+        UserMedia: .Some(mediaQuestion(request))
+        Location: .Some(permissionQuestion { message = i18n.Tr("%s wants to know your location") first = locationEntry() second = 0 })
+        Notifications: .Some(permissionQuestion { message = i18n.Tr("%s wants to show notifications") first = notificationsEntry() second = 0 })
+        PointerLock: .Some(permissionQuestion { message = i18n.Tr("%s wants to hide and lock the pointer") first = 0 second = 0 })
+        DeviceList: .Some(permissionQuestion { message = i18n.Tr("%s wants to list your cameras and microphones") first = 0 second = 0 })
+        SiteData: .Some(permissionQuestion { message = i18n.Tr("%s wants to use its cookies on this site") first = 0 second = 0 })
+        MediaKeys: .None
+        Other: .None
+    }
+}
+
+fn mediaQuestion(request WebPermission) permissionQuestion {
+    if request.WantsDisplay return permissionQuestion { message = i18n.Tr("%s wants to share your screen") first = 0 second = 0 }
+    if request.WantsVideo && request.WantsAudio {
+        return permissionQuestion {
+            message = i18n.Tr("%s wants to use your camera and microphone") first = cameraEntry() second = microphoneEntry()
+        }
+    }
+    if request.WantsVideo {
+        return permissionQuestion { message = i18n.Tr("%s wants to use your camera") first = cameraEntry() second = 0 }
+    }
+    var first = 0
+    if request.WantsAudio {
+        first = microphoneEntry()
+    }
+    permissionQuestion { message = i18n.Tr("%s wants to use your microphone") first = first second = 0 }
+}
+
+fn permissionName(kind WebPermissionKind) String {
+    match kind {
+        MediaKeys: "media-keys"
+        UserMedia: "user-media"
+        Location: "location"
+        Notifications: "notifications"
+        PointerLock: "pointer-lock"
+        DeviceList: "device-list"
+        SiteData: "site-data"
+        Other: "other"
+    }
+}
+
+/// What a value of the store means: minus one to ask, zero to deny, one to allow.
+fn storedDecision(value String) i32 {
+    if value == "" || value == "ask" return -1
+    if value == "no" || value == "NONE" return 0
+    1
+}
+
+/// One answer for a request that stands for two entries.
+fn combineDecisions(first i32, second i32) i32 {
+    if first == 0 || second == 0 return 0
+    if first == 1 && second == 1 return 1
+    -1
+}
+
+fn storeName() String { "org.freedesktop.impl.portal.PermissionStore" }
+fn storePath() String { "/org/freedesktop/impl/portal/PermissionStore" }
+
+fn lookupPermission(application String, kind i32) i32 {
+    const bus = sinty.SessionBus() else { return -1 }
+    const entry = portalEntryOf(kind)
+    const parameters = sinty.VariantTuple2(sinty.VariantText(entry.table), sinty.VariantText(entry.id))
+    const reply = bus.CallSync(storeName(), storePath(), storeName(), "Lookup", parameters, 500) else { return -1 }
+    const values = reply.At(0).Lookup(application) else { return -1 }
+    if values.Len() == 0 return -1
+    storedDecision(values.At(0).Text())
+}
+
+fn permissionDecision(application String, question permissionQuestion) i32 {
+    if question.first == 0 return -1
+    const first = lookupPermission(application, question.first)
+    if first == 0 || question.second == 0 return first
+    combineDecisions(first, lookupPermission(application, question.second))
+}
+
+fn storePermission(application String, kind i32, allow bool) void {
+    if kind == 0 return
+    const bus = sinty.SessionBus() else { return }
+    const entry = portalEntryOf(kind)
+    var value = "no"
+    if allow {
+        value = "yes"
+    }
+    var values = sinty.NewVariantBuilder("as")
+    if kind == locationEntry() {
+        value = "NONE"
+        if allow {
+            value = "EXACT"
+        }
+    }
+    values.Add(sinty.VariantText(value))
+    if kind == locationEntry() {
+        values.Add(sinty.VariantText(format.U64(time.Now().Unix())))
+    }
+    var parameters = sinty.NewVariantBuilder("(sbssas)")
+    parameters.Add(sinty.VariantText(entry.table))
+    parameters.Add(sinty.VariantBool(true))
+    parameters.Add(sinty.VariantText(entry.id))
+    parameters.Add(sinty.VariantText(application))
+    parameters.Add(values.End())
+    bus.Call(storeName(), storePath(), storeName(), "SetPermission", parameters.End(), -1, fn(reply Option<sinty.Variant>, problem String) void {
+        discard reply
+        discard problem
+    })
+}
+
+fn insertSite(message String, site String) String {
+    const at = text.Find(message, "%s") else { return text.Copy(message) }
+    const head = text.Slice(message, 0, at) else { "" }
+    const tail = text.Slice(message, at + 2, text.ByteLen(message)) else { "" }
+    head + site + tail
+}
+
+/// Answers a request from what was allowed before, or asks the user.
+fn askPermission(page u64, request WebPermission) bool {
+    match request.Kind {
+        MediaKeys: {
+            request.Answer(true)
+            return true
+        }
+        _: {}
+    }
+    const question = questionOf(request) else { return false }
+    const application = readPage<String>(page, "", fn(state pageState) String { text.Copy(state.application) })
+    if application != "" {
+        const decision = permissionDecision(application, question)
+        if decision >= 0 {
+            request.Answer(decision == 1)
+            return true
+        }
+    }
+    const site = HostOf(request.Uri)
+    const key = site + " " + permissionName(request.Kind)
+    const known = grantedPermissions.With(fn(table col.Map<bool>) bool capture(key) { table.Has(key) })
+    if known {
+        request.Answer(true)
+        return true
+    }
+    const parent = pageWindow(page) else { return false }
+    const dialog = sinty.NewConfirmDialog(parent, "", "", insertSite(question.message, site), i18n.Tr("Allow"), .Suggested)
+    dialog.SetCancelLabel(i18n.Tr("Deny"))
+    const handle = request.handle
+    const first = question.first
+    const second = question.second
+    var answered = false
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(handle, $first, $second, $application, $key, var answered) {
+        if answered return
+        answered = true
+        const allow = match response {
+            Primary: true
+            Secondary: false
+            Cancel: false
+        }
+        if application != "" {
+            storePermission(application, first, allow)
+            storePermission(application, second, allow)
+        }
+        if allow {
+            grantedPermissions.Edit(fn(&table col.Map<bool>) void capture(key) { table.Set(key, true) })
+        }
+        answerPermission(handle, allow)
+    })
+    dialog.Present()
+    true
+}
+
+fn answerPermission(request u64, allow bool) void {
+    // SAFETY: the engine keeps the request until its single answer.
+    unsafe { webPermission(request, nativeFlag(allow)) }
+    pumpEngine()
+}
