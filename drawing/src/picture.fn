@@ -1,0 +1,338 @@
+package sinty.drawing
+
+import sinty.cells
+import sinty.imaging as imaging
+import sinty.numeric as numeric
+import sinty.values
+import sit
+import std.bytes
+
+extern c fn copyBytesNative(target *void, source *const void, count usize) *void as memcpy
+
+struct heldSurface {
+    surface own sit.ImageSurface
+}
+
+/// An image surface that several owners share, or nothing.
+struct Picture {
+    cell cells.Cell<heldSurface>
+
+    /// Returns another owner of the same pixels.
+    fn Clone(self) Picture { Picture { cell = self.cell.Clone() } }
+
+    /// Reports whether both reach the same pixels.
+    fn Same(self, other Picture) bool {
+        if self.cell.Same(other.cell) return true
+        if self.IsNull() || other.IsNull() return false
+        self.Surface().Same(other.Surface())
+    }
+
+    /// Reports whether there is no picture.
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    /// Returns the surface to draw with; panics when there is no picture.
+    fn Surface(self) own sit.ImageSurface {
+        var found Option<own sit.ImageSurface> = .None
+        self.cell.With(fn(held heldSurface) void capture(&found) { found = .Some(held.surface.Clone()) })
+        const taken = replace found with .None else { panic("no picture") }
+        taken
+    }
+
+    /// Opens a canvas on the pixels.
+    fn Canvas(self) own sit.Canvas { sit.NewCanvas(self.Surface()) }
+
+    /// Returns the width in pixels.
+    fn Width(self) i32 { self.Surface().Width() }
+
+    /// Returns the height in pixels.
+    fn Height(self) i32 { self.Surface().Height() }
+
+    /// Copies the pixels out for bulk work, four bytes for each in every format.
+    fn Load(self) Pixels {
+        const surface = self.Surface()
+        var kept = values.NoOctets()
+        surface.EditMemory(fn(memory *u8, width i32, height i32) void capture(&kept) {
+            const length = u64.From(width * height * 4) else { return }
+            // SAFETY: the surface lends length bytes for the time of the call.
+            unsafe { kept = values.OctetsOfRaw(pointerCast<*const u8>(memory), length) }
+        })
+        Pixels { Width = surface.Width() Height = surface.Height() data = kept }
+    }
+
+    /// Puts pixels of the same size back.
+    fn Store(self, pixels Pixels) void {
+        const data = pixels.data.Clone()
+        self.Surface().EditMemory(fn(memory *u8, width i32, height i32) void capture(data) {
+            const length = usize.From(width * height * 4) else { return }
+            if data.Size() != width * height * 4 return
+            // SAFETY: both runs hold length bytes and do not overlap.
+            unsafe {
+                discard copyBytesNative(pointerCast<*void>(memory), data.Data(), length)
+            }
+        })
+    }
+
+    /// Returns the pixel at a position as 0xAARRGGBB with premultiplied channels, or zero outside.
+    fn At(self, x i32, y i32) u32 { self.Surface().PixelAt(x, y) }
+
+    /// Replaces the pixel at a position; outside nothing happens.
+    fn Set(self, x i32, y i32, value u32) void { self.Surface().SetPixelAt(x, y, value) }
+
+    /// Returns separate pixels with the same content.
+    fn Copy(self) Picture {
+        if self.IsNull() return NoPicture()
+        const made = NewPicture(self.Width(), self.Height())
+        made.Store(self.Load())
+        made
+    }
+
+    /// Returns the picture drawn at another size.
+    fn Scaled(self, width i32, height i32) Picture {
+        const made = NewPicture(width, height)
+        const canvas = made.Canvas()
+        canvas.Scale(f64.From(made.Width()) / f64.From(numeric.MaxInt(1, self.Width())), f64.From(made.Height()) / f64.From(numeric.MaxInt(1, self.Height())))
+        canvas.SetSourceSurface(self.Surface(), 0.0, 0.0)
+        canvas.GetSource().SetFilter(.Best)
+        canvas.Paint()
+        made
+    }
+
+    /// Encodes the picture as a PNG file, or nothing when that fails.
+    fn Png(self) values.Octets {
+        const encoded = self.Surface().Texture().SaveToPngBytes() else { return values.NoOctets() }
+        values.OctetsOfBytes(encoded)
+    }
+
+    /// Encodes the picture over white as a JPEG file, or nothing when that fails.
+    fn Jpeg(self, quality i32) values.Octets {
+        const pixels = self.Load()
+        const rows = pixels.Flattened().ToBytes()
+        const packed = numeric.OctetsOf(rows) else { return values.NoOctets() }
+        const raster = imaging.Raster { Width = pixels.Width Height = pixels.Height Channels = 3 Pixels = packed }
+        const encoded = imaging.EncodeJpeg(raster, numeric.ClampInt(quality, 1, 100)) else { return values.NoOctets() }
+        const data = encoded.ToBytes() else { return values.NoOctets() }
+        values.OctetsOfBytes(data)
+    }
+
+    /// Writes the picture to a PNG file.
+    fn WritePng(self, path String) bool { self.Surface().WritePng(path) }
+}
+
+/// Makes a transparent picture at least one pixel wide and high.
+fn NewPicture(width i32, height i32) Picture {
+    Picture { cell = cells.NewCell<heldSurface>(heldSurface { surface = sit.NewImageSurface(numeric.MaxInt(1, width), numeric.MaxInt(1, height)) }) }
+}
+
+/// Makes an empty picture in a pixel format.
+fn NewPictureOf(format sit.SurfaceFormat, width i32, height i32) Picture {
+    Picture { cell = cells.NewCell<heldSurface>(heldSurface { surface = sit.NewImageSurfaceOf(format, numeric.MaxInt(1, width), numeric.MaxInt(1, height)) }) }
+}
+
+/// Starts a PDF file whose pages are drawn through a canvas; sizes are in points.
+fn NewPdfPicture(path String, width f64, height f64) Picture { Picture { cell = cells.NewCell<heldSurface>(heldSurface { surface = sit.NewPdfSurface(path, width, height) }) } }
+
+/// Starts a surface that remembers what is drawn on it.
+fn NewRecording() Picture { Picture { cell = cells.NewCell<heldSurface>(heldSurface { surface = sit.NewRecordingSurface() }) } }
+
+/// Returns the status number of an operation: 0 when it went well.
+fn StatusOf(done bool) i32 { 0 if done else 11 }
+
+/// Returns the absence of a picture.
+fn NoPicture() Picture { Picture { cell = cells.NullCell<heldSurface>() } }
+
+/// Shares a surface as a picture.
+fn PictureOf(surface sit.ImageSurface) Picture { Picture { cell = cells.NewCell<heldSurface>(heldSurface { surface = surface.Clone() }) } }
+
+/// Copies the pixels of a texture into a picture, or returns none.
+fn PictureOfTexture(texture sit.Texture) Picture {
+    const surface = texture.ToImageSurface() else { return NoPicture() }
+    Picture { cell = cells.NewCell<heldSurface>(heldSurface { surface = surface }) }
+}
+
+/// Decodes an image file kept in memory, or returns no picture.
+fn DecodePicture(data values.Octets) Picture {
+    if data.IsNull() || data.IsEmpty() return NoPicture()
+    const texture = sit.NewTextureFromBytes(data.ToBytes()) else { return NoPicture() }
+    PictureOfTexture(texture)
+}
+
+/// Decodes an image file kept in memory and turns it as its orientation tag asks.
+fn DecodeUpright(data values.Octets) Picture {
+    if data.IsNull() || data.IsEmpty() return NoPicture()
+    const packed = numeric.OctetsOf(data.ToBytes()) else { return NoPicture() }
+    if imaging.JpegOrientation(packed) <= 1 return DecodePicture(data)
+    const raster = imaging.DecodeRaster(packed) else { return DecodePicture(data) }
+    if raster.Channels < 3 return DecodePicture(data)
+    const rows = raster.Pixels.ToBytes() else { return NoPicture() }
+    PictureOfRows(raster.Width, raster.Height, raster.Channels, values.OctetsOfBytes(rows))
+}
+
+/// Makes a picture from packed RGB or RGBA rows.
+fn PictureOfRows(width i32, height i32, channels i32, rows values.Octets) Picture {
+    if width <= 0 || height <= 0 || rows.Size() < width * height * channels return NoPicture()
+    const made = values.NewOctets(width * height * 4)
+    // SAFETY: rows holds width by height pixels of channels bytes and made holds four bytes for each.
+    unsafe {
+        const source = pointerCast<*const u8>(rows.Data())
+        const target = pointerCast<*u8>(made.Data())
+        const step = usize.From(channels) else { return NoPicture() }
+        const count = usize.From(width * height) else { return NoPicture() }
+        var index usize = 0
+        while index < count {
+            const from = index * step
+            const at = index * 4
+            const alpha = if channels == 4 { u32.From(*(source + from + 3)) } else { 255 }
+            *(target + at) = narrowByte(u32.From(*(source + from + 2)) * alpha / 255)
+            *(target + at + 1) = narrowByte(u32.From(*(source + from + 1)) * alpha / 255)
+            *(target + at + 2) = narrowByte(u32.From(*(source + from)) * alpha / 255)
+            *(target + at + 3) = narrowByte(alpha)
+            index += 1
+        }
+    }
+    const picture = NewPicture(width, height)
+    picture.Store(Pixels { Width = width Height = height data = made })
+    picture
+}
+
+/// Loads an image file, or returns no picture.
+fn LoadPicture(path String) Picture {
+    const texture = sit.NewTextureFromFilename(path) else { return NoPicture() }
+    PictureOfTexture(texture)
+}
+
+/// Loads an image file scaled to fit a box and keeps its proportions.
+fn LoadPictureFitting(path String, width i32, height i32) Picture {
+    const texture = sit.NewTextureFromFilenameAt(path, width, height, false) else { return NoPicture() }
+    const loaded = PictureOfTexture(texture)
+    if loaded.IsNull() return loaded
+    const wide = f64.From(loaded.Width())
+    const high = f64.From(loaded.Height())
+    const factor = numeric.Min(f64.From(width) / wide, f64.From(height) / high)
+    const newWidth = numeric.MaxInt(1, roundedPixels(wide * factor))
+    const newHeight = numeric.MaxInt(1, roundedPixels(high * factor))
+    if newWidth == loaded.Width() && newHeight == loaded.Height() return loaded
+    loaded.Scaled(newWidth, newHeight)
+}
+
+fn roundedPixels(value f64) i32 {
+    const whole = i32.From(numeric.Round(value)) else { return 1 }
+    whole
+}
+
+/// Premultiplied pixels copied out of a picture, packed as 0xAARRGGBB numbers.
+struct Pixels {
+    Width i32
+    Height i32
+    data values.Octets
+
+    /// Returns another owner of the same pixels.
+    fn Clone(self) Pixels { Pixels { Width = self.Width Height = self.Height data = self.data.Clone() } }
+
+    /// Returns the pixel at a position, or zero outside.
+    fn At(self, x i32, y i32) u32 {
+        if x < 0 || y < 0 || x >= self.Width || y >= self.Height return 0
+        const at = usize.From((y * self.Width + x) * 4) else { return 0 }
+        // SAFETY: the position was checked against the size of the data.
+        unsafe {
+            const base = pointerCast<*const u8>(self.data.Data())
+            return (u32.From(*(base + at + 3)) << 24) | (u32.From(*(base + at + 2)) << 16) | (u32.From(*(base + at + 1)) << 8) | u32.From(*(base + at))
+        }
+    }
+
+    /// Replaces the pixel at a position; outside nothing happens.
+    fn Set(self, x i32, y i32, value u32) void {
+        if x < 0 || y < 0 || x >= self.Width || y >= self.Height return
+        const at = usize.From((y * self.Width + x) * 4) else { return }
+        // SAFETY: the position was checked against the size of the data.
+        unsafe {
+            const base = pointerCast<*u8>(self.data.Data())
+            *(base + at) = narrowByte(value & 255)
+            *(base + at + 1) = narrowByte((value >> 8) & 255)
+            *(base + at + 2) = narrowByte((value >> 16) & 255)
+            *(base + at + 3) = narrowByte(value >> 24)
+        }
+    }
+
+    /// Returns the bytes, four for each pixel in BGRA order.
+    fn Octets(self) values.Octets { self.data.Clone() }
+
+    /// Returns RGB rows of the pixels over white.
+    fn Flattened(self) values.Octets {
+        const count = self.Width * self.Height
+        const made = values.NewOctets(count * 3)
+        // SAFETY: data holds four bytes and made three for each of count pixels.
+        unsafe {
+            const source = pointerCast<*const u8>(self.data.Data())
+            const target = pointerCast<*u8>(made.Data())
+            const total = usize.From(count) else { return made }
+            var index usize = 0
+            while index < total {
+                const alpha = u32.From(*(source + index * 4 + 3))
+                var channel usize = 0
+                while channel < 3 {
+                    *(target + index * 3 + channel) = narrowByte(overWhite(u32.From(*(source + index * 4 + 2 - channel)), alpha))
+                    channel += 1
+                }
+                index += 1
+            }
+        }
+        made
+    }
+}
+
+fn overWhite(value u32, alpha u32) u32 {
+    if alpha == 0 return 255
+    if alpha == 255 return value
+    var plain = (value * 255 + alpha / 2) / alpha
+    if plain > 255 { plain = 255 }
+    (plain * alpha + 255 * (255 - alpha)) / 255
+}
+
+fn narrowByte(value u32) u8 {
+    const narrow = u8.From(value) else { return 255 }
+    narrow
+}
+
+/// Loads an image file or tells why it cannot.
+fn OpenPicture(path String) Result<Picture, values.Fault> {
+    const texture = sit.NewTextureFromFilename(path) else error { return .Err(values.NewFault("Gdk.PixbufError.FAILED", error.Message)) }
+    .Ok(PictureOfTexture(texture))
+}
+
+/// Loads an image file scaled to fit a box, or tells why it cannot.
+fn OpenPictureFitting(path String, width i32, height i32) Result<Picture, values.Fault> {
+    const found = LoadPictureFitting(path, width, height)
+    if found.IsNull() return .Err(values.NewFault("Gdk.PixbufError.FAILED", "Failed to load image “" + path + "”"))
+    .Ok(found)
+}
+
+/// Decodes an image file that arrives in pieces.
+struct PictureLoader {
+    data values.Octets
+    result cells.Cell<Picture>
+
+    /// Returns another owner of the same loader.
+    fn Clone(self) PictureLoader { PictureLoader { data = self.data.Clone() result = self.result.Clone() } }
+
+    /// Reports whether there is no loader.
+    fn IsNull(self) bool { self.data.IsNull() }
+
+    /// Adds a piece of the file.
+    fn Write(self, piece values.Octets) void { self.data.AddAll(piece) }
+
+    /// Decodes what arrived, or tells that it is no image.
+    fn Close(self) Result<bool, values.Fault> {
+        const made = DecodePicture(self.data)
+        if made.IsNull() return .Err(values.NewFault("Gdk.PixbufError.UNKNOWN_TYPE", "Unrecognized image file format"))
+        self.result.Edit(fn(&held Picture) void capture(made) { held = made.Clone() })
+        .Ok(true)
+    }
+
+    /// Returns the picture, or none before the file is closed.
+    fn Picture(self) Picture { cells.Read<Picture, Picture>(self.result, fn(held Picture) Picture { held.Clone() }) }
+}
+
+/// Makes a loader with no data.
+fn NewPictureLoader() PictureLoader {
+    PictureLoader { data = values.NewOctets(0) result = cells.NewCell<Picture>(NoPicture()) }
+}

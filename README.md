@@ -28,6 +28,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.fibercore` | `fibercore` | Work with a stack of its own that pauses and goes on, without a main loop |
 | `sinty.i18n` | `i18n` | Translated strings and placeholders |
 | `sinty.textrecognition` | `textrecognition` | Text recognition in images and a view with selectable text |
+| `sinty.drawing` | `drawing` | Pictures, patterns, fonts and text layouts shared by the creative apps |
 | `sinty.pdf` | `pdf` | PDF reading, writing, signing, redaction and archival conversion |
 | `sinty.print` | `print` | Printing over IPP: printers, options, media sizes and jobs |
 | `sinty.markup` | `markup` | Image markup editor: shapes, text, redaction and crop |
