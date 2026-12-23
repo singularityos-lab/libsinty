@@ -144,15 +144,9 @@ fingerprint_of (gnutls_certificate_credentials_t handle)
     return text;
 }
 
-RdCredentials *
-rd_credentials_new (const char *cert_path, const char *key_path, char **error)
+static RdCredentials *
+credentials_take (gnutls_certificate_credentials_t handle, int ret, char **error)
 {
-    gnutls_certificate_credentials_t handle = NULL;
-
-    *error = NULL;
-    int ret = gnutls_certificate_allocate_credentials (&handle);
-    if (ret >= 0)
-        ret = gnutls_certificate_set_x509_key_file (handle, cert_path, key_path, GNUTLS_X509_FMT_PEM);
     if (ret < 0) {
         *error = rd_strdup (gnutls_strerror (ret));
         if (handle != NULL)
@@ -164,6 +158,33 @@ rd_credentials_new (const char *cert_path, const char *key_path, char **error)
     credentials->uses = 1;
     credentials->fingerprint = fingerprint_of (handle);
     return credentials;
+}
+
+RdCredentials *
+rd_credentials_new (const char *cert_path, const char *key_path, char **error)
+{
+    gnutls_certificate_credentials_t handle = NULL;
+
+    *error = NULL;
+    int ret = gnutls_certificate_allocate_credentials (&handle);
+    if (ret >= 0)
+        ret = gnutls_certificate_set_x509_key_file (handle, cert_path, key_path, GNUTLS_X509_FMT_PEM);
+    return credentials_take (handle, ret, error);
+}
+
+/// Reads a certificate and its key from PEM texts.
+RdCredentials *
+rd_credentials_from_pem (const char *cert, const char *key, char **error)
+{
+    gnutls_certificate_credentials_t handle = NULL;
+    gnutls_datum_t cert_data = { (unsigned char *) cert, (unsigned int) strlen (cert) };
+    gnutls_datum_t key_data = { (unsigned char *) key, (unsigned int) strlen (key) };
+
+    *error = NULL;
+    int ret = gnutls_certificate_allocate_credentials (&handle);
+    if (ret >= 0)
+        ret = gnutls_certificate_set_x509_key_mem (handle, &cert_data, &key_data, GNUTLS_X509_FMT_PEM);
+    return credentials_take (handle, ret, error);
 }
 
 /// Lets go of the credentials; streams that use them keep them alive.

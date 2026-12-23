@@ -14,6 +14,7 @@ int rd_net_accept (int fd, char **peer);
 bool rd_net_is_stream (int fd);
 
 RdCredentials *rd_credentials_new (const char *cert_path, const char *key_path, char **error);
+RdCredentials *rd_credentials_from_pem (const char *cert, const char *key, char **error);
 void rd_credentials_free (RdCredentials *credentials);
 char *rd_credentials_fingerprint (RdCredentials *credentials);
 
