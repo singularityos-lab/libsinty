@@ -1,6 +1,7 @@
 package sinty
 
 import reals
+import sinty.collections as col
 import sit
 import std.text
 import texts
@@ -56,12 +57,316 @@ fn moveChip(
     chips.ReorderChildAfter(target, dragged)
 }
 
-// Holds a bar of chips, one per item, such as the tabs of a pane.
-//
-// Each chip carries its id as its widget name. Choosing a chip posts
-// activateCode and its close button posts closeCode, both with the chip
-// as the event item; read the id with ChipId. Reordering by dragging
-// posts reorderCode; read the new order with Ids.
+@threadlocal
+var chipMenus col.Map<sit.MenuModel> = col.NewMap<sit.MenuModel>()
+
+fn chipClickInterval(widget sit.Widget) i64 {
+    i64.From(widget.GetSettings().GetInt("sit-double-click-time")) * 1000
+}
+
+fn chipChild(chip sit.Box, name String) sit.WidgetRef {
+    const found = widgetReferenceStored(chip, name) else { panic("missing chip part") }
+    found
+}
+
+/// A single tab chip: a pill with a label and a close button.
+struct Chip {
+    Root sit.Box
+
+    fn body(self) sit.Button {
+        const found = chipChild(self.Root, "chip-body").AsButton() else { panic("expected a chip button") }
+        found
+    }
+
+    fn caption(self) sit.Label {
+        const found = chipChild(self.Root, "chip-caption").AsLabel() else { panic("expected a chip label") }
+        found
+    }
+
+    fn rename(self) sit.Text {
+        const found = chipChild(self.Root, "chip-rename").AsText() else { panic("expected a chip field") }
+        found
+    }
+
+    fn prefix(self) sit.Box {
+        const found = chipChild(self.Root, "chip-prefix").AsBox() else { panic("expected a chip prefix") }
+        found
+    }
+
+    fn AsWidget(self) sit.WidgetRef { self.Root.AsWidget() }
+
+    fn Id(self) String { self.Root.GetName() }
+
+    fn Label(self) String { self.caption().GetLabel() }
+
+    fn SetLabel(self, label String) void { self.caption().SetLabel(label) }
+
+    fn OnActivated(self, $handler fn() void) void { onWidgetEvent(self.Root, "chip-activated", $handler) }
+
+    fn OnCloseRequested(self, $handler fn() void) void { onWidgetEvent(self.Root, "chip-closed", $handler) }
+
+    fn OnDoubleActivated(self, $handler fn() void) void { onWidgetEvent(self.Root, "chip-doubled", $handler) }
+
+    /// Runs handler on secondary click or long press, with the position in chip coordinates.
+    fn OnContextRequested(self, $handler fn(f64, f64) void) void {
+        const root = self.Root
+        setWidgetNumber(root, "chip-context", 1.0)
+        onWidgetEvent(root, "chip-context-requested", fn() void capture($handler, root) {
+            handler(widgetNumber(root, "chip-context-x", 0.0), widgetNumber(root, "chip-context-y", 0.0))
+        })
+    }
+
+    /// Runs handler with the new label when an inline rename changed it.
+    fn OnRenamed(self, $handler fn(String) void) void { onWidgetText(self.Root, "chip-renamed", $handler) }
+
+    fn OnRenameCancelled(self, $handler fn() void) void { onWidgetEvent(self.Root, "chip-rename-cancelled", $handler) }
+
+    /// The menu shown on secondary click or long press, or none.
+    fn SetMenuModel(self, menu Option<sit.MenuModel>) void {
+        const key = widgetKey(self.Root)
+        chipMenus.Edit(fn(&menus col.Map<sit.MenuModel>) void capture(key, menu) {
+            match menu {
+                Some(model): menus.Set(key, model)
+                None: { discard menus.Remove(key) }
+            }
+        })
+    }
+
+    fn menuModel(self) Option<sit.MenuModel> {
+        const key = widgetKey(self.Root)
+        chipMenus.Edit(fn(&menus col.Map<sit.MenuModel>) Option<sit.MenuModel> capture(key) {
+            var found Option<sit.MenuModel> = .None
+            discard menus.Visit(key, fn(model sit.MenuModel) void capture(&found) { found = .Some(model) })
+            found
+        })
+    }
+
+    fn Closable(self) bool { chipChild(self.Root, "chip-close").GetVisible() }
+
+    fn SetClosable(self, closable bool) void { chipChild(self.Root, "chip-close").SetVisible(closable) }
+
+    /// The tooltip of the close button; an empty text for none.
+    fn SetCloseTooltip(self, tooltip String) void { chipChild(self.Root, "chip-close").SetTooltipText(tooltip) }
+
+    fn CloseTooltip(self) String { chipChild(self.Root, "chip-close").GetTooltipText() }
+
+    fn Renaming(self) bool { widgetHas(self.Root, "chip-renaming") }
+
+    /// Shows a widget before the label, such as an icon or a status dot, replacing the previous one.
+    fn SetPrefix(self, widget Option<sit.WidgetRef>) void {
+        const box = self.prefix()
+        ClearBox(box)
+        match widget {
+            Some(shown): box.Append(shown)
+            None: {}
+        }
+        box.SetVisible(isPresent(widget))
+    }
+
+    /// Shows a small colour dot before the label, or takes it away.
+    fn SetColor(self, color Option<Color>) void {
+        const fill = color else {
+            self.SetPrefix(.None)
+            return
+        }
+        const dot = NewDrawingArea(fn(canvas sit.Canvas, width i32, height i32) void capture(fill) {
+            const across = f64.From(width)
+            const down = f64.From(height)
+            canvas.Arc(across / 2.0, down / 2.0, reals.Smaller(across, down) / 2.0, 0.0, 6.283185307179586)
+            canvas.SetSourceRgba(fill.Red, fill.Green, fill.Blue, fill.Alpha)
+            canvas.Fill()
+        })
+        dot.SetContentWidth(8)
+        dot.SetContentHeight(8)
+        dot.SetValign(.Center)
+        self.SetPrefix(.Some(dot.AsWidget()))
+    }
+
+    /// Turns the label into an inline field; Enter or leaving it commits, Escape cancels.
+    fn BeginRename(self) void {
+        if self.Renaming() return
+        setWidgetNumber(self.Root, "chip-renaming", 1.0)
+        const current = self.Label()
+        const field = self.rename()
+        field.SetText(current)
+        const count = chipCharacters(current)
+        const width = if count < 6 { 6 } else { if count > 24 { 24 } else { count } }
+        field.SetWidthChars(width)
+        field.SetMaxWidthChars(width)
+        field.SetVisible(true)
+        self.body().SetVisible(false)
+        discard field.GrabFocus()
+        field.SelectRegion(0, -1)
+    }
+
+    fn finishRename(self, commit bool) void {
+        if !self.Renaming() return
+        forgetWidgetValue(self.Root, "chip-renaming")
+        const field = self.rename()
+        const value = texts.Trim(field.GetText())
+        const focused = field.HasFocus()
+        self.body().SetVisible(true)
+        if focused { discard self.body().GrabFocus() }
+        field.SetVisible(false)
+        const changed = commit && value != "" && value != self.Label()
+        const root = self.Root
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(root, changed, $value) {
+            if changed { emitWidgetText(root, "chip-renamed", value) } else { emitWidgetEvent(root, "chip-rename-cancelled") }
+            false
+        })
+    }
+
+    fn Active(self) bool { self.Root.HasCssClass("active") }
+
+    fn SetActive(self, active bool) void {
+        if active {
+            self.Root.AddCssClass("active")
+            return
+        }
+        self.Root.RemoveCssClass("active")
+    }
+
+    /// Turns the ellipsis of the label on or off; without it the full label always shows.
+    fn SetEllipsize(self, ellipsize bool) void { self.caption().SetEllipsize(if ellipsize { .End } else { .None }) }
+
+    /// The visible character bounds when the ellipsis is on.
+    fn SetLabelChars(self, minimum i32, maximum i32) void {
+        self.caption().SetWidthChars(minimum)
+        self.caption().SetMaxWidthChars(maximum)
+    }
+
+    fn pressed(self) void {
+        if self.Renaming() return
+        const now = monotonicMicros()
+        const last = widgetNumber(self.Root, "chip-last-click", 0.0)
+        const since = f64.From(TruncateToInt(reals.Of(now) / 1000.0 - last))
+        const doubled = last > 0.0 && since * 1000.0 <= reals.Of(chipClickInterval(self.Root))
+        setWidgetNumber(self.Root, "chip-last-click", if doubled { 0.0 } else { reals.Of(now) / 1000.0 })
+        emitWidgetEvent(self.Root, "chip-activated")
+        if doubled { emitWidgetEvent(self.Root, "chip-doubled") }
+    }
+
+    fn requestContext(self, x f64, y f64) bool {
+        const claimed = widgetHas(self.Root, "chip-context")
+        if claimed {
+            setWidgetNumber(self.Root, "chip-context-x", x)
+            setWidgetNumber(self.Root, "chip-context-y", y)
+            emitWidgetEvent(self.Root, "chip-context-requested")
+        }
+        const model = self.menuModel() else { return claimed }
+        const popover = sit.NewPopoverMenuFromModel(model)
+        popover.AddCssClass("singularity-app-menu")
+        popover.SetHasArrow(false)
+        popover.SetParent(self.Root)
+        popover.SetPointingTo(.Some(sit.Rectangle { X = TruncateToInt(x) Y = TruncateToInt(y) Width = 1 Height = 1 }))
+        discard popover.OnClosed(fn() void capture(popover) {
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(popover) {
+                if popover.IsAlive() { popover.Unparent() }
+                false
+            })
+        })
+        popover.Popup()
+        true
+    }
+}
+
+/// Finds the chip a widget is the root of.
+fn ChipOf(widget sit.Widget) Option<Chip> {
+    if !widgetHas(widget, "chip-body") return .None
+    const root = widget.AsBox() else { return .None }
+    .Some(Chip { Root = root })
+}
+
+/// Creates a chip that is not in a bar.
+fn NewChip(id String, label String) Chip {
+    const root = sit.NewBox(.Horizontal, 0)
+    root.AddCssClass("chip")
+    root.SetValign(.Center)
+    root.SetName(id)
+    const chip = Chip { Root = root }
+
+    const prefix = sit.NewBox(.Horizontal, 0)
+    prefix.SetValign(.Center)
+    prefix.SetMarginStart(10)
+    prefix.SetVisible(false)
+    root.Append(prefix)
+    setWidgetReference(root, "chip-prefix", prefix)
+
+    const body = sit.NewButton()
+    body.SetHasFrame(false)
+    body.AddCssClass("chip-body")
+    const caption = sit.NewLabel(label)
+    caption.SetEllipsize(.End)
+    caption.SetWidthChars(6)
+    caption.SetMaxWidthChars(18)
+    body.SetChild(caption)
+    discard body.OnClicked(fn() void capture(chip) { chip.pressed() })
+    root.Append(body)
+    setWidgetReference(root, "chip-body", body)
+    setWidgetReference(root, "chip-caption", caption)
+
+    const field = sit.NewText()
+    field.AddCssClass("chip-body")
+    field.SetValign(.Center)
+    field.SetVisible(false)
+    discard field.OnActivate(fn() void capture(chip) { chip.finishRename(true) })
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(chip) {
+        discard code
+        discard state
+        if keyval != sit.KeyEscape() return false
+        chip.finishRename(false)
+        true
+    })
+    field.AddController(keys)
+    const focus = sit.NewEventControllerFocus()
+    discard focus.OnLeave(fn() void capture(chip) { chip.finishRename(true) })
+    field.AddController(focus)
+    root.Append(field)
+    setWidgetReference(root, "chip-rename", field)
+
+    const close = sit.NewButton()
+    close.SetHasFrame(false)
+    close.AddCssClass("chip-close")
+    close.SetChild(sit.NewImageFromIconName("window-close-symbolic"))
+    discard close.OnClicked(fn() void capture(root) { emitWidgetEvent(root, "chip-closed") })
+    root.Append(close)
+    setWidgetReference(root, "chip-close", close)
+
+    const secondary = sit.NewGestureClick()
+    secondary.SetButton(3)
+    secondary.SetPropagationPhase(.Capture)
+    discard secondary.OnPressed(fn(presses i32, x f64, y f64) void capture(chip, secondary) {
+        discard presses
+        if chip.Renaming() return
+        if chip.requestContext(x, y) { discard secondary.SetState(.Claimed) }
+    })
+    root.AddController(secondary)
+    const hold = sit.NewGestureLongPress()
+    discard hold.OnPressed(fn(x f64, y f64) void capture(chip, hold) {
+        if chip.Renaming() return
+        if chip.requestContext(x, y) { discard hold.SetState(.Claimed) }
+    })
+    root.AddController(hold)
+    const key = widgetKey(root)
+    discard root.OnDestroy(fn() void capture($key) {
+        chipMenus.Edit(fn(&menus col.Map<sit.MenuModel>) void capture(key) { discard menus.Remove(key) })
+    })
+    chip
+}
+
+/// The looks of a ChipBar: a tinted bottom bar for tabs, or a bare compact row for filters.
+enum ChipBarStyle {
+    Bar
+    Filter
+}
+
+/// Holds a bar of chips, one per item, such as the tabs of a pane.
+///
+/// Each chip carries its id as its widget name. Choosing a chip posts
+/// activateCode and its close button posts closeCode, both with the chip
+/// as the event item; read the id with ChipId. Reordering by dragging
+/// posts reorderCode; read the new order with Ids.
 struct ChipBar {
     // Holds the bar.
     Root sit.Box
@@ -72,59 +377,98 @@ struct ChipBar {
     closeCode u64
     reorderCode u64
 
-    // Adds a chip at the end.
-    fn Add(self, id String, label String) void {
-        const chip = sit.NewBox(.Horizontal, 0)
-        chip.AddCssClass("chip")
-        chip.SetValign(.Center)
-        chip.SetName(id)
-        const body = sit.NewButton()
-        body.SetHasFrame(false)
-        body.AddCssClass("chip-body")
-        const caption = sit.NewLabel(label)
-        caption.SetEllipsize(.End)
-        caption.SetWidthChars(6)
-        caption.SetMaxWidthChars(18)
-        body.SetChild(caption)
+    fn handle(self) ChipBar {
+        ChipBar {
+            Root = self.Root chips = self.chips key = text.Copy(self.key) emitter = self.emitter
+            activateCode = self.activateCode closeCode = self.closeCode reorderCode = self.reorderCode
+        }
+    }
+
+    fn each(self, use fn(Chip) void) void {
+        var child = self.chips.GetFirstChild()
+        while true {
+            const found = child else { return }
+            child = found.GetNextSibling()
+            match ChipOf(found) {
+                Some(chip): use(chip)
+                None: {}
+            }
+        }
+    }
+
+    /// Adds a chip at the end.
+    fn Add(self, id String, label String) void { self.AddChip(NewChip(id, label)) }
+
+    /// Adds a chip built apart, wired and styled as the others.
+    fn AddChip(self, chip Chip) void {
+        const root = chip.Root
+        chip.SetEllipsize(self.EllipsizeLabels())
+        chip.SetLabelChars(self.minimumChars(), self.maximumChars())
         const emitter = self.emitter
         const activate = self.activateCode
-        discard body.OnClicked(
-            fn() void capture(emitter, activate, chip) {
-                emitter.EmitWidget(activate, chip)
-            }
-        )
-        chip.Append(body)
-        const close = sit.NewButton()
-        close.SetHasFrame(false)
-        close.AddCssClass("chip-close")
-        close.SetChild(sit.NewImageFromIconName("window-close-symbolic"))
+        chip.OnActivated(fn() void capture(emitter, activate, root) { emitter.EmitWidget(activate, root) })
         const closing = self.closeCode
-        discard close.OnClicked(
-            fn() void capture(emitter, closing, chip) {
-                emitter.EmitWidget(closing, chip)
-            }
-        )
-        chip.Append(close)
-        self.chips.Append(chip)
-        self.attachDrag(chip, id)
+        chip.OnCloseRequested(fn() void capture(emitter, closing, root) { emitter.EmitWidget(closing, root) })
+        const bar = self.Root
+        const id = chip.Id()
+        chip.OnDoubleActivated(fn() void capture(bar, $id) { emitWidgetText(bar, "chip-double-activated", id) })
+        if widgetHas(bar, "chip-context") { self.relayContext(chip) }
+        const renamed = chip.Id()
+        chip.OnRenamed(fn(label String) void capture(bar, $renamed) {
+            emitWidgetText(bar, "chip-renamed", renamed + "\n" + label)
+        })
+        const cancelled = chip.Id()
+        chip.OnRenameCancelled(fn() void capture(bar, $cancelled) { emitWidgetText(bar, "chip-rename-cancelled", cancelled) })
+        const tooltip = widgetText(bar, "chip-close-tooltip")
+        if tooltip != "" { chip.SetCloseTooltip(tooltip) }
+        self.chips.Append(root)
+        self.attachDrag(root, chip.Id())
+    }
+
+    fn relayContext(self, chip Chip) void {
+        const bar = self.Root
+        const id = chip.Id()
+        chip.OnContextRequested(fn(x f64, y f64) void capture(bar, $id) {
+            discard x
+            discard y
+            emitWidgetText(bar, "chip-context-requested", id)
+        })
     }
 
     fn attachDrag(self, chip sit.Box, id String) void {
-        discard AttachDragSource(
-            chip,
-            chipKind(),
-            chipPayload(self.key, id),
-            "chip-dragging"
-        )
+        const bar = self.Root
+        const source = AttachDragSourceWhen(chip, chipKind(), chipPayload(self.key, id), "chip-dragging",
+            fn() bool capture(bar) {
+                forgetWidgetValue(bar, "chip-drag-handled")
+                widgetNumber(bar, "chip-reorderable", 1.0) > 0.0 || widgetHas(bar, "chip-detachable")
+            })
         const chips = self.chips
-        const bar = text.Copy(self.key)
+        const ended = text.Copy(id)
+        discard source.OnDragEnd(fn(drag sit.Drag, removed bool) void capture(bar, chips, $ended) {
+            discard drag
+            discard removed
+            clearDropMarks(chips)
+            if !widgetHas(bar, "chip-detachable") || widgetHas(bar, "chip-drag-handled") return
+            setWidgetNumber(bar, "chip-drag-handled", 1.0)
+            const gone = text.Copy(ended)
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(bar, $gone) {
+                emitWidgetText(bar, "chip-detached", gone)
+                false
+            })
+        })
+        discard source.OnDragCancel(fn(drag sit.Drag, reason u32) bool capture(bar, chips) {
+            discard drag
+            clearDropMarks(chips)
+            if reason == sit.DragCancelError() { setWidgetNumber(bar, "chip-drag-handled", 1.0) }
+            false
+        })
+        const key = text.Copy(self.key)
         const emitter = self.emitter
         const reorder = self.reorderCode
-        discard AttachDropTarget(
-            chip,
-            chipKind(),
-            fn(x f64, y f64) void capture(chips, chip) {
+        discard AttachDropTarget(chip, chipKind(),
+            fn(x f64, y f64) void capture(chips, chip, bar) {
                 discard y
+                if widgetNumber(bar, "chip-reorderable", 1.0) == 0.0 return
                 clearDropMarks(chips)
                 const shown = chip
                 if x > reals.Of(i64.From(shown.GetWidth() / 2)) {
@@ -138,90 +482,72 @@ struct ChipBar {
                 shown.RemoveCssClass("drop-before")
                 shown.RemoveCssClass("drop-after")
             },
-            fn(payload String, x f64, y f64) bool capture(
-                chips,
-                chip,
-                $bar,
-                emitter,
-                reorder
-            ) {
+            fn(payload String, x f64, y f64) bool capture(chips, chip, $key, emitter, reorder, bar) {
                 discard y
                 clearDropMarks(chips)
+                if widgetNumber(bar, "chip-reorderable", 1.0) == 0.0 return false
                 const parts = texts.Split(payload, 10)
-                if parts.Len() != 2 || parts.At(0) != bar return false
+                if parts.Len() != 2 || parts.At(0) != key return false
                 const target = chip
                 if parts.At(1) == target.GetName() return false
-                const found = findChip(chips, parts.At(1))
-                match found {
-                    Some(dragged): {
-                        const half = reals.Of(i64.From(target.GetWidth() / 2))
-                        moveChip(chips, dragged, target, x > half)
-                        emitter.EmitWidget(reorder, chips)
-                        return true
-                    }
-                    None: {
-                        return false
-                    }
-                }
-            }
-        )
+                const dragged = findChip(chips, parts.At(1)) else { return false }
+                const half = reals.Of(i64.From(target.GetWidth() / 2))
+                moveChip(chips, dragged, target, x > half)
+                setWidgetNumber(bar, "chip-drag-handled", 1.0)
+                emitter.EmitWidget(reorder, chips)
+                true
+            })
     }
 
-    // Changes the label of a chip.
+    fn acceptRootDrop(self) void {
+        const bar = self.Root
+        const root = bar.GetRoot() else { return }
+        const key = widgetKey(root)
+        if !widgetHas(bar, "chip-detachable") || widgetText(bar, "chip-drop-root") == key return
+        setWidgetText(bar, "chip-drop-root", key)
+        const mine = text.Copy(self.key)
+        discard AttachDropTarget(root, chipKind(), fn(x f64, y f64) void {
+            discard x
+            discard y
+        }, fn() void {}, fn(payload String, x f64, y f64) bool capture(bar, $mine) {
+            discard x
+            discard y
+            const parts = texts.Split(payload, 10)
+            if parts.Len() != 2 || parts.At(0) != mine || !widgetHas(bar, "chip-detachable") return false
+            setWidgetNumber(bar, "chip-drag-handled", 1.0)
+            true
+        })
+    }
+
+    /// The chip with an id, for anchoring popovers or changing it.
+    fn Chip(self, id String) Option<Chip> {
+        const found = findChip(self.chips, id) else { return .None }
+        ChipOf(found)
+    }
+
+    fn Count(self) i32 { self.Ids().Len() }
+
+    /// Changes the label of a chip.
     fn SetLabel(self, id String, label String) void {
-        const chip = findChip(self.chips, id) else { return }
-        const body = chip.GetFirstChild() else { return }
-        const pressed = body.AsButton() else { return }
-        const caption = pressed.GetFirstChild() else { return }
-        const shown = caption.AsLabel() else { return }
-        shown.SetLabel(label)
+        const chip = self.Chip(id) else { return }
+        chip.SetLabel(label)
     }
 
-    // Takes a chip away.
+    /// Takes a chip away.
     fn Remove(self, id String) void {
-        const found = findChip(self.chips, id)
-        match found {
-            Some(chip): self.chips.Remove(chip)
-            None: {}
-        }
+        const chip = findChip(self.chips, id) else { return }
+        self.chips.Remove(chip)
     }
 
-    // Marks one chip as the active one; an empty id marks none.
+    /// Marks one chip as the active one; an empty id marks none.
     fn SetActive(self, id String) void {
-        var child = self.chips.GetFirstChild()
-        while true {
-            match child {
-                Some(found): {
-                    if id != "" && found.GetName() == id {
-                        found.AddCssClass("active")
-                    }
-                    if id == "" || found.GetName() != id {
-                        found.RemoveCssClass("active")
-                    }
-                    child = found.GetNextSibling()
-                }
-                None: {
-                    return
-                }
-            }
-        }
+        self.each(fn(chip Chip) void capture(id) { chip.SetActive(!text.IsEmpty(id) && text.Equal(chip.Id(), id)) })
     }
 
-    // Lists the chip ids in order.
+    /// Lists the chip ids in order.
     fn Ids(self) texts.List {
         var found = texts.NewList()
-        var child = self.chips.GetFirstChild()
-        while true {
-            match child {
-                Some(chip): {
-                    found.Append(chip.GetName())
-                    child = chip.GetNextSibling()
-                }
-                None: {
-                    return found
-                }
-            }
-        }
+        self.each(fn(chip Chip) void capture(&found) { found.Append(chip.Id()) })
         found
     }
 
@@ -230,20 +556,125 @@ struct ChipBar {
         const parent = item.GetParent() else { return false }
         sameWidget(parent, self.chips)
     }
+
+    fn SetChipMenu(self, id String, menu Option<sit.MenuModel>) void {
+        const chip = self.Chip(id) else { return }
+        chip.SetMenuModel(menu)
+    }
+
+    fn SetChipClosable(self, id String, closable bool) void {
+        const chip = self.Chip(id) else { return }
+        chip.SetClosable(closable)
+    }
+
+    fn SetChipPrefix(self, id String, widget Option<sit.WidgetRef>) void {
+        const chip = self.Chip(id) else { return }
+        chip.SetPrefix(widget)
+    }
+
+    fn SetChipColor(self, id String, color Option<Color>) void {
+        const chip = self.Chip(id) else { return }
+        chip.SetColor(color)
+    }
+
+    /// Turns the label of a chip into an inline field.
+    fn BeginRename(self, id String) void {
+        const chip = self.Chip(id) else { return }
+        chip.BeginRename()
+    }
+
+    /// Runs handler with the id of a chip clicked twice.
+    fn OnDoubleActivated(self, $handler fn(String) void) void { onWidgetText(self.Root, "chip-double-activated", $handler) }
+
+    /// Runs handler with the id of a chip on secondary click or long press.
+    fn OnContextRequested(self, $handler fn(String) void) void {
+        const first = !widgetHas(self.Root, "chip-context")
+        setWidgetNumber(self.Root, "chip-context", 1.0)
+        onWidgetText(self.Root, "chip-context-requested", $handler)
+        if !first return
+        const bar = self.handle()
+        self.each(fn(chip Chip) void capture($bar) { bar.relayContext(chip) })
+    }
+
+    /// Runs handler with the id and the new label when an inline rename changed it.
+    fn OnRenamed(self, $handler fn(String, String) void) void {
+        onWidgetText(self.Root, "chip-renamed", fn(value String) void capture($handler) {
+            const parts = texts.Split(value, 10)
+            handler(parts.At(0), texts.Slice(value, text.ByteLen(parts.At(0)) + 1, text.ByteLen(value)))
+        })
+    }
+
+    fn OnRenameCancelled(self, $handler fn(String) void) void { onWidgetText(self.Root, "chip-rename-cancelled", $handler) }
+
+    /// Runs handler with the id of a chip dropped outside its window.
+    fn OnDetached(self, $handler fn(String) void) void { onWidgetText(self.Root, "chip-detached", $handler) }
+
+    /// Lets the user drag chips to another place; on at first.
+    fn SetReorderable(self, reorderable bool) void {
+        setWidgetNumber(self.Root, "chip-reorderable", if reorderable { 1.0 } else { 0.0 })
+    }
+
+    fn Reorderable(self) bool { widgetNumber(self.Root, "chip-reorderable", 1.0) > 0.0 }
+
+    /// Lets a chip dropped outside its window ask to be detached.
+    fn SetDetachable(self, detachable bool) void {
+        if !detachable {
+            forgetWidgetValue(self.Root, "chip-detachable")
+            return
+        }
+        setWidgetNumber(self.Root, "chip-detachable", 1.0)
+        self.acceptRootDrop()
+    }
+
+    /// The tooltip of every close button; an empty text for none.
+    fn SetCloseTooltip(self, tooltip String) void {
+        setWidgetText(self.Root, "chip-close-tooltip", tooltip)
+        self.each(fn(chip Chip) void capture(tooltip) { chip.SetCloseTooltip(tooltip) })
+    }
+
+    fn EllipsizeLabels(self) bool { widgetNumber(self.Root, "chip-ellipsize", 1.0) > 0.0 }
+
+    fn minimumChars(self) i32 { TruncateToInt(widgetNumber(self.Root, "chip-min-chars", 6.0)) }
+
+    fn maximumChars(self) i32 { TruncateToInt(widgetNumber(self.Root, "chip-max-chars", 18.0)) }
+
+    fn applyLabelPolicy(self) void {
+        const ellipsize = self.EllipsizeLabels()
+        const minimum = self.minimumChars()
+        const maximum = self.maximumChars()
+        self.each(fn(chip Chip) void capture(ellipsize, minimum, maximum) {
+            chip.SetEllipsize(ellipsize)
+            chip.SetLabelChars(minimum, maximum)
+        })
+    }
+
+    fn SetEllipsizeLabels(self, ellipsize bool) void {
+        setWidgetNumber(self.Root, "chip-ellipsize", if ellipsize { 1.0 } else { 0.0 })
+        self.applyLabelPolicy()
+    }
+
+    /// The visible label width in characters when the ellipsis is on.
+    fn SetLabelChars(self, minimum i32, maximum i32) void {
+        setWidgetNumber(self.Root, "chip-min-chars", f64.From(minimum))
+        setWidgetNumber(self.Root, "chip-max-chars", f64.From(maximum))
+        self.applyLabelPolicy()
+    }
+
+    fn SetBarStyle(self, style ChipBarStyle) void {
+        const filter = style == ChipBarStyle.Filter
+        if filter { self.Root.AddCssClass("filter") } else { self.Root.RemoveCssClass("filter") }
+        self.chips.SetMarginStart(if filter { 0 } else { 8 })
+        self.chips.SetMarginEnd(if filter { 0 } else { 8 })
+        self.chips.SetMarginTop(if filter { 2 } else { 5 })
+        self.chips.SetMarginBottom(if filter { 2 } else { 5 })
+    }
 }
 
 /// Returns the id of the chip that came with an event.
-fn ChipId(item sit.Widget) String {
-    item.GetName()
-}
+fn ChipId(item sit.Widget) String { item.GetName() }
 
-// Creates an empty chip bar whose chips can be reordered by dragging.
-fn NewChipBar(
-    emitter Emitter,
-    activateCode u64,
-    closeCode u64,
-    reorderCode u64
-) ChipBar {
+/// Creates an empty chip bar whose chips can be reordered by dragging.
+fn NewChipBar(emitter Emitter, activateCode u64, closeCode u64, reorderCode u64) ChipBar {
     const root = sit.NewBox(.Horizontal, 0)
     root.AddCssClass("chip-bar")
     const scroller = sit.NewScrolledWindow()
@@ -257,13 +688,25 @@ fn NewChipBar(
     chips.SetMarginBottom(5)
     chips.SetValign(.Center)
     scroller.SetChild(chips)
-    ChipBar {
-        Root = root
-        chips = chips
-        key = widgetKey(chips)
-        emitter = emitter
-        activateCode = activateCode
-        closeCode = closeCode
-        reorderCode = reorderCode
+    const bar = ChipBar {
+        Root = root chips = chips key = widgetKey(chips) emitter = emitter
+        activateCode = activateCode closeCode = closeCode reorderCode = reorderCode
     }
+    const shown = ChipBar {
+        Root = root chips = chips key = widgetKey(chips) emitter = emitter
+        activateCode = activateCode closeCode = closeCode reorderCode = reorderCode
+    }
+    discard root.OnMap(fn() void capture($shown) { shown.acceptRootDrop() })
+    bar
+}
+
+fn chipCharacters(value String) i32 {
+    var count = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const byte = texts.ByteAt(value, at)
+        if byte < 128 || byte >= 192 { count += 1 }
+        at += 1
+    }
+    count
 }
