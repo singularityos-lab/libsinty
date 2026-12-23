@@ -33,6 +33,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.i18n` | `i18n` | Translated strings and placeholders |
 | `sinty.textrecognition` | `textrecognition` | Text recognition in images and a view with selectable text |
 | `sinty.drawing` | `drawing` | Pictures, patterns, fonts and text layouts shared by the creative apps |
+| `sinty.appcore` | `appcore` | Settings, variants, addresses, HTTP sessions and local servers, bus calls, clipboard and file choices for applications |
 | `sinty.pdf` | `pdf` | PDF reading, writing, signing, redaction and archival conversion |
 | `sinty.pdfengine` | `pdfengine` | PDF documents, pages, forms, annotations and signatures as shared handles over `sinty.pdf` |
 | `sinty.poppler` | `poppler` | PDF pages drawn, searched and selected with poppler-glib |

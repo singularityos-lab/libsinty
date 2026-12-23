@@ -1,0 +1,378 @@
+package sinty.appcore
+
+import foundation.httpx
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.fibers
+import sinty.streams
+import sinty.values
+import sit.gio
+import std.bytes
+import std.format
+import std.text
+
+extern c fn exchangePair(&reader i32, &writer i32) i32 as sinty_exchange_pair
+extern c fn exchangeWrite(writer i32, data *const u8, size u64) i32 as sinty_exchange_write
+extern c fn exchangeClose(end i32) void as sinty_exchange_close
+
+struct sessionState {
+    agent String
+    patience u32
+    perHost i32
+    busy cells.Map<String, i32>
+    waiting cells.List<waitingWork>
+}
+
+struct waitingWork {
+    host String
+    work fibers.Fiber
+}
+
+fn copyWaiting(value waitingWork) waitingWork { waitingWork { host = text.Copy(value.host) work = value.work.Clone() } }
+
+fn sameWaiting(left waitingWork, right waitingWork) bool { discard left discard right false }
+
+/// Sends requests for work that can pause, with a name, a patience and a number of connections to each server.
+struct HttpSession implements cells.Handle<HttpSession> {
+    state cells.Cell<sessionState>
+
+    fn Clone(self) HttpSession { HttpSession { state = self.state.Clone() } }
+
+    fn Same(self, other HttpSession) bool { self.state.Same(other.state) }
+
+    fn IsNull(self) bool { self.state.IsNull() }
+
+    fn UserAgent(self) String { cells.Read<sessionState, String>(self.state, fn(state sessionState) String { text.Copy(state.agent) }) }
+
+    fn SetUserAgent(self, value String) void { self.state.Edit(fn(&state sessionState) void capture(value) { state.agent = text.Copy(value) }) }
+
+    fn Timeout(self) u32 { cells.Read<sessionState, u32>(self.state, fn(state sessionState) u32 { state.patience }) }
+
+    /// Sets the seconds without an answer after which a request fails; 0 waits an hour.
+    fn SetTimeout(self, seconds u32) void { self.state.Edit(fn(&state sessionState) void capture(seconds) { state.patience = seconds }) }
+
+    fn SetMaxConnsPerHost(self, value i32) void { self.state.Edit(fn(&state sessionState) void capture(value) { state.perHost = value }) }
+
+    /// Sends a request and returns the stream of the body once the status and headers are in the message.
+    fn Send(self, message HttpMessage, cancel streams.Cancellable) Result<streams.InputStream, values.Fault> {
+        const opened = self.open(message, cancel) else fault { return .Err(fault) }
+        .Ok(opened.body.Clone())
+    }
+
+    /// Sends a request and returns the whole body; the status and headers are in the message.
+    fn SendAndRead(self, message HttpMessage, cancel streams.Cancellable) Result<values.Octets, values.Fault> {
+        self.SendLimited(message, 268435456, cancel)
+    }
+
+    /// Does what SendAndRead does, and stops reading once the body is larger than a number of bytes.
+    fn SendLimited(self, message HttpMessage, limit i32, cancel streams.Cancellable) Result<values.Octets, values.Fault> {
+        const opened = self.open(message, cancel) else fault { return .Err(fault) }
+        const whole = values.NewOctets(0)
+        while true {
+            const part = opened.body.ReadBytes(65536, cancel) else fault { return .Err(fault) }
+            if part.Size() == 0 break
+            whole.AddAll(part)
+            if whole.Size() > limit return .Ok(whole)
+        }
+        const last = opened.report.ReadLine(cancel) else fault { return .Err(fault) }
+        const problem = last else { return .Err(networkFault("Connection terminated unexpectedly")) }
+        if problem != "" return .Err(networkFault(problem))
+        .Ok(whole)
+    }
+
+    /// Sends a message and returns its body, or a fault when the server sends more than a number of bytes.
+    fn ReadBody(self, message HttpMessage, limit i64, cancel streams.Cancellable) Result<values.Octets, values.Fault> {
+        const opened = self.open(message, cancel) else fault { return .Err(fault) }
+        if message.GetResponseHeaders().GetContentLength() > limit return .Err(tooLarge(limit))
+        const whole = values.NewOctets(0)
+        while true {
+            const part = opened.body.ReadBytes(65536, cancel) else fault { return .Err(fault) }
+            if part.Size() == 0 break
+            if i64.From(whole.Size()) + i64.From(part.Size()) > limit return .Err(tooLarge(limit))
+            whole.AddAll(part)
+        }
+        const last = opened.report.ReadLine(cancel) else fault { return .Err(fault) }
+        const problem = last else { return .Err(networkFault("Connection terminated unexpectedly")) }
+        if problem != "" return .Err(networkFault(problem))
+        .Ok(whole)
+    }
+
+    fn open(self, message HttpMessage, cancel streams.Cancellable) Result<openedExchange, values.Fault> {
+        if message.IsNull() return .Err(networkFault("The address is not valid"))
+        const host = cells.Or(message.GetUri().GetHost(), "")
+        self.enter(host)
+        const report = newPair() else fault {
+            self.leave(host)
+            return .Err(fault)
+        }
+        const body = newPair() else fault {
+            exchangeClose(report[0])
+            exchangeClose(report[1])
+            self.leave(host)
+            return .Err(fault)
+        }
+        const reading = openedExchange { report = streams.InputFromDescriptor(report[0], true) body = streams.InputFromDescriptor(body[0], true) }
+        self.launch(message, host, report[1], body[1])
+        const headed = self.readHead(message, reading, cancel) else fault { return .Err(fault) }
+        discard headed
+        .Ok(reading)
+    }
+
+    fn launch(self, message HttpMessage, host String, report i32, body i32) void {
+        const agent = self.UserAgent()
+        const headers = message.GetRequestHeaders()
+        if agent != "" && headers.GetOne("User-Agent").IsNone() { headers.Append("User-Agent", agent) }
+        var lines = col.NewVec<sinty.HttpHeader>()
+        headers.Foreach(fn(name String, value String) void capture(&lines) {
+            lines.Push(sinty.HttpHeader { Name = text.Copy(name) Value = text.Copy(value) })
+        })
+        const seconds = self.Timeout()
+        const job = exchangeJob {
+            method = message.GetMethod() address = message.Address() headers = lines body = message.body().ToBytes()
+            seconds = 3600 if seconds == 0 else seconds redirects = message.FollowsRedirects() trusting = message.TrustsAny()
+            report = report sink = body user = message.ntlmUser() secret = message.ntlmSecret()
+        }
+        const owner = self.Clone()
+        const finished = text.Copy(host)
+        const started = sinty.RunWithResult<bool>(
+            fn() bool capture($job) {
+                runExchange(job)
+                true
+            },
+            fn(done bool) void capture($owner, $finished) {
+                discard done
+                owner.leave(finished)
+            }
+        )
+        if started return
+        exchangeClose(report)
+        exchangeClose(body)
+        self.leave(host)
+    }
+
+    fn readHead(self, message HttpMessage, reading openedExchange, cancel streams.Cancellable) Result<bool, values.Fault> {
+        const first = reading.line(cancel) else fault { return .Err(fault) }
+        if cells.Length(first) > 0 && cells.ByteAt(first, 0) == 33 { return .Err(networkFault(cells.Substring(first, 1, cells.Length(first) - 1))) }
+        const answered = reading.line(cancel) else fault { return .Err(fault) }
+        const headers = message.GetResponseHeaders()
+        headers.Clear()
+        while true {
+            const written = reading.line(cancel) else fault { return .Err(fault) }
+            if written == "" break
+            const at = cells.IndexOf(written, ":", 0)
+            if at <= 0 continue
+            headers.Append(cells.Substring(written, 0, at), cells.Strip(cells.Substring(written, at + 1, cells.Length(written) - at - 1)))
+        }
+        message.setAddress(answered)
+        message.setStatus(values.UintOfI32(values.IntOfI64(values.ParseLong(first, 10))))
+        .Ok(true)
+    }
+
+    fn enter(self, host String) void {
+        while true {
+            var free = false
+            self.state.Edit(fn(&state sessionState) void capture(host, &free) {
+                const used = state.busy.Get(host) else { 0 }
+                if state.perHost > 0 && used >= state.perHost return
+                state.busy.Set(text.Copy(host), used + 1)
+                free = true
+            })
+            if free return
+            const place = waitingWork { host = text.Copy(host) work = fibers.Current() }
+            self.state.Edit(fn(&state sessionState) void capture(place) { state.waiting.Add(copyWaiting(place)) })
+            fibers.Pause()
+        }
+    }
+
+    fn leave(self, host String) void {
+        var next Option<waitingWork> = .None
+        self.state.Edit(fn(&state sessionState) void capture(host, &next) {
+            const used = state.busy.Get(host) else { 1 }
+            if used > 1 { state.busy.Set(text.Copy(host), used - 1) } else { discard state.busy.Unset(host) }
+            var index = 0
+            while index < state.waiting.Size() {
+                if text.Equal(state.waiting.At(index).host, host) {
+                    next = .Some(state.waiting.RemoveAt(index))
+                    return
+                }
+                index += 1
+            }
+        })
+        const woken = next else { return }
+        woken.work.Resume()
+    }
+}
+
+struct openedExchange {
+    report streams.InputStream
+    body streams.InputStream
+
+    fn line(self, cancel streams.Cancellable) Result<String, values.Fault> {
+        const read = self.report.ReadLine(cancel) else fault { return .Err(fault) }
+        const found = read else { return .Err(networkFault("Connection terminated unexpectedly")) }
+        .Ok(found)
+    }
+}
+
+fn tooLarge(limit i64) values.Fault {
+    values.NewFault("GLib.IOError.MESSAGE_TOO_LARGE", "The response is larger than " + gio.FormatSize(values.UlongOfI64(limit)))
+}
+
+/// Sends a message with a session and returns its body, or a fault when it is larger than a number of bytes.
+fn ReadBody(session HttpSession, message HttpMessage, limit i64) Result<values.Octets, values.Fault> {
+    session.ReadBody(message, limit, streams.NoCancellable())
+}
+
+fn networkFault(message String) values.Fault { values.NewFault("GLib.IOError.FAILED", message) }
+
+/// Makes a session with a minute of patience and two connections to each server.
+fn NewHttpSession() HttpSession {
+    HttpSession {
+        state = cells.NewCell<sessionState>(
+            sessionState {
+                agent = "" patience = 60 perHost = 2 busy = cells.TextMap<i32>(fn(value i32) i32 { value })
+                waiting = cells.NewList<waitingWork>(copyWaiting, sameWaiting)
+            }
+        )
+    }
+}
+
+fn NoHttpSession() HttpSession { HttpSession { state = cells.NullCell<sessionState>() } }
+
+fn newPair() Result<[2]i32, values.Fault> {
+    var reader = -1
+    var writer = -1
+    if exchangePair(&reader, &writer) != 0 return .Err(networkFault("Too many open files"))
+    .Ok([reader, writer])
+}
+
+struct exchangeJob {
+    method String
+    address String
+    headers col.Vec<sinty.HttpHeader>
+    body own bytes.Bytes
+    seconds u32
+    redirects bool
+    trusting bool
+    report i32
+    sink i32
+    user String
+    secret String
+}
+
+fn copyBytes(data bytes.Bytes) own bytes.Bytes {
+    const size = data.Len() else { return bytes.FromText("") }
+    const copied = data.Slice(0, size) else { return bytes.FromText("") }
+    copied
+}
+
+fn send(end i32, data bytes.Bytes) bool {
+    const size = data.Len() else { return false }
+    const held = values.OctetsOfBytes(data)
+    // SAFETY: the bytes stay alive during the call, which reads the counted ones.
+    unsafe { return exchangeWrite(end, pointerCast<*const u8>(held.Data()), size) == 0 }
+}
+
+fn runExchange(job exchangeJob) void {
+    const report = job.report
+    const sink = job.sink
+    const problem = answerExchange(job)
+    exchangeClose(sink)
+    discard send(report, bytes.FromText(problem + "\n"))
+    exchangeClose(report)
+}
+
+/// Follows the redirects, then hands over the head and the body; returns what went wrong, marked when there was no head.
+fn answerExchange(job exchangeJob) String {
+    var method = text.Copy(job.method)
+    var address = text.Copy(job.address)
+    var hops = 0
+    var body Option<own bytes.Bytes> = .Some(copyBytes(job.body))
+    while true {
+        const sending = replace body with .None else { bytes.FromText("") }
+        body = .Some(copyBytes(sending))
+        const made = sinty.NewHttpRequest(method, address, $sending, job.seconds, 1099511627776) else problem { return "!" + problem }
+        var request = made
+        request.FollowRedirects = false
+        var index = 0
+        while index < job.headers.Len() {
+            const header = col.At(job.headers, index)
+            request.SetHeader(header.Name, header.Value) else { return "!The request is not valid" }
+            index += 1
+        }
+        if job.user != "" return answerSigned($request, job)
+        const opened = if job.trusting { sinty.OpenUnverifiedHttpConnection(address, job.seconds) } else { sinty.OpenHttpConnection(address, job.seconds) }
+        const ready = opened else problem { return "!" + problem }
+        var connection = ready
+        const follow = job.redirects
+        const from = text.Copy(address)
+        const report = job.report
+        const sink = job.sink
+        var told = false
+        const answered = connection.ExchangeStreaming(
+            &request,
+            fn(head sinty.HttpHead) Result<bool, String> capture(follow, from, report, &told) {
+                if follow && moved(head) return .Ok(false)
+                told = true
+                if !send(report, bytes.FromText(headText(head, from))) return .Err("Cancelled")
+                .Ok(true)
+            },
+            fn(piece bytes.Bytes, progress sinty.HttpProgress) Result<void, String> capture(sink) {
+                discard progress
+                if !send(sink, piece) return .Err("Cancelled")
+                .Ok
+            }
+        )
+        const head = answered else problem {
+            if told return problem
+            return "!" + problem
+        }
+        if told return ""
+        hops += 1
+        if hops > 20 return "!Too many redirects"
+        const place = head.Header("Location") else { return "!Too many redirects" }
+        const next = ResolveUri(.Some(text.Copy(address)), place) else { return "!The server sent an invalid address" }
+        address = next
+        if head.Status == 303 || ((head.Status == 301 || head.Status == 302) && method == "POST") {
+            if method != "HEAD" { method = "GET" }
+            body = .Some(bytes.FromText(""))
+        }
+    }
+    ""
+}
+
+fn copyAnswerLine(value httpx.Header) httpx.Header { httpx.Header { Name = text.Copy(value.Name) Value = text.Copy(value.Value) } }
+
+/// Sends a request to a server that asks for NTLM and hands over the head and the body.
+fn answerSigned($request httpx.Request, job exchangeJob) String {
+    var asked = request
+    asked.FollowRedirects = job.redirects
+    const sent = sinty.HttpExchangeNtlm($asked, job.user, job.secret) else problem { return "!" + problem }
+    var response = sent
+    var written = format.I32(response.Status) + "\n" + job.address + "\n"
+    var index = 0
+    while true {
+        const line = response.Headers.At(index, copyAnswerLine) else { break }
+        written += line.Name + ": " + line.Value + "\n"
+        index += 1
+    }
+    if !send(job.report, bytes.FromText(written + "\n")) return "Cancelled"
+    if !send(job.sink, response.Body) return "Cancelled"
+    ""
+}
+
+fn moved(head sinty.HttpHead) bool {
+    const status = head.Status
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 return false
+    head.Header("Location").IsSome()
+}
+
+fn headText(head sinty.HttpHead, address String) String {
+    var written = format.I32(head.Status) + "\n" + address + "\n"
+    head.Headers.Each(fn(index i32, line httpx.Header) void capture(&written) {
+        discard index
+        written += line.Name + ": " + line.Value + "\n"
+    })
+    written + "\n"
+}

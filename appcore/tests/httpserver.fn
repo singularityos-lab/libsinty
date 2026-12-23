@@ -1,0 +1,126 @@
+package sinty.appcore
+
+import sinty.cells
+import sinty.fibers
+import sinty.streams
+import sinty.values
+import std.text
+
+fn plainServer() HttpServer {
+    const server = NewHttpServer("test-server")
+    server.AddHandler("", fn(message ServerMessage, path String, query cells.Map<String, String>) void {
+        discard query
+        message.SetStatus(404)
+        message.SetResponse("text/plain", values.OctetsOfText("nothing at " + path))
+    })
+    server.AddHandler("/callback", fn(message ServerMessage, path String, query cells.Map<String, String>) void {
+        discard path
+        const code = if query.IsNull() { "none" } else { cells.OrEmpty(query.Get("code")) }
+        message.SetStatus(200)
+        message.SetResponse("text/html", values.OctetsOfText(message.GetMethod() + " " + code + " " + message.GetRequestBody().Text()))
+    })
+    const listening = server.ListenLocal(0, false) else fault { panic(fault.Message) }
+    expect(listening)
+    server
+}
+
+/// Sends the bytes as they are and returns all that the server writes until it closes.
+fn askPlainly(server HttpServer, request String) String {
+    const port = u16.From(server.ports().At(0).listener.Port()) else { panic("no port") }
+    const said = cells.Texts()
+    const mine = said.Clone()
+    const asked = text.Copy(request)
+    fibers.Start(fn() void capture($mine, $asked, port) {
+        const connection = streams.NewSocketClient().ConnectToHost("127.0.0.1", port, streams.NoCancellable()) else fault {
+            mine.Add(text.Copy(fault.Message))
+            return
+        }
+        const written = connection.Output().PutString(asked, streams.NoCancellable()) else { return }
+        discard written
+        const all = cells.NewWriter()
+        while true {
+            const got = connection.Input().ReadLine(streams.NoCancellable()) else { break }
+            const line = got else { break }
+            all.Append(line + "\n")
+        }
+        mine.Add(all.Text())
+    })
+    var turns = 0
+    while said.IsEmpty() && turns < 300 {
+        fibers.Sleep(10)
+        turns += 1
+    }
+    if said.IsEmpty() return "no answer"
+    said.At(0)
+}
+
+test "a request reaches the handler with the longest path and its decoded query" {
+    const server = plainServer()
+    const answer = askPlainly(server, "GET /callback?code=4%2F0a+b&state=x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    expect(text.StartsWith(answer, "HTTP/1.1 200 OK"))
+    expect(text.Contains(answer, "Server: test-server"))
+    expect(text.Contains(answer, "Content-Type: text/html"))
+    expect(text.Contains(answer, "GET 4/0a b "))
+    const other = askPlainly(server, "GET /callbacks HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    expect(text.StartsWith(other, "HTTP/1.1 404 Not Found"))
+    expect(text.Contains(other, "nothing at /callbacks"))
+    server.Disconnect()
+}
+
+test "a body arrives whole, with a length or in chunks" {
+    const server = plainServer()
+    const whole = askPlainly(server, "POST /callback HTTP/1.1\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello")
+    expect(text.Contains(whole, "POST none hello"))
+    const parts = askPlainly(server, "POST /callback HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n")
+    expect(text.Contains(parts, "POST none hello"))
+    const broken = askPlainly(server, "POST /callback HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    expect(text.StartsWith(broken, "HTTP/1.1 400"))
+    server.Disconnect()
+}
+
+test "a held answer waits until it is released" {
+    const server = NewHttpServer("")
+    const held = cells.Handles<ServerMessage>()
+    const kept = held.Clone()
+    server.AddHandler("", fn(message ServerMessage, path String, query cells.Map<String, String>) void capture($kept) {
+        discard path
+        discard query
+        message.Pause()
+        kept.Add(message.Clone())
+    })
+    const listening = server.ListenLocal(0, false) else fault { panic(fault.Message) }
+    expect(listening)
+    const waiting = held.Clone()
+    fibers.Start(fn() void capture($waiting) {
+        var turns = 0
+        while waiting.IsEmpty() && turns < 200 {
+            fibers.Sleep(10)
+            turns += 1
+        }
+        if waiting.IsEmpty() return
+        waiting.At(0).SetStatus(202)
+        waiting.At(0).SetResponse("text/plain", values.OctetsOfText("late"))
+        waiting.At(0).Unpause()
+    })
+    const answer = askPlainly(server, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+    expect(text.StartsWith(answer, "HTTP/1.1 202"))
+    expect(text.Contains(answer, "late"))
+    server.Disconnect()
+}
+
+fn isRefused(query String) bool {
+    match ParseUriParams(query) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+test "query fields need a value and a whole encoding" {
+    const fields = ParseUriParams("a=1&b=x%20y&c=p+q") else fault { panic(fault.Message) }
+    expect(cells.OrEmpty(fields.Get("b")) == "x y")
+    expect(cells.OrEmpty(fields.Get("c")) == "p+q")
+    const form = ParseFormParams("c=p+q") else fault { panic(fault.Message) }
+    expect(cells.OrEmpty(form.Get("c")) == "p q")
+    expect(isRefused("a"))
+    expect(isRefused("a=%zz"))
+}

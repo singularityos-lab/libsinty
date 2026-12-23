@@ -1,0 +1,376 @@
+package sinty.appcore
+
+import sinty.cells
+import sinty.fibers
+import sinty.streams
+import sinty.values
+import sit.gio as gio
+import std.format
+import std.text
+
+fn serverHeadLimit() i32 { 65536 }
+
+fn serverBodyLimit() i64 { 67108864 }
+
+struct serverMessageState {
+    method String
+    address String
+    remote String
+    lasting bool
+    requestHeaders MessageHeaders
+    requestBody values.Octets
+    responseHeaders MessageHeaders
+    responseBody values.Octets
+    status u32
+    paused bool
+    resumed cells.Signal<bool>
+}
+
+/// A request that a server received, with the answer being made for it. Clones are the same request.
+struct ServerMessage implements cells.Handle<ServerMessage> {
+    state cells.Cell<serverMessageState>
+
+    fn Clone(self) ServerMessage { ServerMessage { state = self.state.Clone() } }
+
+    fn Same(self, other ServerMessage) bool { self.state.Same(other.state) }
+
+    fn IsNull(self) bool { self.state.IsNull() }
+
+    fn GetMethod(self) String { cells.Read<serverMessageState, String>(self.state, fn(state serverMessageState) String { text.Copy(state.method) }) }
+
+    /// The path and query the client asked for, as it wrote them.
+    fn Target(self) String { cells.Read<serverMessageState, String>(self.state, fn(state serverMessageState) String { text.Copy(state.address) }) }
+
+    fn GetRemoteHost(self) String { cells.Read<serverMessageState, String>(self.state, fn(state serverMessageState) String { text.Copy(state.remote) }) }
+
+    fn GetRequestHeaders(self) MessageHeaders {
+        cells.Read<serverMessageState, MessageHeaders>(self.state, fn(state serverMessageState) MessageHeaders { state.requestHeaders.Clone() })
+    }
+
+    fn GetRequestBody(self) values.Octets {
+        cells.Read<serverMessageState, values.Octets>(self.state, fn(state serverMessageState) values.Octets { state.requestBody.Clone() })
+    }
+
+    fn GetResponseHeaders(self) MessageHeaders {
+        cells.Read<serverMessageState, MessageHeaders>(self.state, fn(state serverMessageState) MessageHeaders { state.responseHeaders.Clone() })
+    }
+
+    fn GetStatus(self) u32 { cells.Read<serverMessageState, u32>(self.state, fn(state serverMessageState) u32 { state.status }) }
+
+    fn SetStatus(self, status u32) void { self.state.Edit(fn(&state serverMessageState) void capture(status) { state.status = status }) }
+
+    /// Answers with these bytes; an empty kind leaves the content type alone.
+    fn SetResponse(self, kind String, body values.Octets) void {
+        if kind != "" { self.GetResponseHeaders().SetContentType(kind) }
+        self.state.Edit(fn(&state serverMessageState) void capture(body) { state.responseBody = body.Clone() })
+    }
+
+    /// Holds the answer back until Unpause.
+    fn Pause(self) void { self.state.Edit(fn(&state serverMessageState) void { state.paused = true }) }
+
+    fn Unpause(self) void {
+        self.state.Edit(fn(&state serverMessageState) void { state.paused = false })
+        cells.Read<serverMessageState, cells.Signal<bool>>(self.state, fn(state serverMessageState) cells.Signal<bool> { state.resumed.Clone() }).Emit(true)
+    }
+
+    fn isPaused(self) bool { cells.Read<serverMessageState, bool>(self.state, fn(state serverMessageState) bool { state.paused }) }
+
+    fn body(self) values.Octets {
+        cells.Read<serverMessageState, values.Octets>(self.state, fn(state serverMessageState) values.Octets { state.responseBody.Clone() })
+    }
+
+    fn lasting(self) bool { cells.Read<serverMessageState, bool>(self.state, fn(state serverMessageState) bool { state.lasting }) }
+
+    fn waitUntilResumed(self) void {
+        if !self.isPaused() return
+        const mine = self.Clone()
+        discard fibers.Await<bool>(fn(answer fibers.Answer<bool>) void capture($mine) {
+            const reply = answer.Clone()
+            const signal = cells.Read<serverMessageState, cells.Signal<bool>>(mine.state, fn(state serverMessageState) cells.Signal<bool> { state.resumed.Clone() })
+            discard signal.Connect(fn(resumed bool) void capture($reply) { reply.Give(resumed) })
+        })
+    }
+}
+
+fn NoServerMessage() ServerMessage { ServerMessage { state = cells.NullCell<serverMessageState>() } }
+
+struct serverHandler implements cells.Handle<serverHandler> {
+    path String
+    called cells.Signal<ServerMessage>
+
+    fn Clone(self) serverHandler { serverHandler { path = text.Copy(self.path) called = self.called.Clone() } }
+
+    fn Same(self, other serverHandler) bool { self.path == other.path }
+
+    fn IsNull(self) bool { false }
+
+    fn matches(self, path String) bool {
+        if self.path == "" || self.path == "/" || self.path == path return true
+        if !text.StartsWith(path, self.path) return false
+        text.EndsWith(self.path, "/") || cells.ByteAt(path, cells.Length(self.path)) == 47
+    }
+}
+
+struct serverPort implements cells.Handle<serverPort> {
+    listener streams.SocketListener
+    host String
+
+    fn Clone(self) serverPort { serverPort { listener = self.listener.Clone() host = text.Copy(self.host) } }
+
+    fn Same(self, other serverPort) bool { self.listener.Same(other.listener) }
+
+    fn IsNull(self) bool { self.listener.IsNull() }
+}
+
+struct serverState {
+    name String
+    handlers cells.List<serverHandler>
+    ports cells.List<serverPort>
+    open cells.List<streams.IOStream>
+}
+
+/// A small HTTP server on this computer. Clones are the same server.
+struct HttpServer implements cells.Handle<HttpServer> {
+    state cells.Cell<serverState>
+
+    fn Clone(self) HttpServer { HttpServer { state = self.state.Clone() } }
+
+    fn Same(self, other HttpServer) bool { self.state.Same(other.state) }
+
+    fn IsNull(self) bool { self.state.IsNull() }
+
+    fn handlers(self) cells.List<serverHandler> {
+        cells.Read<serverState, cells.List<serverHandler>>(self.state, fn(state serverState) cells.List<serverHandler> { state.handlers.Clone() })
+    }
+
+    fn ports(self) cells.List<serverPort> {
+        cells.Read<serverState, cells.List<serverPort>>(self.state, fn(state serverState) cells.List<serverPort> { state.ports.Clone() })
+    }
+
+    fn connections(self) cells.List<streams.IOStream> {
+        cells.Read<serverState, cells.List<streams.IOStream>>(self.state, fn(state serverState) cells.List<streams.IOStream> { state.open.Clone() })
+    }
+
+    /// Answers the requests under a path, or every request when the path is empty; the longest path wins.
+    /// The function receives the decoded path and the fields of the query, null when there is none.
+    fn AddHandler(self, path String, $answer fn(ServerMessage, String, cells.Map<String, String>) void) void {
+        const called = cells.NewSignal<ServerMessage>()
+        discard called.Connect(fn(message ServerMessage) void capture($answer) {
+            answer(message, requestPath(message.Target()), requestQuery(message.Target()))
+        })
+        self.handlers().Add(serverHandler { path = text.Copy(path) called = called })
+    }
+
+    /// Listens on a port of this computer only; port 0 takes a free one.
+    fn ListenLocal(self, port u16, ipv6 bool) Result<bool, values.Fault> {
+        const host = if ipv6 { "::1" } else { "127.0.0.1" }
+        const listener = streams.ListenOn(host, port) else fault { return .Err(fault) }
+        self.ports().Add(serverPort { listener = listener.Clone() host = host })
+        const owner = self.Clone()
+        listener.Serve(fn(connection streams.IOStream) void capture($owner) { owner.serve(connection) })
+        .Ok(true)
+    }
+
+    /// Returns the addresses it answers at.
+    fn GetUris(self) cells.List<Uri> {
+        const found = cells.Handles<Uri>()
+        for port in self.ports().Items() {
+            found.Add(BuildUri("http", .None, .Some(text.Copy(port.host)), port.listener.Port(), "/", .None, .None))
+        }
+        found
+    }
+
+    /// Stops listening and drops every connection.
+    fn Disconnect(self) void {
+        for port in self.ports().Items() { port.listener.Stop() }
+        self.ports().Clear()
+        for connection in self.connections().Copy().Items() { discard connection.Close(streams.NoCancellable()) }
+        self.connections().Clear()
+    }
+
+    fn handlerFor(self, path String) Option<serverHandler> {
+        var best Option<serverHandler> = .None
+        var length = -1
+        for handler in self.handlers().Items() {
+            if !handler.matches(path) || cells.Length(handler.path) <= length { continue }
+            length = cells.Length(handler.path)
+            best = .Some(handler.Clone())
+        }
+        best
+    }
+
+    fn serve(self, connection streams.IOStream) void {
+        self.connections().Add(connection.Clone())
+        const input = connection.Input()
+        input.SetNewlineType(streams.Newline.Any)
+        while true {
+            const message = readMessage(connection, input) else { break }
+            match self.handlerFor(requestPath(message.Target())) {
+                Some(handler): { if message.GetStatus() == 0 { handler.called.Emit(message) } }
+                None: { if message.GetStatus() == 0 { message.SetStatus(404) } }
+            }
+            message.waitUntilResumed()
+            if !self.answer(connection, message) || !message.lasting() break
+        }
+        discard connection.Close(streams.NoCancellable())
+        discard self.connections().Remove(connection)
+    }
+
+    fn answer(self, connection streams.IOStream, message ServerMessage) bool {
+        var status = message.GetStatus()
+        if status == 0 { status = 500 }
+        const name = cells.Read<serverState, String>(self.state, fn(state serverState) String { text.Copy(state.name) })
+        const head = cells.NewWriter()
+        head.Append("HTTP/1.1 " + format.U32(status) + " " + StatusPhrase(status) + "\r\n")
+        if name != "" { head.Append("Server: " + name + "\r\n") }
+        head.Append("Date: " + httpDate() + "\r\n")
+        message.GetResponseHeaders().Foreach(fn(key String, value String) void capture(head) {
+            if values.Down(key) != "content-length" { head.Append(key + ": " + value + "\r\n") }
+        })
+        const body = message.body()
+        const bare = status == 204 || status == 304
+        if !bare { head.Append("Content-Length: " + format.I32(body.Size()) + "\r\n") }
+        head.Append(if message.lasting() { "\r\n" } else { "Connection: close\r\n\r\n" })
+        const sent = connection.Output().PutString(head.Text(), streams.NoCancellable()) else { return false }
+        discard sent
+        if bare || body.Size() == 0 || message.GetMethod() == "HEAD" return true
+        const written = connection.Output().Send(body, streams.NoCancellable()) else { return false }
+        written
+    }
+}
+
+/// Creates a server that names itself in its answers when a name is given.
+fn NewHttpServer(name String) HttpServer {
+    HttpServer {
+        state = cells.NewCell<serverState>(serverState {
+            name = text.Copy(name)
+            handlers = cells.Handles<serverHandler>()
+            ports = cells.Handles<serverPort>()
+            open = connectionList()
+        })
+    }
+}
+
+fn NoHttpServer() HttpServer { HttpServer { state = cells.NullCell<serverState>() } }
+
+fn httpDate() String {
+    const now = gio.NewDateTimeNowUtc() else { return "" }
+    const written = now.Format("%a, %d %b %Y %T GMT") else { return "" }
+    written
+}
+
+fn requestPath(target String) String {
+    const mark = cells.IndexOf(target, "?", 0)
+    const raw = if mark < 0 { text.Copy(target) } else { cells.Substring(target, 0, mark) }
+    const decoded = gio.UriUnescape(raw, "", false) else { return raw }
+    decoded
+}
+
+fn connectionList() cells.List<streams.IOStream> {
+    cells.NewList<streams.IOStream>(fn(item streams.IOStream) streams.IOStream { item.Clone() }, fn(left streams.IOStream, right streams.IOStream) bool { left.Same(right) })
+}
+
+fn requestQuery(target String) cells.Map<String, String> {
+    const mark = cells.IndexOf(target, "?", 0)
+    if mark < 0 return cells.NullMap<String, String>()
+    const fields = cells.TextTable()
+    for part in cells.Split(cells.Substring(target, mark + 1, -1), "&", 0).Items() {
+        const equals = cells.IndexOf(part, "=", 0)
+        if equals < 0 { continue }
+        const name = decodedPart(cells.Substring(part, 0, equals), true) else { continue }
+        const value = decodedPart(cells.Substring(part, equals + 1, -1), true) else { continue }
+        fields.Set($name, $value)
+    }
+    fields
+}
+
+fn refusedMessage(message ServerMessage, status u32) ServerMessage {
+    message.SetStatus(status)
+    message.state.Edit(fn(&state serverMessageState) void { state.lasting = false })
+    message.Clone()
+}
+
+fn readMessage(connection streams.IOStream, input streams.InputStream) Option<ServerMessage> {
+    const line = readHeadLine(input) else { return .None }
+    const parts = cells.Split(line, " ", 0)
+    if parts.Size() != 3 || !text.StartsWith(parts.At(2), "HTTP/1.") return .None
+    const headers = NewMessageHeaders()
+    var size = cells.Length(line)
+    while true {
+        const field = readHeadLine(input) else { return .None }
+        if field == "" break
+        size += cells.Length(field)
+        if size > serverHeadLimit() return .None
+        const colon = cells.IndexOf(field, ":", 0)
+        if colon > 0 { headers.Append(cells.Strip(cells.Substring(field, 0, colon)), cells.Strip(cells.Substring(field, colon + 1, -1))) }
+    }
+    const wish = values.Down(cells.OrEmpty(headers.GetOne("Connection")))
+    const lasting = if parts.At(2) == "HTTP/1.0" { text.Contains(wish, "keep-alive") } else { !text.Contains(wish, "close") }
+    const message = ServerMessage {
+        state = cells.NewCell<serverMessageState>(serverMessageState {
+            method = parts.At(0)
+            address = localTarget(parts.At(1))
+            remote = connection.RemoteAddress()
+            lasting = lasting
+            requestHeaders = headers.Clone()
+            requestBody = values.NewOctets(0)
+            responseHeaders = NewMessageHeaders()
+            responseBody = values.NewOctets(0)
+            status = 0
+            paused = false
+            resumed = cells.NewSignal<bool>()
+        })
+    }
+    if values.Down(cells.OrEmpty(headers.GetOne("Expect"))) == "100-continue" {
+        const sent = connection.Output().PutString("HTTP/1.1 100 Continue\r\n\r\n", streams.NoCancellable()) else { return .None }
+        discard sent
+    }
+    if values.Down(cells.OrEmpty(headers.GetOne("Transfer-Encoding"))) == "chunked" {
+        const body = readChunks(input) else { return .Some(refusedMessage(message, 400)) }
+        message.state.Edit(fn(&state serverMessageState) void capture(body) { state.requestBody = body.Clone() })
+        return .Some(message)
+    }
+    const length = headers.GetContentLength()
+    if length > serverBodyLimit() return .Some(refusedMessage(message, 413))
+    if length > 0 {
+        const body = input.ReadExactly(values.IntOfI64(length), streams.NoCancellable()) else { return .None }
+        message.state.Edit(fn(&state serverMessageState) void capture(body) { state.requestBody = body.Clone() })
+    }
+    .Some(message)
+}
+
+fn localTarget(target String) String {
+    if text.StartsWith(target, "/") return text.Copy(target)
+    const scheme = cells.IndexOf(target, "://", 0)
+    if scheme < 0 return "/" + target
+    const slash = cells.IndexOf(target, "/", scheme + 3)
+    if slash < 0 return "/"
+    cells.Substring(target, slash, -1)
+}
+
+fn readHeadLine(input streams.InputStream) Option<String> {
+    const read = input.ReadLine(streams.NoCancellable()) else { return .None }
+    read
+}
+
+fn readChunks(input streams.InputStream) Option<values.Octets> {
+    const body = values.NewOctets(0)
+    while true {
+        const line = readHeadLine(input) else { return .None }
+        const mark = cells.IndexOf(line, ";", 0)
+        const digits = cells.Strip(if mark < 0 { line } else { cells.Substring(line, 0, mark) })
+        var size i64 = 0
+        if digits == "" || values.ReadLong(digits, 16, &size) != cells.Length(digits) || size < 0 return .None
+        if size == 0 break
+        if i64.From(body.Size()) + size > serverBodyLimit() return .None
+        const part = input.ReadExactly(values.IntOfI64(size), streams.NoCancellable()) else { return .None }
+        body.AddAll(part)
+        const ending = readHeadLine(input) else { return .None }
+        if ending != "" return .None
+    }
+    while true {
+        const trailer = readHeadLine(input) else { return .None }
+        if trailer == "" break
+    }
+    .Some(body)
+}
