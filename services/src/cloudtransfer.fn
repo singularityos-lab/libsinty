@@ -1,0 +1,375 @@
+package sinty.services
+
+import foundation.httpx
+import linux
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.text
+
+/// Why an operation on the files of an account failed.
+enum CloudFailure {
+    Other
+    Network
+    Cancelled
+    NeedsSignIn
+    NotAllowed
+    NotFound
+    Conflict
+    Exists
+    Invalid
+    Protocol
+    Unsupported
+}
+
+/// A failed operation on the files of an account, with a message for the person.
+struct CloudError implements col.Cloner<CloudError> {
+    Kind CloudFailure
+    Message String
+
+    fn Clone(self) CloudError { CloudError { Kind = self.Kind Message = text.Copy(self.Message) } }
+
+    /// Tells whether the operation was stopped on purpose.
+    fn Stopped(self) bool { self.Kind == .Cancelled }
+}
+
+fn cloudError(kind CloudFailure, message String) CloudError { CloudError { Kind = kind Message = text.Copy(message) } }
+
+fn cloudFill(message String, value String) String { gio.StrdupPrintf(message, [gio.PrintfS(value)]) }
+
+fn cloudProtocol(message String) CloudError { cloudError(.Protocol, message) }
+
+fn cloudFirst(value Option<String>, fallback String) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: text.Copy(fallback)
+    }
+}
+
+fn cloudHost(url String) String {
+    const uri = gio.ParseUriEncoded(url) else { return text.Copy(url) }
+    cloudFirst(uri.Host, url)
+}
+
+fn cloudUnreachable(url String, problem String) CloudError {
+    cloudError(.Network, gio.StrdupPrintf(i18n.Tr("Could not reach %s: %s"), [gio.PrintfS(cloudHost(url)), gio.PrintfS(problem)]))
+}
+
+fn cloudSignInError(account sinty.Variant) CloudError {
+    cloudError(.NeedsSignIn, cloudFill(i18n.Tr("%s rejected the saved credentials. Sign in again in Settings."), cloudAccountName(account)))
+}
+
+fn cloudAccountName(account sinty.Variant) String {
+    const name = account.LookupText("display-name", "")
+    if name != "" { return name }
+    account.LookupText("identity", "")
+}
+
+/// Turns a refused answer into the matching error; what names the operation.
+fn cloudStatusError(status u32, what String) CloudError {
+    if status == 404 || status == 410 { return cloudError(.NotFound, cloudFill(i18n.Tr("%s: not found on the server"), what)) }
+    if status == 409 || status == 412 { return cloudError(.Conflict, cloudFill(i18n.Tr("%s: the item changed on the server"), what)) }
+    if status == 403 { return cloudError(.NotAllowed, cloudFill(i18n.Tr("%s: the server does not allow this"), what)) }
+    cloudProtocol(gio.StrdupPrintf(i18n.Tr("%s failed with HTTP %u"), [gio.PrintfS(what), gio.PrintfU(u64.From(status))]))
+}
+
+fn cloudRequestError(account sinty.Variant, url String, problem CalendarSyncError) CloudError {
+    if problem.Message == "Sign in again in Online Accounts" { return cloudSignInError(account) }
+    if problem.Offline { return cloudUnreachable(url, i18n.Tr("no answer")) }
+    cloudError(.Other, problem.Message)
+}
+
+/// Sends a small request and returns the answer whatever its status.
+fn cloudSend(
+    account sinty.Variant,
+    method String,
+    url String,
+    mime String,
+    body String,
+    headers col.Vec<AccountHeader>
+) Result<AccountReply, CloudError> {
+    match AccountSend(account, method, url, mime, bytes.FromText(body), headers) {
+        Ok(reply): .Ok($reply)
+        Err(problem): .Err(cloudRequestError(account, url, problem))
+    }
+}
+
+/// Sends a small request and fails unless the status is 2xx.
+fn cloudSendOk(
+    account sinty.Variant,
+    method String,
+    url String,
+    mime String,
+    body String,
+    headers col.Vec<AccountHeader>
+) Result<AccountReply, CloudError> {
+    const reply = cloudSend(account, method, url, mime, body, headers) else problem { return .Err($problem) }
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, method)) }
+    .Ok($reply)
+}
+
+fn cloudNoHeaders() col.Vec<AccountHeader> { col.NewVec<AccountHeader>() }
+
+fn cloudAcceptsAnyCertificate(account sinty.Variant) bool { calendarEndpoint(account, "tls-accept-invalid", "") == "true" }
+
+/// The credentials of a transfer, renewed once when the server refuses them.
+struct cloudLogin {
+    auth sinty.Variant
+    renewed bool
+
+    fn canRenew(self) bool {
+        !self.renewed && (self.auth.Is("(si)") || (self.auth.Is("(sss)") && self.auth.At(2).Text() == "oauth2"))
+    }
+}
+
+fn cloudCredentials(account sinty.Variant, refresh bool) Result<sinty.Variant, CloudError> {
+    match calendarAuth(account, refresh) {
+        Ok(auth): .Ok($auth)
+        Err(problem): .Err(cloudError(.Other, problem.Message))
+    }
+}
+
+fn cloudRefused(account sinty.Variant) CloudError {
+    discard calendarAccountCall("ReportProblem", sinty.VariantTuple3(
+        sinty.VariantText(account.LookupText("id", "")), sinty.VariantText(accountContent(account)), sinty.VariantText("reauth")))
+    cloudSignInError(account)
+}
+
+fn cloudRequest(
+    method String,
+    url String,
+    origin String,
+    login Option<cloudLogin>,
+    headers col.Vec<AccountHeader>
+) Result<httpx.Request, CloudError> {
+    const created = sinty.NewHttpRequest(method, url, bytes.FromText(""), 60, 18446744073709551615) else problem {
+        discard problem
+        return .Err(cloudError(.Invalid, cloudFill(i18n.Tr("The address %s is not valid"), url)))
+    }
+    var request = created
+    request.FollowRedirects = false
+    calendarHeader(&request, "User-Agent", "Singularity/1.0")
+    match login {
+        Some(known): {
+            if calendarOrigin(url) == origin && origin != "" { discard calendarAuthorize(&request, known.auth) }
+        }
+        None: {}
+    }
+    var index = 0
+    while index < headers.Len() {
+        const header = col.At(headers, index)
+        calendarHeader(&request, header.Name, header.Value)
+        index += 1
+    }
+    .Ok($request)
+}
+
+fn cloudConnect(account sinty.Variant, url String) Result<own sinty.HttpConnection, CloudError> {
+    const opened = if cloudAcceptsAnyCertificate(account) {
+        sinty.OpenUnverifiedHttpConnection(url, 60)
+    } else {
+        sinty.OpenHttpConnection(url, 60)
+    }
+    match opened {
+        Ok(connection): .Ok($connection)
+        Err(problem): .Err(cloudUnreachable(url, problem))
+    }
+}
+
+fn cloudStopped() CloudError { cloudError(.Cancelled, i18n.Tr("Operation was cancelled")) }
+
+/// Downloads the body of an address of an account into sink a piece at a time.
+/// progress hears the bytes received and the size of the whole file, or -1. Blocks: call it from a worker.
+fn CloudReceive(
+    account sinty.Variant,
+    url String,
+    expected i64,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void,
+    sink fn(bytes.Bytes) Result<void, String>
+) Result<void, CloudError> {
+    const first = cloudCredentials(account, false) else problem { return .Err($problem) }
+    var login = cloudLogin { auth = $first renewed = false }
+    const origin = calendarOrigin(url)
+    var address = text.Copy(url)
+    var hop = 0
+    while hop < 8 {
+        hop += 1
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const made = cloudRequest("GET", address, origin, .Some(cloudLoginCopy(login)), cloudNoHeaders()) else problem { return .Err($problem) }
+        var request = made
+        const opened = cloudConnect(account, address) else problem { return .Err($problem) }
+        var connection = opened
+        var done i64 = 0
+        var total = expected
+        var length i64 = 0
+        const answered = connection.ExchangeStreaming(&request, fn(head sinty.HttpHead) Result<bool, String> capture(&total, &length, progress) {
+            if head.Status < 200 || head.Status >= 300 return .Ok(false)
+            match head.Length {
+                Some(size): {
+                    const known = i64.From(size) else { 0 }
+                    if known > 0 {
+                        length = known
+                        total = known
+                    }
+                }
+                None: {}
+            }
+            progress(0, total)
+            .Ok(true)
+        }, fn(piece bytes.Bytes, state sinty.HttpProgress) Result<void, String> capture(&done, total, progress, sink, stop) {
+            if stop.IsRequested() return .Err("Cancelled")
+            sink(piece) else problem { return .Err(problem) }
+            const received = i64.From(state.Received) else { return .Err("Invalid size") }
+            done = received
+            progress(received, total)
+            .Ok
+        })
+        const head = answered else problem {
+            if stop.IsRequested() { return .Err(cloudStopped()) }
+            return .Err(cloudUnreachable(address, problem))
+        }
+        const status = u32.From(head.Status) else { return .Err(cloudUnreachable(address, i18n.Tr("no answer"))) }
+        if calendarRedirect(status) {
+            match head.Header("Location") {
+                Some(location): {
+                    address = calendarResolve(address, location)
+                    continue
+                }
+                None: {}
+            }
+        }
+        if status == 401 {
+            if !login.canRenew() { return .Err(cloudRefused(account)) }
+            const renewed = cloudCredentials(account, true) else problem { return .Err($problem) }
+            login = cloudLogin { auth = $renewed renewed = true }
+            address = text.Copy(url)
+            continue
+        }
+        if status < 200 || status >= 300 { return .Err(cloudStatusError(status, "GET")) }
+        if length > 0 && done != length {
+            return .Err(cloudError(.Network, cloudFill(i18n.Tr("The download from %s stopped before the end"), cloudHost(address))))
+        }
+        return .Ok
+    }
+    .Err(cloudProtocol(cloudFill(i18n.Tr("Too many redirects from %s"), cloudHost(url))))
+}
+
+fn cloudLoginCopy(login cloudLogin) cloudLogin { cloudLogin { auth = login.auth.Copy() renewed = login.renewed } }
+
+/// A part of a local file that goes up as the body of a request.
+struct CloudUpload {
+    Path String
+    Offset i64
+    Length i64
+}
+
+/// Sends a part of a file as the body of a request and returns the answer whatever its status.
+/// authorize is false for upload addresses that already carry their permission: those must not get the credentials.
+/// Blocks: call it from a worker.
+fn CloudSendFile(
+    account sinty.Variant,
+    method String,
+    url String,
+    mime String,
+    body CloudUpload,
+    headers col.Vec<AccountHeader>,
+    authorize bool,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<AccountReply, CloudError> {
+    var login Option<cloudLogin> = .None
+    if authorize {
+        const first = cloudCredentials(account, false) else problem { return .Err($problem) }
+        login = .Some(cloudLogin { auth = $first renewed = false })
+    }
+    const opened = linux.OpenToRead(body.Path) else problem {
+        return .Err(cloudError(.Other, gio.StrdupPrintf(i18n.Tr("%s cannot be read: %s"), [gio.PrintfS(body.Path), gio.PrintfS(linux.Describe(problem))])))
+    }
+    const result = cloudSendOpened(account, method, url, mime, body, opened, headers, $login, stop, progress)
+    linux.CloseDescriptor(opened)
+    result
+}
+
+fn cloudRenewable(login Option<cloudLogin>) bool {
+    match login {
+        Some(known): known.canRenew()
+        None: false
+    }
+}
+
+fn cloudLoginOption(login Option<cloudLogin>) Option<cloudLogin> {
+    match login {
+        Some(known): .Some(cloudLoginCopy(known))
+        None: .None
+    }
+}
+
+fn cloudSendOpened(
+    account sinty.Variant,
+    method String,
+    url String,
+    mime String,
+    body CloudUpload,
+    descriptor i32,
+    headers col.Vec<AccountHeader>,
+    $given Option<cloudLogin>,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<AccountReply, CloudError> {
+    var login = given
+    const authorize = login.IsSome()
+    const origin = calendarOrigin(url)
+    const offset = u64.From(body.Offset) else { 0 }
+    const length = u64.From(body.Length) else { 0 }
+    const size = body.Length
+    var address = text.Copy(url)
+    var hop = 0
+    while hop < 8 {
+        hop += 1
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const made = cloudRequest(method, address, origin, cloudLoginOption(login), headers) else problem { return .Err($problem) }
+        var request = made
+        if mime != "" { calendarHeader(&request, "Content-Type", mime) }
+        const opened = cloudConnect(account, address) else problem { return .Err($problem) }
+        var connection = opened
+        progress(0, size)
+        const answered = connection.ExchangeFile(&request, descriptor, offset, length, fn(sent u64) Result<void, String> capture(stop, progress, size) {
+            if stop.IsRequested() return .Err("Cancelled")
+            const done = i64.From(sent) else { return .Err("Invalid size") }
+            progress(done, size)
+            .Ok
+        })
+        const found = answered else problem {
+            if stop.IsRequested() { return .Err(cloudStopped()) }
+            return .Err(cloudUnreachable(address, problem))
+        }
+        var response = $found
+        const status = u32.From(response.Status) else { return .Err(cloudUnreachable(address, i18n.Tr("no answer"))) }
+        if calendarRedirect(status) {
+            const location = calendarReplyHeader(&response, "Location")
+            if location != "" {
+                address = calendarResolve(address, location)
+                continue
+            }
+        }
+        if status == 401 && authorize {
+            if !cloudRenewable(login) { return .Err(cloudRefused(account)) }
+            const renewed = cloudCredentials(account, true) else problem { return .Err($problem) }
+            login = .Some(cloudLogin { auth = $renewed renewed = true })
+            address = text.Copy(url)
+            continue
+        }
+        return .Ok(AccountReply { Status = status Url = text.Copy(address) response = $response })
+    }
+    .Err(cloudProtocol(cloudFill(i18n.Tr("Too many redirects from %s"), cloudHost(url))))
+}
+
+/// The value of a Content-Range header for a part of a file.
+fn cloudRange(offset i64, count i64, size i64) String {
+    "bytes " + format.I64(offset) + "-" + format.I64(offset + count - 1) + "/" + format.I64(size)
+}

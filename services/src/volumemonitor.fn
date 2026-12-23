@@ -1,0 +1,429 @@
+package sinty.services
+
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// A volume that can be mounted, as a file manager lists it.
+struct Volume implements col.Cloner<Volume> {
+    /// The UDisks2 object of the block device.
+    Id String
+    Name String
+    /// Icon names, the preferred one first.
+    Icons texts.List
+    Device String
+    Uuid String
+    Drive String
+    /// Where the volume is mounted, or "".
+    MountPoint String
+    Encrypted bool
+    CanEject bool
+
+    fn CanMount(self) bool { self.MountPoint == "" }
+
+    fn Clone(self) Volume {
+        Volume {
+            Id = text.Copy(self.Id)
+            Name = text.Copy(self.Name)
+            Icons = self.Icons.Copy()
+            Device = text.Copy(self.Device)
+            Uuid = text.Copy(self.Uuid)
+            Drive = text.Copy(self.Drive)
+            MountPoint = text.Copy(self.MountPoint)
+            Encrypted = self.Encrypted
+            CanEject = self.CanEject
+        }
+    }
+}
+
+/// A mounted file system a person can open.
+struct Mount implements col.Cloner<Mount> {
+    Path String
+    Name String
+    Icons texts.List
+    Device String
+    /// The Id of the volume it belongs to, or "".
+    Volume String
+    CanEject bool
+
+    fn Clone(self) Mount {
+        Mount {
+            Path = text.Copy(self.Path)
+            Name = text.Copy(self.Name)
+            Icons = self.Icons.Copy()
+            Device = text.Copy(self.Device)
+            Volume = text.Copy(self.Volume)
+            CanEject = self.CanEject
+        }
+    }
+}
+
+struct volumeState {
+    started bool
+    serial u64
+    volumes col.Vec<Volume>
+    mounts col.Vec<Mount>
+    watch Option<UDisksWatch>
+    changed sinty.Handlers
+}
+
+struct volumeScan {
+    volumes col.Vec<Volume>
+    mounts col.Vec<Mount>
+}
+
+@threadlocal
+var volumeMonitor volumeState = volumeState {
+    started = false serial = 0 volumes = col.NewVec<Volume>() mounts = col.NewVec<Mount>() watch = .None changed = sinty.NewHandlers()
+}
+
+fn volumeOption(options String, name String) bool {
+    texts.Split(options, 44).Contains(name) || text.Contains(options, "comment=" + texts.Replace(name, "x-", ""))
+}
+
+/// Tells whether a file manager shows a mount point, given its mount options.
+fn ShouldShowMount(path String, options String) bool {
+    if volumeOption(options, "x-gvfs-show") return true
+    if volumeOption(options, "x-gvfs-hide") return false
+    if gio.UnixIsMountPathSystemInternal(path) return false
+    if text.Contains(path, "/.") return false
+    if text.StartsWith(path, gio.HomeDirectory() + "/") return true
+    text.StartsWith(path, "/run/media/") || text.StartsWith(path, "/media/")
+}
+
+/// Writes a size the way a volume without a label is named, such as 64 GB.
+fn VolumeSizeText(size u64) String {
+    const units = texts.Split("bytes KB MB GB TB PB EB", 32)
+    var value = reals.OfUnsigned(size)
+    var unit = 0
+    while value >= 1000.0 && unit < 6 {
+        value = value / 1000.0
+        unit += 1
+    }
+    const shown = if value < 10.0 && unit > 0 { gio.StrdupPrintf("%.1f", [gio.PrintfF(value)]) } else { gio.StrdupPrintf("%.0f", [gio.PrintfF(value)]) }
+    shown + " " + units.At(unit)
+}
+
+fn volumeText(message String) String { gio.Dgettext("gvfs", message) }
+
+fn volumeName(objects UDisksObjects, path String, encrypted bool) String {
+    const hint = objects.Text(path, UDisksBlock(), "HintName")
+    if hint != "" return hint
+    const label = objects.Text(path, UDisksBlock(), "IdLabel")
+    if label != "" return label
+    const size = VolumeSizeText(objects.Unsigned(path, UDisksBlock(), "Size"))
+    if encrypted return gio.StrdupPrintf(volumeText("%s Encrypted"), [gio.PrintfS(size)])
+    gio.StrdupPrintf(volumeText("%s Volume"), [gio.PrintfS(size)])
+}
+
+fn volumeIcons(objects UDisksObjects, path String, drive String) texts.List {
+    var icons = texts.NewList()
+    const hint = objects.Text(path, UDisksBlock(), "HintIconName")
+    if hint != "" { icons.Append($hint) }
+    const removable = objects.Flag(drive, UDisksDrive(), "Removable") || objects.Flag(drive, UDisksDrive(), "MediaRemovable")
+    const media = objects.Text(drive, UDisksDrive(), "Media")
+    if text.StartsWith(media, "optical") || objects.Flag(drive, UDisksDrive(), "Optical") { icons.Append("media-optical") }
+    if text.StartsWith(media, "flash") && media != "flash" { icons.Append("media-flash") }
+    const connection = objects.Text(drive, UDisksDrive(), "ConnectionBus")
+    if removable {
+        if connection == "usb" { icons.Append("drive-removable-media-usb") }
+        icons.Append("drive-removable-media")
+        return icons
+    }
+    if connection == "usb" { icons.Append("drive-harddisk-usb") }
+    icons.Append("drive-harddisk")
+    icons
+}
+
+fn volumeMountOptions(mounts col.Vec<gio.UnixMountEntry>, path String) String {
+    var found = ""
+    mounts.Each(fn(index i32, entry gio.UnixMountEntry) void capture(path, &found) {
+        discard index
+        if text.Equal(entry.MountPath, path) { found = text.Copy(entry.Options) }
+    })
+    found
+}
+
+fn volumeInclude(objects UDisksObjects, table col.Vec<gio.UnixMountEntry>, path String) Option<Volume> {
+    if !objects.Has(path, UDisksBlock()) return .None
+    if objects.Flag(path, UDisksBlock(), "HintIgnore") return .None
+    const backing = objects.Text(path, UDisksBlock(), "CryptoBackingDevice")
+    if backing != "" && backing != "/" && objects.Has(backing, UDisksBlock()) return .None
+    const encrypted = objects.Has(path, UDisksEncrypted())
+    var holder = text.Copy(path)
+    if encrypted {
+        const cleartext = objects.Cleartext(path)
+        if cleartext != "" { holder = cleartext }
+    }
+    if !encrypted && !objects.Has(path, UDisksFilesystem()) return .None
+    if objects.Unsigned(path, UDisksBlock(), "Size") == 0 return .None
+    const points = objects.MountPoints(holder)
+    var mounted = ""
+    var index = 0
+    while index < points.Len() {
+        const point = points.At(index)
+        index += 1
+        if ShouldShowMount(point, volumeMountOptions(table, point)) {
+            mounted = text.Copy(point)
+            break
+        }
+    }
+    if points.Len() > 0 && mounted == "" return .None
+    if mounted == "" && volumeHiddenByTable(objects, path) return .None
+    const drive = objects.Text(path, UDisksBlock(), "Drive")
+    .Some(Volume {
+        Id = text.Copy(path)
+        Name = volumeName(objects, holder, encrypted && holder == path)
+        Icons = volumeIcons(objects, path, drive)
+        Device = objects.Device(path)
+        Uuid = objects.Text(path, UDisksBlock(), "IdUUID")
+        Drive = text.Copy(drive)
+        MountPoint = mounted
+        Encrypted = encrypted
+        CanEject = objects.Flag(drive, UDisksDrive(), "Ejectable") || objects.Flag(drive, UDisksDrive(), "Removable")
+    })
+}
+
+/// Tells whether the fstab entry of a volume keeps it out of sight.
+fn volumeHiddenByTable(objects UDisksObjects, path String) bool {
+    const entries = objects.Property(path, UDisksBlock(), "Configuration") else { return false }
+    var index = 0
+    const count = entries.Len()
+    while index < count {
+        const entry = entries.At(index)
+        index += 1
+        if entry.At(0).Text() != "fstab" continue
+        const details = entry.At(1)
+        const folder = match details.Lookup("dir") {
+            Some(value): udisksByteString(value)
+            None: ""
+        }
+        const options = match details.Lookup("opts") {
+            Some(value): udisksByteString(value)
+            None: ""
+        }
+        if folder == "swap" || folder == "none" return true
+        if !ShouldShowMount(folder, options) return true
+    }
+    false
+}
+
+fn volumeMountIcons(entry gio.UnixMountEntry) texts.List {
+    var icons = texts.NewList()
+    if text.Equal(entry.MountPath, gio.HomeDirectory()) { icons.Append("user-home") }
+    const kind = text.Copy(entry.FsType)
+    if text.StartsWith(kind, "nfs") || kind == "cifs" || kind == "smb3" || text.StartsWith(kind, "fuse.sshfs") {
+        icons.Append("folder-remote")
+        return icons
+    }
+    if text.StartsWith(entry.MountPath, "/media/") || text.StartsWith(entry.MountPath, "/run/media/") {
+        icons.Append("drive-removable-media")
+        return icons
+    }
+    icons.Append("drive-harddisk")
+    icons
+}
+
+fn volumeRead() volumeScan {
+    var volumes = col.NewVec<Volume>()
+    var mounts = col.NewVec<Mount>()
+    const table = gio.UnixMounts()
+    match sinty.SystemBus() {
+        Some(bus): {
+            match ReadUDisksSync(bus) {
+                Some(objects): {
+                    const paths = objects.Paths()
+                    var index = 0
+                    while index < paths.Len() {
+                        match volumeInclude(objects, table, paths.At(index)) {
+                            Some(volume): volumes.Push(volume.Clone())
+                            None: {}
+                        }
+                        index += 1
+                    }
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    table.Each(fn(index i32, entry gio.UnixMountEntry) void capture(&volumes, &mounts) {
+        discard index
+        if !ShouldShowMount(entry.MountPath, entry.Options) return
+        var known = false
+        mounts.Each(fn(at i32, listed Mount) void capture(entry, &known) {
+            discard at
+            if listed.Path == entry.MountPath { known = true }
+        })
+        if known return
+        var made = Mount {
+            Path = text.Copy(entry.MountPath)
+            Name = gio.PathBasename(entry.MountPath)
+            Icons = volumeMountIcons(entry)
+            Device = text.Copy(entry.DevicePath)
+            Volume = ""
+            CanEject = false
+        }
+        volumes.Each(fn(at i32, volume Volume) void capture(&made) {
+            discard at
+            if volume.MountPoint != made.Path return
+            made.Name = text.Copy(volume.Name)
+            made.Icons = volume.Icons.Copy()
+            made.Volume = text.Copy(volume.Id)
+            made.CanEject = volume.CanEject
+        })
+        mounts.Push($made)
+    })
+    volumeScan { volumes = volumes mounts = mounts }
+}
+
+fn volumeStore($scan volumeScan) void {
+    var pending Option<volumeScan> = .Some($scan)
+    volumeMonitor.Edit(fn(&state volumeState) void capture(&pending) {
+        const taken = replace pending with .None
+        const found = taken else { return }
+        const volumeScan { volumes mounts } = $found
+        state.volumes = $volumes
+        state.mounts = $mounts
+    })
+}
+
+fn volumeEmitChanged() void {
+    const handlers = volumeMonitor.Edit(fn(&state volumeState) sinty.HandlerBatch { state.changed.Take() })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    volumeMonitor.Edit(fn(&state volumeState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.changed.Restore($found)
+    })
+}
+
+fn volumeRefresh() void {
+    const serial = volumeMonitor.Edit(fn(&state volumeState) u64 {
+        state.serial += 1
+        state.serial
+    })
+    discard sinty.RunWithResult<volumeScan>(fn() volumeScan { volumeRead() }, fn(filled volumeScan) void capture(serial) {
+        const current = volumeMonitor.Edit(fn(&state volumeState) bool capture(serial) { state.serial == serial })
+        if !current return
+        volumeStore(volumeScan { volumes = col.CloneVec(filled.volumes) mounts = col.CloneVec(filled.mounts) })
+        volumeEmitChanged()
+    })
+}
+
+/// Lists the volumes and mounts of the system as GVolumeMonitor does.
+struct VolumeMonitor {
+    fn Volumes(self) col.Vec<Volume> {
+        volumeMonitor.Edit(fn(&state volumeState) col.Vec<Volume> { col.CloneVec(state.volumes) })
+    }
+
+    fn Mounts(self) col.Vec<Mount> {
+        volumeMonitor.Edit(fn(&state volumeState) col.Vec<Mount> { col.CloneVec(state.mounts) })
+    }
+
+    /// Runs handler after a volume or a mount comes, goes or changes; the id is for Disconnect.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        volumeMonitor.Edit(fn(&state volumeState) i32 capture(&pending) {
+            const added = replace pending with .None
+            const found = added else { return -1 }
+            state.changed.Add($found)
+        })
+    }
+
+    fn Disconnect(self, id i32) void {
+        volumeMonitor.Edit(fn(&state volumeState) void capture(id) { state.changed.Remove(id) })
+    }
+
+    /// Reads the volumes again.
+    fn Refresh(self) void { volumeRefresh() }
+
+    /// Mounts a volume, unlocking it with a passphrase when it is encrypted. Done gets the
+    /// mount point and "", or "" and the problem.
+    fn MountVolume(self, volume Volume, passphrase String, $done fn(String, String) void) void {
+        const wanted = volume.Clone()
+        const secret = text.Copy(passphrase)
+        discard sinty.RunWithResult<Result<String, String>>(fn() Result<String, String> capture($wanted, $secret) {
+            mountVolumeSync(wanted, secret)
+        }, fn(result Result<String, String>) void capture($done) {
+            volumeRefresh()
+            match result {
+                Ok(point): done(point, "")
+                Err(problem): done("", problem)
+            }
+        })
+    }
+
+    /// Unmounts a mounted folder. Done gets "" on success, or the problem.
+    fn Unmount(self, path String, $done fn(String) void) void {
+        const wanted = text.Copy(path)
+        discard sinty.RunWithResult<String>(fn() String capture($wanted) { unmountSync(wanted) }, fn(problem String) void capture($done) {
+            volumeRefresh()
+            done(problem)
+        })
+    }
+}
+
+fn mountVolumeSync(volume Volume, passphrase String) Result<String, String> {
+    const bus = sinty.SystemBus() else { return .Err("org.freedesktop.UDisks2.Error.Failed") }
+    var target = text.Copy(volume.Id)
+    if volume.Encrypted {
+        const objects = ReadUDisksSync(bus) else { return .Err("org.freedesktop.UDisks2.Error.Failed") }
+        const open = objects.Cleartext(volume.Id)
+        if open != "" { target = open }
+        if target == volume.Id {
+            var options = sinty.NewVariantBuilder("a{sv}")
+            const reply = bus.CallSync(UDisksService(), volume.Id, UDisksEncrypted(), "Unlock",
+                sinty.VariantTuple2(sinty.VariantText(passphrase), options.End()), 120000) else problem {
+                return .Err(problem)
+            }
+            target = reply.At(0).Text()
+        }
+    }
+    var options = sinty.NewVariantBuilder("a{sv}")
+    const reply = bus.CallSync(UDisksService(), target, UDisksFilesystem(), "Mount",
+        sinty.VariantTuple1(options.End()), 120000) else problem {
+        return .Err(problem)
+    }
+    .Ok(reply.At(0).Text())
+}
+
+fn unmountSync(path String) String {
+    const bus = sinty.SystemBus() else { return "org.freedesktop.UDisks2.Error.Failed" }
+    const objects = ReadUDisksSync(bus) else { return "org.freedesktop.UDisks2.Error.Failed" }
+    const paths = objects.Paths()
+    var index = 0
+    while index < paths.Len() {
+        const block = paths.At(index)
+        index += 1
+        if !objects.MountPoints(block).Contains(path) continue
+        return CallUDisksSync(bus, block, UDisksFilesystem(), "Unmount")
+    }
+    "org.freedesktop.UDisks2.Error.NotMounted"
+}
+
+/// Returns the monitor of volumes and mounts, which follows UDisks2 and the mount table from
+/// the first call on.
+fn VolumeMonitorDefault() VolumeMonitor {
+    const first = volumeMonitor.Edit(fn(&state volumeState) bool {
+        if state.started return false
+        state.started = true
+        true
+    })
+    if first {
+        volumeStore(volumeRead())
+        match sinty.SystemBus() {
+            Some(bus): {
+                const watch = WatchUDisks(bus, fn() void { volumeRefresh() })
+                volumeMonitor.Edit(fn(&state volumeState) void capture(watch) { state.watch = .Some(watch) })
+            }
+            None: {}
+        }
+    }
+    VolumeMonitor {}
+}

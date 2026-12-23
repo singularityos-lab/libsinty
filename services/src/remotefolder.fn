@@ -1,0 +1,289 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+/// One entry of a folder on the network.
+struct RemoteEntry implements col.Cloner<RemoteEntry> {
+    /// The address of the entry.
+    Location String
+    Name String
+    IsFolder bool
+    Hidden bool
+    Size i64
+    Modified i64
+    ContentType String
+    IconName String
+
+    fn Clone(self) RemoteEntry {
+        RemoteEntry {
+            Location = text.Copy(self.Location) Name = text.Copy(self.Name) IsFolder = self.IsFolder Hidden = self.Hidden Size = self.Size
+            Modified = self.Modified ContentType = text.Copy(self.ContentType) IconName = text.Copy(self.IconName)
+        }
+    }
+}
+
+struct remoteAnswer {
+    Entries col.Vec<RemoteEntry>
+    Problem String
+}
+
+struct remoteListing {
+    entries col.Vec<RemoteEntry>
+    exported Option<own sinty.Export>
+    timer u32
+    done sinty.Callback<remoteAnswer>
+}
+
+@threadlocal
+var remoteListings col.Map<remoteListing> = col.NewMap<remoteListing>()
+
+fn remoteService() String { "org.gtk.vfs.Daemon" }
+
+fn remoteEnumeratorXml() String {
+    "<node><interface name='org.gtk.vfs.Enumerator'><method name='Done'/><method name='GotInfo'>" +
+        "<arg type='aa(suv)' name='infos' direction='in'/></method></interface></node>"
+}
+
+fn remoteAttributes() String {
+    "standard::name,standard::display-name,standard::type,standard::icon,standard::size,standard::is-hidden,standard::content-type," +
+        "standard::target-uri,time::modified"
+}
+
+fn remoteBytes(value String) sinty.Variant { sinty.VariantByteString(bytes.FromText(value)) }
+
+/// The mount an address belongs to, and the path inside it.
+struct remotePlace {
+    items texts.List
+    path String
+}
+
+fn remotePart(value String) String {
+    const plain = gio.UriUnescape(value, "", false) else { return text.Copy(value) }
+    plain
+}
+
+fn remoteFixed(value Option<String>) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+}
+
+fn smbPlace(host String, path String) remotePlace {
+    var items = texts.NewList()
+    if host == "" {
+        items.Append("type")
+        items.Append("smb-network")
+        return remotePlace { items = items path = "/" }
+    }
+    const parts = texts.Split(texts.Slice(path, if text.StartsWith(path, "/") { 1 } else { 0 }, text.ByteLen(path)), 47)
+    const share = if parts.Len() > 0 { remotePart(parts.At(0)) } else { "" }
+    items.Append("type")
+    items.Append(if share == "" { "smb-server" } else { "smb-share" })
+    items.Append("server")
+    items.Append(gio.Utf8Strdown(host))
+    if share == "" { return remotePlace { items = items path = "/" } }
+    items.Append("share")
+    items.Append(gio.Utf8Strdown(share))
+    var rest = ""
+    var index = 1
+    while index < parts.Len() {
+        if parts.At(index) != "" { rest = rest + "/" + remotePart(parts.At(index)) }
+        index += 1
+    }
+    remotePlace { items = items path = if rest == "" { "/" } else { rest } }
+}
+
+fn remotePlaceOf(address String) Option<remotePlace> {
+    const uri = gio.ParseUriEncoded(address) else { return .None }
+    const host = remotePart(remoteFixed(uri.Host))
+    if uri.Scheme == "smb" { return .Some(smbPlace(host, uri.Path)) }
+    var items = texts.NewList()
+    items.Append("type")
+    items.Append(text.Copy(uri.Scheme))
+    if host != "" {
+        items.Append("host")
+        items.Append($host)
+    }
+    if uri.Port > 0 {
+        items.Append("port")
+        items.Append(format.I32(uri.Port))
+    }
+    const user = remotePart(texts.Split(remoteFixed(uri.Userinfo), 58).At(0))
+    if user != "" {
+        items.Append("user")
+        items.Append($user)
+    }
+    const path = remotePart(uri.Path)
+    .Some(remotePlace { items = items path = if path == "" { "/" } else { path } })
+}
+
+fn remoteSpec(place remotePlace) sinty.Variant {
+    var items = sinty.NewVariantBuilder("a{sv}")
+    var index = 0
+    while index + 1 < place.items.Len() {
+        items.AddEntry(place.items.At(index), remoteBytes(place.items.At(index + 1)))
+        index += 2
+    }
+    sinty.VariantTuple2(remoteBytes("/"), items.End())
+}
+
+/// Lists a folder of the network, such as "smb://" or "sftp://host/folder", through the virtual file system service. The callback gets
+/// the entries, or what went wrong; servers that need to be mounted first are not mounted here.
+fn ListRemoteFolder(address String, $done fn(col.Vec<RemoteEntry>, String) void) void {
+    const nothing = col.NewVec<RemoteEntry>()
+    const place = remotePlaceOf(address) else {
+        done(nothing, "The address is not valid")
+        return
+    }
+    const bus = sinty.SessionBus() else {
+        done(nothing, "No session bus")
+        return
+    }
+    const asked = text.Copy(address)
+    const key = "/org/gtk/vfs/client/enumerator/" + format.U64(sinty.NewStateId())
+    const path = text.Copy(place.path)
+    const answered = sinty.NewCallback<remoteAnswer>(fn(answer remoteAnswer) void capture($done) { done(answer.Entries, answer.Problem) })
+    const other = bus.Share()
+    bus.Call(remoteService(), "/org/gtk/vfs/mounttracker", "org.gtk.vfs.MountTracker", "LookupMount", sinty.VariantTuple1(remoteSpec(place)), 120000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($answered, $other, $asked, $key, $path) {
+            match reply {
+                Some(answer): {
+                    const mount = answer.At(0)
+                    startRemoteListing(other, mount.At(0).Text(), mount.At(1).Text(), asked, key, path, answered)
+                }
+                None: answered.Call(remoteAnswer { Entries = col.NewVec<RemoteEntry>() Problem = problem })
+            }
+        })
+}
+
+fn startRemoteListing(
+    bus sinty.Bus,
+    owner String,
+    object String,
+    address String,
+    key String,
+    path String,
+    answered sinty.Callback<remoteAnswer>
+) void {
+    const named = text.Copy(key)
+    const base = text.Copy(address)
+    const exported = bus.Export(key, remoteEnumeratorXml(), "org.gtk.vfs.Enumerator", fn(call sinty.Invocation, args sinty.Variant) void capture($named, $base) {
+        call.ReturnEmpty()
+        if call.Method == "GotInfo" { keepRemoteInfos(named, base, args.At(0)) }
+        if call.Method == "Done" { finishRemoteListing(named, "") }
+    }) else problem {
+        answered.Call(remoteAnswer { Entries = col.NewVec<RemoteEntry>() Problem = problem })
+        return
+    }
+    const late = text.Copy(key)
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 60000, fn() bool capture($late) {
+        finishRemoteListing(late, "The server did not answer")
+        false
+    })
+    var pending Option<remoteListing> = .Some(remoteListing {
+        entries = col.NewVec<RemoteEntry>() exported = .Some($exported) timer = timer done = answered.Clone()
+    })
+    remoteListings.Edit(fn(&table col.Map<remoteListing>) void capture(key, &pending) {
+        const listing = replace pending with .None else { return }
+        table.Set(key, $listing)
+    })
+    var args = sinty.NewVariantBuilder("(ayssus)")
+    args.Add(remoteBytes(path))
+    args.Add(sinty.VariantText(key))
+    args.Add(sinty.VariantText(remoteAttributes()))
+    args.Add(sinty.VariantUint32(0))
+    args.Add(sinty.VariantText(address))
+    const failed = text.Copy(key)
+    bus.Call(owner, object, "org.gtk.vfs.Mount", "Enumerate", args.End(), 60000, fn(reply Option<sinty.Variant>, problem String) void capture($failed) {
+        discard reply
+        if problem != "" { finishRemoteListing(failed, problem) }
+    })
+}
+
+fn finishRemoteListing(key String, problem String) void {
+    const listing = remoteListings.Edit(fn(&table col.Map<remoteListing>) Option<remoteListing> capture(key) { table.Remove(key) }) else { return }
+    const remoteListing { entries exported timer done } = listing
+    if problem != "The server did not answer" { discard sit.RemoveSource(timer) }
+    discard exported
+    done.Call(remoteAnswer { Entries = $entries Problem = text.Copy(problem) })
+}
+
+fn keepRemoteInfos(key String, address String, infos sinty.Variant) void {
+    var index = 0
+    while index < infos.Len() {
+        const entry = remoteEntry(address, infos.At(index))
+        index += 1
+        if entry.Name == "" { continue }
+        remoteListings.Edit(fn(&table col.Map<remoteListing>) void capture(key, entry) {
+            discard table.Edit(key, fn(&listing remoteListing) void capture(entry) { listing.entries.Push(entry.Clone()) })
+        })
+    }
+}
+
+fn remoteNumber(value sinty.Variant) i64 {
+    if value.Is("t") {
+        const size = i64.From(value.Uint64()) else { return 0 }
+        return size
+    }
+    if value.Is("u") { return i64.From(value.Uint32()) }
+    if value.Is("i") { return i64.From(value.Int32()) }
+    0
+}
+
+fn remoteWords(value sinty.Variant) String {
+    if value.Is("ay") { return value.ByteText() }
+    if value.Is("s") { return value.Text() }
+    ""
+}
+
+/// The first icon name of a themed icon as the service sends it: a class name and a list of names.
+fn remoteIcon(value sinty.Variant) String {
+    if value.Is("s") {
+        const words = texts.Fields(value.Text())
+        var index = 0
+        while index < words.Len() {
+            if words.At(index) != "." && words.At(index) != "GThemedIcon" { return words.At(index) }
+            index += 1
+        }
+        return ""
+    }
+    ""
+}
+
+fn remoteEntry(address String, info sinty.Variant) RemoteEntry {
+    var entry = RemoteEntry { Location = "" Name = "" IsFolder = false Hidden = false Size = 0 Modified = 0 ContentType = "" IconName = "" }
+    var name = ""
+    var index = 0
+    while index < info.Len() {
+        const pair = info.At(index)
+        index += 1
+        const kind = pair.At(0).Text()
+        const value = pair.At(2).Unboxed()
+        if kind == "standard::name" { name = remoteWords(value) }
+        if kind == "standard::display-name" { entry.Name = remoteWords(value) }
+        if kind == "standard::type" { entry.IsFolder = remoteFolderType(remoteNumber(value)) }
+        if kind == "standard::is-hidden" && value.Is("b") { entry.Hidden = value.Bool() }
+        if kind == "standard::size" { entry.Size = remoteNumber(value) }
+        if kind == "standard::content-type" { entry.ContentType = remoteWords(value) }
+        if kind == "standard::icon" { entry.IconName = remoteIcon(value) }
+        if kind == "standard::target-uri" { entry.Location = remoteWords(value) }
+        if kind == "time::modified" { entry.Modified = remoteNumber(value) }
+    }
+    if entry.Name == "" { entry.Name = text.Copy(name) }
+    if entry.Location == "" {
+        const base = if text.EndsWith(address, "/") { text.Copy(address) } else { address + "/" }
+        entry.Location = base + gio.UriEscapeString(name, "", true)
+    }
+    entry
+}
+
+/// Folders, and the shortcuts and mountables that lead to servers and shares.
+fn remoteFolderType(kind i64) bool { kind == 2 || kind == 5 || kind == 6 }

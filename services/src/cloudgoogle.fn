@@ -1,0 +1,539 @@
+package sinty.services
+
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as json
+import std.concurrent
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+fn cloudSharedId() String { "singularity:shared" }
+
+fn googleDrivesId() String { "singularity:drives" }
+
+fn googleFields() String { "id,name,mimeType,size,modifiedTime,md5Checksum,parents,driveId" }
+
+fn googleFolderType() String { "application/vnd.google-apps.folder" }
+
+fn cloudGroupProblem() CloudError {
+    cloudError(.NotAllowed, i18n.Tr("This folder groups shared storage and cannot be changed"))
+}
+
+/// Refuses folders that only group storage and, for application data, folders outside of it.
+fn googleFolderProblem(&drive CloudDrive, id String) Option<CloudError> {
+    if id == cloudSharedId() || id == googleDrivesId() { return .Some(cloudGroupProblem()) }
+    if drive.appData && !drive.folders.Contains(id) { return .Some(cloudError(.Invalid, i18n.Tr("The folder is outside application data"))) }
+    .None
+}
+
+fn googleEntryProblem(&drive CloudDrive, id String) Option<CloudError> {
+    if id == cloudSharedId() || id == googleDrivesId() { return .Some(cloudGroupProblem()) }
+    if drive.appData && !drive.entries.Contains(id) {
+        return .Some(cloudError(.Invalid, i18n.Tr("The file is outside the discovered application data")))
+    }
+    .None
+}
+
+/// The media type a document of Google is exported to, or an empty text.
+fn CloudGoogleExportType(kind String) String {
+    if kind == "application/vnd.google-apps.document" { return "application/vnd.oasis.opendocument.text" }
+    if kind == "application/vnd.google-apps.spreadsheet" { return "application/vnd.oasis.opendocument.spreadsheet" }
+    if kind == "application/vnd.google-apps.presentation" { return "application/vnd.oasis.opendocument.presentation" }
+    if kind == "application/vnd.google-apps.drawing" { return "image/svg+xml" }
+    ""
+}
+
+fn googleExtension(exported String) String {
+    if exported == "application/vnd.oasis.opendocument.text" { return ".odt" }
+    if exported == "application/vnd.oasis.opendocument.spreadsheet" { return ".ods" }
+    if exported == "application/vnd.oasis.opendocument.presentation" { return ".odp" }
+    if exported == "image/svg+xml" { return ".svg" }
+    ""
+}
+
+fn googleOutside() CloudError { cloudProtocol(i18n.Tr("The server returned a file outside application data")) }
+
+fn googleSizeProblem() CloudError { cloudProtocol(i18n.Tr("The server returned an invalid file size")) }
+
+/// Reads the parents of a file; application data may only have parents this drive knows.
+fn googleParent(&drive CloudDrive, &file tree.Object) Result<String, CloudError> {
+    const taken = file.Take("parents") else { return .Ok("") }
+    var first = ""
+    match taken {
+        Array(found): {
+            var parents = found
+            var index = 0
+            while true {
+                const value = parents.PopFront() else { break }
+                const id = json.TextOf(value) else {
+                    if drive.appData { return .Err(cloudProtocol(i18n.Tr("The server returned an invalid file parent"))) }
+                    break
+                }
+                if drive.appData && !drive.folders.Contains(id) { return .Err(googleOutside()) }
+                if index == 0 { first = id }
+                index += 1
+            }
+        }
+        _: { if drive.appData { return .Err(cloudFieldInvalid("parents")) } }
+    }
+    .Ok(first)
+}
+
+fn googleSize(&drive CloudDrive, &file tree.Object) Result<i64, CloudError> {
+    const taken = file.Take("size") else { return .Ok(-1) }
+    match taken {
+        Text(spelled): {
+            if drive.appData && (spelled == "" || cloudInteger(spelled) < 0) { return .Err(googleSizeProblem()) }
+            .Ok(cloudInteger(spelled))
+        }
+        Number(spelled): {
+            if drive.appData && cloudInteger(spelled) < 0 { return .Err(googleSizeProblem()) }
+            .Ok(cloudInteger(spelled))
+        }
+        _: if drive.appData { .Err(googleSizeProblem()) } else { .Ok(0) }
+    }
+}
+
+fn googleEntry(&drive CloudDrive, &file tree.Object) Result<CloudEntry, CloudError> {
+    var entry = emptyCloudEntry()
+    const takenId = cloudText(&file, "id", true) else problem { return .Err($problem) }
+    entry.Id = takenId
+    if drive.appData && (entry.Id == "root" || entry.Id == "appDataFolder") { return .Err(googleOutside()) }
+    const name = cloudText(&file, "name", false) else problem { return .Err($problem) }
+    entry.Name = if name != "" { name } else { text.Copy(entry.Id) }
+    const kind = cloudText(&file, "mimeType", false) else problem { return .Err($problem) }
+    entry.IsFolder = kind == googleFolderType()
+    entry.ExportType = CloudGoogleExportType(kind)
+    entry.ContentType = if entry.IsFolder { "inode/directory" } else { kind }
+    if entry.ExportType != "" {
+        entry.ContentType = text.Copy(entry.ExportType)
+        const extension = googleExtension(entry.ExportType)
+        if !text.EndsWith(entry.Name, extension) { entry.Name = entry.Name + extension }
+    }
+    const takenSize = googleSize(&drive, &file) else problem { return .Err($problem) }
+    entry.Size = takenSize
+    const modified = cloudText(&file, "modifiedTime", false) else problem { return .Err($problem) }
+    entry.Modified = cloudIsoTime(modified)
+    const takenEtag = cloudText(&file, "md5Checksum", false) else problem { return .Err($problem) }
+    entry.Etag = takenEtag
+    const takenParentId = googleParent(&drive, &file) else problem { return .Err($problem) }
+    entry.ParentId = takenParentId
+    .Ok($entry)
+}
+
+fn cloudRepeatedPage() CloudError { cloudProtocol(i18n.Tr("The server repeated a storage page")) }
+
+fn googleGet(&drive CloudDrive, url String) Result<own tree.Object, CloudError> {
+    const reply = cloudSendOk(drive.account, "GET", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+    cloudObjectOf(reply)
+}
+
+fn googleListAppData(&drive CloudDrive, folder String, name Option<String>, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+    match googleFolderProblem(&drive, folder) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    var filter = "'" + cloudQueryText(folder) + "' in parents and trashed = false"
+    match name {
+        Some(wanted): { filter = filter + " and name = '" + cloudQueryText(wanted) + "'" }
+        None: {}
+    }
+    const first = drive.base + "files?spaces=appDataFolder&q=" + cloudEscape(filter) + "&fields=" +
+        cloudEscape("nextPageToken,files(" + googleFields() + ")") + "&pageSize=200"
+    var next = text.Copy(first)
+    var pages = texts.NewList()
+    var ids = texts.NewList()
+    var found = col.NewVec<CloudEntry>()
+    while next != "" {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        if pages.Contains(next) { return .Err(cloudProtocol(i18n.Tr("The server repeated an application-data page"))) }
+        pages.Append(text.Copy(next))
+        const got = googleGet(&drive, next) else problem { return .Err($problem) }
+        var page = got
+        const listed = cloudObjects(&page, "files", i18n.Tr("The server returned an invalid file")) else problem { return .Err($problem) }
+        var files = listed
+        while files.Len() > 0 {
+            const taken = files.RemoveAt(0)
+            var file = taken
+            const read = googleEntry(&drive, &file) else problem { return .Err($problem) }
+            var entry = read
+            if ids.Contains(entry.Id) { return .Err(cloudProtocol(i18n.Tr("The server repeated an application-data file"))) }
+            ids.Append(text.Copy(entry.Id))
+            entry.ParentId = text.Copy(folder)
+            found.Push($entry)
+        }
+        const token = cloudText(&page, "nextPageToken", false) else problem { return .Err($problem) }
+        next = if token != "" { first + "&pageToken=" + cloudEscape(token) } else { "" }
+    }
+    if stop.IsRequested() { return .Err(cloudStopped()) }
+    cloudRemember(&drive, found)
+    .Ok($found)
+}
+
+/// Remembers which files and folders of application data the server listed.
+fn cloudRemember(&drive CloudDrive, found col.Vec<CloudEntry>) void {
+    var index = 0
+    while index < found.Len() {
+        cloudLearn(&drive, col.At(found, index))
+        index += 1
+    }
+}
+
+fn cloudLearn(&drive CloudDrive, entry CloudEntry) void {
+    if !drive.entries.Contains(entry.Id) { drive.entries.Append(text.Copy(entry.Id)) }
+    if entry.IsFolder && !drive.folders.Contains(entry.Id) { drive.folders.Append(text.Copy(entry.Id)) }
+}
+
+fn googleListDrives(&drive CloudDrive, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+    var found = col.NewVec<CloudEntry>()
+    var pages = texts.NewList()
+    var ids = texts.NewList()
+    var token = ""
+    while true {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const base = drive.base + "drives?pageSize=100&fields=nextPageToken,drives(id,name)"
+        const url = if token != "" { base + "&pageToken=" + cloudEscape(token) } else { base }
+        if pages.Contains(url) { return .Err(cloudRepeatedPage()) }
+        const got = googleGet(&drive, url) else problem { return .Err($problem) }
+        pages.Append(text.Copy(url))
+        var page = got
+        const listed = cloudObjects(&page, "drives", i18n.Tr("The server returned invalid storage metadata")) else problem { return .Err($problem) }
+        var drives = listed
+        while drives.Len() > 0 {
+            const taken = drives.RemoveAt(0)
+            var row = taken
+            const id = cloudText(&row, "id", true) else problem { return .Err($problem) }
+            if ids.Contains(id) { continue }
+            const name = cloudText(&row, "name", true) else problem { return .Err($problem) }
+            drive.shared.Set(id, text.Copy(id))
+            found.Push(cloudGroup(id, name, googleDrivesId()))
+            ids.Append(text.Copy(id))
+        }
+        const takenToken = cloudText(&page, "nextPageToken", false) else problem { return .Err($problem) }
+        token = takenToken
+        if token == "" { break }
+    }
+    .Ok($found)
+}
+
+/// The part of a query that keeps it inside the shared drive a folder belongs to.
+fn googleScope(&drive CloudDrive, folder String) String {
+    var id = ""
+    discard drive.shared.Visit(folder, fn(owner String) void capture(&id) { id = text.Copy(owner) })
+    if id == "" { return "" }
+    "&corpora=drive&driveId=" + cloudEscape(id)
+}
+
+fn googleList(&drive CloudDrive, folder String, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+    if drive.appData { return googleListAppData(&drive, folder, .None, stop) }
+    if folder == googleDrivesId() { return googleListDrives(&drive, stop) }
+    var found = col.NewVec<CloudEntry>()
+    var pages = texts.NewList()
+    var ids = texts.NewList()
+    const filter = if folder == cloudSharedId() { "sharedWithMe = true and trashed = false" } else {
+        "'" + cloudQueryText(folder) + "' in parents and trashed = false"
+    }
+    const base = drive.base + "files?q=" + cloudEscape(filter) + "&fields=" + cloudEscape("nextPageToken,files(" + googleFields() + ")") +
+        "&pageSize=200&orderBy=folder,name&supportsAllDrives=true&includeItemsFromAllDrives=true" + googleScope(&drive, folder)
+    var token = ""
+    while true {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const url = if token != "" { base + "&pageToken=" + cloudEscape(token) } else { text.Copy(base) }
+        if pages.Contains(url) { return .Err(cloudRepeatedPage()) }
+        const got = googleGet(&drive, url) else problem { return .Err($problem) }
+        pages.Append(text.Copy(url))
+        var page = got
+        const listed = cloudObjects(&page, "files", i18n.Tr("The server returned invalid storage metadata")) else problem { return .Err($problem) }
+        var files = listed
+        while files.Len() > 0 {
+            const taken = files.RemoveAt(0)
+            var file = taken
+            const owner = cloudText(&file, "driveId", false) else problem { return .Err($problem) }
+            const read = googleEntry(&drive, &file) else problem { return .Err($problem) }
+            var entry = read
+            if ids.Contains(entry.Id) { continue }
+            ids.Append(text.Copy(entry.Id))
+            if owner != "" { drive.shared.Set(entry.Id, text.Copy(owner)) }
+            if entry.ParentId == "" { entry.ParentId = text.Copy(folder) }
+            found.Push($entry)
+        }
+        const takenToken = cloudText(&page, "nextPageToken", false) else problem { return .Err($problem) }
+        token = takenToken
+        if token == "" { break }
+    }
+    if folder == drive.root || (drive.personal != "" && folder == drive.personal) {
+        found.Push(cloudGroup(cloudSharedId(), i18n.Tr("Shared with Me"), drive.root))
+        found.Push(cloudGroup(googleDrivesId(), i18n.Tr("Shared Drives"), drive.root))
+    }
+    .Ok($found)
+}
+
+fn googleStat(&drive CloudDrive, id String) Result<CloudEntry, CloudError> {
+    if !drive.appData && id == cloudSharedId() { return .Ok(cloudGroup(id, i18n.Tr("Shared with Me"), drive.root)) }
+    if !drive.appData && id == googleDrivesId() { return .Ok(cloudGroup(id, i18n.Tr("Shared Drives"), drive.root)) }
+    match googleEntryProblem(&drive, id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const base = text.Copy(drive.base)
+    const got = googleGet(&drive, base + "files/" + cloudEscape(id) + "?supportsAllDrives=true&fields=" + cloudEscape(googleFields())) else problem {
+        return .Err($problem)
+    }
+    var file = got
+    const entry = googleEntry(&drive, &file) else problem { return .Err($problem) }
+    if !drive.appData && id == drive.root { drive.personal = text.Copy(entry.Id) }
+    .Ok($entry)
+}
+
+fn googleContentUrl(&drive CloudDrive, entry CloudEntry) Result<String, CloudError> {
+    match googleEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const address = drive.base + "files/" + cloudEscape(entry.Id)
+    if entry.ExportType != "" { return .Ok(address + "/export?mimeType=" + cloudEscape(entry.ExportType)) }
+    .Ok(address + "?alt=media&supportsAllDrives=true")
+}
+
+fn googleExisting(&drive CloudDrive, folder String, name String) Result<Option<CloudEntry>, CloudError> {
+    const filter = "'" + cloudQueryText(folder) + "' in parents and name = '" + cloudQueryText(name) + "' and trashed = false"
+    const url = drive.base + "files?q=" + cloudEscape(filter) + "&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=" +
+        cloudEscape("files(" + googleFields() + ")") + googleScope(&drive, folder)
+    const got = googleGet(&drive, url) else problem { return .Err($problem) }
+    var page = got
+    const listed = json.TakeArray(&page, "files") else { return .Ok(.None) }
+    var files = listed
+    const first = files.PopFront() else { return .Ok(.None) }
+    match first {
+        Object(found): {
+            var file = found
+            const entry = googleEntry(&drive, &file) else problem { return .Err($problem) }
+            if entry.IsFolder || entry.ExportType != "" { return .Ok(.None) }
+            .Ok(.Some($entry))
+        }
+        _: .Ok(.None)
+    }
+}
+
+fn googleUpload(
+    &drive CloudDrive,
+    folder String,
+    name String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    match googleFolderProblem(&drive, folder) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    if drive.appData {
+        const matching = googleListAppData(&drive, folder, .Some(text.Copy(name)), stop) else problem { return .Err($problem) }
+        if matching.Len() > 1 { return .Err(cloudError(.Conflict, i18n.Tr("Several application-data files have this name"))) }
+        if matching.Len() == 1 {
+            const entry = col.At(matching, 0)
+            if entry.IsFolder || entry.ExportType != "" {
+                return .Err(cloudError(.Conflict, i18n.Tr("This application-data name is already used")))
+            }
+            return googleReplace(&drive, entry, source, stop, progress)
+        }
+    } else {
+        const existing = googleExisting(&drive, folder, name) else problem { return .Err($problem) }
+        match existing {
+            Some(entry): { return googleReplace(&drive, entry, source, stop, progress) }
+            None: {}
+        }
+    }
+    const url = drive.uploads + "files?uploadType=resumable&supportsAllDrives=true&fields=" + cloudEscape(googleFields())
+    const uploaded = googleResumable(&drive, "POST", url, googleMeta(name, "", folder), CloudGuessType(name), source, stop, progress) else problem {
+        return .Err($problem)
+    }
+    if drive.appData && !drive.entries.Contains(uploaded.Id) { drive.entries.Append(text.Copy(uploaded.Id)) }
+    .Ok($uploaded)
+}
+
+/// The JSON description of a file: its name, its type when given and its folder when given.
+fn googleMeta(name String, kind String, folder String) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    if name != "" {
+        writer.SetMemberName("name")
+        writer.AddStringValue(name)
+    }
+    if kind != "" {
+        writer.SetMemberName("mimeType")
+        writer.AddStringValue(kind)
+    }
+    if folder != "" {
+        writer.SetMemberName("parents")
+        writer.BeginArray()
+        writer.AddStringValue(folder)
+        writer.EndArray()
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn googleReplace(
+    &drive CloudDrive,
+    entry CloudEntry,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    match googleEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = drive.uploads + "files/" + cloudEscape(entry.Id) + "?uploadType=resumable&supportsAllDrives=true&fields=" + cloudEscape(googleFields())
+    googleResumable(&drive, "PATCH", url, "{}", cloudContentType(entry), source, stop, progress)
+}
+
+/// How many bytes of a resumable upload the server already has.
+fn googleReceived(&reply AccountReply) i64 {
+    const range = reply.Header("Range") else { return 0 }
+    const parts = texts.Split(range, 45)
+    if parts.Len() < 2 { return 0 }
+    cloudInteger(parts.At(parts.Len() - 1)) + 1
+}
+
+fn googleResumable(
+    &drive CloudDrive,
+    method String,
+    url String,
+    meta String,
+    kind String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const size = cloudFileSize(source) else problem { return .Err($problem) }
+    var headers = AccountHeaders("X-Upload-Content-Type", kind)
+    headers.Push(AccountHeader { Name = "X-Upload-Content-Length" Value = format.I64(size) })
+    const answered = cloudSendOk(drive.account, method, url, "application/json; charset=UTF-8", meta, headers) else problem { return .Err($problem) }
+    var started = answered
+    const session = started.Header("Location") else { return .Err(cloudProtocol(i18n.Tr("The server did not start the upload"))) }
+    if drive.appData {
+        const checked = cloudNextPage(url, session) else problem { return .Err($problem) }
+        discard checked
+    }
+    progress(0, size)
+    if size == 0 {
+        const done = cloudSendOk(drive.account, "PUT", session, kind, "", AccountHeaders("Content-Range", "bytes */0")) else problem {
+            return .Err($problem)
+        }
+        return googleEntryOf(&drive, done)
+    }
+    var offset i64 = 0
+    var stalled = 0
+    while true {
+        const left = size - offset
+        const count = if left < cloudChunkSize() { left } else { cloudChunkSize() }
+        const before = offset
+        const sent = CloudSendFile(drive.account, "PUT", session, kind, CloudUpload { Path = text.Copy(source) Offset = offset Length = count },
+            AccountHeaders("Content-Range", cloudRange(offset, count, size)), true, stop, fn(done i64, total i64) void capture(progress, before, size) {
+                discard total
+                progress(before + done, size)
+            }) else problem { return .Err($problem) }
+        var reply = sent
+        if reply.Status == 308 {
+            const next = googleReceived(&reply)
+            stalled = if next > offset { 0 } else { stalled + 1 }
+            if stalled > 3 { return .Err(cloudProtocol(cloudFill(i18n.Tr("The upload to %s does not advance"), cloudHost(session)))) }
+            offset = next
+            continue
+        }
+        if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "PUT")) }
+        return googleEntryOf(&drive, reply)
+    }
+    .Err(cloudProtocol(i18n.Tr("The server did not finish the upload")))
+}
+
+fn googleEntryOf(&drive CloudDrive, reply AccountReply) Result<CloudEntry, CloudError> {
+    const parsed = cloudObjectOf(reply) else problem { return .Err($problem) }
+    var file = parsed
+    googleEntry(&drive, &file)
+}
+
+fn googleRename(&drive CloudDrive, entry CloudEntry, name String) Result<CloudEntry, CloudError> {
+    match googleEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = drive.base + "files/" + cloudEscape(entry.Id) + "?supportsAllDrives=true&fields=" + cloudEscape(googleFields())
+    const reply = cloudSendOk(drive.account, "PATCH", url, "application/json", googleMeta(name, "", ""), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    googleEntryOf(&drive, reply)
+}
+
+fn googleMove(&drive CloudDrive, entry CloudEntry, folder String, name String) Result<CloudEntry, CloudError> {
+    match googleEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    match googleFolderProblem(&drive, folder) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    var old = text.Copy(entry.ParentId)
+    if old == cloudSharedId() || old == googleDrivesId() { old = "" }
+    if old == "" {
+        const read = googleStat(&drive, entry.Id) else problem { return .Err($problem) }
+        old = text.Copy(read.ParentId)
+    }
+    const base = drive.base + "files/" + cloudEscape(entry.Id) + "?supportsAllDrives=true&addParents=" + cloudEscape(folder) + "&fields=" +
+        cloudEscape(googleFields())
+    const url = if old != "" && old != folder { base + "&removeParents=" + cloudEscape(old) } else { base }
+    const reply = cloudSendOk(drive.account, "PATCH", url, "application/json", googleMeta(name, "", ""), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    const read = googleEntryOf(&drive, reply) else problem { return .Err($problem) }
+    var moved = read
+    if moved.ParentId == "" || moved.ParentId == old { moved.ParentId = text.Copy(folder) }
+    .Ok($moved)
+}
+
+fn googleQuota(&drive CloudDrive) Result<Option<CloudQuota>, CloudError> {
+    const base = text.Copy(drive.base)
+    const got = googleGet(&drive, base + "about?fields=" + cloudEscape("storageQuota")) else problem { return .Err($problem) }
+    var answer = got
+    const taken = json.TakeObject(&answer, "storageQuota") else { return .Ok(.None) }
+    var numbers = taken
+    const used = cloudCount(&numbers, "usage")
+    .Ok(.Some(CloudQuota { Used = if used > 0 { used } else { 0 } Total = cloudCount(&numbers, "limit") }))
+}
+
+fn googleDelete(&drive CloudDrive, entry CloudEntry) Result<void, CloudError> {
+    match googleEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const base = text.Copy(drive.base)
+    cloudDeleteAt(&drive, base + "files/" + cloudEscape(entry.Id) + "?supportsAllDrives=true")
+}
+
+fn cloudDeleteAt(&drive CloudDrive, url String) Result<void, CloudError> {
+    const reply = cloudSend(drive.account, "DELETE", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+    if reply.Status == 404 || reply.Ok() { return .Ok }
+    .Err(cloudStatusError(reply.Status, "DELETE"))
+}
+
+fn googleCreateFolder(&drive CloudDrive, parent String, name String) Result<CloudEntry, CloudError> {
+    match googleFolderProblem(&drive, parent) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = drive.base + "files?supportsAllDrives=true&fields=" + cloudEscape(googleFields())
+    const reply = cloudSendOk(drive.account, "POST", url, "application/json", googleMeta(name, googleFolderType(), parent), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    const created = googleEntryOf(&drive, reply) else problem { return .Err($problem) }
+    if drive.appData {
+        if !created.IsFolder { return .Err(cloudProtocol(i18n.Tr("The server did not create a directory"))) }
+        cloudLearn(&drive, created)
+    }
+    .Ok($created)
+}

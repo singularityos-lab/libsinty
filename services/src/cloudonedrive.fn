@@ -1,0 +1,598 @@
+package sinty.services
+
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as json
+import sit.gio as gio
+import std.concurrent
+import std.json as tree
+import std.text
+import texts
+
+fn oneDriveLibrariesId() String { "singularity:libraries" }
+
+fn cloudMetadataProblem() CloudError { cloudProtocol(i18n.Tr("The server returned invalid file metadata")) }
+
+fn cloudSharedProblem() CloudError { cloudProtocol(i18n.Tr("The server returned invalid shared metadata")) }
+
+/// The drive and the item an identifier "drive:DRIVE/ITEM" names.
+struct sharedItem {
+    drive String
+    item String
+}
+
+fn sharedItemProblem() CloudError { cloudError(.Invalid, i18n.Tr("Invalid shared file identifier")) }
+
+fn oneDrivePart(part String) Option<String> {
+    const value = gio.UriUnescape(part, "", false) else { return .None }
+    if value == "" || value == "." || value == ".." || text.Contains(value, "/") || text.Contains(value, "\\") { return .None }
+    .Some(value)
+}
+
+fn sharedItemOf(id String) Result<sharedItem, CloudError> {
+    const parts = texts.Split(texts.Slice(id, 6, text.ByteLen(id)), 47)
+    if parts.Len() != 2 { return .Err(sharedItemProblem()) }
+    const drive = oneDrivePart(parts.At(0)) else { return .Err(sharedItemProblem()) }
+    const item = oneDrivePart(parts.At(1)) else { return .Err(sharedItemProblem()) }
+    .Ok(sharedItem { drive = drive item = item })
+}
+
+fn sharedItemId(drive String, item String) String { "drive:" + cloudEscape(drive) + "/" + cloudEscape(item) }
+
+fn oneDriveUrl(&drive CloudDrive, id String) Result<String, CloudError> {
+    if id == cloudSharedId() || id == oneDriveLibrariesId() { return .Err(cloudGroupProblem()) }
+    if !drive.appData && text.StartsWith(id, "drive:") {
+        const shared = sharedItemOf(id) else problem { return .Err($problem) }
+        return .Ok(drive.base + "drives/" + cloudEscape(shared.drive) + "/items/" + cloudEscape(shared.item))
+    }
+    .Ok(if id == "root" { drive.base + "me/drive/root" } else { drive.base + "me/drive/items/" + cloudEscape(id) })
+}
+
+/// The drive another person's file lives in, or an empty text for the own drive.
+fn oneDriveOwner(&drive CloudDrive, id String) Result<String, CloudError> {
+    if drive.appData || !text.StartsWith(id, "drive:") { return .Ok("") }
+    const shared = sharedItemOf(id) else problem { return .Err($problem) }
+    .Ok(text.Copy(shared.drive))
+}
+
+fn oneDriveEntryProblem(&drive CloudDrive, id String) Option<CloudError> {
+    if drive.appData && !drive.entries.Contains(id) {
+        return .Some(cloudError(.Invalid, i18n.Tr("The file is outside the discovered application data")))
+    }
+    .None
+}
+
+fn oneDriveFolderProblem(&drive CloudDrive, id String) Option<CloudError> {
+    if drive.appData && !drive.folders.Contains(id) { return .Some(cloudError(.Invalid, i18n.Tr("The folder is outside application data"))) }
+    .None
+}
+
+/// Takes an object member: nothing when it is missing, a failure when it is something else.
+fn cloudMember(&object tree.Object, name String) Result<Option<own tree.Object>, CloudError> {
+    const taken = object.Take(name) else { return .Ok(.None) }
+    match taken {
+        Object(found): .Ok(.Some($found))
+        _: .Err(cloudMetadataProblem())
+    }
+}
+
+/// The item of another drive a shared entry points to, with the identifier of that drive.
+struct remoteItem {
+    item own tree.Object
+    parent own tree.Object
+    drive String
+}
+
+fn oneDriveRemote($found own tree.Object) Result<remoteItem, CloudError> {
+    var item = found
+    const nested = item.Take("remoteItem")
+    if nested.IsSome() { return .Err(cloudSharedProblem()) }
+    const taken = cloudMember(&item, "parentReference") else problem {
+        discard problem
+        return .Err(cloudSharedProblem())
+    }
+    const held = taken else { return .Err(cloudSharedProblem()) }
+    var parent = held
+    const drive = cloudText(&parent, "driveId", true) else problem { return .Err($problem) }
+    .Ok(remoteItem { item = $item parent = $parent drive = drive })
+}
+
+fn oneDriveEntry(&drive CloudDrive, $given own tree.Object, owner String) Result<CloudEntry, CloudError> {
+    var file = given
+    if !drive.appData {
+        const remote = cloudMember(&file, "remoteItem") else problem {
+            discard problem
+            return .Err(cloudSharedProblem())
+        }
+        match remote {
+            Some(found): {
+                const shared = oneDriveRemote($found) else problem { return .Err($problem) }
+                const remoteItem { item parent drive as home } = shared
+                return oneDriveEntryWith(&drive, $item, .Some($parent), home)
+            }
+            None: {}
+        }
+    }
+    const parent = cloudMember(&file, "parentReference") else problem { return .Err($problem) }
+    oneDriveEntryWith(&drive, $file, $parent, owner)
+}
+
+fn oneDriveEntryWith(
+    &drive CloudDrive,
+    $given own tree.Object,
+    $reference Option<own tree.Object>,
+    owner String
+) Result<CloudEntry, CloudError> {
+    var file = given
+    var entry = emptyCloudEntry()
+    const id = cloudText(&file, "id", true) else problem { return .Err($problem) }
+    if drive.appData && (id == "root" || id == drive.root) { return .Err(googleOutside()) }
+    const name = cloudText(&file, "name", false) else problem { return .Err($problem) }
+    entry.Id = text.Copy(id)
+    entry.Name = if name != "" { name } else { text.Copy(id) }
+    const folder = cloudMember(&file, "folder") else problem { return .Err($problem) }
+    entry.IsFolder = folder.IsSome()
+    const details = cloudMember(&file, "file") else problem { return .Err($problem) }
+    match details {
+        Some(found): {
+            var described = found
+            const kind = cloudText(&described, "mimeType", false) else problem { return .Err($problem) }
+            entry.ContentType = kind
+        }
+        None: {}
+    }
+    if entry.IsFolder {
+        entry.ContentType = "inode/directory"
+    } else {
+        if entry.ContentType == "" { entry.ContentType = CloudGuessType(entry.Name) }
+    }
+    entry.Size = cloudCount(&file, "size")
+    if entry.Size < -1 { return .Err(googleSizeProblem()) }
+    const modified = cloudText(&file, "lastModifiedDateTime", false) else problem { return .Err($problem) }
+    entry.Modified = cloudIsoTime(modified)
+    const tag = cloudText(&file, "eTag", false) else problem { return .Err($problem) }
+    entry.Etag = tag
+    var home = text.Copy(owner)
+    match reference {
+        Some(found): {
+            var parent = found
+            const parentId = cloudText(&parent, "id", drive.appData) else problem { return .Err($problem) }
+            if drive.appData && !drive.folders.Contains(parentId) { return .Err(googleOutside()) }
+            entry.ParentId = parentId
+            const known = cloudText(&parent, "driveId", false) else problem { return .Err($problem) }
+            if !drive.appData && known != "" { home = known }
+        }
+        None: {}
+    }
+    if !drive.appData && home != "" {
+        entry.Id = sharedItemId(home, id)
+        if entry.ParentId != "" { entry.ParentId = sharedItemId(home, entry.ParentId) }
+    }
+    .Ok($entry)
+}
+
+/// Finds the application folder of the account and keeps the drive inside it.
+fn oneDriveAppRoot(&drive CloudDrive) Result<void, CloudError> {
+    const base = text.Copy(drive.base)
+    const got = googleGet(&drive, base + "me/drive/special/approot") else problem { return .Err($problem) }
+    var answer = got
+    const root = cloudText(&answer, "id", true) else problem { return .Err($problem) }
+    const folder = json.TakeObject(&answer, "folder")
+    if root == "root" || !folder.IsSome() { return .Err(cloudProtocol(i18n.Tr("The account did not return an application folder"))) }
+    drive.folders.Append(text.Copy(root))
+    drive.root = root
+    .Ok
+}
+
+/// Reads every page of a list. When optional, an account that may not see the list has an empty one.
+fn oneDriveCollection(&drive CloudDrive, url String, optional bool, stop concurrent.Cancellation) Result<col.Vec<own tree.Object>, CloudError> {
+    var found = col.NewVec<own tree.Object>()
+    var seen = texts.NewList()
+    var next = text.Copy(url)
+    while next != "" {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const address = cloudNextPage(url, next) else problem { return .Err($problem) }
+        if seen.Contains(address) || seen.Len() >= 100 { return .Err(cloudRepeatedPage()) }
+        const reply = cloudSend(drive.account, "GET", address, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+        seen.Append(text.Copy(address))
+        const status = reply.Status
+        if optional && seen.Len() == 1 && (status == 400 || status == 403 || status == 404) { return .Ok($found) }
+        if !reply.Ok() { return .Err(cloudStatusError(status, "GET")) }
+        const parsed = cloudObjectOf(reply) else problem { return .Err($problem) }
+        var page = parsed
+        const listed = cloudObjects(&page, "value", i18n.Tr("The server returned invalid storage metadata")) else problem { return .Err($problem) }
+        var rows = listed
+        while rows.Len() > 0 {
+            const row = rows.RemoveAt(0)
+            found.Push($row)
+        }
+        const link = cloudText(&page, "@odata.nextLink", false) else problem { return .Err($problem) }
+        next = link
+    }
+    .Ok($found)
+}
+
+fn oneDriveLibraries(&drive CloudDrive, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+    var found = col.NewVec<CloudEntry>()
+    var seen = texts.NewList()
+    const base = text.Copy(drive.base)
+    const memberships = oneDriveCollection(&drive, base + "me/memberOf?$select=id,displayName", true, stop) else problem { return .Err($problem) }
+    var groups = memberships
+    while groups.Len() > 0 {
+        const taken = groups.RemoveAt(0)
+        var group = taken
+        const kind = cloudText(&group, "@odata.type", false) else problem { return .Err($problem) }
+        if kind != "#microsoft.graph.group" { continue }
+        const id = cloudText(&group, "id", true) else problem { return .Err($problem) }
+        const name = json.TakeText(&group, "displayName", "")
+        oneDriveAddLibraries(&drive, base + "groups/" + cloudEscape(id) + "/drives", name, &found, &seen, stop) else problem {
+            return .Err($problem)
+        }
+    }
+    const followed = oneDriveCollection(&drive, base + "me/followedSites", true, stop) else problem { return .Err($problem) }
+    var sites = followed
+    while sites.Len() > 0 {
+        const taken = sites.RemoveAt(0)
+        var site = taken
+        const id = cloudText(&site, "id", true) else problem { return .Err($problem) }
+        const name = cloudText(&site, "displayName", false) else problem { return .Err($problem) }
+        oneDriveAddLibraries(&drive, base + "sites/" + cloudEscape(id) + "/drives", name, &found, &seen, stop) else problem {
+            return .Err($problem)
+        }
+    }
+    .Ok($found)
+}
+
+fn libraryName(owner String, name String, fallback String) String {
+    if owner != "" { return if name != "" { owner + " - " + name } else { text.Copy(owner) } }
+    if name != "" { text.Copy(name) } else { text.Copy(fallback) }
+}
+
+fn oneDriveAddLibraries(
+    &drive CloudDrive,
+    url String,
+    owner String,
+    &found col.Vec<CloudEntry>,
+    &seen texts.List,
+    stop concurrent.Cancellation
+) Result<void, CloudError> {
+    const listed = oneDriveCollection(&drive, url, true, stop) else problem { return .Err($problem) }
+    var drives = listed
+    while drives.Len() > 0 {
+        const taken = drives.RemoveAt(0)
+        var row = taken
+        const id = cloudText(&row, "id", true) else problem { return .Err($problem) }
+        if seen.Contains(id) { continue }
+        seen.Append(text.Copy(id))
+        const reply = cloudSend(drive.account, "GET", drive.base + "drives/" + cloudEscape(id) + "/root", "", "", cloudNoHeaders()) else problem {
+            return .Err($problem)
+        }
+        if reply.Status == 403 || reply.Status == 404 { continue }
+        if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "GET")) }
+        const read = oneDriveEntryOf(&drive, reply, id) else problem { return .Err($problem) }
+        var folder = read
+        const name = cloudText(&row, "name", false) else problem { return .Err($problem) }
+        folder.Name = libraryName(owner, name, folder.Name)
+        folder.ParentId = oneDriveLibrariesId()
+        found.Push($folder)
+    }
+    .Ok
+}
+
+fn oneDriveEntryOf(&drive CloudDrive, reply AccountReply, owner String) Result<CloudEntry, CloudError> {
+    const file = cloudObjectOf(reply) else problem { return .Err($problem) }
+    oneDriveEntry(&drive, $file, owner)
+}
+
+fn oneDriveList(&drive CloudDrive, folder String, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+    if drive.appData { return oneDriveListAppData(&drive, folder, stop) }
+    if folder == oneDriveLibrariesId() { return oneDriveLibraries(&drive, stop) }
+    var url = drive.base + "me/drive/sharedWithMe?allowexternal=true"
+    if folder != cloudSharedId() {
+        const address = oneDriveUrl(&drive, folder) else problem { return .Err($problem) }
+        url = address + "/children?$top=200"
+    }
+    const owner = oneDriveOwner(&drive, folder) else problem { return .Err($problem) }
+    const listed = oneDriveCollection(&drive, url, false, stop) else problem { return .Err($problem) }
+    var files = listed
+    var ids = texts.NewList()
+    var found = col.NewVec<CloudEntry>()
+    while files.Len() > 0 {
+        const taken = files.RemoveAt(0)
+        const read = oneDriveEntry(&drive, $taken, owner) else problem { return .Err($problem) }
+        var entry = read
+        if ids.Contains(entry.Id) { continue }
+        ids.Append(text.Copy(entry.Id))
+        if entry.ParentId == "" || folder == cloudSharedId() { entry.ParentId = text.Copy(folder) }
+        found.Push($entry)
+    }
+    if folder == drive.root || (drive.personal != "" && folder == drive.personal) {
+        found.Push(cloudGroup(cloudSharedId(), i18n.Tr("Shared with Me"), drive.root))
+        found.Push(cloudGroup(oneDriveLibrariesId(), i18n.Tr("Company Libraries"), drive.root))
+    }
+    .Ok($found)
+}
+
+fn oneDriveListAppData(&drive CloudDrive, folder String, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+    match oneDriveFolderProblem(&drive, folder) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const address = oneDriveUrl(&drive, folder) else problem { return .Err($problem) }
+    const expected = address + "/children"
+    var next = expected + "?$top=200"
+    var pages = texts.NewList()
+    var ids = texts.NewList()
+    var found = col.NewVec<CloudEntry>()
+    while next != "" {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        if pages.Contains(next) { return .Err(cloudProtocol(i18n.Tr("The server repeated an application-data page"))) }
+        pages.Append(text.Copy(next))
+        const got = googleGet(&drive, next) else problem { return .Err($problem) }
+        var page = got
+        const listed = cloudObjects(&page, "value", i18n.Tr("The server returned an invalid file")) else problem { return .Err($problem) }
+        var files = listed
+        while files.Len() > 0 {
+            const taken = files.RemoveAt(0)
+            const read = oneDriveEntry(&drive, $taken, "") else problem { return .Err($problem) }
+            var entry = read
+            if ids.Contains(entry.Id) { return .Err(cloudProtocol(i18n.Tr("The server repeated an application-data file"))) }
+            ids.Append(text.Copy(entry.Id))
+            entry.ParentId = text.Copy(folder)
+            found.Push($entry)
+        }
+        const link = cloudText(&page, "@odata.nextLink", false) else problem { return .Err($problem) }
+        next = ""
+        if link != "" {
+            const following = cloudNextPage(expected, link) else problem { return .Err($problem) }
+            next = following
+        }
+    }
+    if stop.IsRequested() { return .Err(cloudStopped()) }
+    cloudRemember(&drive, found)
+    .Ok($found)
+}
+
+fn oneDriveStat(&drive CloudDrive, id String) Result<CloudEntry, CloudError> {
+    if !drive.appData && id == cloudSharedId() { return .Ok(cloudGroup(id, i18n.Tr("Shared with Me"), drive.root)) }
+    if !drive.appData && id == oneDriveLibrariesId() { return .Ok(cloudGroup(id, i18n.Tr("Company Libraries"), drive.root)) }
+    match oneDriveEntryProblem(&drive, id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, id) else problem { return .Err($problem) }
+    const owner = oneDriveOwner(&drive, id) else problem { return .Err($problem) }
+    const file = googleGet(&drive, url) else problem { return .Err($problem) }
+    const entry = oneDriveEntry(&drive, $file, owner) else problem { return .Err($problem) }
+    if !drive.appData && id == drive.root { drive.personal = text.Copy(entry.Id) }
+    .Ok($entry)
+}
+
+fn oneDriveContentUrl(&drive CloudDrive, entry CloudEntry) Result<String, CloudError> {
+    match oneDriveEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    .Ok(url + "/content")
+}
+
+fn oneDriveUpload(
+    &drive CloudDrive,
+    folder String,
+    name String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    match oneDriveFolderProblem(&drive, folder) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, folder) else problem { return .Err($problem) }
+    const owner = oneDriveOwner(&drive, folder) else problem { return .Err($problem) }
+    const uploaded = oneDriveSend(&drive, url + ":/" + cloudEscape(name) + ":", CloudGuessType(name), source, owner, stop, progress) else problem {
+        return .Err($problem)
+    }
+    if drive.appData && !drive.entries.Contains(uploaded.Id) { drive.entries.Append(text.Copy(uploaded.Id)) }
+    .Ok($uploaded)
+}
+
+fn oneDriveReplace(
+    &drive CloudDrive,
+    entry CloudEntry,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    match oneDriveEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    const owner = oneDriveOwner(&drive, entry.Id) else problem { return .Err($problem) }
+    oneDriveSend(&drive, url, cloudContentType(entry), source, owner, stop, progress)
+}
+
+fn oneDriveSend(
+    &drive CloudDrive,
+    target String,
+    kind String,
+    source String,
+    owner String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const size = cloudFileSize(source) else problem { return .Err($problem) }
+    if size <= cloudSimpleUploadLimit() {
+        const reply = CloudSendFile(drive.account, "PUT", target + "/content", kind, CloudUpload { Path = text.Copy(source) Offset = 0 Length = size },
+            cloudNoHeaders(), true, stop, progress) else problem { return .Err($problem) }
+        if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "PUT")) }
+        return oneDriveEntryOf(&drive, reply, owner)
+    }
+    const created = cloudSendOk(drive.account, "POST", target + "/createUploadSession", "application/json",
+        "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}", cloudNoHeaders()) else problem { return .Err($problem) }
+    const parsed = cloudObjectOf(created) else problem { return .Err($problem) }
+    var answer = parsed
+    const session = json.TakeText(&answer, "uploadUrl", "")
+    if session == "" { return .Err(cloudProtocol(i18n.Tr("The server did not start the upload"))) }
+    match oneDriveSendParts(&drive, session, source, size, owner, stop, progress) {
+        Ok(entry): .Ok($entry)
+        Err(problem): {
+            discard cloudSend(drive.account, "DELETE", session, "", "", cloudNoHeaders())
+            .Err($problem)
+        }
+    }
+}
+
+fn oneDriveSendParts(
+    &drive CloudDrive,
+    session String,
+    source String,
+    size i64,
+    owner String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    var offset i64 = 0
+    progress(0, size)
+    while offset < size {
+        const left = size - offset
+        const count = if left < cloudChunkSize() { left } else { cloudChunkSize() }
+        const before = offset
+        const reply = CloudSendFile(drive.account, "PUT", session, "application/octet-stream",
+            CloudUpload { Path = text.Copy(source) Offset = offset Length = count },
+            AccountHeaders("Content-Range", cloudRange(offset, count, size)), false, stop,
+            fn(done i64, total i64) void capture(progress, before, size) {
+                discard total
+                progress(before + done, size)
+            }) else problem { return .Err($problem) }
+        if reply.Status != 202 {
+            if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "PUT")) }
+            return oneDriveEntryOf(&drive, reply, owner)
+        }
+        offset += count
+    }
+    .Err(cloudProtocol(i18n.Tr("The server did not finish the upload")))
+}
+
+fn oneDriveRename(&drive CloudDrive, entry CloudEntry, name String) Result<CloudEntry, CloudError> {
+    match oneDriveEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    const owner = oneDriveOwner(&drive, entry.Id) else problem { return .Err($problem) }
+    const reply = cloudSendOk(drive.account, "PATCH", url, "application/json", googleMeta(name, "", ""), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    oneDriveEntryOf(&drive, reply, owner)
+}
+
+fn oneDriveMove(&drive CloudDrive, entry CloudEntry, folder String, name String) Result<CloudEntry, CloudError> {
+    match oneDriveEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    match oneDriveFolderProblem(&drive, folder) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const checked = oneDriveUrl(&drive, folder) else problem { return .Err($problem) }
+    discard checked
+    var parent = text.Copy(folder)
+    if folder == "root" {
+        const top = oneDriveStat(&drive, "root") else problem { return .Err($problem) }
+        parent = text.Copy(top.Id)
+    }
+    var home = ""
+    if text.StartsWith(parent, "drive:") {
+        const shared = sharedItemOf(parent) else problem { return .Err($problem) }
+        const known = oneDriveOwner(&drive, entry.Id) else problem { return .Err($problem) }
+        var from = known
+        if from == "" {
+            const read = oneDriveStat(&drive, entry.Id) else problem { return .Err($problem) }
+            const owner = oneDriveOwner(&drive, read.Id) else problem { return .Err($problem) }
+            from = owner
+        }
+        if from != shared.drive { return .Err(cloudError(.Unsupported, i18n.Tr("Moving files between drives is not supported"))) }
+        home = text.Copy(shared.drive)
+        parent = text.Copy(shared.item)
+    }
+    const url = oneDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    const owner = oneDriveOwner(&drive, entry.Id) else problem { return .Err($problem) }
+    const reply = cloudSendOk(drive.account, "PATCH", url, "application/json", oneDriveMoveBody(home, parent, name), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    const read = oneDriveEntryOf(&drive, reply, owner) else problem { return .Err($problem) }
+    var moved = read
+    if moved.ParentId == "" { moved.ParentId = text.Copy(folder) }
+    .Ok($moved)
+}
+
+fn oneDriveMoveBody(home String, parent String, name String) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("parentReference")
+    writer.BeginObject()
+    if home != "" {
+        writer.SetMemberName("driveId")
+        writer.AddStringValue(home)
+    }
+    writer.SetMemberName("id")
+    writer.AddStringValue(parent)
+    writer.EndObject()
+    if name != "" {
+        writer.SetMemberName("name")
+        writer.AddStringValue(name)
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn oneDriveQuota(&drive CloudDrive) Result<Option<CloudQuota>, CloudError> {
+    const base = text.Copy(drive.base)
+    const got = googleGet(&drive, base + "me/drive") else problem { return .Err($problem) }
+    var answer = got
+    const taken = json.TakeObject(&answer, "quota") else { return .Ok(.None) }
+    var numbers = taken
+    const used = cloudCount(&numbers, "used")
+    .Ok(.Some(CloudQuota { Used = if used > 0 { used } else { 0 } Total = cloudCount(&numbers, "total") }))
+}
+
+fn oneDriveDelete(&drive CloudDrive, entry CloudEntry) Result<void, CloudError> {
+    match oneDriveEntryProblem(&drive, entry.Id) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    cloudDeleteAt(&drive, url)
+}
+
+fn oneDriveCreateFolder(&drive CloudDrive, parent String, name String) Result<CloudEntry, CloudError> {
+    match oneDriveFolderProblem(&drive, parent) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    const url = oneDriveUrl(&drive, parent) else problem { return .Err($problem) }
+    const owner = oneDriveOwner(&drive, parent) else problem { return .Err($problem) }
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("name")
+    writer.AddStringValue(name)
+    writer.SetMemberName("folder")
+    writer.BeginObject()
+    writer.EndObject()
+    writer.SetMemberName("@microsoft.graph.conflictBehavior")
+    writer.AddStringValue("rename")
+    writer.EndObject()
+    const reply = cloudSendOk(drive.account, "POST", url + "/children", "application/json", writer.Text(), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    const created = oneDriveEntryOf(&drive, reply, owner) else problem { return .Err($problem) }
+    if drive.appData {
+        if !created.IsFolder { return .Err(cloudProtocol(i18n.Tr("The server did not create a directory"))) }
+        cloudLearn(&drive, created)
+    }
+    .Ok($created)
+}

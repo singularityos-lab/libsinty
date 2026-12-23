@@ -1,0 +1,581 @@
+package sinty.services
+
+import reals
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.i18n
+import sinty.system
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+struct cloudStep {
+    folder String
+    name String
+}
+
+struct cloudDialogState {
+    drives col.Vec<CloudDrive>
+    drive Option<CloudDrive>
+    trail col.Vec<cloudStep>
+    shown col.Vec<CloudEntry>
+    done bool
+    visit u64
+}
+
+/// The window that opens a file from an online account or saves one there.
+struct cloudFileDialog {
+    dialog sinty.AppDialog
+    accounts sit.ListBox
+    files sit.ListBox
+    stack sit.Stack
+    status sinty.StatusPage
+    location sit.Label
+    up sit.Button
+    primary sit.Button
+    name sit.Entry
+    spinner sit.Spinner
+    ring sinty.CircularProgress
+    save bool
+    source String
+    kinds texts.List
+    state cells.Cell<cloudDialogState>
+    stop cells.Cell<concurrent.CancellationSource>
+    finished sinty.Callback<Option<CloudFile>>
+
+    fn Clone(self) cloudFileDialog {
+        cloudFileDialog {
+            dialog = self.dialog accounts = self.accounts files = self.files stack = self.stack status = self.status
+            location = self.location up = self.up primary = self.primary name = self.name spinner = self.spinner ring = self.ring
+            save = self.save source = text.Copy(self.source) kinds = self.kinds.Copy() state = self.state.Clone() stop = self.stop.Clone()
+            finished = self.finished.Clone()
+        }
+    }
+
+    fn drive(self) Option<CloudDrive> {
+        cells.Read<cloudDialogState, Option<CloudDrive>>(self.state, fn(held cloudDialogState) Option<CloudDrive> { cloudHeldDrive(held.drive) })
+    }
+
+    fn folder(self) String {
+        cells.Read<cloudDialogState, String>(self.state, fn(held cloudDialogState) String {
+            var folder = ""
+            held.trail.Visit(held.trail.Len() - 1, fn(step cloudStep) void capture(&folder) { folder = text.Copy(step.folder) })
+            folder
+        })
+    }
+
+    fn showStatus(self, icon String, title String, description String) void {
+        self.status.SetIconName(icon)
+        self.status.SetTitle(title)
+        self.status.SetDescription(description)
+        self.stack.SetVisibleChildName("status")
+    }
+
+    fn loadAccounts(self) void {
+        const window = self.Clone()
+        sinty.AccountsManagerDefault().Load(fn() void capture($window) {
+            const ready = window.Clone()
+            CloudMountsDefault().Refresh(fn() void capture($ready) { ready.listAccounts() })
+        })
+    }
+
+    fn listAccounts(self) void {
+        const manager = sinty.AccountsManagerDefault()
+        const accounts = manager.GetAccountsFor(.Files)
+        var ids = texts.NewList()
+        accounts.Each(fn(index i32, account sinty.Account) void capture(&ids) {
+            discard index
+            ids.Append(account.Id())
+        })
+        const window = self.Clone()
+        discard sinty.RunForResult<col.Vec<CloudDrive>>(fn() col.Vec<CloudDrive> capture($ids) {
+            var drives = col.NewVec<CloudDrive>()
+            var index = 0
+            while index < ids.Len() {
+                match CloudDriveForAccount(ids.At(index)) {
+                    Some(drive): drives.Push($drive)
+                    None: {}
+                }
+                index += 1
+            }
+            drives
+        }, fn($drives col.Vec<CloudDrive>) void capture($window) { window.showAccounts($drives) })
+    }
+
+    fn showAccounts(self, $drives col.Vec<CloudDrive>) void {
+        const manager = sinty.AccountsManagerDefault()
+        var index = 0
+        while index < drives.Len() {
+            const drive = col.At(drives, index)
+            index += 1
+            const account = manager.GetAccount(drive.AccountId) else { continue }
+            const row = sit.NewListBoxRow()
+            const box = sit.NewBox(.Horizontal, 8)
+            box.SetMarginTop(6)
+            box.SetMarginBottom(6)
+            box.SetMarginStart(6)
+            box.Append(sit.NewImageFromIconName(account.SymbolicIconName()))
+            const label = sit.NewLabel(account.DisplayName())
+            label.SetXalign(0.0)
+            label.SetEllipsize(.End)
+            box.Append(label)
+            row.SetChild(box)
+            row.SetTooltipText(account.ProviderName())
+            self.accounts.Append(row)
+        }
+        if drives.Len() == 0 {
+            const available = manager.Available()
+            self.showStatus(if available { "singularity-account-generic" } else { "dialog-warning" }, i18n.Tr("No Online Accounts With Files"),
+                if available { i18n.Tr("Add a Nextcloud, ownCloud, Google, Microsoft or WebDAV account in Settings, Online Accounts.") } else {
+                    i18n.Tr("The online accounts service is not available.")
+                })
+            return
+        }
+        var pending Option<col.Vec<CloudDrive>> = .Some($drives)
+        self.state.Edit(fn(&held cloudDialogState) void capture(&pending) {
+            const taken = replace pending with .None else { return }
+            held.drives = taken
+        })
+        const first = self.accounts.GetRowAtIndex(0) else { return }
+        self.accounts.SelectRow(first)
+    }
+
+    fn chooseAccount(self, index i32) void {
+        const chosen = cells.Read<cloudDialogState, Option<CloudDrive>>(self.state, fn(held cloudDialogState) Option<CloudDrive> capture(index) {
+            if index < 0 || index >= held.drives.Len() { return .None }
+            .Some(col.At(held.drives, index))
+        }) else { return }
+        const mounted = CloudMountsDefault().ForAccount(chosen.AccountId)
+        const drive = match mounted {
+            Some(mount): CloudDriveForMount(chosen.AccountId, mount.Path)
+            None: chosen.Clone()
+        }
+        var name = ""
+        match sinty.AccountsManagerDefault().GetAccount(chosen.AccountId) {
+            Some(account): { name = account.DisplayName() }
+            None: {}
+        }
+        const top = drive.RootId()
+        self.state.Edit(fn(&held cloudDialogState) void capture(drive, top, name) {
+            held.drive = .Some(drive.Clone())
+            held.trail.Clear()
+            held.trail.Push(cloudStep { folder = text.Copy(top) name = text.Copy(name) })
+        })
+        self.loadFolder()
+    }
+
+    fn goUp(self) void {
+        const moved = cells.Change<cloudDialogState, bool>(self.state, fn(&held cloudDialogState) bool {
+            if held.trail.Len() <= 1 { return false }
+            discard held.trail.Pop()
+            true
+        })
+        if moved { self.loadFolder() }
+    }
+
+    fn wanted(self, entry CloudEntry) bool {
+        if entry.IsFolder || self.kinds.Len() == 0 { return true }
+        var index = 0
+        while index < self.kinds.Len() {
+            const kind = self.kinds.At(index)
+            if kind == entry.ContentType || gio.ContentTypeIsA(entry.ContentType, kind) { return true }
+            index += 1
+        }
+        false
+    }
+
+    fn loadFolder(self) void {
+        const drive = self.drive() else { return }
+        const folder = self.folder()
+        const visit = cells.Change<cloudDialogState, u64>(self.state, fn(&held cloudDialogState) u64 {
+            held.shown.Clear()
+            held.visit += 1
+            held.visit
+        })
+        const names = cells.Read<cloudDialogState, texts.List>(self.state, fn(held cloudDialogState) texts.List {
+            var names = texts.NewList()
+            held.trail.Each(fn(index i32, step cloudStep) void capture(&names) {
+                discard index
+                names.Append(text.Copy(step.name))
+            })
+            names
+        })
+        self.up.SetSensitive(names.Len() > 1)
+        self.location.SetLabel(texts.Join(names, " / "))
+        self.spinner.SetSpinning(true)
+        self.files.RemoveAll()
+        self.updatePrimary()
+        const token = cells.Read<concurrent.CancellationSource, concurrent.Cancellation>(self.stop, fn(held concurrent.CancellationSource) concurrent.Cancellation { held.Token() })
+        const window = self.Clone()
+        discard RunOnCloud<Result<col.Vec<CloudEntry>, CloudError>>(drive, fn(&used CloudDrive) Result<col.Vec<CloudEntry>, CloudError> capture($folder, $token) {
+            used.List(folder, token)
+        }, fn(used CloudDrive, $answer Result<col.Vec<CloudEntry>, CloudError>) void capture($window, visit) { window.showFolder(used, $answer, visit) })
+    }
+
+    fn showFolder(self, used CloudDrive, $answer Result<col.Vec<CloudEntry>, CloudError>, visit u64) void {
+        const current = cells.Change<cloudDialogState, bool>(self.state, fn(&held cloudDialogState) bool capture(used, visit) {
+            if held.visit != visit || held.done { return false }
+            held.drive = .Some(used.Clone())
+            true
+        })
+        if !current {
+            discard answer
+            return
+        }
+        match answer {
+            Ok(found): self.fillFolder($found)
+            Err(problem): { if !problem.Stopped() { self.showStatus("network-error", i18n.Tr("Could Not Open This Folder"), problem.Message) } }
+        }
+        self.spinner.SetSpinning(false)
+        self.updatePrimary()
+    }
+
+    fn fillFolder(self, $found col.Vec<CloudEntry>) void {
+        var entries = found
+        entries.Sort(fn(first CloudEntry, second CloudEntry) i32 {
+            if first.IsFolder != second.IsFolder { return if first.IsFolder { -1 } else { 1 } }
+            system.Collate(first.Name, second.Name)
+        })
+        var index = 0
+        while index < entries.Len() {
+            const entry = col.At(entries, index)
+            index += 1
+            if !self.wanted(entry) { continue }
+            self.files.Append(cloudEntryRow(entry))
+            self.state.Edit(fn(&held cloudDialogState) void capture(entry) { held.shown.Push(entry.Clone()) })
+        }
+        const empty = cells.Read<cloudDialogState, bool>(self.state, fn(held cloudDialogState) bool { held.shown.Len() == 0 })
+        if empty {
+            self.showStatus("folder", i18n.Tr("Empty Folder"), if self.save { i18n.Tr("Save here or go back to choose another folder.") } else {
+                i18n.Tr("There are no files here that this app can open.")
+            })
+            return
+        }
+        self.stack.SetVisibleChildName("files")
+    }
+
+    fn entryAt(self, index i32) Option<CloudEntry> {
+        cells.Read<cloudDialogState, Option<CloudEntry>>(self.state, fn(held cloudDialogState) Option<CloudEntry> capture(index) {
+            if index < 0 || index >= held.shown.Len() { return .None }
+            .Some(col.At(held.shown, index))
+        })
+    }
+
+    fn activate(self, index i32) void {
+        const entry = self.entryAt(index) else { return }
+        if entry.IsFolder {
+            self.state.Edit(fn(&held cloudDialogState) void capture(entry) {
+                held.trail.Push(cloudStep { folder = text.Copy(entry.Id) name = text.Copy(entry.Name) })
+            })
+            self.loadFolder()
+            return
+        }
+        if self.save { self.name.SetText(entry.Name) } else { self.accept() }
+    }
+
+    fn selected(self) Option<CloudEntry> {
+        const row = self.files.GetSelectedRow() else { return .None }
+        self.entryAt(row.GetIndex())
+    }
+
+    fn updatePrimary(self) void {
+        if self.spinner.GetSpinning() || !self.drive().IsSome() {
+            self.primary.SetSensitive(false)
+            return
+        }
+        if self.save {
+            const name = texts.Trim(self.name.GetText())
+            self.primary.SetSensitive(name != "" && !text.Contains(name, "/"))
+            return
+        }
+        const entry = self.selected() else {
+            self.primary.SetSensitive(false)
+            return
+        }
+        self.primary.SetSensitive(!entry.IsFolder)
+    }
+
+    fn showTransfer(self, done i64, total i64) void {
+        if total <= 0 { return }
+        const reached = reals.Of(done) / reals.Of(total)
+        const fraction = if reached > 1.0 { 1.0 } else { reached }
+        self.ring.SetColor(sinty.CurrentAccentHex())
+        self.ring.SetFraction(fraction)
+        const percent = i64.From(fraction * 100.0) else { 0 }
+        self.ring.Widget.SetTooltipText(gio.StrdupPrintf(if self.save { i18n.Tr("%d%% uploaded") } else { i18n.Tr("%d%% downloaded") }, [gio.PrintfD(percent)]))
+        self.ring.Widget.SetVisible(true)
+        self.spinner.SetVisible(false)
+    }
+
+    fn hideTransfer(self) void {
+        self.ring.Widget.SetVisible(false)
+        self.spinner.SetVisible(true)
+    }
+
+    fn accept(self) void {
+        self.primary.SetSensitive(false)
+        self.spinner.SetSpinning(true)
+        const drive = self.drive() else { return }
+        if self.save {
+            self.upload(drive)
+            return
+        }
+        const entry = self.selected() else { return }
+        if entry.IsFolder { return }
+        if drive.IsMounted() {
+            self.finish(CloudFile { AccountId = text.Copy(drive.AccountId) Local = text.Copy(entry.Id) Entry = entry.Clone() })
+            return
+        }
+        const token = cells.Read<concurrent.CancellationSource, concurrent.Cancellation>(self.stop, fn(held concurrent.CancellationSource) concurrent.Cancellation { held.Token() })
+        const window = self.Clone()
+        const shower = self.Clone()
+        const progress = sinty.NewWorkerProgress(fn(done i64, total i64) void capture($shower) { shower.showTransfer(done, total) })
+        const reporter = progress.Clone()
+        discard RunOnCloud<Result<CloudFile, CloudError>>(drive, fn(&used CloudDrive) Result<CloudFile, CloudError> capture($entry, $token, $reporter) {
+            DownloadCloudFile(&used, entry, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) })
+        }, fn(used CloudDrive, $answer Result<CloudFile, CloudError>) void capture($window, $progress) {
+            progress.Close()
+            discard used.IsMounted()
+            window.accepted($answer, i18n.Tr("Could Not Open the File"))
+        })
+    }
+
+    fn upload(self, drive CloudDrive) void {
+        const folder = self.folder()
+        const name = texts.Trim(self.name.GetText())
+        const source = text.Copy(self.source)
+        const token = cells.Read<concurrent.CancellationSource, concurrent.Cancellation>(self.stop, fn(held concurrent.CancellationSource) concurrent.Cancellation { held.Token() })
+        const window = self.Clone()
+        const shower = self.Clone()
+        const progress = sinty.NewWorkerProgress(fn(done i64, total i64) void capture($shower) { shower.showTransfer(done, total) })
+        const reporter = progress.Clone()
+        discard RunOnCloud<Result<CloudFile, CloudError>>(drive, fn(&used CloudDrive) Result<CloudFile, CloudError> capture($folder, $name, $source, $token, $reporter) {
+            const sent = used.Upload(folder, name, source, token, fn(done i64, total i64) void capture(reporter) { reporter.Report(done, total) }) else problem { return .Err($problem) }
+            var entry = sent
+            if entry.ParentId == "" { entry.ParentId = text.Copy(folder) }
+            if used.IsMounted() { return .Ok(CloudFile { AccountId = text.Copy(used.AccountId) Local = text.Copy(entry.Id) Entry = $entry }) }
+            DownloadCloudFile(&used, entry, token, fn(done i64, total i64) void {
+                discard done
+                discard total
+            })
+        }, fn(used CloudDrive, $answer Result<CloudFile, CloudError>) void capture($window, $progress) {
+            progress.Close()
+            discard used.IsMounted()
+            window.accepted($answer, i18n.Tr("Could Not Save the File"))
+        })
+    }
+
+    fn accepted(self, $answer Result<CloudFile, CloudError>, title String) void {
+        if cells.Read<cloudDialogState, bool>(self.state, fn(held cloudDialogState) bool { held.done }) {
+            discard answer
+            return
+        }
+        match answer {
+            Ok(file): self.finish(file)
+            Err(problem): {
+                self.hideTransfer()
+                self.spinner.SetSpinning(false)
+                self.showStatus("network-error", title, problem.Message)
+                if self.save { self.updatePrimary() }
+            }
+        }
+    }
+
+    fn leave(self) bool {
+        cells.Change<cloudDialogState, bool>(self.state, fn(&held cloudDialogState) bool {
+            const first = !held.done
+            held.done = true
+            first
+        })
+    }
+
+    fn finish(self, file CloudFile) void {
+        if self.leave() { self.finished.Call(.Some(file.Clone())) }
+        self.dialog.CloseDialog()
+    }
+
+    fn closed(self) void {
+        self.stop.With(fn(held concurrent.CancellationSource) void { held.Cancel() })
+        if self.leave() { self.finished.Call(.None) }
+    }
+}
+
+fn cloudHeldDrive(held Option<CloudDrive>) Option<CloudDrive> {
+    match held {
+        Some(drive): .Some(drive.Clone())
+        None: .None
+    }
+}
+
+fn cloudDescribe(entry CloudEntry) String {
+    var when = ""
+    if entry.Modified != 0 {
+        match gio.NewDateTimeFromUnixLocal(entry.Modified) {
+            Some(moment): {
+                const spelled = moment.Format("%x") else { "" }
+                when = spelled
+            }
+            None: {}
+        }
+    }
+    if entry.IsFolder || entry.Size < 0 { return when }
+    const count = u64.From(entry.Size) else { 0 }
+    const size = gio.FormatSize(count)
+    if when != "" { size + ", " + when } else { size }
+}
+
+fn cloudEntryRow(entry CloudEntry) sit.ListBoxRow {
+    const row = sit.NewListBoxRow()
+    const box = sit.NewBox(.Horizontal, 10)
+    box.SetMarginTop(6)
+    box.SetMarginBottom(6)
+    box.SetMarginStart(8)
+    box.SetMarginEnd(8)
+    const icon = sit.NewImageFromGicon(entry.Icon())
+    icon.SetPixelSize(32)
+    box.Append(icon)
+    const words = sit.NewBox(.Vertical, 2)
+    const name = sit.NewLabel(entry.Name)
+    name.SetXalign(0.0)
+    name.SetEllipsize(.Middle)
+    words.Append(name)
+    const details = cloudDescribe(entry)
+    if details != "" {
+        const sub = sit.NewLabel(details)
+        sub.SetXalign(0.0)
+        sub.AddCssClass("dim-label")
+        sub.AddCssClass("caption")
+        words.Append(sub)
+    }
+    box.Append(words)
+    row.SetChild(box)
+    row
+}
+
+/// Asks for a file in an online account and gives its downloaded copy, or nothing when the person cancels. Kinds
+/// holds the media types to show besides folders; an empty list shows every file.
+fn OpenCloudFile(parent sit.IsWindow, kinds texts.List, $done fn(Option<CloudFile>) void) void {
+    showCloudDialog(parent, false, kinds, "", "", $done)
+}
+
+/// Asks where in an online account a local file goes, uploads it and gives the uploaded file, or nothing when the
+/// person cancels. Later saves can call SaveBack on the result.
+fn SaveCloudFile(parent sit.IsWindow, source String, suggested String, $done fn(Option<CloudFile>) void) void {
+    showCloudDialog(parent, true, texts.NewList(), source, suggested, $done)
+}
+
+fn showCloudDialog(parent sit.IsWindow, save bool, kinds texts.List, source String, suggested String, $done fn(Option<CloudFile>) void) void {
+    const dialog = sinty.NewAppDialog(parent, if save { i18n.Tr("Save to Online Account") } else { i18n.Tr("Open from Online Account") }, 760, true)
+    dialog.SetShowCloseButton(false)
+    dialog.Window.SetDefaultSize(760, 520)
+    const body = sit.NewBox(.Horizontal, 0)
+    body.SetVexpand(true)
+    const accounts = sit.NewListBox()
+    accounts.AddCssClass("navigation-sidebar")
+    accounts.SetSelectionMode(.Single)
+    accounts.SetSizeRequest(200, -1)
+    const accountsScroll = sit.NewScrolledWindow()
+    accountsScroll.SetPolicy(.Never, .Automatic)
+    accountsScroll.SetChild(accounts)
+    body.Append(accountsScroll)
+    const right = sit.NewBox(.Vertical, 6)
+    right.SetHexpand(true)
+    right.SetMarginStart(12)
+    right.SetMarginEnd(12)
+    const path = sit.NewBox(.Horizontal, 6)
+    const up = sit.NewButtonFromIconName("go-up-symbolic")
+    up.AddCssClass("flat")
+    up.SetTooltipText(i18n.Tr("Parent Folder"))
+    up.SetSensitive(false)
+    path.Append(up)
+    const location = sit.NewLabel("")
+    location.SetXalign(0.0)
+    location.SetHexpand(true)
+    location.SetEllipsize(.Start)
+    location.AddCssClass("heading")
+    path.Append(location)
+    const spinner = sit.NewSpinner()
+    path.Append(spinner)
+    const ring = sinty.NewCircularProgress(22)
+    ring.Widget.SetVisible(false)
+    path.Append(ring.Widget)
+    right.Append(path)
+    const files = sit.NewListBox()
+    files.AddCssClass("boxed-list")
+    files.SetSelectionMode(.Single)
+    const filesScroll = sit.NewScrolledWindow()
+    filesScroll.SetVexpand(true)
+    filesScroll.SetPolicy(.Never, .Automatic)
+    filesScroll.SetChild(files)
+    const status = sinty.NewStatusPage("", "", "")
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    discard stack.AddNamed(filesScroll, "files")
+    discard stack.AddNamed(status.Root, "status")
+    stack.SetVexpand(true)
+    right.Append(stack)
+    body.Append(right)
+    dialog.Content.Append(body)
+    const footer = sit.NewBox(.Horizontal, 12)
+    footer.SetMarginTop(12)
+    footer.SetMarginBottom(16)
+    footer.SetMarginStart(16)
+    footer.SetMarginEnd(16)
+    const name = sit.NewEntry()
+    name.SetHexpand(true)
+    name.SetPlaceholderText(i18n.Tr("File name"))
+    name.SetText(suggested)
+    name.SetVisible(save)
+    const spacer = sit.NewBox(.Horizontal, 0)
+    spacer.SetHexpand(!save)
+    const cancel = dialog.AddCancelButton(i18n.Tr("Cancel"))
+    cancel.AddCssClass("pill")
+    cancel.SetSizeRequest(120, -1)
+    const primary = sit.NewButtonWithLabel(if save { i18n.Tr("Save") } else { i18n.Tr("Open") })
+    primary.AddCssClass("pill")
+    primary.AddCssClass("suggested-action")
+    primary.SetSizeRequest(120, -1)
+    primary.SetSensitive(false)
+    footer.Append(cancel)
+    footer.Append(name)
+    footer.Append(spacer)
+    footer.Append(primary)
+    dialog.Content.Append(footer)
+    const window = cloudFileDialog {
+        dialog = dialog accounts = accounts files = files stack = stack status = status location = location up = up primary = primary
+        name = name spinner = spinner ring = ring save = save source = text.Copy(source) kinds = kinds.Copy()
+        state = cells.NewCell<cloudDialogState>(cloudDialogState {
+            drives = col.NewVec<CloudDrive>() drive = .None trail = col.NewVec<cloudStep>() shown = col.NewVec<CloudEntry>() done = false visit = 0
+        })
+        stop = cells.NewCell<concurrent.CancellationSource>(concurrent.NewCancellationSource()) finished = sinty.NewCallback<Option<CloudFile>>($done)
+    }
+    connectCloudDialog(window)
+    dialog.OpenDialog()
+    window.loadAccounts()
+}
+
+fn connectCloudDialog(window cloudFileDialog) void {
+    const chosen = window.Clone()
+    discard window.accounts.OnRowSelected(fn(row sit.ListBoxRow) void capture($chosen) { chosen.chooseAccount(row.GetIndex()) })
+    const opened = window.Clone()
+    discard window.files.OnRowActivated(fn(row sit.ListBoxRow) void capture($opened) { opened.activate(row.GetIndex()) })
+    const marked = window.Clone()
+    discard window.files.OnSelectedRowsChanged(fn() void capture($marked) { marked.updatePrimary() })
+    const above = window.Clone()
+    discard window.up.OnClicked(fn() void capture($above) { above.goUp() })
+    const typed = window.Clone()
+    discard window.name.OnChanged(fn() void capture($typed) { typed.updatePrimary() })
+    const entered = window.Clone()
+    discard window.name.OnActivate(fn() void capture($entered) { if entered.primary.GetSensitive() { entered.accept() } })
+    const pressed = window.Clone()
+    discard window.primary.OnClicked(fn() void capture($pressed) { pressed.accept() })
+    const gone = window.Clone()
+    discard window.dialog.Window.OnCloseRequest(fn() bool capture($gone) {
+        gone.closed()
+        false
+    })
+}

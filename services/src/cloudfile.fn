@@ -1,0 +1,130 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as json
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.json as tree
+import std.text
+import texts
+
+/// A file of an online account opened with OpenCloudFile: a local working copy and where it came from, so saving
+/// can upload it again. The origin is written beside the working copy, so an app that only keeps the local path
+/// finds it again with CloudFileFor.
+struct CloudFile implements col.Cloner<CloudFile> {
+    /// Identifier of the account.
+    AccountId String
+    /// The entry on the server.
+    Entry CloudEntry
+    /// Local working copy.
+    Local String
+
+    fn Clone(self) CloudFile {
+        CloudFile { AccountId = text.Copy(self.AccountId) Entry = self.Entry.Clone() Local = text.Copy(self.Local) }
+    }
+
+    fn writeOrigin(self) void {
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("account")
+        writer.AddStringValue(self.AccountId)
+        writer.SetMemberName("id")
+        writer.AddStringValue(self.Entry.Id)
+        writer.SetMemberName("parent")
+        writer.AddStringValue(self.Entry.ParentId)
+        writer.SetMemberName("name")
+        writer.AddStringValue(self.Entry.Name)
+        writer.SetMemberName("type")
+        writer.AddStringValue(self.Entry.ContentType)
+        writer.SetMemberName("export")
+        writer.AddStringValue(self.Entry.ExportType)
+        writer.EndObject()
+        match gio.FileSetContents(cloudOriginFile(self.Local), bytes.FromText(writer.Text())) {
+            Ok: {}
+            Err(problem): gio.Warning("Singularity.Accounts", "accounts: " + problem.Message)
+        }
+    }
+
+    /// Uploads the working copy over the file on the server and gives the entry the server has now. Documents that
+    /// only exist in the provider's own format go up as a new file beside the original. Blocks: call it from a worker.
+    fn SaveBack(self, stop concurrent.Cancellation) Result<CloudFile, CloudError> {
+        const found = CloudDriveForAccount(self.AccountId) else {
+            return .Err(cloudError(.NotFound, i18n.Tr("The online account of this file is no longer available")))
+        }
+        var drive = found
+        const quiet = fn(done i64, total i64) void {
+            discard done
+            discard total
+        }
+        var saved = self.Clone()
+        if self.Entry.ExportType != "" {
+            const folder = if self.Entry.ParentId != "" { text.Copy(self.Entry.ParentId) } else { drive.RootId() }
+            const entry = drive.Upload(folder, self.Entry.Name, self.Local, stop, quiet) else problem { return .Err($problem) }
+            saved.Entry = entry
+        } else {
+            const entry = drive.Replace(self.Entry, self.Local, stop, quiet) else problem { return .Err($problem) }
+            saved.Entry = entry
+        }
+        saved.writeOrigin()
+        .Ok($saved)
+    }
+}
+
+/// Directory of the local working copies of an account.
+fn CloudCacheDirectory(account String) String { gio.BuildFilename(gio.BuildFilename(gio.XdgUserCacheDir(), "singularity/cloud-files"), account) }
+
+fn cloudOriginFile(local String) String { gio.BuildFilename(gio.PathDirname(local), "." + gio.PathBasename(local) + ".origin") }
+
+/// The origin of a working copy opened from an online account, or nothing for an ordinary local file.
+fn CloudFileFor(local String) Option<CloudFile> {
+    if local == "" { return .None }
+    const read = gio.FileGetContents(cloudOriginFile(local)) else { return .None }
+    const spelled = read.Text() else { return .None }
+    const parsed = tree.Parse(spelled) else { return .None }
+    match parsed {
+        Object(found): {
+            var origin = found
+            const account = json.TakeText(&origin, "account", "")
+            var entry = emptyCloudEntry()
+            entry.Id = json.TakeText(&origin, "id", "")
+            entry.ParentId = json.TakeText(&origin, "parent", "")
+            entry.Name = json.TakeText(&origin, "name", "")
+            entry.ContentType = json.TakeText(&origin, "type", "")
+            entry.ExportType = json.TakeText(&origin, "export", "")
+            if account == "" || entry.Id == "" { return .None }
+            .Some(CloudFile { AccountId = account Entry = $entry Local = text.Copy(local) })
+        }
+        _: .None
+    }
+}
+
+/// Downloads an entry into a fresh working copy. Blocks: call it from a worker.
+fn DownloadCloudFile(&drive CloudDrive, entry CloudEntry, stop concurrent.Cancellation, progress fn(i64, i64) void) Result<CloudFile, CloudError> {
+    const mark = texts.Slice(gio.ComputeChecksumForString(.Sha1, entry.Id), 0, 16)
+    const folder = gio.BuildFilename(CloudCacheDirectory(drive.AccountId), mark)
+    discard gio.MkdirWithParents(folder, 448)
+    const local = gio.BuildFilename(folder, entry.Name)
+    drive.Download(entry, local, stop, progress) else problem { return .Err($problem) }
+    const file = CloudFile { AccountId = text.Copy(drive.AccountId) Entry = entry.Clone() Local = local }
+    file.writeOrigin()
+    .Ok(file)
+}
+
+/// Uploads a local path when it is the working copy of an online file. Gives false for an ordinary file.
+fn SyncCloudFileBack(local String, $done fn(bool, Option<CloudError>) void) void {
+    const file = CloudFileFor(local) else {
+        done(false, .None)
+        return
+    }
+    discard sinty.RunForResult<Result<CloudFile, CloudError>>(fn() Result<CloudFile, CloudError> capture($file) {
+        file.SaveBack(concurrent.NewCancellationSource().Token())
+    }, fn($answer Result<CloudFile, CloudError>) void capture($done) {
+        match answer {
+            Ok(_): done(true, .None)
+            Err(problem): done(false, .Some($problem))
+        }
+    })
+}

@@ -1,0 +1,125 @@
+package sinty.services
+
+import linux
+import sinty.collections as col
+import sinty.i18n
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.fs
+import std.text
+
+fn mountedError(path String, reason String) CloudError {
+    cloudError(.Other, gio.StrdupPrintf(i18n.Tr("%s: %s"), [gio.PrintfS(gio.PathBasename(path)), gio.PrintfS(reason)]))
+}
+
+fn mountedErrno(path String) CloudError {
+    const code = gio.CurrentErrno()
+    var problem = mountedError(path, gio.ErrorStringForErrno(code))
+    if code == 2 { problem.Kind = .NotFound }
+    if code == 17 { problem.Kind = .Exists }
+    if code == 1 || code == 13 { problem.Kind = .NotAllowed }
+    problem
+}
+
+fn mountedStat(path String) Result<CloudEntry, CloudError> {
+    const info = gio.Stat(path) else code {
+        var problem = mountedError(path, gio.ErrorStringForErrno(code))
+        if code == 2 { problem.Kind = .NotFound }
+        return .Err($problem)
+    }
+    var entry = emptyCloudEntry()
+    entry.Id = text.Copy(path)
+    entry.ParentId = if path == "/" { "" } else { gio.PathDirname(path) }
+    entry.Name = gio.PathBasename(path)
+    entry.IsFolder = (info.Mode & 61440) == 16384
+    if entry.IsFolder {
+        entry.ContentType = "inode/directory"
+    } else {
+        const size = i64.From(info.Size) else { -1 }
+        entry.Size = size
+        entry.ContentType = CloudGuessType(entry.Name)
+    }
+    entry.Modified = info.Mtime
+    entry.Etag = format.I64(info.Mtime) + ":" + format.U64(u64.From(info.MtimeNsec / 1000))
+    .Ok($entry)
+}
+
+fn mountedList(folder String) Result<col.Vec<CloudEntry>, CloudError> {
+    const opened = fs.OpenDir(folder) else { return .Err(mountedErrno(folder)) }
+    var directory = opened
+    var found = col.NewVec<CloudEntry>()
+    while true {
+        const next = directory.Next() else { break }
+        const name = next else { break }
+        if name == "." || name == ".." { continue }
+        const entry = mountedStat(gio.BuildFilename(folder, name)) else { continue }
+        found.Push($entry)
+    }
+    .Ok($found)
+}
+
+fn mountedRead(
+    entry CloudEntry,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void,
+    sink fn(bytes.Bytes) Result<void, String>
+) Result<void, CloudError> {
+    const opened = linux.OpenToRead(entry.Id) else problem { return .Err(mountedError(entry.Id, linux.Describe(problem))) }
+    const result = mountedPieces(entry, opened, stop, progress, sink)
+    linux.CloseDescriptor(opened)
+    result
+}
+
+fn mountedPieces(
+    entry CloudEntry,
+    descriptor i32,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void,
+    sink fn(bytes.Bytes) Result<void, String>
+) Result<void, CloudError> {
+    var done i64 = 0
+    progress(0, entry.Size)
+    while true {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        const piece = linux.ReadSome(descriptor, 131072) else problem { return .Err(mountedError(entry.Id, linux.Describe(problem))) }
+        const length = piece.Len() else { return .Err(mountedErrno(entry.Id)) }
+        if length == 0 { return .Ok }
+        sink(piece) else problem { return .Err(mountedError(entry.Id, problem)) }
+        const size = i64.From(length) else { 0 }
+        done += size
+        progress(done, entry.Size)
+    }
+    .Ok
+}
+
+fn mountedCopy(source String, target String, stop concurrent.Cancellation, progress fn(i64, i64) void) Result<CloudEntry, CloudError> {
+    gio.FileCopyWatched(source, target, gio.FileCopyFlagsOverwrite(), stop, progress) else problem {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        return .Err(cloudError(.Other, problem.Message))
+    }
+    mountedStat(target)
+}
+
+fn mountedMove(entry CloudEntry, folder String, name String) Result<CloudEntry, CloudError> {
+    const target = gio.BuildFilename(folder, name)
+    const source = concurrent.NewCancellationSource()
+    gio.FileMove(entry.Id, target, gio.FileCopyFlagsNone(), source.Token(), fn(done i64, total i64) void {
+        discard done
+        discard total
+    }) else problem { return .Err(cloudError(.Other, problem.Message)) }
+    mountedStat(target)
+}
+
+fn mountedDelete(entry CloudEntry) Result<void, CloudError> {
+    const failed = if entry.IsFolder { gio.Rmdir(entry.Id) != 0 } else { gio.Unlink(entry.Id) != 0 }
+    if failed { return .Err(mountedErrno(entry.Id)) }
+    .Ok
+}
+
+fn mountedCreateFolder(parent String, name String) Result<CloudEntry, CloudError> {
+    const path = gio.BuildFilename(parent, name)
+    if gio.Mkdir(path, 511) != 0 { return .Err(mountedErrno(path)) }
+    mountedStat(path)
+}

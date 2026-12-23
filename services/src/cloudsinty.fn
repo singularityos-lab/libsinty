@@ -1,0 +1,194 @@
+package sinty.services
+
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as json
+import std.concurrent
+import std.json as tree
+import std.text
+import texts
+
+fn sintyCloudPath(id String) Result<String, CloudError> {
+    const parts = texts.Split(id, 47)
+    var kept = texts.NewList()
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "" || part == "." { continue }
+        if part == ".." || text.Contains(part, "\\") || text.Contains(part, "\r") || text.Contains(part, "\n") {
+            return .Err(cloudError(.Invalid, cloudFill(i18n.Tr("Invalid path %s"), id)))
+        }
+        kept.Append(text.Copy(part))
+    }
+    .Ok("/" + texts.Join(kept, "/"))
+}
+
+fn sintyCloudParent(id String) String {
+    const slash = u64.From(cloudLastSlash(id)) else { return "/" }
+    if slash > 0 { texts.Slice(id, 0, slash) } else { "/" }
+}
+
+fn sintyCloudName(id String) String {
+    const slash = u64.From(cloudLastSlash(id)) else { return text.Copy(id) }
+    texts.Slice(id, slash + 1, text.ByteLen(id))
+}
+
+fn sintyCloudChild(folder String, name String) Result<String, CloudError> {
+    if name == "" || text.Contains(name, "/") { return .Err(cloudError(.Invalid, cloudFill(i18n.Tr("Invalid name %s"), name))) }
+    sintyCloudPath(folder + "/" + name)
+}
+
+fn sintyCloudUrl(&drive CloudDrive, api String, id String) Result<String, CloudError> {
+    const path = sintyCloudPath(id) else problem { return .Err($problem) }
+    const parts = texts.Split(texts.Slice(path, 1, text.ByteLen(path)), 47)
+    var escaped = texts.NewList()
+    var index = 0
+    while index < parts.Len() {
+        escaped.Append(cloudEscape(parts.At(index)))
+        index += 1
+    }
+    .Ok(drive.base + "/api/v1/" + api + "/" + texts.Join(escaped, "/"))
+}
+
+fn sintyCloudEntry(&item tree.Object, id String) Result<CloudEntry, CloudError> {
+    var entry = emptyCloudEntry()
+    entry.Id = text.Copy(id)
+    if id != "/" {
+        entry.ParentId = sintyCloudParent(id)
+        entry.Name = sintyCloudName(id)
+    }
+    entry.IsFolder = json.TakeBool(&item, "dir", false)
+    const size = cloudCount(&item, "size")
+    entry.Size = if entry.IsFolder { -1 } else { size }
+    const modified = cloudText(&item, "modified", false) else problem { return .Err($problem) }
+    entry.Modified = cloudIsoTime(modified)
+    const tag = cloudText(&item, "etag", false) else problem { return .Err($problem) }
+    entry.Etag = tag
+    if entry.IsFolder { return .Ok($entry) }
+    if entry.Etag != "" {
+        match cloudStrongTag(entry.Etag) {
+            Some(problem): { return .Err(problem) }
+            None: {}
+        }
+    }
+    entry.ContentType = CloudGuessType(entry.Name)
+    .Ok($entry)
+}
+
+fn sintyCloudGet(&drive CloudDrive, api String, id String) Result<own tree.Object, CloudError> {
+    const url = sintyCloudUrl(&drive, api, id) else problem { return .Err($problem) }
+    googleGet(&drive, url)
+}
+
+fn sintyCloudList(&drive CloudDrive, asked String) Result<col.Vec<CloudEntry>, CloudError> {
+    const folder = sintyCloudPath(asked) else problem { return .Err($problem) }
+    const got = sintyCloudGet(&drive, "files", folder) else problem { return .Err($problem) }
+    var answer = got
+    const listed = cloudObjects(&answer, "entries", i18n.Tr("The server sent an invalid folder listing")) else problem { return .Err($problem) }
+    var rows = listed
+    var found = col.NewVec<CloudEntry>()
+    while rows.Len() > 0 {
+        const taken = rows.RemoveAt(0)
+        var row = taken
+        const name = cloudText(&row, "name", true) else problem { return .Err($problem) }
+        const id = sintyCloudChild(folder, name) else problem { return .Err($problem) }
+        const entry = sintyCloudEntry(&row, id) else problem { return .Err($problem) }
+        found.Push($entry)
+    }
+    .Ok($found)
+}
+
+fn sintyCloudStat(&drive CloudDrive, asked String) Result<CloudEntry, CloudError> {
+    const id = sintyCloudPath(asked) else problem { return .Err($problem) }
+    const got = sintyCloudGet(&drive, "info", id) else problem { return .Err($problem) }
+    var answer = got
+    sintyCloudEntry(&answer, id)
+}
+
+/// Sends the content of a file; expected guards the replacement with a version tag when it is not empty.
+fn sintyCloudPut(
+    &drive CloudDrive,
+    id String,
+    source String,
+    expected String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const size = cloudFileSize(source) else problem { return .Err($problem) }
+    const url = sintyCloudUrl(&drive, "files", id) else problem { return .Err($problem) }
+    const headers = if expected != "" { AccountHeaders("If-Match", expected) } else { cloudNoHeaders() }
+    const reply = CloudSendFile(drive.account, "PUT", url, "application/octet-stream", CloudUpload { Path = text.Copy(source) Offset = 0 Length = size },
+        headers, true, stop, progress) else problem { return .Err($problem) }
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, if expected != "" { "Conditional replacement" } else { "Upload" })) }
+    const parsed = cloudObjectOf(reply) else problem { return .Err($problem) }
+    var answer = parsed
+    const path = sintyCloudPath(id) else problem { return .Err($problem) }
+    const entry = sintyCloudEntry(&answer, path) else problem { return .Err($problem) }
+    if entry.Etag == "" { return .Err(cloudProtocol(i18n.Tr("The server did not acknowledge the upload with an entity tag"))) }
+    .Ok($entry)
+}
+
+fn sintyCloudUpload(
+    &drive CloudDrive,
+    folder String,
+    name String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const id = sintyCloudChild(folder, name) else problem { return .Err($problem) }
+    sintyCloudPut(&drive, id, source, "", stop, progress)
+}
+
+fn sintyCloudMoveTo(&drive CloudDrive, entry CloudEntry, target String) Result<CloudEntry, CloudError> {
+    const from = sintyCloudPath(entry.Id) else problem { return .Err($problem) }
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("from")
+    writer.AddStringValue(from)
+    writer.SetMemberName("to")
+    writer.AddStringValue(target)
+    writer.EndObject()
+    const reply = cloudSendOk(drive.account, "POST", drive.base + "/api/v1/move", "application/json", writer.Text(), cloudNoHeaders()) else problem {
+        return .Err($problem)
+    }
+    discard reply.Status
+    sintyCloudStat(&drive, target)
+}
+
+fn sintyCloudRename(&drive CloudDrive, entry CloudEntry, name String) Result<CloudEntry, CloudError> {
+    const from = sintyCloudPath(entry.Id) else problem { return .Err($problem) }
+    sintyCloudMove(&drive, entry, sintyCloudParent(from), name)
+}
+
+fn sintyCloudMove(&drive CloudDrive, entry CloudEntry, folder String, name String) Result<CloudEntry, CloudError> {
+    const target = sintyCloudChild(folder, name) else problem { return .Err($problem) }
+    sintyCloudMoveTo(&drive, entry, target)
+}
+
+fn sintyCloudDelete(&drive CloudDrive, entry CloudEntry) Result<void, CloudError> {
+    const path = sintyCloudPath(entry.Id) else problem { return .Err($problem) }
+    if path == "/" { return .Err(cloudError(.Invalid, i18n.Tr("The top folder cannot be deleted"))) }
+    const url = sintyCloudUrl(&drive, "files", path) else problem { return .Err($problem) }
+    const reply = cloudSendOk(drive.account, "DELETE", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+    discard reply.Status
+    .Ok
+}
+
+fn sintyCloudCreateFolder(&drive CloudDrive, parent String, name String) Result<CloudEntry, CloudError> {
+    const id = sintyCloudChild(parent, name) else problem { return .Err($problem) }
+    const url = sintyCloudUrl(&drive, "folders", id) else problem { return .Err($problem) }
+    const reply = cloudSendOk(drive.account, "POST", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+    discard reply.Status
+    sintyCloudStat(&drive, id)
+}
+
+fn sintyCloudQuota(&drive CloudDrive) Result<Option<CloudQuota>, CloudError> {
+    const base = text.Copy(drive.base)
+    const got = googleGet(&drive, base + "/api/v1/me") else problem { return .Err($problem) }
+    var answer = got
+    const used = cloudCount(&answer, "used")
+    const total = cloudCount(&answer, "quota")
+    .Ok(.Some(CloudQuota { Used = if used > 0 { used } else { 0 } Total = if total > 0 { total } else { -1 } }))
+}

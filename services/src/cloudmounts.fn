@@ -1,0 +1,302 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// The files of one online account shown as a real folder. Every program can use the folder like any other.
+struct CloudMount implements col.Cloner<CloudMount> {
+    AccountId String
+    /// Account name, also the name of the folder.
+    Name String
+    /// Folder to show to the user, ~/Cloud/NAME.
+    Path String
+    /// Where the drive is mounted; Path is a link to it.
+    Mountpoint String
+    /// Provider identifier, such as "google".
+    Provider String
+    ProviderName String
+    IconName String
+    /// "online", "syncing", "offline" or "attention".
+    Status String
+    /// Files saved locally and not uploaded yet.
+    Pending u32
+    /// Bytes used on the server, or -1 when unknown.
+    Used i64
+    /// Storage size on the server, or -1 when unknown.
+    Total i64
+    /// True when Link can make sharing links for this drive.
+    CanShare bool
+    /// Bytes moved so far by the running transfers.
+    Transferred i64
+    /// Total size of the running transfers, or 0 when there are none.
+    TransferSize i64
+
+    fn Clone(self) CloudMount {
+        CloudMount {
+            AccountId = text.Copy(self.AccountId)
+            Name = text.Copy(self.Name)
+            Path = text.Copy(self.Path)
+            Mountpoint = text.Copy(self.Mountpoint)
+            Provider = text.Copy(self.Provider)
+            ProviderName = text.Copy(self.ProviderName)
+            IconName = text.Copy(self.IconName)
+            Status = text.Copy(self.Status)
+            Pending = self.Pending
+            Used = self.Used
+            Total = self.Total
+            CanShare = self.CanShare
+            Transferred = self.Transferred
+            TransferSize = self.TransferSize
+        }
+    }
+
+    /// Symbolic glyph of the provider, for sidebar rows.
+    fn SymbolicIconName(self) String { self.IconName + "-symbolic" }
+
+    /// Tells whether a path is the drive folder or inside it.
+    fn Contains(self, path String) bool { cloudUnder(path, self.Path) || cloudUnder(path, self.Mountpoint) }
+}
+
+fn cloudUnder(path String, root String) bool { root != "" && (path == root || text.StartsWith(path, root + "/")) }
+
+struct cloudMountsState {
+    list col.Vec<CloudMount>
+    available bool
+    loaded bool
+    watched bool
+    serial u64
+    changed sinty.Handlers
+}
+
+@threadlocal
+var cloudMounts cloudMountsState = cloudMountsState {
+    list = col.NewVec<CloudMount>() available = false loaded = false watched = false serial = 0 changed = sinty.NewHandlers()
+}
+
+fn cloudBus() String { "dev.sinty.CloudMount" }
+
+fn cloudObject() String { "/dev/sinty/CloudMount" }
+
+fn cloudNumber(values sinty.Variant, key String, fallback i64) i64 {
+    const found = values.Lookup(key) else { return fallback }
+    if found.Is("x") { found.Int64() } else { fallback }
+}
+
+/// Reads a drive from the dictionary the mount service lists.
+fn ParseCloudMount(values sinty.Variant) CloudMount {
+    const icon = values.LookupText("icon", "")
+    const pending = match values.Lookup("pending") {
+        Some(found): { if found.Is("u") { found.Uint32() } else { 0 } }
+        None: 0
+    }
+    CloudMount {
+        AccountId = values.LookupText("account-id", "")
+        Name = values.LookupText("name", "")
+        Path = values.LookupText("path", "")
+        Mountpoint = values.LookupText("mountpoint", "")
+        Provider = values.LookupText("provider", "")
+        ProviderName = values.LookupText("provider-name", "")
+        IconName = if icon == "" { "singularity-account-generic" } else { icon }
+        Status = values.LookupText("status", "")
+        Pending = pending
+        Used = cloudNumber(values, "used", -1)
+        Total = cloudNumber(values, "total", -1)
+        CanShare = values.LookupBool("can-share", false)
+        Transferred = cloudNumber(values, "transferred", 0)
+        TransferSize = cloudNumber(values, "transfer-size", 0)
+    }
+}
+
+fn cloudMountsEmit() void {
+    const handlers = cloudMounts.Edit(fn(&state cloudMountsState) sinty.HandlerBatch { state.changed.Take() })
+    handlers.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(handlers)
+    cloudMounts.Edit(fn(&state cloudMountsState) void capture(&restored) {
+        const back = replace restored with .None
+        const found = back else { return }
+        state.changed.Restore($found)
+    })
+}
+
+fn cloudMountsWatch(bus sinty.Bus) void {
+    const first = cloudMounts.Edit(fn(&state cloudMountsState) bool {
+        const before = state.watched
+        state.watched = true
+        !before
+    })
+    if !first return
+    discard bus.Subscribe(cloudBus(), cloudBus(), "MountsChanged", cloudObject(), "", fn(sender String, values sinty.Variant) void {
+        discard sender
+        discard values.Len()
+        CloudMountsDefault().Refresh(fn() void {})
+    })
+    discard bus.WatchName(cloudBus(), fn(present bool) void {
+        const loaded = cloudMounts.Edit(fn(&state cloudMountsState) bool { state.loaded })
+        if present {
+            if loaded { CloudMountsDefault().Refresh(fn() void {}) }
+            return
+        }
+        const known = cloudMounts.Edit(fn(&state cloudMountsState) bool {
+            const had = state.available || !state.list.IsEmpty()
+            state.list = col.NewVec<CloudMount>()
+            state.available = false
+            had
+        })
+        if known { cloudMountsEmit() }
+    })
+}
+
+/// Online account drives mounted as folders by the cloud mount service. Each account with its Files capability switched on
+/// appears as ~/Cloud/NAME; files are downloaded when opened and uploaded when closed.
+struct CloudMounts {
+    /// False when the service is not installed or not running.
+    fn Available(self) bool { cloudMounts.Edit(fn(&state cloudMountsState) bool { state.available }) }
+
+    /// The mounted drives.
+    fn Mounts(self) col.Vec<CloudMount> {
+        cloudMounts.Edit(fn(&state cloudMountsState) col.Vec<CloudMount> { col.CloneVec(state.list) })
+    }
+
+    /// Runs handler after a drive was mounted, unmounted or changed status; the id is for Disconnect.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        cloudMounts.Edit(fn(&state cloudMountsState) i32 capture(&pending) {
+            const added = replace pending with .None
+            const found = added else { return -1 }
+            state.changed.Add($found)
+        })
+    }
+
+    fn Disconnect(self, id i32) void {
+        cloudMounts.Edit(fn(&state cloudMountsState) void capture(id) { state.changed.Remove(id) })
+    }
+
+    /// Loads the list once, starting the service when it is installed; the list follows the service afterwards.
+    fn Load(self) void {
+        const loaded = cloudMounts.Edit(fn(&state cloudMountsState) bool {
+            const before = state.loaded
+            state.loaded = true
+            before
+        })
+        if !loaded { self.Refresh(fn() void {}) }
+    }
+
+    /// Reloads the list from the service.
+    fn Refresh(self, $done fn() void) void {
+        const serial = cloudMounts.Edit(fn(&state cloudMountsState) u64 {
+            state.serial += 1
+            state.serial
+        })
+        const bus = sinty.SessionBus() else {
+            done()
+            return
+        }
+        cloudMountsWatch(bus)
+        bus.CallWith(cloudBus(), cloudObject(), cloudBus(), "ListMounts", sinty.VariantTuple0(), 0, 25000,
+            fn(reply Option<sinty.Variant>, problem String) void capture(serial, $done) {
+                discard problem
+                const fresh = cloudMounts.Edit(fn(&state cloudMountsState) bool capture(serial) { state.serial == serial })
+                if fresh { cloudMountsStore(reply) }
+                done()
+            })
+    }
+
+    /// The drive of an account, when it is mounted.
+    fn ForAccount(self, id String) Option<CloudMount> { cloudFind(self.Mounts(), fn(drive CloudMount) bool capture(id) { text.Equal(drive.AccountId, id) }) }
+
+    /// The drive a local path belongs to.
+    fn ForPath(self, path String) Option<CloudMount> { cloudFind(self.Mounts(), fn(drive CloudMount) bool capture(path) { drive.Contains(path) }) }
+
+    /// Mounts the drive of an account again after Unmount; done receives the problem, or "".
+    fn Mount(self, id String, $done fn(String) void) void { cloudMountsDo("Mount", id, $done) }
+
+    /// Unmounts a drive until Mount is called or the session starts again. Changes not uploaded yet are uploaded next time.
+    fn Unmount(self, id String, $done fn(String) void) void { cloudMountsDo("Unmount", id, $done) }
+
+    /// Keeps files, or every file of folders, downloaded so that they open without a connection, or lets the cache drop them.
+    fn SetKeepOffline(self, paths texts.List, keep bool, $done fn(String) void) void {
+        const bus = sinty.SessionBus() else {
+            done("no session bus")
+            return
+        }
+        bus.CallWith(cloudBus(), cloudObject(), cloudBus(), "SetKeepOffline",
+            sinty.VariantTuple2(sinty.VariantStrings(paths), sinty.VariantBool(keep)), 0, 25000,
+            fn(reply Option<sinty.Variant>, problem String) void capture($done) { done(if reply.IsSome() { "" } else { text.Copy(problem) }) })
+    }
+
+    /// Makes a sharing link for a file of a drive; done receives the link and the problem, one of them empty.
+    fn Link(self, path String, $done fn(String, String) void) void {
+        const bus = sinty.SessionBus() else {
+            done("", "no session bus")
+            return
+        }
+        bus.CallWith(cloudBus(), cloudObject(), cloudBus(), "GetLink", sinty.VariantTuple1(sinty.VariantText(path)), 0, 25000,
+            fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+                match reply {
+                    Some(found): done(found.At(0).Text(), "")
+                    None: done("", problem)
+                }
+            })
+    }
+}
+
+fn cloudMountsStore(reply Option<sinty.Variant>) void {
+    var list = col.NewVec<CloudMount>()
+    match reply {
+        Some(found): {
+            const rows = found.At(0)
+            var index = 0
+            while index < rows.Len() {
+                list.Push(ParseCloudMount(rows.At(index)))
+                index += 1
+            }
+        }
+        None: {}
+    }
+    const available = reply.IsSome()
+    var pending = list
+    cloudMounts.Edit(fn(&state cloudMountsState) void capture(&pending, available) {
+        state.list = replace pending with col.NewVec<CloudMount>()
+        state.available = available
+    })
+    cloudMountsEmit()
+}
+
+fn cloudFind(list col.Vec<CloudMount>, wanted fn(CloudMount) bool) Option<CloudMount> {
+    var index = 0
+    while index < list.Len() {
+        const drive = col.At(list, index)
+        if wanted(drive) return .Some(drive)
+        index += 1
+    }
+    .None
+}
+
+fn cloudMountsDo(method String, id String, $done fn(String) void) void {
+    const bus = sinty.SessionBus() else {
+        done("no session bus")
+        return
+    }
+    const heard = sinty.NewCallback<String>($done)
+    bus.CallWith(cloudBus(), cloudObject(), cloudBus(), method, sinty.VariantTuple1(sinty.VariantText(id)), 0, 25000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($heard) {
+            if !reply.IsSome() {
+                heard.Call(problem)
+                return
+            }
+            const finished = heard.Clone()
+            CloudMountsDefault().Refresh(fn() void capture($finished) { finished.Call("") })
+        })
+}
+
+/// Tells whether a file or folder of a drive is kept offline.
+fn IsKeptOffline(path String) bool {
+    const value = gio.FileXattrUser(path, "singularity.offline") else { return false }
+    value == "1"
+}
+
+fn CloudMountsDefault() CloudMounts { CloudMounts {} }

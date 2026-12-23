@@ -1,0 +1,625 @@
+package sinty.services
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.json as tree
+import std.text
+import texts
+
+fn cloudChunkSize() i64 { 10485760 }
+
+fn cloudSimpleUploadLimit() i64 { 4194304 }
+
+/// A file or folder in the storage of an online account.
+struct CloudEntry implements col.Cloner<CloudEntry> {
+    /// Identifier inside the drive: a path for WebDAV, an opaque id otherwise.
+    Id String
+    /// Identifier of the parent folder, or an empty text when unknown.
+    ParentId String
+    /// File name.
+    Name String
+    /// True for folders.
+    IsFolder bool
+    /// Size in bytes, or -1 when unknown.
+    Size i64
+    /// Last modification in seconds since 1970, or 0 when unknown.
+    Modified i64
+    /// Media type, or an empty text.
+    ContentType String
+    /// Version tag, or an empty text.
+    Etag String
+    /// Media type a document of the provider's own format is exported to when downloaded, or an empty text.
+    ExportType String
+
+    fn Clone(self) CloudEntry {
+        CloudEntry {
+            Id = text.Copy(self.Id) ParentId = text.Copy(self.ParentId) Name = text.Copy(self.Name) IsFolder = self.IsFolder
+            Size = self.Size Modified = self.Modified ContentType = text.Copy(self.ContentType) Etag = text.Copy(self.Etag)
+            ExportType = text.Copy(self.ExportType)
+        }
+    }
+
+    fn kind(self) String {
+        if self.ContentType != "" { return text.Copy(self.ContentType) }
+        guessedMime(self.Name)
+    }
+
+    /// Icon for the content type, with the generic fallbacks of the type.
+    fn Icon(self) gio.Icon {
+        if self.IsFolder { return .Themed(gio.NewThemedIcon("folder")) }
+        gio.ContentTypeGetIcon(self.kind())
+    }
+
+    /// Themed icon name of the content type.
+    fn IconName(self) String {
+        if self.IsFolder { return "folder" }
+        match gio.ContentTypeGetIcon(self.kind()) {
+            Themed(icon): {
+                const names = icon.Names()
+                if names.Len() > 0 { col.TextAt(names, 0) } else { "text-x-generic" }
+            }
+            _: "text-x-generic"
+        }
+    }
+}
+
+fn emptyCloudEntry() CloudEntry {
+    CloudEntry { Id = "" ParentId = "" Name = "" IsFolder = false Size = -1 Modified = 0 ContentType = "" Etag = "" ExportType = "" }
+}
+
+fn cloudGroup(id String, name String, parent String) CloudEntry {
+    var entry = emptyCloudEntry()
+    entry.Id = text.Copy(id)
+    entry.Name = text.Copy(name)
+    entry.IsFolder = true
+    entry.ContentType = "inode/directory"
+    entry.ParentId = text.Copy(parent)
+    entry
+}
+
+/// Storage used in an online account.
+struct CloudQuota {
+    /// Bytes in use.
+    Used i64
+    /// Bytes the account can hold, or -1 when unlimited or unknown.
+    Total i64
+
+    /// Bytes still free, or -1 when unknown.
+    fn Free(self) i64 {
+        if self.Total < 0 { return -1 }
+        if self.Total > self.Used { self.Total - self.Used } else { 0 }
+    }
+}
+
+enum cloudKind {
+    WebDav
+    Google
+    OneDrive
+    Sinty
+    Mounted
+    Shared
+}
+
+/// The files of an online account behind one interface: WebDAV (Nextcloud, ownCloud, any other server), Google
+/// Drive, OneDrive, Sinty Cloud, or a drive that is mounted as a folder.
+///
+/// The operations block: run them on a worker, for example with RunOnCloud. The value remembers what the listings
+/// taught it, so keep using the one RunOnCloud gives back.
+struct CloudDrive implements col.Cloner<CloudDrive> {
+    /// Identifier of the account.
+    AccountId String
+    kind cloudKind
+    account sinty.Variant
+    base String
+    uploads String
+    root String
+    appData bool
+    folders texts.List
+    entries texts.List
+    shared col.Map<String>
+    personal String
+    ui Option<sit.UiDispatcher>
+
+    fn Clone(self) CloudDrive {
+        var shared = col.NewMap<String>()
+        self.shared.Each(fn(key String, value String) void capture(&shared) { shared.Set(key, text.Copy(value)) })
+        CloudDrive {
+            AccountId = text.Copy(self.AccountId) kind = self.kind account = self.account.Copy() base = text.Copy(self.base)
+            uploads = text.Copy(self.uploads) root = text.Copy(self.root) appData = self.appData folders = self.folders.Copy()
+            entries = self.entries.Copy() shared = shared personal = text.Copy(self.personal)
+            ui = sinty.CopyDispatcher(self.ui)
+        }
+    }
+
+    /// Identifier of the top folder.
+    fn RootId(self) String { text.Copy(self.root) }
+
+    /// Tells whether the drive is a folder where the account is mounted.
+    fn IsMounted(self) bool { self.kind == .Mounted }
+
+    /// Lists a folder.
+    fn List(&self, folder String, stop concurrent.Cancellation) Result<col.Vec<CloudEntry>, CloudError> {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        match self.kind {
+            WebDav: davDriveList(&self, folder)
+            Google: googleList(&self, folder, stop)
+            OneDrive: oneDriveList(&self, folder, stop)
+            Sinty: sintyCloudList(&self, folder)
+            Mounted: mountedList(folder)
+            Shared: sharedList(self, folder)
+        }
+    }
+
+    /// Reads one entry.
+    fn Stat(&self, id String, stop concurrent.Cancellation) Result<CloudEntry, CloudError> {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        match self.kind {
+            WebDav: davDriveStat(&self, id)
+            Google: googleStat(&self, id)
+            OneDrive: oneDriveStat(&self, id)
+            Sinty: sintyCloudStat(&self, id)
+            Mounted: mountedStat(id)
+            Shared: sharedStat(self, id)
+        }
+    }
+
+    /// Gives the content of a file to sink a piece at a time, without keeping it in memory.
+    fn DownloadTo(
+        &self,
+        entry CloudEntry,
+        stop concurrent.Cancellation,
+        progress fn(i64, i64) void,
+        sink fn(bytes.Bytes) Result<void, String>
+    ) Result<void, CloudError> {
+        if self.kind == .Mounted { return mountedRead(entry, stop, progress, sink) }
+        if self.kind == .Shared { return sharedRead(self, entry, stop, progress, sink) }
+        const url = self.contentUrl(entry) else problem { return .Err($problem) }
+        const size i64 = if entry.ExportType != "" { 0 - 1 } else { entry.Size }
+        CloudReceive(self.account, url, size, stop, progress, sink)
+    }
+
+    fn contentUrl(&self, entry CloudEntry) Result<String, CloudError> {
+        match self.kind {
+            WebDav: davDriveUrl(&self, entry.Id)
+            Google: googleContentUrl(&self, entry)
+            OneDrive: oneDriveContentUrl(&self, entry)
+            Sinty: {
+                if entry.IsFolder { return .Err(cloudError(.Invalid, cloudFill(i18n.Tr("%s is a folder"), entry.Name))) }
+                sintyCloudUrl(&self, "files", entry.Id)
+            }
+            Mounted: .Ok(text.Copy(entry.Id))
+            Shared: .Ok(text.Copy(entry.Id))
+        }
+    }
+
+    /// Downloads a file to a local path; a file already there is only replaced once the download is complete.
+    fn Download(
+        &self,
+        entry CloudEntry,
+        destination String,
+        stop concurrent.Cancellation,
+        progress fn(i64, i64) void
+    ) Result<void, CloudError> {
+        if self.kind == .Shared { return sharedDownload(self, entry, destination, stop, progress) }
+        const step = destination + ".part-" + texts.Slice(gio.UuidStringRandom(), 0, 8)
+        const flags = linux.WriteOnlyFlag() | linux.CreateFlag() | linux.TruncateFlag()
+        const output = linux.OpenFile(step, flags, 384) else problem {
+            return .Err(cloudError(.Other, gio.StrdupPrintf(i18n.Tr("%s cannot be written: %s"), [gio.PrintfS(destination), gio.PrintfS(linux.Describe(problem))])))
+        }
+        const done = self.DownloadTo(entry, stop, progress, fn(piece bytes.Bytes) Result<void, String> capture(output) {
+            linux.WriteAll(output, piece) else problem { return .Err(linux.Describe(problem)) }
+            .Ok
+        })
+        linux.CloseDescriptor(output)
+        match done {
+            Ok: {}
+            Err(problem): {
+                discard gio.Unlink(step)
+                return .Err($problem)
+            }
+        }
+        discard gio.Chmod(step, cloudFileMode(destination))
+        if gio.Rename(step, destination) != 0 {
+            const reason = gio.ErrorStringForErrno(gio.CurrentErrno())
+            discard gio.Unlink(step)
+            return .Err(cloudError(.Other, gio.StrdupPrintf(i18n.Tr("%s cannot be written: %s"), [gio.PrintfS(destination), gio.PrintfS(reason)])))
+        }
+        .Ok
+    }
+
+    /// Uploads a local file into a folder, replacing a file with the same name. Large files go up in parts.
+    fn Upload(
+        &self,
+        folder String,
+        name String,
+        source String,
+        stop concurrent.Cancellation,
+        progress fn(i64, i64) void
+    ) Result<CloudEntry, CloudError> {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        match self.kind {
+            WebDav: davDriveUpload(&self, folder, name, source, stop, progress)
+            Google: googleUpload(&self, folder, name, source, stop, progress)
+            OneDrive: oneDriveUpload(&self, folder, name, source, stop, progress)
+            Sinty: sintyCloudUpload(&self, folder, name, source, stop, progress)
+            Mounted: mountedCopy(source, gio.BuildFilename(folder, name), stop, progress)
+            Shared: sharedUpload(self, folder, name, source, stop, progress)
+        }
+    }
+
+    /// Replaces the content of a file.
+    fn Replace(
+        &self,
+        entry CloudEntry,
+        source String,
+        stop concurrent.Cancellation,
+        progress fn(i64, i64) void
+    ) Result<CloudEntry, CloudError> {
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        match self.kind {
+            WebDav: davDriveReplace(&self, entry, source, stop, progress)
+            Google: googleReplace(&self, entry, source, stop, progress)
+            OneDrive: oneDriveReplace(&self, entry, source, stop, progress)
+            Sinty: {
+                if entry.IsFolder { return .Err(cloudFolderReplaced()) }
+                sintyCloudPut(&self, entry.Id, source, "", stop, progress)
+            }
+            Mounted: mountedCopy(source, entry.Id, stop, progress)
+            Shared: sharedPut(self, entry.Id, source, true, stop, progress)
+        }
+    }
+
+    /// Replaces the content of a file only while the server still has the version tag expected.
+    fn ReplaceIfMatch(
+        &self,
+        entry CloudEntry,
+        source String,
+        expected String,
+        stop concurrent.Cancellation,
+        progress fn(i64, i64) void
+    ) Result<CloudEntry, CloudError> {
+        match cloudStrongTag(expected) {
+            Some(problem): { return .Err(problem) }
+            None: {}
+        }
+        if stop.IsRequested() { return .Err(cloudStopped()) }
+        match self.kind {
+            WebDav: davDriveReplaceIfMatch(&self, entry, source, expected, stop, progress)
+            Sinty: {
+                if entry.IsFolder { return .Err(cloudFolderReplaced()) }
+                sintyCloudPut(&self, entry.Id, source, expected, stop, progress)
+            }
+            _: .Err(cloudError(.Unsupported, i18n.Tr("This provider does not support an atomic conditional replacement")))
+        }
+    }
+
+    /// Renames a file or folder.
+    fn Rename(&self, entry CloudEntry, name String) Result<CloudEntry, CloudError> {
+        match self.kind {
+            WebDav: davDriveMove(&self, entry, davParent(entry.Id), name)
+            Google: googleRename(&self, entry, name)
+            OneDrive: oneDriveRename(&self, entry, name)
+            Sinty: sintyCloudRename(&self, entry, name)
+            Mounted: mountedMove(entry, gio.PathDirname(entry.Id), name)
+            Shared: .Err(sharedOwnerOnly(self))
+        }
+    }
+
+    /// Moves a file or folder into another folder; an empty name keeps the one it has.
+    fn Move(&self, entry CloudEntry, folder String, name String) Result<CloudEntry, CloudError> {
+        const wanted = if name != "" { text.Copy(name) } else { text.Copy(entry.Name) }
+        match self.kind {
+            WebDav: davDriveMove(&self, entry, folder, wanted)
+            Google: googleMove(&self, entry, folder, name)
+            OneDrive: oneDriveMove(&self, entry, folder, name)
+            Sinty: sintyCloudMove(&self, entry, folder, wanted)
+            Mounted: mountedMove(entry, folder, wanted)
+            Shared: .Err(sharedOwnerOnly(self))
+        }
+    }
+
+    /// Deletes a file or folder.
+    fn Delete(&self, entry CloudEntry) Result<void, CloudError> {
+        match self.kind {
+            WebDav: davDriveDelete(&self, entry)
+            Google: googleDelete(&self, entry)
+            OneDrive: oneDriveDelete(&self, entry)
+            Sinty: sintyCloudDelete(&self, entry)
+            Mounted: mountedDelete(entry)
+            Shared: .Err(sharedOwnerOnly(self))
+        }
+    }
+
+    /// Creates a folder.
+    fn CreateFolder(&self, parent String, name String) Result<CloudEntry, CloudError> {
+        match self.kind {
+            WebDav: davDriveCreateFolder(&self, parent, name)
+            Google: googleCreateFolder(&self, parent, name)
+            OneDrive: oneDriveCreateFolder(&self, parent, name)
+            Sinty: sintyCloudCreateFolder(&self, parent, name)
+            Mounted: mountedCreateFolder(parent, name)
+            Shared: .Err(sharedOwnerOnly(self))
+        }
+    }
+
+    /// Reads how much of the storage is used, or nothing when the provider does not tell.
+    fn Quota(&self) Result<Option<CloudQuota>, CloudError> {
+        match self.kind {
+            WebDav: davDriveQuota(&self)
+            Google: googleQuota(&self)
+            OneDrive: oneDriveQuota(&self)
+            Sinty: sintyCloudQuota(&self)
+            Mounted: .Ok(.None)
+            Shared: .Ok(.None)
+        }
+    }
+}
+
+fn cloudFolderReplaced() CloudError { cloudError(.Invalid, i18n.Tr("A directory cannot be replaced with a file")) }
+
+fn cloudFileMode(path String) i32 {
+    const info = gio.Stat(path) else { return 420 }
+    const mode = i32.From(info.Mode & 4095) else { return 420 }
+    mode
+}
+
+/// Runs work with a drive on a worker thread, then gives the drive, with what it learned, and the result back on
+/// the thread of the interface.
+fn RunOnCloud<T transferable>(
+    drive CloudDrive,
+    $work transferable fn(&CloudDrive) T,
+    $done fn(CloudDrive, $T) void
+) bool {
+    const copy = drive.Clone()
+    sinty.RunForResult<cloudOutcome<T>>(fn() cloudOutcome<T> capture($copy, $work) {
+        var used = copy.Clone()
+        const value = work(&used)
+        cloudOutcome<T> { drive = $used value = $value }
+    }, fn($outcome cloudOutcome<T>) void capture($done) {
+        const cloudOutcome { drive as used value } = outcome
+        done(used, $value)
+    })
+}
+
+struct cloudOutcome<T> {
+    drive CloudDrive
+    value T
+}
+
+fn cloudWithSlash(address String) String { if text.EndsWith(address, "/") { text.Copy(address) } else { address + "/" } }
+
+fn newCloudDrive(account sinty.Variant, kind cloudKind, base String, uploads String, root String) CloudDrive {
+    CloudDrive {
+        AccountId = account.LookupText("id", "") kind = kind account = account.Copy() base = text.Copy(base) uploads = text.Copy(uploads)
+        root = text.Copy(root) appData = false folders = texts.NewList() entries = texts.NewList() shared = col.NewMap<String>()
+        personal = "" ui = .None
+    }
+}
+
+fn cloudFilesApi(account sinty.Variant) String {
+    const api = calendarEndpoint(account, "files-api", "")
+    if api != "" { return api }
+    if calendarEndpoint(account, "webdav", "") != "" { "webdav" } else { "" }
+}
+
+fn googleApi(account sinty.Variant) String { cloudWithSlash(calendarEndpoint(account, "google-drive", "https://www.googleapis.com/drive/v3/")) }
+
+fn googleUploadApi(account sinty.Variant) String {
+    cloudWithSlash(calendarEndpoint(account, "google-drive-upload", "https://www.googleapis.com/upload/drive/v3/"))
+}
+
+fn oneDriveApi(account sinty.Variant) String { cloudWithSlash(calendarEndpoint(account, "graph", "https://graph.microsoft.com/v1.0/")) }
+
+/// The drive of an account profile, or nothing when the account keeps no files.
+fn cloudDriveOf(account sinty.Variant) Option<CloudDrive> {
+    const api = cloudFilesApi(account)
+    if api == "webdav" {
+        const root = calendarEndpoint(account, "webdav", "")
+        if root == "" { return .None }
+        return .Some(newWebDavDrive(account, root))
+    }
+    if api == "google-drive" { return .Some(newCloudDrive(account, .Google, googleApi(account), googleUploadApi(account), "root")) }
+    if api == "onedrive" { return .Some(newCloudDrive(account, .OneDrive, oneDriveApi(account), "", "root")) }
+    if api == "sinty-cloud" {
+        const root = calendarEndpoint(account, "sinty-cloud", "")
+        if root == "" { return .None }
+        const base = if text.EndsWith(root, "/") { texts.Slice(root, 0, text.ByteLen(root) - 1) } else { text.Copy(root) }
+        return .Some(newCloudDrive(account, .Sinty, base, "", "/"))
+    }
+    .None
+}
+
+/// The drive of an account that keeps files, or nothing. Blocks: call it from a worker.
+fn CloudDriveForAccount(id String) Option<CloudDrive> {
+    const account = AccountProfile(id, "files") else { return .None }
+    if !calendarEnabled(account) { return .None }
+    cloudDriveOf(account)
+}
+
+/// A drive over a folder where an account is mounted.
+fn CloudDriveForMount(id String, folder String) CloudDrive {
+    var facts = sinty.NewVariantBuilder("a{sv}")
+    var drive = newCloudDrive(facts.End(), .Mounted, folder, "", folder)
+    drive.AccountId = text.Copy(id)
+    drive
+}
+
+/// The private storage of applications in an account: the application folder of Google Drive and OneDrive, or a
+/// hidden folder on a WebDAV server. Nothing outside it can be reached. Blocks: call it from a worker.
+fn CloudDriveForAppData(id String, stop concurrent.Cancellation) Result<Option<CloudDrive>, CloudError> {
+    if stop.IsRequested() { return .Err(cloudStopped()) }
+    const account = AccountProfile(id, "files") else {
+        return .Err(cloudError(.Invalid, i18n.Tr("Enable Files for this account before syncing Browser data")))
+    }
+    if account.LookupText("attention", "") != "" {
+        return .Err(cloudError(.NeedsSignIn, i18n.Tr("Sign in to this account again before syncing Browser data")))
+    }
+    if !calendarEnabled(account) {
+        return .Err(cloudError(.Invalid, i18n.Tr("Enable Files for this account before syncing Browser data")))
+    }
+    const api = cloudFilesApi(account)
+    const auth = account.LookupText("auth", "")
+    if api == "google-drive" {
+        if auth != "oauth2" { return .Err(cloudError(.Invalid, i18n.Tr("Google application data requires a signed-in Google account"))) }
+        var drive = newCloudDrive(account, .Google, googleApi(account), googleUploadApi(account), "appDataFolder")
+        drive.appData = true
+        drive.folders.Append("appDataFolder")
+        return .Ok(.Some($drive))
+    }
+    if api == "onedrive" {
+        if auth != "oauth2" { return .Err(cloudError(.Invalid, i18n.Tr("OneDrive application data requires a signed-in Microsoft account"))) }
+        var drive = newCloudDrive(account, .OneDrive, oneDriveApi(account), "", "approot")
+        drive.appData = true
+        oneDriveAppRoot(&drive) else problem { return .Err($problem) }
+        return .Ok(.Some($drive))
+    }
+    if api != "webdav" { return .Ok(.None) }
+    const root = calendarEndpoint(account, "webdav", "")
+    if root == "" || (auth != "password" && auth != "oauth2") {
+        return .Err(cloudError(.Invalid, i18n.Tr("This account has no signed-in WebDAV storage")))
+    }
+    davAppData(account, cloudWithSlash(root), stop)
+}
+
+/// Tells why a version tag cannot guard a replacement, or nothing when it can.
+fn cloudStrongTag(tag String) Option<CloudError> {
+    const length = text.ByteLen(tag)
+    if length < 2 || !text.StartsWith(tag, "\"") || !text.EndsWith(tag, "\"") {
+        return .Some(cloudError(.Invalid, i18n.Tr("A strong quoted entity tag is required")))
+    }
+    var index u64 = 1
+    while index < length - 1 {
+        const code = texts.ByteAt(tag, index)
+        if code < 33 || code == 127 || code == 34 { return .Some(cloudError(.Invalid, i18n.Tr("Invalid entity tag"))) }
+        index += 1
+    }
+    .None
+}
+
+fn cloudFieldMissing(name String) CloudError { cloudProtocol(cloudFill(i18n.Tr("The server response is missing %s"), name)) }
+
+fn cloudFieldInvalid(name String) CloudError { cloudProtocol(cloudFill(i18n.Tr("The server response has an invalid %s"), name)) }
+
+/// Takes a text member: empty when it is missing and not required, a failure when it is something else.
+fn cloudText(&object tree.Object, name String, required bool) Result<String, CloudError> {
+    const taken = object.Take(name)
+    const value = taken else {
+        if required { return .Err(cloudFieldMissing(name)) }
+        return .Ok("")
+    }
+    const found = json.TextOf(value) else { return .Err(cloudFieldInvalid(name)) }
+    if required && (found == "" || found != texts.Trim(found)) { return .Err(cloudFieldInvalid(name)) }
+    .Ok(found)
+}
+
+/// Takes the objects of a list member.
+fn cloudObjects(&object tree.Object, name String, invalid String) Result<col.Vec<own tree.Object>, CloudError> {
+    var list = col.NewVec<own tree.Object>()
+    const taken = json.TakeArray(&object, name) else { return .Err(cloudFieldInvalid(name)) }
+    var array = taken
+    while true {
+        const next = array.PopFront() else { break }
+        match next {
+            Object(found): list.Push($found)
+            _: { return .Err(cloudProtocol(invalid)) }
+        }
+    }
+    .Ok($list)
+}
+
+/// Takes a whole number written as a number or as a text; -1 when it is missing.
+fn cloudCount(&object tree.Object, name String) i64 {
+    const value = object.Take(name) else { return -1 }
+    match value {
+        Text(spelled): cloudInteger(spelled)
+        Number(spelled): cloudInteger(spelled)
+        _: 0
+    }
+}
+
+fn cloudInteger(spelled String) i64 {
+    var digits = texts.Trim(spelled)
+    var negative = false
+    if text.StartsWith(digits, "-") {
+        negative = true
+        digits = texts.Slice(digits, 1, text.ByteLen(digits))
+    }
+    const parsed = texts.ParseUnsigned(digits, 10, 62) else { return 0 }
+    const value = i64.From(parsed) else { return 0 }
+    if negative { -value } else { value }
+}
+
+fn cloudObjectOf(reply AccountReply) Result<own tree.Object, CloudError> {
+    const invalid = cloudProtocol(i18n.Tr("The server did not answer with JSON"))
+    const parsed = tree.Parse(reply.Text()) else { return .Err($invalid) }
+    match parsed {
+        Object(found): .Ok($found)
+        _: .Err($invalid)
+    }
+}
+
+/// The time of an ISO 8601 text in seconds since 1970, or 0.
+fn cloudIsoTime(value String) i64 {
+    if value == "" { return 0 }
+    const moment = gio.NewDateTimeFromIso8601(value, .Some(gio.NewTimeZoneUtc())) else { return 0 }
+    moment.ToUnix()
+}
+
+fn guessedMime(name String) String {
+    const guess = gio.ContentTypeGuess(.Some(text.Copy(name)), .None, 0)
+    text.Copy(guess.Mime)
+}
+
+/// The media type of a file from its name.
+fn CloudGuessType(name String) String {
+    const kind = guessedMime(name)
+    if kind == "" { "application/octet-stream" } else { kind }
+}
+
+fn cloudContentType(entry CloudEntry) String {
+    if entry.ContentType != "" { text.Copy(entry.ContentType) } else { CloudGuessType(entry.Name) }
+}
+
+/// Lets the address of the next page through only when it stays on the server and path of the first one.
+fn cloudNextPage(expected String, next String) Result<String, CloudError> {
+    const outside = cloudProtocol(i18n.Tr("The next page is outside the account's application folder"))
+    const base = gio.ParseUriEncoded(expected) else { return .Err($outside) }
+    const actual = gio.ParseUriEncoded(next) else { return .Err($outside) }
+    const origin = calendarOrigin(expected)
+    if origin == "" || origin != calendarOrigin(next) || base.Path != actual.Path || actual.Userinfo.IsSome() || actual.Fragment.IsSome() {
+        return .Err($outside)
+    }
+    .Ok(text.Copy(next))
+}
+
+fn cloudEscape(value String) String { gio.UriEscapeString(value, "", false) }
+
+fn cloudFileSize(path String) Result<i64, CloudError> {
+    const info = gio.Stat(path) else code {
+        return .Err(cloudError(.Other, gio.StrdupPrintf(i18n.Tr("%s cannot be read: %s"), [gio.PrintfS(path), gio.PrintfS(gio.ErrorStringForErrno(code))])))
+    }
+    const size = i64.From(info.Size) else { return .Err(cloudError(.Other, i18n.Tr("The file is too large"))) }
+    .Ok(size)
+}
+
+/// Where the last slash of a path is, or -1.
+fn cloudLastSlash(value String) i64 {
+    const length = i64.From(text.ByteLen(value)) else { return -1 }
+    var index = length
+    while index > 0 {
+        index -= 1
+        const at = u64.From(index) else { return -1 }
+        if texts.ByteAt(value, at) == 47 { return index }
+    }
+    -1
+}
+
+/// Escapes a text inside a query of Google Drive.
+fn cloudQueryText(value String) String { texts.Replace(texts.Replace(value, "\\", "\\\\"), "'", "\\'") }

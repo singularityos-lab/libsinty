@@ -1,0 +1,899 @@
+package sinty.services
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json
+import sinty.system
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+/// The kind of session a live folder uses.
+fn SharedFolderKind() String { "Folder" }
+
+/// The most files and folders one live folder shows.
+fn SharedFolderMaxEntries() i32 { 20000 }
+
+struct sharedRecord implements col.Cloner<sharedRecord> {
+    id u64
+    session CollabSession
+    record CollabRecord
+    entries CollabDocument
+    files CollabFileShare
+    hosting bool
+    readOnly bool
+    folder String
+    owner String
+    account sinty.Account
+    watched texts.List
+    rescan u32
+    raw i32
+
+    fn Clone(self) sharedRecord {
+        sharedRecord {
+            id = self.id session = self.session.Clone() record = self.record.Clone() entries = self.entries.Clone() files = CollabFileShare { Id = self.files.Id }
+            hosting = self.hosting readOnly = self.readOnly folder = text.Copy(self.folder) owner = text.Copy(self.owner)
+            account = self.account.Clone() watched = self.watched.Copy() rescan = self.rescan raw = self.raw
+        }
+    }
+}
+
+struct sharedFoldersState {
+    records col.Map<sharedRecord>
+    listed col.Vec<u64>
+    monitors col.Map<col.Vec<gio.FileMonitor>>
+    added sinty.HandlersOf<SharedFolder>
+    removed sinty.HandlersOf<SharedFolder>
+    changed sinty.HandlersOf<SharedFolder>
+}
+
+@threadlocal
+var sharedFolders sharedFoldersState = sharedFoldersState {
+    records = col.NewMap<sharedRecord>() listed = col.NewVec<u64>() monitors = col.NewMap<col.Vec<gio.FileMonitor>>()
+    added = sinty.NewHandlersOf<SharedFolder>() removed = sinty.NewHandlersOf<SharedFolder>() changed = sinty.NewHandlersOf<SharedFolder>()
+}
+
+fn sharedOf(id u64) Option<sharedRecord> {
+    const key = format.U64(id)
+    sharedFolders.With(fn(state sharedFoldersState) Option<sharedRecord> capture(key) {
+        var found Option<sharedRecord> = .None
+        discard state.records.Visit(key, fn(record sharedRecord) void capture(&found) { found = .Some(record.Clone()) })
+        found
+    })
+}
+
+fn sharedRecordChange(id u64, change fn(&sharedRecord) void) void {
+    const key = format.U64(id)
+    sharedFolders.Edit(fn(&state sharedFoldersState) void capture(key, change) {
+        discard state.records.Edit(key, fn(&record sharedRecord) void capture(change) { change(&record) })
+    })
+}
+
+fn sharedTell(id u64, pick fn(&sharedFoldersState) sinty.HandlerBatchOf<SharedFolder>) void {
+    const batch = sharedFolders.Edit(pick)
+    batch.Call(SharedFolder { id = id })
+}
+
+fn sharedTellChanged(id u64) void {
+    sharedTell(id, fn(&state sharedFoldersState) sinty.HandlerBatchOf<SharedFolder> { state.changed.Take() })
+}
+
+/// A folder shared live: the person who shares it hosts it, the others read it through a drive.
+struct SharedFolder implements col.Cloner<SharedFolder> {
+    id u64
+
+    fn Clone(self) SharedFolder { SharedFolder { id = self.id } }
+
+    /// The name of the folder.
+    fn Title(self) String {
+        const record = sharedOf(self.id) else { return "" }
+        record.session.Title()
+    }
+
+    /// The person who shares it, or "" when it is shared from here.
+    fn Owner(self) String {
+        const record = sharedOf(self.id) else { return "" }
+        text.Copy(record.owner)
+    }
+
+    /// The path of a folder shared from here.
+    fn Folder(self) String {
+        const record = sharedOf(self.id) else { return "" }
+        text.Copy(record.folder)
+    }
+
+    /// Tells whether it is shared from here.
+    fn Hosting(self) bool {
+        const record = sharedOf(self.id) else { return false }
+        record.hosting
+    }
+
+    /// Tells whether the others may only look.
+    fn ReadOnly(self) bool {
+        const record = sharedOf(self.id) else { return false }
+        record.readOnly
+    }
+
+    /// The account that stands for the folder in lists of drives.
+    fn Account(self) Option<sinty.Account> {
+        const record = sharedOf(self.id) else { return .None }
+        .Some(record.account.Clone())
+    }
+
+    /// The files of the folder. Take it on the thread of the interface.
+    fn Drive(self) Option<CloudDrive> {
+        const record = sharedOf(self.id) else { return .None }
+        var facts = sinty.NewVariantBuilder("a{sv}")
+        var drive = newCloudDrive(facts.End(), .Shared, record.folder, format.U64(self.id), "")
+        drive.AccountId = record.account.Id()
+        drive.personal = text.Copy(record.owner)
+        drive.ui = .Some(sit.GetUiDispatcher())
+        .Some(drive)
+    }
+
+    /// Asks who to share it with; the callback gets the person who was invited.
+    fn Invite(self, anchor sit.Widget, $invited fn(CollabPerson) void) void {
+        const id = self.id
+        const told = sinty.NewCallback<CollabPerson>($invited)
+        CollabPick(anchor, true, fn(person CollabPerson) void capture(id, $told) {
+            const record = sharedOf(id) else { return }
+            const chosen = person.Clone()
+            const heard = told.Clone()
+            record.session.ShareWith(person, record.readOnly, fn(problem String) void capture(id, $chosen, $heard) {
+                if problem != "" {
+                    sit.Warning("Singularity", "collab: " + problem)
+                    return
+                }
+                sharedAdd(id)
+                heard.Call(chosen)
+            })
+        }, .None)
+    }
+
+    /// Ends the session and forgets the folder.
+    fn Stop(self) void {
+        const id = self.id
+        const record = sharedOf(id) else { return }
+        record.session.Stop(fn() void capture(id) { sharedClose(id) })
+    }
+
+    /// Adds a handler called when a file of the folder changes.
+    fn OnChanged(self, $handler fn() void) i32 {
+        const id = self.id
+        var pending Option<fn(SharedFolder) void> = .Some(fn(folder SharedFolder) void capture(id, $handler) { if folder.id == id { handler() } })
+        sharedFolders.Edit(fn(&state sharedFoldersState) i32 capture(&pending) {
+            const added = replace pending with .None else { return -1 }
+            state.changed.Add($added)
+        })
+    }
+
+    /// Removes a handler added with OnChanged.
+    fn DisconnectChanged(self, handler i32) void {
+        discard self.id
+        sharedFolders.Edit(fn(&state sharedFoldersState) void capture(handler) { state.changed.Remove(handler) })
+    }
+}
+
+/// The folders shared live, from here and with this person.
+fn SharedFolders() col.Vec<SharedFolder> {
+    sharedFolders.With(fn(state sharedFoldersState) col.Vec<SharedFolder> {
+        var found = col.NewVec<SharedFolder>()
+        state.listed.Each(fn(index i32, id u64) void capture(&found) {
+            discard index
+            found.Push(SharedFolder { id = id })
+        })
+        found
+    })
+}
+
+/// The live folder an account stands for.
+fn SharedFolderForAccount(account String) Option<SharedFolder> {
+    const list = SharedFolders()
+    var index = 0
+    while index < list.Len() {
+        const folder = col.At(list, index)
+        index += 1
+        const held = folder.Account() else { continue }
+        if held.Id() == account { return .Some(folder) }
+    }
+    .None
+}
+
+/// The live folder that shares a path from here.
+fn SharedFolderHosting(path String) Option<SharedFolder> {
+    const list = SharedFolders()
+    var index = 0
+    while index < list.Len() {
+        const folder = col.At(list, index)
+        index += 1
+        if folder.Hosting() && folder.Folder() == path { return .Some(folder) }
+    }
+    .None
+}
+
+/// Adds a handler called when a folder starts to be shared.
+fn OnSharedFolderAdded($handler fn(SharedFolder) void) i32 {
+    var pending Option<fn(SharedFolder) void> = .Some($handler)
+    sharedFolders.Edit(fn(&state sharedFoldersState) i32 capture(&pending) {
+        const added = replace pending with .None else { return -1 }
+        state.added.Add($added)
+    })
+}
+
+/// Adds a handler called when a folder is no longer shared; the folder still answers during the call.
+fn OnSharedFolderRemoved($handler fn(SharedFolder) void) i32 {
+    var pending Option<fn(SharedFolder) void> = .Some($handler)
+    sharedFolders.Edit(fn(&state sharedFoldersState) i32 capture(&pending) {
+        const added = replace pending with .None else { return -1 }
+        state.removed.Add($added)
+    })
+}
+
+fn sharedListedAt(listed col.Vec<u64>, index i32) u64 {
+    var found u64 = 0
+    listed.Visit(index, fn(id u64) void capture(&found) { found = id })
+    found
+}
+
+fn sharedAdd(id u64) void {
+    const fresh = sharedFolders.Edit(fn(&state sharedFoldersState) bool capture(id) {
+        var index = 0
+        while index < state.listed.Len() {
+            if sharedListedAt(state.listed, index) == id { return false }
+            index += 1
+        }
+        state.listed.Push(id)
+        true
+    })
+    if fresh { sharedTell(id, fn(&state sharedFoldersState) sinty.HandlerBatchOf<SharedFolder> { state.added.Take() }) }
+}
+
+fn sharedClose(id u64) void {
+    const record = sharedOf(id) else { return }
+    if record.rescan != 0 { discard sit.RemoveSource(record.rescan) }
+    CollabClientDefault().DisconnectRaw(record.raw)
+    const listed = sharedFolders.Edit(fn(&state sharedFoldersState) bool capture(id) {
+        var index = 0
+        while index < state.listed.Len() {
+            if sharedListedAt(state.listed, index) == id {
+                discard state.listed.RemoveAt(index)
+                return true
+            }
+            index += 1
+        }
+        false
+    })
+    if listed { sharedTell(id, fn(&state sharedFoldersState) sinty.HandlerBatchOf<SharedFolder> { state.removed.Take() }) }
+    const key = format.U64(id)
+    const monitors = sharedFolders.Edit(fn(&state sharedFoldersState) Option<col.Vec<gio.FileMonitor>> capture(key) {
+        discard state.records.Remove(key)
+        state.monitors.Remove(key)
+    })
+    match monitors {
+        Some(held): held.Each(fn(index i32, monitor gio.FileMonitor) void {
+            discard index
+            monitor.Cancel()
+        })
+        None: {}
+    }
+    record.files.Release()
+}
+
+fn sharedAccountFacts(title String, owner String) sinty.Variant {
+    var files = texts.NewList()
+    files.Append("files")
+    var facts = sinty.NewVariantBuilder("a{sv}")
+    facts.AddEntry("provider", sinty.VariantText("nearby"))
+    facts.AddEntry("provider-name", sinty.VariantText(i18n.Tr("Shared Folder")))
+    facts.AddEntry("display-name", sinty.VariantText(title))
+    facts.AddEntry("identity", sinty.VariantText(owner))
+    facts.AddEntry("icon", sinty.VariantText("folder-remote"))
+    facts.AddEntry("capabilities", sinty.VariantStrings(files))
+    facts.AddEntry("enabled", sinty.VariantStrings(files))
+    facts.End()
+}
+
+fn newSharedFolder(title String, hosting bool, owner String, readOnly bool, folder String) SharedFolder {
+    const id = sinty.NewStateId()
+    const record = NewCollabRecord()
+    const entries = NewCollabDocument()
+    record.Add("entries", entries.Shared)
+    const session = NewCollabSession(SharedFolderKind(), title, record.Shared)
+    const files = NewCollabFileShare(fn(data String) void capture(id) {
+        const held = sharedOf(id) else { return }
+        const live = held.session.Id()
+        if live != "" { CollabClientDefault().Whisper(live, data) }
+    })
+    discard entries.ConnectChanged(fn(change CollabChange) void capture(id) {
+        discard change
+        sharedTellChanged(id)
+    })
+    const raw = CollabClientDefault().ConnectRaw(fn(sid String, author String, data String) void capture(id) {
+        const held = sharedOf(id) else { return }
+        if sid == held.session.Id() { held.files.Handle(author, data) }
+    })
+    discard files.ConnectUploaded(fn(arrival CollabFileArrival) void capture(id) {
+        discard arrival
+        sharedScheduleScan(id)
+    })
+    discard session.ConnectClosed(fn() void capture(id) { sharedClose(id) })
+    const account = sinty.LocalAccount("collab-" + gio.UuidStringRandom(), sharedAccountFacts(title, owner))
+    var pending Option<sharedRecord> = .Some(sharedRecord {
+        id = id session = session record = record entries = entries files = files hosting = hosting readOnly = readOnly
+        folder = text.Copy(folder) owner = text.Copy(owner) account = account watched = texts.NewList() rescan = 0 raw = raw
+    })
+    sharedFolders.Edit(fn(&state sharedFoldersState) void capture(id, &pending) {
+        const held = replace pending with .None else { return }
+        state.records.Set(format.U64(id), $held)
+    })
+    SharedFolder { id = id }
+}
+
+/// Starts to share a folder from here; Invite then says with whom. An empty title is the name of the folder.
+fn HostSharedFolder(folder String, readOnly bool, title String) SharedFolder {
+    const shown = if title != "" { text.Copy(title) } else { gio.PathBasename(folder) }
+    const made = newSharedFolder(shown, true, "", readOnly, folder)
+    const record = sharedOf(made.id) else { return made }
+    record.files.Serve(folder)
+    record.files.SetAcceptUploads(!readOnly)
+    record.entries.LoadValues(SharedFolderScan(folder))
+    sharedWatch(made.id, folder)
+    made
+}
+
+/// Opens a folder another person shares.
+fn JoinSharedFolder(session String, title String, snapshot String, role String, from String) SharedFolder {
+    const made = newSharedFolder(title, false, from, role == "view", "")
+    const record = sharedOf(made.id) else { return made }
+    record.record.Shared.Load(snapshot)
+    record.session.Join(session, from)
+    sharedAdd(made.id)
+    made
+}
+
+fn sharedEntryValue(folder bool, size i64, modified i64) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("d")
+    writer.AddBooleanValue(folder)
+    writer.SetMemberName("s")
+    writer.AddIntValue(size)
+    writer.SetMemberName("m")
+    writer.AddIntValue(modified)
+    writer.EndObject()
+    writer.Text()
+}
+
+/// Reads the files of a folder as the entries of a live folder.
+fn SharedFolderScan(folder String) col.Map<String> {
+    var found = col.NewMap<String>()
+    sharedScanInto(folder, "", &found)
+    found
+}
+
+fn sharedScanInto(folder String, prefix String, &found col.Map<String>) void {
+    const opened = fs.OpenDir(folder) else { return }
+    var directory = opened
+    while found.Len() < SharedFolderMaxEntries() {
+        const next = directory.Next() else { return }
+        const name = next else { return }
+        if name == "." || name == ".." { continue }
+        if text.StartsWith(name, ".") && text.Contains(name, ".part-") { continue }
+        const path = gio.BuildFilename(folder, name)
+        const info = gio.Lstat(path) else { continue }
+        const kind = info.Mode & 61440
+        if kind != 32768 && kind != 16384 { continue }
+        const inside = if prefix == "" { text.Copy(name) } else { prefix + "/" + name }
+        const isFolder = kind == 16384
+        const size = i64.From(info.Size) else { 0 }
+        found.Set(inside, sharedEntryValue(isFolder, if isFolder { i64.From(-1) } else { size }, info.Mtime))
+        if isFolder { sharedScanInto(path, inside, &found) }
+    }
+}
+
+fn sharedWatch(id u64, folder String) void {
+    const wanted = sharedOf(id) else { return }
+    if wanted.watched.Contains(folder) || wanted.watched.Len() >= 512 { return }
+    const monitor = gio.MonitorPath(folder, true, fn(path String, other String, event gio.FileEvent) void capture(id) {
+        discard path
+        discard other
+        discard event
+        sharedScheduleScan(id)
+    }) else { return }
+    const key = format.U64(id)
+    var pending Option<gio.FileMonitor> = .Some($monitor)
+    sharedFolders.Edit(fn(&state sharedFoldersState) void capture(key, folder, &pending) {
+        const held = replace pending with .None else { return }
+        discard state.records.Edit(key, fn(&record sharedRecord) void capture(folder) { record.watched.Append(text.Copy(folder)) })
+        if !state.monitors.Has(key) { state.monitors.Set(key, col.NewVec<gio.FileMonitor>()) }
+        var one Option<gio.FileMonitor> = .Some($held)
+        discard state.monitors.Edit(key, fn(&list col.Vec<gio.FileMonitor>) void capture(&one) {
+            const kept = replace one with .None else { return }
+            list.Push($kept)
+        })
+    })
+    const opened = fs.OpenDir(folder) else { return }
+    var directory = opened
+    while true {
+        const next = directory.Next() else { return }
+        const name = next else { return }
+        if name == "." || name == ".." { continue }
+        const path = gio.BuildFilename(folder, name)
+        const info = gio.Lstat(path) else { continue }
+        if (info.Mode & 61440) == 16384 { sharedWatch(id, path) }
+    }
+}
+
+fn sharedScheduleScan(id u64) void {
+    const record = sharedOf(id) else { return }
+    if !record.hosting || record.folder == "" { return }
+    if record.rescan != 0 { discard sit.RemoveSource(record.rescan) }
+    const source = sit.AddTimeout(sit.PriorityDefault(), 300, fn() bool capture(id) {
+        sharedRecordChange(id, fn(&held sharedRecord) void { held.rescan = 0 })
+        const current = sharedOf(id) else { return false }
+        const folder = text.Copy(current.folder)
+        discard sinty.RunForResult<col.Map<String>>(fn() col.Map<String> capture($folder) { SharedFolderScan(folder) },
+            fn($found col.Map<String>) void capture(id) {
+                const live = sharedOf(id) else { return }
+                if live.entries.Update(found) > 0 { sharedTellChanged(id) }
+                sharedWatch(id, live.folder)
+            })
+        false
+    })
+    sharedRecordChange(id, fn(&held sharedRecord) void capture(source) { held.rescan = source })
+}
+
+fn sharedEntry(path String, value String) Option<CloudEntry> {
+    const parsed = tree.Parse(value) else { return .None }
+    match parsed {
+        Object(found): {
+            var object = $found
+            var entry = emptyCloudEntry()
+            const slash = cloudLastSlash(path)
+            entry.Id = text.Copy(path)
+            entry.ParentId = sharedParent(path)
+            entry.Name = if slash >= 0 { gio.PathBasename(path) } else { text.Copy(path) }
+            entry.IsFolder = json.TakeBool(&object, "d", false)
+            entry.Size = json.TakeInt(&object, "s", -1)
+            const modified = json.TakeInt(&object, "m", 0)
+            if modified > 0 { entry.Modified = modified }
+            entry.Etag = format.I64(entry.Size) + "-" + format.I64(modified)
+            .Some(entry)
+        }
+        _: .None
+    }
+}
+
+fn sharedParent(path String) String {
+    const parts = texts.Split(path, 47)
+    if parts.Len() < 2 { return "" }
+    texts.Slice(path, 0, text.ByteLen(path) - text.ByteLen(parts.At(parts.Len() - 1)) - 1)
+}
+
+/// The end of a question that the thread of the interface answers to a worker.
+struct sharedReply {
+    descriptor i32
+
+    fn Clone(self) sharedReply { sharedReply { descriptor = self.descriptor } }
+
+    fn line(self, value String) void {
+        match linux.WriteAll(self.descriptor, bytes.FromText(value + "\n")) {
+            Ok: {}
+            Err(problem): { discard problem }
+        }
+    }
+
+    fn Progress(self, done i64, total i64) void { self.line("p " + format.I64(done) + " " + format.I64(total)) }
+
+    fn Finish(self, value String) void {
+        self.line("r " + gio.UriEscapeString(value, "", false))
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    fn Fail(self, kind String, message String) void {
+        self.line("e " + kind + " " + gio.UriEscapeString(message, "", false))
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    fn End(self, problem Option<CollabFileProblem>) void {
+        match problem {
+            Some(found): {
+                var kind = "other"
+                if found.Refused { kind = "refused" }
+                if found.Cancelled { kind = "cancelled" }
+                self.Fail(kind, found.Message)
+            }
+            None: self.Finish("")
+        }
+    }
+}
+
+fn sharedFailure(kind String) CloudFailure {
+    if kind == "cancelled" { return .Cancelled }
+    if kind == "missing" { return .NotFound }
+    if kind == "refused" { return .NotAllowed }
+    .Other
+}
+
+fn sharedPlain(value String) String {
+    const plain = gio.UriUnescape(value, "", false) else { return "" }
+    plain
+}
+
+fn sharedPost(ui Option<sit.UiDispatcher>, $work transferable fn(sharedReply) void, $reply sharedReply) bool {
+    match ui {
+        Some(dispatcher): {
+            dispatcher.Post(fn() void capture($work, $reply) { work(reply) })
+            true
+        }
+        None: {
+            discard work
+            discard reply
+            false
+        }
+    }
+}
+
+/// Runs work on the thread of the interface and waits for its answer; call it from a worker.
+fn sharedAsk(
+    drive CloudDrive,
+    $work transferable fn(sharedReply) void,
+    progress fn(i64, i64) void
+) Result<String, CloudError> {
+    const lost = cloudError(.NotFound, i18n.Tr("This file is no longer shared"))
+    const ends = linux.Pipe() else { return .Err($lost) }
+    const reply = sharedReply { descriptor = ends.Writer }
+    if !sharedPost(drive.ui, $work, $reply) {
+        linux.CloseDescriptor(ends.Writer)
+        linux.CloseDescriptor(ends.Reader)
+        return .Err($lost)
+    }
+    var waiting = ""
+    var answer Option<Result<String, CloudError>> = .None
+    while answer.IsNone() {
+        const piece = linux.ReadSome(ends.Reader, 65536) else { break }
+        const words = piece.Text() else { break }
+        if words == "" { break }
+        waiting = waiting + words
+        while true {
+            const at = text.Find(waiting, "\n") else { break }
+            const line = texts.Slice(waiting, 0, at)
+            waiting = texts.Slice(waiting, at + 1, text.ByteLen(waiting))
+            const parts = texts.Split(line, 32)
+            if line != "" && parts.At(0) == "p" && parts.Len() == 3 { progress(cloudInteger(parts.At(1)), cloudInteger(parts.At(2))) }
+            if line != "" && parts.At(0) == "r" { answer = .Some(.Ok(if parts.Len() > 1 { sharedPlain(parts.At(1)) } else { "" })) }
+            if line != "" && parts.At(0) == "e" && parts.Len() == 3 {
+                answer = .Some(.Err(cloudError(sharedFailure(parts.At(1)), sharedPlain(parts.At(2)))))
+            }
+        }
+    }
+    linux.CloseDescriptor(ends.Reader)
+    const found = answer else { return .Err($lost) }
+    found
+}
+
+fn sharedId(drive CloudDrive) u64 {
+    const id = texts.ParseUnsigned(drive.uploads, 10, 64) else { return 0 }
+    id
+}
+
+/// The entries of a folder, or one entry, as paths and values.
+fn sharedPairs(id u64, path String, single bool) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("entries")
+    writer.BeginArray()
+    match sharedOf(id) {
+        Some(record): {
+            const values = record.entries.Values()
+            values.Each(fn(key String, value String) void capture(&writer, path, single) {
+                const wanted = if single { text.Equal(key, path) } else { text.Equal(sharedParent(key), path) }
+                if !wanted { return }
+                writer.BeginObject()
+                writer.SetMemberName("path")
+                writer.AddStringValue(key)
+                writer.SetMemberName("value")
+                writer.AddStringValue(value)
+                writer.EndObject()
+            })
+        }
+        None: {}
+    }
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn sharedEntries(drive CloudDrive, path String, single bool) Result<col.Vec<CloudEntry>, CloudError> {
+    const id = sharedId(drive)
+    const wanted = text.Copy(path)
+    const answered = sharedAsk(drive, fn(reply sharedReply) void capture(id, $wanted, single) {
+        if sharedOf(id).IsNone() {
+            reply.Fail("missing", i18n.Tr("This file is no longer shared"))
+            return
+        }
+        reply.Finish(sharedPairs(id, wanted, single))
+    }, fn(done i64, total i64) void {
+        discard done
+        discard total
+    })
+    const pairs = answered else problem { return .Err($problem) }
+    var found = col.NewVec<CloudEntry>()
+    const parsed = tree.Parse(pairs) else { return .Ok($found) }
+    match parsed {
+        Object(object): {
+            var answer = $object
+            const listed = cloudObjects(&answer, "entries", i18n.Tr("This file is no longer shared")) else problem { return .Err($problem) }
+            var rest = listed
+            while rest.Len() > 0 {
+                var one = rest.RemoveAt(0)
+                const name = cloudText(&one, "path", true) else { continue }
+                const value = cloudText(&one, "value", true) else { continue }
+                match sharedEntry(name, value) {
+                    Some(entry): found.Push($entry)
+                    None: {}
+                }
+            }
+        }
+        _: {}
+    }
+    .Ok($found)
+}
+
+fn sharedList(drive CloudDrive, folder String) Result<col.Vec<CloudEntry>, CloudError> {
+    const read = sharedEntries(drive, folder, false) else problem { return .Err($problem) }
+    var found = read
+    found.Sort(fn(first CloudEntry, second CloudEntry) i32 {
+        if first.IsFolder != second.IsFolder { return if first.IsFolder { -1 } else { 1 } }
+        system.Collate(first.Name, second.Name)
+    })
+    .Ok($found)
+}
+
+fn sharedStat(drive CloudDrive, id String) Result<CloudEntry, CloudError> {
+    if id == "" {
+        var top = emptyCloudEntry()
+        top.IsFolder = true
+        top.Name = gio.PathBasename(drive.base)
+        return .Ok($top)
+    }
+    const found = sharedEntries(drive, id, true) else problem { return .Err($problem) }
+    if found.Len() == 0 { return .Err(cloudError(.NotFound, i18n.Tr("This file is no longer shared"))) }
+    .Ok(col.At(found, 0))
+}
+
+/// Stops a transfer of the interface thread when the worker is told to stop.
+fn sharedStopLater(files CollabFileShare, transfer String, $stop concurrent.Cancellation) u32 {
+    const id = files.Id
+    const name = text.Copy(transfer)
+    sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool capture(id, $name, $stop) {
+        if !stop.IsRequested() { return true }
+        CollabFileShare { Id = id }.Cancel(name)
+        false
+    })
+}
+
+fn sharedWatchProgress(files CollabFileShare, path String, reply sharedReply) i32 {
+    const wanted = text.Copy(path)
+    const told = reply.Clone()
+    files.ConnectProgress(fn(event CollabFileProgress) void capture($wanted, $told) {
+        if event.Path == wanted { told.Progress(event.Done, event.Total) }
+    })
+}
+
+/// Downloads a file of a live folder to a path.
+fn sharedDownload(
+    drive CloudDrive,
+    entry CloudEntry,
+    destination String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<void, CloudError> {
+    if stop.IsRequested() { return .Err(cloudStopped()) }
+    const id = sharedId(drive)
+    const path = text.Copy(entry.Id)
+    if drive.base != "" {
+        const resolved = sharedAsk(drive, fn(reply sharedReply) void capture(id, $path) { sharedResolve(id, path, reply) }, progress) else problem {
+            return .Err($problem)
+        }
+        const copied = mountedCopy(resolved, destination, stop, progress) else problem { return .Err($problem) }
+        discard copied.IsFolder
+        return .Ok
+    }
+    const part = gio.BuildFilename(gio.PathDirname(destination), "." + gio.PathBasename(destination) + ".part")
+    const target = text.Copy(part)
+    const token = stop.Clone()
+    const answered = sharedAsk(drive, fn(reply sharedReply) void capture(id, $path, $target, $token) {
+        const record = sharedOf(id) else {
+            reply.Fail("missing", i18n.Tr("This file is no longer shared"))
+            return
+        }
+        const watching = sharedWatchProgress(record.files, path, reply)
+        const files = record.files.Id
+        const told = reply.Clone()
+        const timer = sinty.NewStateId()
+        const transfer = record.files.Fetch(path, target, fn(problem Option<CollabFileProblem>) void capture(files, watching, timer, $told) {
+            sharedEndTransfer(files, watching, timer)
+            told.End(problem)
+        })
+        sharedKeepTimer(timer, sharedStopLater(record.files, transfer, token.Clone()))
+    }, progress)
+    match answered {
+        Ok(_): {}
+        Err(problem): {
+            discard gio.Unlink(part)
+            return .Err($problem)
+        }
+    }
+    if gio.Rename(part, destination) != 0 {
+        const reason = gio.ErrorStringForErrno(gio.CurrentErrno())
+        discard gio.Unlink(part)
+        return .Err(cloudError(.Other, reason))
+    }
+    .Ok
+}
+
+@threadlocal
+var sharedTimers col.Map<u32> = col.NewMap<u32>()
+
+@threadlocal
+var sharedEnded texts.List = texts.NewList()
+
+/// Remembers the timer that watches a transfer, unless the transfer already ended.
+fn sharedKeepTimer(key u64, source u32) void {
+    const name = format.U64(key)
+    const ended = sharedEnded.Edit(fn(&names texts.List) bool capture(name) {
+        if !names.Contains(name) { return false }
+        names = names.Without(name)
+        true
+    })
+    if ended {
+        discard sit.RemoveSource(source)
+        return
+    }
+    sharedTimers.Edit(fn(&timers col.Map<u32>) void capture(name, source) { timers.Set(name, source) })
+}
+
+fn sharedEndTransfer(files u64, watching i32, key u64) void {
+    CollabFileShare { Id = files }.DisconnectProgress(watching)
+    const name = format.U64(key)
+    match sharedTimers.Edit(fn(&timers col.Map<u32>) Option<u32> capture(name) { timers.Remove(name) }) {
+        Some(source): { discard sit.RemoveSource(source) }
+        None: sharedEnded.Edit(fn(&names texts.List) void capture(name) { names.Append(text.Copy(name)) })
+    }
+}
+
+fn sharedResolve(id u64, path String, reply sharedReply) void {
+    const record = sharedOf(id) else {
+        reply.Fail("missing", i18n.Tr("This file is no longer shared"))
+        return
+    }
+    match record.files.Resolve(path) {
+        Some(found): reply.Finish(found)
+        None: reply.Fail("missing", i18n.Tr("This file is no longer shared"))
+    }
+}
+
+/// Gives the content of a file of a live folder to a sink.
+fn sharedRead(
+    drive CloudDrive,
+    entry CloudEntry,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void,
+    sink fn(bytes.Bytes) Result<void, String>
+) Result<void, CloudError> {
+    const step = gio.BuildFilename(gio.GetTmpDir(), "shared-" + texts.Slice(gio.UuidStringRandom(), 0, 8))
+    match sharedDownload(drive, entry, step, stop, progress) {
+        Ok: {}
+        Err(problem): { return .Err($problem) }
+    }
+    const kept = mountedStat(step) else problem { return .Err($problem) }
+    const done = mountedRead(kept, stop, fn(position i64, total i64) void {
+        discard position
+        discard total
+    }, sink)
+    discard gio.Unlink(step)
+    done
+}
+
+fn sharedPut(
+    drive CloudDrive,
+    path String,
+    source String,
+    replacing bool,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const id = sharedId(drive)
+    const wanted = text.Copy(path)
+    if drive.base != "" {
+        const target = sharedAsk(drive, fn(reply sharedReply) void capture(id, $wanted) { sharedTarget(id, wanted, reply) }, progress) else problem {
+            return .Err($problem)
+        }
+        const copied = mountedCopy(source, target, stop, progress) else problem { return .Err($problem) }
+        discard copied.IsFolder
+        const scanned = sharedAsk(drive, fn(reply sharedReply) void capture(id) {
+            sharedScheduleScan(id)
+            reply.Finish("")
+        }, progress)
+        match scanned {
+            Ok(_): {}
+            Err(problem): { return .Err($problem) }
+        }
+        return sharedUploaded(path, source)
+    }
+    const from = text.Copy(source)
+    const token = stop.Clone()
+    const answered = sharedAsk(drive, fn(reply sharedReply) void capture(id, $wanted, $from, replacing, $token) {
+        const record = sharedOf(id) else {
+            reply.Fail("missing", i18n.Tr("This file is no longer shared"))
+            return
+        }
+        if record.readOnly {
+            reply.Fail("refused", cloudFill(i18n.Tr("%s shared this folder to view only"), record.owner))
+            return
+        }
+        const watching = sharedWatchProgress(record.files, wanted, reply)
+        const files = record.files.Id
+        const told = reply.Clone()
+        const timer = sinty.NewStateId()
+        const transfer = record.files.Upload(from, wanted, replacing, fn(problem Option<CollabFileProblem>) void capture(files, watching, timer, $told) {
+            sharedEndTransfer(files, watching, timer)
+            told.End(problem)
+        })
+        sharedKeepTimer(timer, sharedStopLater(record.files, transfer, token.Clone()))
+    }, progress)
+    match answered {
+        Ok(_): {}
+        Err(problem): { return .Err($problem) }
+    }
+    sharedUploaded(path, source)
+}
+
+fn sharedTarget(id u64, path String, reply sharedReply) void {
+    const record = sharedOf(id) else {
+        reply.Fail("missing", i18n.Tr("This file is no longer shared"))
+        return
+    }
+    if !CollabValidPath(path) {
+        reply.Fail("refused", i18n.Tr("This name cannot be used here"))
+        return
+    }
+    reply.Finish(gio.BuildFilename(record.folder, path))
+}
+
+fn sharedUploaded(path String, source String) Result<CloudEntry, CloudError> {
+    const info = mountedStat(source) else problem { return .Err($problem) }
+    var entry = emptyCloudEntry()
+    entry.Id = text.Copy(path)
+    entry.ParentId = sharedParent(path)
+    entry.Name = gio.PathBasename(path)
+    entry.Size = info.Size
+    .Ok($entry)
+}
+
+fn sharedUpload(
+    drive CloudDrive,
+    folder String,
+    name String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const path = if folder == "" { text.Copy(name) } else { folder + "/" + name }
+    if !CollabValidPath(path) { return .Err(cloudError(.Invalid, i18n.Tr("This name cannot be used here"))) }
+    sharedPut(drive, path, source, false, stop, progress)
+}
+
+fn sharedOwnerOnly(drive CloudDrive) CloudError {
+    const person = if drive.base != "" { i18n.Tr("you") } else { text.Copy(drive.personal) }
+    cloudError(.Unsupported, cloudFill(i18n.Tr("Only %s can change this in the shared folder"), person))
+}

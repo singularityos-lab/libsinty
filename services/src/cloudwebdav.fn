@@ -1,0 +1,359 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.xml as xml
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+fn davProps() String {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:displayname/><d:getcontentlength/><d:getlastmodified/><d:getcontenttype/><d:getetag/></d:prop></d:propfind>"
+}
+
+fn davQuotaProps() String {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>"
+}
+
+/// The decoded absolute path of an address, which names the files of a WebDAV drive.
+fn davKey(base String, reference String) String {
+    const absolute = calendarResolve(base, reference)
+    const uri = gio.ParseUriEncoded(absolute) else { return calendarUnescape(reference) }
+    const path = calendarUnescape(uri.Path)
+    if path == "" { "/" } else { path }
+}
+
+fn newWebDavDrive(account sinty.Variant, root String) CloudDrive {
+    const base = cloudWithSlash(root)
+    newCloudDrive(account, .WebDav, base, "", davKey(base, base))
+}
+
+fn davParent(id String) String {
+    const length = text.ByteLen(id)
+    const trimmed = if text.EndsWith(id, "/") && length > 0 { texts.Slice(id, 0, length - 1) } else { text.Copy(id) }
+    const slash = u64.From(cloudLastSlash(trimmed)) else { return "/" }
+    texts.Slice(trimmed, 0, slash + 1)
+}
+
+fn davLastSegment(id String) String {
+    const parts = texts.Split(id, 47).Without("")
+    if parts.Len() == 0 { return "" }
+    parts.At(parts.Len() - 1)
+}
+
+fn davBadPart(part String) bool {
+    part == "." || part == ".." || text.Contains(part, "\\") || text.Contains(part, "%") || text.Contains(part, "\r") || text.Contains(part, "\n")
+}
+
+fn davDriveUrl(&drive CloudDrive, id String) Result<String, CloudError> {
+    if drive.appData {
+        if !text.StartsWith(id, drive.root) { return .Err(cloudError(.Invalid, i18n.Tr("The path is outside the Browser data folder"))) }
+        const inner = texts.Split(texts.Slice(id, text.ByteLen(drive.root), text.ByteLen(id)), 47)
+        var index = 0
+        while index < inner.Len() {
+            if davBadPart(inner.At(index)) { return .Err(cloudError(.Invalid, i18n.Tr("Invalid Browser data path"))) }
+            index += 1
+        }
+    }
+    const parts = texts.Split(id, 47)
+    var escaped = texts.NewList()
+    var index = 0
+    while index < parts.Len() {
+        escaped.Append(gio.UriEscapeString(parts.At(index), "@:!$&'()*+,;=", false))
+        index += 1
+    }
+    .Ok(calendarResolve(drive.base, texts.Join(escaped, "/")))
+}
+
+fn davOutside() CloudError { cloudProtocol(i18n.Tr("The server returned a file outside the Browser data folder")) }
+
+fn davEntry(&drive CloudDrive, doc xml.Tree, response i32) Result<CloudEntry, CloudError> {
+    const href = davHref(doc, response)
+    var entry = emptyCloudEntry()
+    entry.Id = davKey(drive.base, href)
+    const types = davProperty(doc, response, "resourcetype")
+    entry.IsFolder = types >= 0 && doc.Child(types, "collection") >= 0
+    if entry.IsFolder { entry.Id = cloudWithSlash(entry.Id) }
+    if drive.appData {
+        const absolute = calendarResolve(drive.base, href)
+        const uri = gio.ParseUriEncoded(absolute) else { return .Err(davOutside()) }
+        if calendarOrigin(absolute) != calendarOrigin(drive.base) || uri.Userinfo.IsSome() || uri.Query.IsSome() || uri.Fragment.IsSome() {
+            return .Err(davOutside())
+        }
+        const checked = davDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+        discard checked
+    }
+    entry.ParentId = davParent(entry.Id)
+    entry.Name = davLastSegment(entry.Id)
+    const size = AccountDavValue(doc, response, "getcontentlength")
+    entry.Size = if size != "" { cloudInteger(size) } else { -1 }
+    entry.ContentType = AccountDavValue(doc, response, "getcontenttype")
+    if entry.ContentType == "" && !entry.IsFolder { entry.ContentType = CloudGuessType(entry.Name) }
+    entry.Etag = AccountDavValue(doc, response, "getetag")
+    entry.Modified = CloudHttpDate(AccountDavValue(doc, response, "getlastmodified"))
+    .Ok($entry)
+}
+
+fn cloudDigits(value String) i32 {
+    const found = i32.From(cloudInteger(value)) else { return 0 }
+    found
+}
+
+/// The time of an RFC 1123 date such as the one of getlastmodified in seconds since 1970, or 0.
+fn CloudHttpDate(value String) i64 {
+    const parts = texts.Split(texts.Trim(value), 32)
+    if parts.Len() < 5 { return 0 }
+    const months = texts.Split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", 32)
+    const month = months.Find(parts.At(2)) + 1
+    const clock = texts.Split(parts.At(4), 58)
+    if month == 0 || clock.Len() < 3 { return 0 }
+    const moment = gio.NewDateTimeUtc(cloudDigits(parts.At(3)), month, cloudDigits(parts.At(1)), cloudDigits(clock.At(0)),
+        cloudDigits(clock.At(1)), f64.From(cloudDigits(clock.At(2)))) else { return 0 }
+    moment.ToUnix()
+}
+
+fn davQuery(&drive CloudDrive, id String, depth String, body String) Result<xml.Tree, CloudError> {
+    const url = davDriveUrl(&drive, id) else problem { return .Err($problem) }
+    const reply = cloudSend(drive.account, "PROPFIND", url, "application/xml; charset=utf-8", body, AccountHeaders("Depth", depth)) else problem {
+        return .Err($problem)
+    }
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "PROPFIND")) }
+    if reply.Status != 207 { return .Err(cloudProtocol(i18n.Tr("The server did not answer with a multistatus"))) }
+    const doc = xml.ParseStrict(reply.Text()) else { return .Err(cloudProtocol(i18n.Tr("The server sent malformed XML"))) }
+    if doc.Local(doc.Root) != "multistatus" { return .Err(cloudProtocol(i18n.Tr("The server did not answer with a multistatus"))) }
+    .Ok($doc)
+}
+
+fn davDriveList(&drive CloudDrive, asked String) Result<col.Vec<CloudEntry>, CloudError> {
+    const folder = cloudWithSlash(asked)
+    const doc = davQuery(&drive, folder, "1", davProps()) else problem { return .Err($problem) }
+    var found = col.NewVec<CloudEntry>()
+    var row = doc.First(doc.Root)
+    while row >= 0 {
+        const response = row
+        row = doc.Next(row)
+        if doc.Local(response) != "response" { continue }
+        const entry = davEntry(&drive, doc, response) else problem { return .Err($problem) }
+        if entry.Id == folder || entry.Id + "/" == folder { continue }
+        found.Push($entry)
+    }
+    .Ok($found)
+}
+
+fn davDriveStat(&drive CloudDrive, id String) Result<CloudEntry, CloudError> {
+    const doc = davQuery(&drive, id, "0", davProps()) else problem { return .Err($problem) }
+    const response = doc.Child(doc.Root, "response")
+    if response < 0 { return .Err(cloudError(.NotFound, cloudFill(i18n.Tr("%s was not found"), id))) }
+    davEntry(&drive, doc, response)
+}
+
+fn davDriveUpload(
+    &drive CloudDrive,
+    folder String,
+    name String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const id = cloudWithSlash(folder) + name
+    davPutFile(&drive, id, CloudGuessType(name), source, stop, progress) else problem { return .Err($problem) }
+    davDriveStat(&drive, id)
+}
+
+fn davDriveReplace(
+    &drive CloudDrive,
+    entry CloudEntry,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    davPutFile(&drive, entry.Id, cloudContentType(entry), source, stop, progress) else problem { return .Err($problem) }
+    davDriveStat(&drive, entry.Id)
+}
+
+fn davDriveReplaceIfMatch(
+    &drive CloudDrive,
+    entry CloudEntry,
+    source String,
+    expected String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<CloudEntry, CloudError> {
+    const url = davDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    if entry.IsFolder { return .Err(cloudFolderReplaced()) }
+    const size = cloudFileSize(source) else problem { return .Err($problem) }
+    const kind = cloudContentType(entry)
+    const answered = CloudSendFile(drive.account, "PUT", url, kind, CloudUpload { Path = text.Copy(source) Offset = 0 Length = size },
+        AccountHeaders("If-Match", expected), true, stop, progress) else problem { return .Err($problem) }
+    var reply = answered
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "Conditional replacement")) }
+    const tag = reply.Header("ETag") else {
+        return .Err(cloudProtocol(i18n.Tr("The server did not acknowledge the replacement with an entity tag")))
+    }
+    match cloudStrongTag(tag) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    var replaced = emptyCloudEntry()
+    replaced.Id = text.Copy(entry.Id)
+    replaced.ParentId = text.Copy(entry.ParentId)
+    replaced.Name = text.Copy(entry.Name)
+    replaced.Size = size
+    replaced.ContentType = kind
+    replaced.Etag = tag
+    .Ok($replaced)
+}
+
+/// Address of the upload area a Nextcloud server has beside a files folder, or an empty text.
+fn CloudUploadsUrl(root String) String {
+    const mark = "/remote.php/dav/files/"
+    const at = text.Find(root, mark) else { return "" }
+    const rest = texts.Slice(root, at + text.ByteLen(mark), text.ByteLen(root))
+    if !text.EndsWith(rest, "/") { return "" }
+    const person = texts.Slice(rest, 0, text.ByteLen(rest) - 1)
+    if person == "" || text.Contains(person, "/") { return "" }
+    texts.Slice(root, 0, at) + "/remote.php/dav/uploads/" + person + "/"
+}
+
+fn davPutFile(
+    &drive CloudDrive,
+    id String,
+    kind String,
+    source String,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<void, CloudError> {
+    const size = cloudFileSize(source) else problem { return .Err($problem) }
+    const url = davDriveUrl(&drive, id) else problem { return .Err($problem) }
+    const uploads = CloudUploadsUrl(drive.base)
+    if size > cloudChunkSize() && uploads != "" {
+        const chunked = davPutChunked(&drive, uploads, url, source, size, stop, progress) else problem { return .Err($problem) }
+        if chunked { return .Ok }
+    }
+    const reply = CloudSendFile(drive.account, "PUT", url, kind, CloudUpload { Path = text.Copy(source) Offset = 0 Length = size },
+        cloudNoHeaders(), true, stop, progress) else problem { return .Err($problem) }
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "PUT")) }
+    .Ok
+}
+
+fn davPutChunked(
+    &drive CloudDrive,
+    uploads String,
+    destination String,
+    source String,
+    size i64,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<bool, CloudError> {
+    const transfer = uploads + "singularity-" + texts.Replace(gio.UuidStringRandom(), "-", "") + "/"
+    const started = cloudSend(drive.account, "MKCOL", transfer, "", "", AccountHeaders("Destination", destination)) else problem {
+        return .Err($problem)
+    }
+    const status = started.Status
+    if status == 404 || status == 405 || status == 403 || status == 501 { return .Ok(false) }
+    if !started.Ok() { return .Err(cloudStatusError(status, "MKCOL")) }
+    match davSendChunks(&drive, transfer, destination, source, size, stop, progress) {
+        Ok: .Ok(true)
+        Err(problem): {
+            discard cloudSend(drive.account, "DELETE", transfer, "", "", cloudNoHeaders())
+            .Err($problem)
+        }
+    }
+}
+
+fn davSendChunks(
+    &drive CloudDrive,
+    transfer String,
+    destination String,
+    source String,
+    size i64,
+    stop concurrent.Cancellation,
+    progress fn(i64, i64) void
+) Result<void, CloudError> {
+    var offset i64 = 0
+    var part = 0
+    var headers = AccountHeaders("Destination", destination)
+    headers.Push(AccountHeader { Name = "OC-Total-Length" Value = format.I64(size) })
+    while offset < size {
+        const left = size - offset
+        const count = if left < cloudChunkSize() { left } else { cloudChunkSize() }
+        part += 1
+        const before = offset
+        const name = texts.Replace(texts.PadLeft(format.I32(part), 5), " ", "0")
+        const reply = CloudSendFile(drive.account, "PUT", transfer + name, "application/octet-stream",
+            CloudUpload { Path = text.Copy(source) Offset = offset Length = count }, headers, true, stop,
+            fn(done i64, total i64) void capture(progress, before, size) {
+                discard total
+                progress(before + done, size)
+            }) else problem { return .Err($problem) }
+        if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "PUT")) }
+        offset += count
+    }
+    headers.Push(AccountHeader { Name = "Overwrite" Value = "T" })
+    const assembled = cloudSend(drive.account, "MOVE", transfer + ".file", "", "", headers) else problem { return .Err($problem) }
+    if !assembled.Ok() { return .Err(cloudStatusError(assembled.Status, "MOVE")) }
+    .Ok
+}
+
+fn davDriveMove(&drive CloudDrive, entry CloudEntry, folder String, name String) Result<CloudEntry, CloudError> {
+    const target = cloudWithSlash(folder) + name + if entry.IsFolder { "/" } else { "" }
+    const from = davDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    const to = davDriveUrl(&drive, target) else problem { return .Err($problem) }
+    var headers = AccountHeaders("Destination", to)
+    headers.Push(AccountHeader { Name = "Overwrite" Value = "F" })
+    const reply = cloudSend(drive.account, "MOVE", from, "", "", headers) else problem { return .Err($problem) }
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "MOVE")) }
+    davDriveStat(&drive, target)
+}
+
+fn davDriveDelete(&drive CloudDrive, entry CloudEntry) Result<void, CloudError> {
+    const url = davDriveUrl(&drive, entry.Id) else problem { return .Err($problem) }
+    const reply = cloudSend(drive.account, "DELETE", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+    if reply.Status == 404 || reply.Status == 410 || reply.Ok() { return .Ok }
+    .Err(cloudStatusError(reply.Status, "DELETE"))
+}
+
+fn davDriveCreateFolder(&drive CloudDrive, parent String, name String) Result<CloudEntry, CloudError> {
+    const id = cloudWithSlash(parent) + name + "/"
+    const url = davDriveUrl(&drive, id) else problem { return .Err($problem) }
+    const reply = cloudSend(drive.account, "MKCOL", url, "", "", cloudNoHeaders()) else problem { return .Err($problem) }
+    if !reply.Ok() { return .Err(cloudStatusError(reply.Status, "MKCOL")) }
+    davDriveStat(&drive, id)
+}
+
+fn davDriveQuota(&drive CloudDrive) Result<Option<CloudQuota>, CloudError> {
+    const root = text.Copy(drive.root)
+    const doc = davQuery(&drive, root, "0", davQuotaProps()) else problem { return .Err($problem) }
+    const response = doc.Child(doc.Root, "response")
+    if response < 0 { return .Ok(.None) }
+    const used = AccountDavValue(doc, response, "quota-used-bytes")
+    const available = AccountDavValue(doc, response, "quota-available-bytes")
+    if used == "" && available == "" { return .Ok(.None) }
+    const taken = if used != "" { cloudInteger(used) } else { 0 }
+    const left = if available != "" { cloudInteger(available) } else { -1 }
+    .Ok(.Some(CloudQuota { Used = taken Total = if left >= 0 { taken + left } else { -1 } }))
+}
+
+/// Opens the hidden folder of application data on a WebDAV server, creating it the first time.
+fn davAppData(account sinty.Variant, root String, stop concurrent.Cancellation) Result<Option<CloudDrive>, CloudError> {
+    var parent = newWebDavDrive(account, root)
+    parent.appData = true
+    const folder = parent.root + ".singularity-browser/"
+    const top = text.Copy(parent.root)
+    var entry = emptyCloudEntry()
+    match parent.Stat(folder, stop) {
+        Ok(found): { entry = $found }
+        Err(problem): {
+            if problem.Kind != .NotFound { return .Err($problem) }
+            const made = davDriveCreateFolder(&parent, top, ".singularity-browser") else failure { return .Err($failure) }
+            entry = $made
+        }
+    }
+    if !entry.IsFolder || entry.Id != folder { return .Err(cloudProtocol(i18n.Tr("The Browser data folder is not a directory"))) }
+    var drive = newWebDavDrive(account, root + ".singularity-browser/")
+    drive.appData = true
+    .Ok(.Some($drive))
+}
