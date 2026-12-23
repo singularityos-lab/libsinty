@@ -93,3 +93,12 @@ void sinty_i18n_fixed(double value, int decimals, fdn_string *result)
     copy_result(result, output);
     free(output);
 }
+
+void sinty_i18n_exponent(double value, int decimals, fdn_string *result)
+{
+    char *output = NULL;
+    if (asprintf(&output, "%.*e", decimals, value) < 0)
+        return;
+    copy_result(result, output);
+    free(output);
+}
