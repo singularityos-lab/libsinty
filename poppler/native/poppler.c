@@ -71,6 +71,8 @@ typedef struct { row *rows; int count, room; } rows;
     X(char *, poppler_document_get_metadata, (void *)) \
     X(char *, poppler_document_get_pdf_version_string, (void *)) \
     X(int, poppler_document_is_linearized, (void *)) \
+    X(void *, poppler_structure_element_iter_new, (void *)) \
+    X(void, poppler_structure_element_iter_free, (void *)) \
     X(destination *, poppler_document_find_dest, (void *, const char *)) \
     X(void, poppler_dest_free, (destination *)) \
     X(void, poppler_action_free, (action *)) \
@@ -405,6 +407,13 @@ int32_t sinty_poppler_document_text(uint64_t document, int32_t question, fdn_str
 }
 
 int32_t sinty_poppler_linearized(uint64_t document) { return poppler_document_is_linearized(pointer(document)); }
+
+int32_t sinty_poppler_tagged(uint64_t document) {
+    void *at = poppler_structure_element_iter_new(pointer(document));
+    if (!at) return 0;
+    poppler_structure_element_iter_free(at);
+    return 1;
+}
 
 uint64_t sinty_poppler_find_dest(uint64_t document, const fdn_string *name)
 {
