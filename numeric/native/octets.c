@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@ typedef struct {
     uint8_t *data;
     uint64_t length;
     uint64_t capacity;
+    atomic_uint shares;
 } octets;
 
 static octets *from_handle(uint64_t handle) {
@@ -75,9 +77,17 @@ int32_t sinty_octets_append(
     return 1;
 }
 
+uint64_t sinty_octets_share(uint64_t handle) {
+    octets *list = from_handle(handle);
+    if (list != NULL) {
+        atomic_fetch_add(&list->shares, 1);
+    }
+    return handle;
+}
+
 void sinty_octets_free(uint64_t handle) {
     octets *list = from_handle(handle);
-    if (list == NULL) {
+    if (list == NULL || atomic_fetch_sub(&list->shares, 1) > 0) {
         return;
     }
     free(list->data);

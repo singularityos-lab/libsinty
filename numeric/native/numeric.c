@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,7 @@ typedef struct {
     double *data;
     uint64_t length;
     uint64_t capacity;
+    atomic_uint shares;
 } numbers;
 
 static numbers *from_handle(uint64_t handle) {
@@ -34,9 +36,17 @@ uint64_t sinty_numbers_new(void) {
     return (uint64_t)(uintptr_t)list;
 }
 
+uint64_t sinty_numbers_share(uint64_t handle) {
+    numbers *list = from_handle(handle);
+    if (list != NULL) {
+        atomic_fetch_add(&list->shares, 1);
+    }
+    return handle;
+}
+
 void sinty_numbers_free(uint64_t handle) {
     numbers *list = from_handle(handle);
-    if (list == NULL) {
+    if (list == NULL || atomic_fetch_sub(&list->shares, 1) > 0) {
         return;
     }
     free(list->data);

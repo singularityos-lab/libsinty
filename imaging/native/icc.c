@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <lcms2.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@ typedef struct {
     char description[256];
     uint8_t *saved;
     uint32_t saved_size;
+    atomic_uint shares;
 } icc_profile;
 
 typedef struct {
@@ -89,9 +91,17 @@ uint64_t sinty_icc_from_memory(const uint8_t *data, uint64_t size) {
     return wrap_profile(cmsOpenProfileFromMem(data, (cmsUInt32Number)size));
 }
 
+uint64_t sinty_icc_share(uint64_t handle) {
+    icc_profile *p = profile_of(handle);
+    if (p != NULL) {
+        atomic_fetch_add(&p->shares, 1);
+    }
+    return handle;
+}
+
 void sinty_icc_close(uint64_t handle) {
     icc_profile *p = profile_of(handle);
-    if (p == NULL) {
+    if (p == NULL || atomic_fetch_sub(&p->shares, 1) > 0) {
         return;
     }
     cmsCloseProfile(p->profile);
