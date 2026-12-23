@@ -1,0 +1,396 @@
+package sinty
+
+import reals
+import sinty.collections as col
+import sit
+import std.format
+import std.text
+import texts
+
+/// A category of line marks as one editor shows it.
+struct sourceMarkLook {
+    category String
+    icon String
+    priority i32
+    tooltip Option<fn(i32) String>
+}
+
+/// A mark on a line of a buffer.
+struct sourceMark {
+    category String
+    mark sit.TextMark
+}
+
+/// The marks of a buffer and the editors that show them.
+struct sourceMarkStore {
+    marks col.Vec<sourceMark>
+    editors col.Vec<sit.TextView>
+}
+
+@threadlocal
+var sourceMarkStores col.Map<sourceMarkStore> = col.NewMap<sourceMarkStore>()
+
+@threadlocal
+var sourceMarkLooks col.Map<col.Vec<sourceMarkLook>> = col.NewMap<col.Vec<sourceMarkLook>>()
+
+fn editSourceMarks(buffer sit.TextBuffer, change fn(&sourceMarkStore) void) void {
+    const key = format.U64(buffer.Identity())
+    const known = sourceMarkStores.Edit(fn(&stores col.Map<sourceMarkStore>) bool capture(key) {
+        if stores.Has(key) return true
+        stores.Set(key, sourceMarkStore { marks = col.NewVec<sourceMark>() editors = col.NewVec<sit.TextView>() })
+        false
+    })
+    if !known {
+        const gone = text.Copy(key)
+        discard buffer.OnDestroy(fn() void capture($gone) {
+            sourceMarkStores.Edit(fn(&stores col.Map<sourceMarkStore>) void capture(gone) { discard stores.Remove(gone) })
+        })
+    }
+    sourceMarkStores.Edit(fn(&stores col.Map<sourceMarkStore>) void capture(key, change) {
+        discard stores.Edit(key, change)
+    })
+}
+
+fn sourceMarksChanged(buffer sit.TextBuffer) void {
+    var shown = col.NewVec<sit.TextView>()
+    editSourceMarks(buffer, fn(&store sourceMarkStore) void capture(&shown) {
+        store.editors.Each(fn(_ i32, editor sit.TextView) void capture(&shown) { shown.Push(editor) })
+    })
+    shown.Each(fn(_ i32, editor sit.TextView) void { sourceRefreshGutter(editor) })
+}
+
+/// Puts a mark of a category at a place of a buffer; it follows the text.
+fn AddSourceMark(buffer sit.TextBuffer, category String, at sit.TextIter) void {
+    const mark = sit.TextBufferCreateMark(buffer, at, true)
+    editSourceMarks(buffer, fn(&store sourceMarkStore) void capture(category, mark) {
+        store.marks.Push(sourceMark { category = text.Copy(category) mark = mark })
+    })
+    sourceMarksChanged(buffer)
+}
+
+/// Returns the lines with a mark of a category, in order.
+fn SourceMarkLines(buffer sit.TextBuffer, category String) col.Vec<i32> {
+    var marks = col.NewVec<sit.TextMark>()
+    editSourceMarks(buffer, fn(&store sourceMarkStore) void capture(category, &marks) {
+        store.marks.Each(fn(_ i32, item sourceMark) void capture(category, &marks) {
+            if text.Equal(category, "") || text.Equal(item.category, category) { marks.Push(item.mark) }
+        })
+    })
+    var lines = col.NewVec<i32>()
+    marks.Each(fn(_ i32, mark sit.TextMark) void capture(&lines, buffer) {
+        lines.Push(sit.TextIterLine(sit.TextBufferIterAtMark(buffer, mark)))
+    })
+    lines.Sort(fn(first i32, second i32) i32 { first - second })
+    lines
+}
+
+/// Removes the marks of a category between two places, both included.
+fn RemoveSourceMarks(buffer sit.TextBuffer, start sit.TextIter, end sit.TextIter, category String) void {
+    var all = col.NewVec<sourceMark>()
+    editSourceMarks(buffer, fn(&store sourceMarkStore) void capture(&all) {
+        all = replace store.marks with col.NewVec<sourceMark>()
+    })
+    var kept = col.NewVec<sourceMark>()
+    var gone = col.NewVec<sit.TextMark>()
+    all.Each(fn(_ i32, item sourceMark) void capture(&kept, &gone, buffer, start, end, category) {
+        const at = sit.TextBufferIterAtMark(buffer, item.mark)
+        const inside = sit.TextIterCompare(at, start) >= 0 && sit.TextIterCompare(at, end) <= 0
+        if inside && (text.Equal(category, "") || text.Equal(item.category, category)) {
+            gone.Push(item.mark)
+            return
+        }
+        kept.Push(sourceMark { category = text.Copy(item.category) mark = item.mark })
+    })
+    var pending Option<col.Vec<sourceMark>> = .Some(kept)
+    editSourceMarks(buffer, fn(&store sourceMarkStore) void capture(&pending) {
+        const taken = replace pending with .None
+        const marks = taken else { return }
+        store.marks = marks
+    })
+    if gone.Len() == 0 return
+    gone.Each(fn(_ i32, mark sit.TextMark) void capture(buffer) { buffer.DeleteMark(mark) })
+    sourceMarksChanged(buffer)
+}
+
+fn sourceMarkWatch(editor sit.TextView) void {
+    const key = widgetKey(editor)
+    editSourceMarks(editor.GetBuffer(), fn(&store sourceMarkStore) void capture(editor, key) {
+        var known = false
+        store.editors.Each(fn(_ i32, other sit.TextView) void capture(key, &known) {
+            if widgetKey(other) == key { known = true }
+        })
+        if !known { store.editors.Push(editor) }
+    })
+}
+
+/// The box beside the text that holds the line numbers, the marks and the added columns.
+fn sourceGutterBox(editor sit.TextView) sit.WidgetRef {
+    match widgetReference(editor, "source-gutter-box") {
+        Some(found): { return found }
+        None: {}
+    }
+    const box = sit.NewBox(.Horizontal, 0)
+    box.AddCssClass("gutter")
+    setWidgetReference(editor, "source-gutter-box", box)
+    editor.SetGutter(.Left, box)
+    sourceWatchScroll(editor)
+    box.AsWidget()
+}
+
+fn sourceGutterInsert(editor sit.TextView, widget sit.Widget, position i32) void {
+    const box = sourceGutterBox(editor)
+    setWidgetNumber(widget, "source-gutter-position", f64.From(position))
+    var child = box.GetFirstChild()
+    while true {
+        const current = match child {
+            Some(found): found
+            None: { break }
+        }
+        if widgetNumber(current, "source-gutter-position", 0.0) > f64.From(position) {
+            widget.InsertBefore(box, current)
+            return
+        }
+        child = current.GetNextSibling()
+    }
+    widget.SetParent(box)
+}
+
+fn sourceRedrawColumns(editor sit.TextView) void {
+    const box = widgetReference(editor, "source-gutter-box") else { return }
+    var child = box.GetFirstChild()
+    while true {
+        const current = match child {
+            Some(found): found
+            None: { break }
+        }
+        current.QueueDraw()
+        child = current.GetNextSibling()
+    }
+}
+
+/// Calls a visitor with every visible line, its top inside the gutter and its height.
+fn sourceVisibleLines(editor sit.TextView, visit fn(i32, i32, i32) void) void {
+    const area = editor.GetVisibleRect()
+    var line = sit.TextViewLineAtY(editor, area.Y).At
+    while true {
+        const span = sit.TextViewLineYrange(editor, line)
+        if span.Y > area.Y + area.Height break
+        const place = editor.BufferToWindowCoords(.Left, 0, span.Y)
+        if span.Height > 0 { visit(sit.TextIterLine(line), place.WindowY, span.Height) }
+        const step = sit.TextIterForwardLine(line)
+        if !step.Done break
+        line = step.At
+    }
+}
+
+fn sourceLineUnder(editor sit.TextView, y f64) i32 {
+    const place = editor.WindowToBufferCoords(.Left, 0, sourceWhole(y))
+    sit.TextIterLine(sit.TextViewLineAtY(editor, place.BufferY).At)
+}
+
+/// A column beside the text of a source view.
+struct SourceGutterColumn {
+    /// Holds the drawn widget.
+    Area CustomWidget
+    editor sit.TextView
+
+    /// Draws the column again.
+    fn Redraw(self) void { self.Area.Redraw() }
+
+    /// Takes the column away.
+    fn Remove(self) void { self.Area.Widget.Unparent() }
+
+    /// Calls a handler with the line and the button of a click, on the lines a test accepts.
+    fn OnActivated(self, $accepts fn(i32) bool, $activated fn(i32, u32) void) void {
+        const editor = self.editor
+        const click = sit.NewGestureClick()
+        click.SetButton(0)
+        discard click.OnPressed(fn(presses i32, x f64, y f64) void capture(editor, click, $accepts, $activated) {
+            discard presses
+            discard x
+            const line = sourceLineUnder(editor, y)
+            if !accepts(line) return
+            discard click.SetState(.Claimed)
+            activated(line, click.GetCurrentButton())
+        })
+        self.Area.Widget.AddController(click)
+    }
+}
+
+fn newSourceColumn(editor sit.TextView, position i32, width i32, $draw fn(Snapshot, i32, i32, i32, i32) void) SourceGutterColumn {
+    const custom = NewCustomWidget("gutter-column")
+    custom.OnMeasure(fn(orientation i32, forSize i32) Measure capture(width) {
+        discard forSize
+        const size = if orientation == 0 { width } else { 0 }
+        Measure { Minimum = size Natural = size }
+    })
+    custom.OnDraw(fn(snapshot Snapshot, wide i32, tall i32) void capture(editor, $draw) {
+        discard tall
+        sourceVisibleLines(editor, fn(line i32, y i32, height i32) void capture(snapshot, wide, draw) {
+            draw(snapshot, line, y, height, wide)
+        })
+    })
+    sourceGutterInsert(editor, custom.Widget, position)
+    SourceGutterColumn { Area = custom editor = editor }
+}
+
+fn editMarkLooks(editor sit.TextView, change fn(&col.Vec<sourceMarkLook>) void) void {
+    const key = widgetKey(editor)
+    const known = sourceMarkLooks.Edit(fn(&looks col.Map<col.Vec<sourceMarkLook>>) bool capture(key) {
+        if looks.Has(key) return true
+        looks.Set(key, col.NewVec<sourceMarkLook>())
+        false
+    })
+    if !known {
+        const gone = text.Copy(key)
+        discard editor.OnDestroy(fn() void capture($gone) {
+            sourceMarkLooks.Edit(fn(&looks col.Map<col.Vec<sourceMarkLook>>) void capture(gone) { discard looks.Remove(gone) })
+        })
+    }
+    sourceMarkLooks.Edit(fn(&looks col.Map<col.Vec<sourceMarkLook>>) void capture(key, change) {
+        discard looks.Edit(key, change)
+    })
+}
+
+fn sourceLineMarked(buffer sit.TextBuffer, category String, line i32) bool {
+    var here = false
+    SourceMarkLines(buffer, category).Each(fn(_ i32, at i32) void capture(line, &here) {
+        if at == line { here = true }
+    })
+    here
+}
+
+/// The icons of the marks on a line, the least important first.
+fn sourceMarkIcons(editor sit.TextView, line i32) texts.List {
+    const buffer = editor.GetBuffer()
+    var icons = texts.NewList()
+    editMarkLooks(editor, fn(&looks col.Vec<sourceMarkLook>) void capture(&icons, buffer, line) {
+        looks.Each(fn(_ i32, look sourceMarkLook) void capture(&icons, buffer, line) {
+            if sourceLineMarked(buffer, look.category, line) { icons.Append(text.Copy(look.icon)) }
+        })
+    })
+    icons
+}
+
+fn sourceMarkTooltip(editor sit.TextView, line i32) String {
+    const buffer = editor.GetBuffer()
+    var joined = ""
+    editMarkLooks(editor, fn(&looks col.Vec<sourceMarkLook>) void capture(&joined, buffer, line) {
+        looks.Each(fn(_ i32, look sourceMarkLook) void capture(&joined, buffer, line) {
+            if !sourceLineMarked(buffer, look.category, line) return
+            const told = sourceMarkTold(look.tooltip, line)
+            if told != "" { joined = appendLine(joined, told) }
+        })
+    })
+    joined
+}
+
+fn sourceMarkTold(tooltip Option<fn(i32) String>, line i32) String {
+    match tooltip {
+        Some(tell): { return tell(line) }
+        None: { return "" }
+    }
+}
+
+fn sourceMarkSize() i32 { 16 }
+
+fn sourceDrawMarks(editor sit.TextView, snapshot Snapshot, line i32, y i32, height i32, width i32) void {
+    const icons = sourceMarkIcons(editor, line)
+    if icons.Len() == 0 return
+    const screen = sit.DisplayGetDefault() else { return }
+    const theme = sit.IconThemeGetForDisplay(screen)
+    const size = sourceMarkSize()
+    var index = 0
+    while index < icons.Len() {
+        const picture = theme.LookupIcon(icons.At(index), [], size, editor.GetScaleFactor(), editor.GetDirection(), 0)
+        snapshot.Save()
+        snapshot.Translate(f64.From((width - size) / 2), f64.From(y + (height - size) / 2))
+        snapshot.Paintable(picture, f64.From(size), f64.From(size))
+        snapshot.Restore()
+        index += 1
+    }
+}
+
+fn sourceEnsureMarks(editor sit.TextView) sit.CustomWidget {
+    match widgetReference(editor, "source-marks") {
+        Some(found): { return CustomWidgetOf(found).Widget }
+        None: {}
+    }
+    const column = newSourceColumn(
+        editor,
+        0 - 20,
+        sourceMarkSize() + 4,
+        fn(snapshot Snapshot, line i32, y i32, height i32, width i32) void capture(editor) {
+            sourceDrawMarks(editor, snapshot, line, y, height, width)
+        }
+    )
+    const area = column.Area.Widget
+    setWidgetReference(editor, "source-marks", area)
+    area.SetHasTooltip(true)
+    discard area.OnQueryTooltip(fn(x i32, y i32, keyboard bool, tooltip sit.Tooltip) bool capture(editor) {
+        discard x
+        if keyboard return false
+        const told = sourceMarkTooltip(editor, sourceLineUnder(editor, f64.From(y)))
+        if told == "" return false
+        tooltip.SetText(.Some(told))
+        true
+    })
+    sourceMarkWatch(editor)
+    area
+}
+
+/// Shows or hides the column with the line marks of a source view.
+fn SetSourceLineMarks(source SourceView, visible bool) void {
+    const editor = source.View
+    if visible || isPresent(widgetReference(editor, "source-marks")) {
+        sourceEnsureMarks(editor).SetVisible(visible)
+    }
+}
+
+/// Gives the marks of a category their icon, their place among the others and the text of their tooltip.
+fn SetSourceMarkIcon(source SourceView, category String, icon String, priority i32, $tooltip Option<fn(i32) String>) void {
+    var pending Option<sourceMarkLook> = .Some(sourceMarkLook {
+        category = text.Copy(category)
+        icon = text.Copy(icon)
+        priority = priority
+        tooltip = tooltip
+    })
+    editMarkLooks(source.View, fn(&looks col.Vec<sourceMarkLook>) void capture(&pending, category, priority) {
+        var index = looks.Len() - 1
+        while index >= 0 {
+            var same = false
+            looks.Visit(index, fn(look sourceMarkLook) void capture(category, &same) { same = text.Equal(look.category, category) })
+            if same { discard looks.RemoveAt(index) }
+            index -= 1
+        }
+        var at = 0
+        looks.Each(fn(_ i32, look sourceMarkLook) void capture(priority, &at) {
+            if look.priority <= priority { at += 1 }
+        })
+        const taken = replace pending with .None
+        const look = taken else { return }
+        looks.Insert(at, $look)
+    })
+    sourceRefreshGutter(source.View)
+}
+
+/// Calls a handler with the line and the button of a click on the column with the line marks.
+fn OnSourceMarkActivated(source SourceView, $activated fn(i32, u32) void) void {
+    const editor = source.View
+    const area = sourceEnsureMarks(editor)
+    const column = SourceGutterColumn { Area = CustomWidgetOf(area) editor = editor }
+    column.OnActivated(fn(line i32) bool {
+        discard line
+        true
+    }, $activated)
+}
+
+/// Adds a column beside the text; the drawing gets the line, its top, its height and the width of the column.
+fn AddSourceColumn(source SourceView, position i32, width i32, $draw fn(Snapshot, i32, i32, i32, i32) void) SourceGutterColumn {
+    newSourceColumn(source.View, position, width, $draw)
+}
+
+fn appendLine(before String, line String) String {
+    if before == "" return text.Copy(line)
+    before + "\n" + line
+}

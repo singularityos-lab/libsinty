@@ -1,0 +1,434 @@
+package sinty
+
+import sinty.collections as col
+import sinty.numeric as num
+import sinty.xml as xml
+import sit
+import std.text
+import texts
+
+/// A template of text that completion can insert.
+struct SourceSnippet {
+    Group String
+    Name String
+    Trigger String
+    Description String
+    Languages String
+    Text String
+}
+
+struct snippetCatalog {
+    folders texts.List
+    loaded bool
+    items col.Vec<SourceSnippet>
+}
+
+@threadlocal
+var snippetCatalogState snippetCatalog = snippetCatalog {
+    folders = texts.NewList()
+    loaded = false
+    items = col.NewVec<SourceSnippet>()
+}
+
+fn copyTextList(items texts.List) texts.List {
+    var copy = texts.NewList()
+    for index in range(0, items.Len(), 1) { copy.Append(text.Copy(items.At(index))) }
+    copy
+}
+
+/// Returns the folders with the snippet files.
+fn SourceSnippetFolders() texts.List {
+    var folders = texts.NewList()
+    snippetCatalogState.Edit(fn(&catalog snippetCatalog) void capture(&folders) { folders = copyTextList(catalog.folders) })
+    folders
+}
+
+/// Sets the folders with the snippet files, which end in .snippets.
+fn SetSourceSnippetFolders(folders texts.List) void {
+    snippetCatalogState.Edit(fn(&catalog snippetCatalog) void capture(folders) {
+        catalog.folders = copyTextList(folders)
+        catalog.loaded = false
+    })
+}
+
+fn snippetAttr(tree xml.Tree, node i32, name String) String {
+    if tree.HasAttr(node, "_" + name) return text.Copy(tree.Attr(node, "_" + name))
+    if tree.HasAttr(node, name) return text.Copy(tree.Attr(node, name))
+    ""
+}
+
+/// Reads the snippets of a snippet file.
+fn ReadSourceSnippets(source String) col.Vec<SourceSnippet> {
+    var found = col.NewVec<SourceSnippet>()
+    const tree = xml.Parse(source)
+    const root = tree.Root
+    if root < 0 || tree.Name(root) != "snippets" return found
+    const group = snippetAttr(tree, root, "group")
+    var node = tree.First(root)
+    while node >= 0 {
+        if tree.Name(node) == "snippet" {
+            var body = tree.First(node)
+            while body >= 0 {
+                if tree.Name(body) == "text" {
+                    found.Push(SourceSnippet {
+                        Group = text.Copy(group)
+                        Name = snippetAttr(tree, node, "name")
+                        Trigger = snippetAttr(tree, node, "trigger")
+                        Description = snippetAttr(tree, node, "description")
+                        Languages = ";" + snippetAttr(tree, body, "languages") + ";"
+                        Text = tree.AllText(body)
+                    })
+                }
+                body = tree.Next(body)
+            }
+        }
+        node = tree.Next(node)
+    }
+    found
+}
+
+fn loadSourceSnippets() void {
+    const folders = SourceSnippetFolders()
+    var items = col.NewVec<SourceSnippet>()
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        const files = hlFilesIn(folder, ".snippets")
+        index += 1
+        var at = 0
+        while at < files.Len() {
+            match TryReadTextFile(folder + "/" + files.At(at)) {
+                Some(source): {
+                    ReadSourceSnippets(source).Each(fn(_ i32, item SourceSnippet) void capture(&items) { items.Push(copySnippet(item)) })
+                }
+                None: {}
+            }
+            at += 1
+        }
+    }
+    var pending Option<col.Vec<SourceSnippet>> = .Some(items)
+    snippetCatalogState.Edit(fn(&catalog snippetCatalog) void capture(&pending) {
+        const taken = replace pending with .None
+        const ready = taken else { return }
+        catalog.items = ready
+        catalog.loaded = true
+    })
+}
+
+fn copySnippet(from SourceSnippet) SourceSnippet {
+    SourceSnippet {
+        Group = text.Copy(from.Group)
+        Name = text.Copy(from.Name)
+        Trigger = text.Copy(from.Trigger)
+        Description = text.Copy(from.Description)
+        Languages = text.Copy(from.Languages)
+        Text = text.Copy(from.Text)
+    }
+}
+
+/// Returns the snippets for a language.
+fn SourceSnippetsFor(language String) col.Vec<SourceSnippet> {
+    if !snippetCatalogState.Edit(fn(&catalog snippetCatalog) bool { catalog.loaded }) { loadSourceSnippets() }
+    var found = col.NewVec<SourceSnippet>()
+    const wanted = ";" + language + ";"
+    snippetCatalogState.Edit(fn(&catalog snippetCatalog) void capture(wanted, &found) {
+        catalog.items.Each(fn(_ i32, item SourceSnippet) void capture(wanted, &found) {
+            if text.Contains(item.Languages, wanted) { found.Push(copySnippet(item)) }
+        })
+    })
+    found
+}
+
+/// A piece of a snippet: plain text, a place to fill in, or a copy of what was filled in.
+struct snippetPiece {
+    stop i32
+    linked bool
+    value String
+}
+
+fn snippetDigit(value u64) bool { value >= 48 && value <= 57 }
+
+fn snippetDigitValue(value u64) i32 {
+    const digit = i32.From(value) else { return 0 }
+    digit - 48
+}
+
+/// Splits the text of a snippet into its pieces.
+fn snippetPieces(source String) col.Vec<snippetPiece> {
+    var pieces = col.NewVec<snippetPiece>()
+    var seen = num.NewNumbers()
+    const length = text.ByteLen(source)
+    var start u64 = 0
+    var at u64 = 0
+    while at < length {
+        const byte = texts.ByteAt(source, at)
+        if byte == 92 && at + 1 < length && texts.ByteAt(source, at + 1) == 36 {
+            pieces.Push(snippetPiece { stop = 0 - 1 linked = false value = texts.Slice(source, start, at) })
+            start = at + 1
+            at += 2
+            continue
+        }
+        if byte != 36 || at + 1 >= length {
+            at += 1
+            continue
+        }
+        const braced = texts.ByteAt(source, at + 1) == 123
+        var cursor = if braced { at + 2 } else { at + 1 }
+        var number = 0
+        var digits = 0
+        while cursor < length && snippetDigit(texts.ByteAt(source, cursor)) {
+            number = number * 10 + snippetDigitValue(texts.ByteAt(source, cursor))
+            digits += 1
+            cursor += 1
+        }
+        if digits == 0 {
+            at += 1
+            continue
+        }
+        var value = ""
+        var given = false
+        if braced {
+            if cursor < length && texts.ByteAt(source, cursor) == 58 {
+                const begin = cursor + 1
+                var depth = 1
+                cursor = begin
+                while cursor < length {
+                    const inner = texts.ByteAt(source, cursor)
+                    if inner == 123 { depth += 1 }
+                    if inner == 125 {
+                        depth -= 1
+                        if depth == 0 break
+                    }
+                    cursor += 1
+                }
+                value = texts.Slice(source, begin, cursor)
+                given = true
+            }
+            cursor += 1
+        }
+        if at > start { pieces.Push(snippetPiece { stop = 0 - 1 linked = false value = texts.Slice(source, start, at) }) }
+        var known = false
+        var index = 0
+        while index < seen.Len() {
+            if seen.At(index) == f64.From(number) { known = true }
+            index += 1
+        }
+        if !known { seen.Push(f64.From(number)) }
+        pieces.Push(snippetPiece { stop = number linked = known && !given value = value })
+        at = cursor
+        start = cursor
+    }
+    if start < length { pieces.Push(snippetPiece { stop = 0 - 1 linked = false value = texts.Slice(source, start, length) }) }
+    pieces
+}
+
+/// A place of an inserted snippet that is still being filled in.
+struct snippetPlace {
+    stop i32
+    linked bool
+    start sit.TextMark
+    end sit.TextMark
+}
+
+struct activeSnippet {
+    buffer sit.TextBuffer
+    places col.Vec<snippetPlace>
+    current i32
+    busy bool
+}
+
+@threadlocal
+var activeSnippets col.Map<activeSnippet> = col.NewMap<activeSnippet>()
+
+fn editActiveSnippet(editor sit.TextView, change fn(&activeSnippet) void) bool {
+    const key = widgetKey(editor)
+    activeSnippets.Edit(fn(&states col.Map<activeSnippet>) bool capture(key, change) { states.Edit(key, change) })
+}
+
+fn snippetIndented(editor sit.TextView, value String, indent String) String {
+    var out = value + ""
+    if sourceFlag(editor, "source-insert-spaces", true) { out = texts.Replace(out, "\t", sourceIndentText(editor)) }
+    if indent == "" return out
+    texts.Replace(out, "\n", "\n" + indent)
+}
+
+/// Inserts a snippet at the cursor and selects its first place to fill in.
+fn InsertSourceSnippet(source SourceView, body String) void { insertSnippet(source.View, body) }
+
+fn insertSnippet(editor sit.TextView, body String) void {
+    endSnippet(editor)
+    const buffer = editor.GetBuffer()
+    const indent = sourceLeadingWhitespace(buffer, sourceCursor(buffer))
+    const pieces = snippetPieces(body)
+    var values = texts.NewList()
+    pieces.Each(fn(_ i32, piece snippetPiece) void capture(&values, pieces) {
+        if !piece.linked {
+            values.Append(text.Copy(piece.value))
+            return
+        }
+        var shared = ""
+        pieces.Each(fn(_ i32, other snippetPiece) void capture(&shared, piece) {
+            if other.stop == piece.stop && !other.linked { shared = text.Copy(other.value) }
+        })
+        values.Append($shared)
+    })
+    var places = col.NewVec<snippetPlace>()
+    buffer.BeginUserAction()
+    pieces.Each(fn(index i32, piece snippetPiece) void capture(&places, values, editor, buffer, indent) {
+        const from = sit.TextIterOffset(sourceCursor(buffer))
+        buffer.InsertAtCursor(snippetIndented(editor, values.At(index), indent), 0 - 1)
+        if piece.stop < 0 return
+        const start = sit.TextBufferCreateMark(buffer, sit.TextBufferIterAtOffset(buffer, from), true)
+        const end = sit.TextBufferCreateMark(buffer, sourceCursor(buffer), true)
+        places.Push(snippetPlace { stop = piece.stop linked = piece.linked start = start end = end })
+    })
+    buffer.EndUserAction()
+    if places.Len() == 0 return
+    var fixed = col.NewVec<snippetPlace>()
+    places.Each(fn(_ i32, place snippetPlace) void capture(&fixed, buffer) {
+        const end = sit.TextBufferCreateMark(buffer, sit.TextBufferIterAtMark(buffer, place.end), false)
+        buffer.DeleteMark(place.end)
+        fixed.Push(snippetPlace { stop = place.stop linked = place.linked start = place.start end = end })
+    })
+    const key = widgetKey(editor)
+    var pending Option<col.Vec<snippetPlace>> = .Some(fixed)
+    activeSnippets.Edit(fn(&states col.Map<activeSnippet>) void capture(key, buffer, &pending) {
+        const taken = replace pending with .None
+        const ready = taken else { return }
+        states.Set(key, activeSnippet { buffer = buffer places = ready current = 0 busy = false })
+    })
+    discard moveSnippet(editor, 1)
+}
+
+/// The next place to fill in: the numbers in order, then 0.
+fn nextSnippetStop(editor sit.TextView, forward bool) i32 {
+    var best = 0 - 1
+    discard editActiveSnippet(editor, fn(&state activeSnippet) void capture(&best, forward) {
+        const current = state.current
+        var hasEnd = false
+        state.places.Each(fn(_ i32, place snippetPlace) void capture(&best, &hasEnd, current, forward) {
+            if place.stop == 0 { hasEnd = true }
+            if place.linked || place.stop <= 0 return
+            if forward && place.stop > current && (best < 0 || place.stop < best) { best = place.stop }
+            if !forward && place.stop < current && place.stop > best { best = place.stop }
+        })
+        if forward && best < 0 && hasEnd { best = 0 }
+    })
+    best
+}
+
+/// Selects the next or the previous place of the active snippet; false when there is none.
+fn moveSnippet(editor sit.TextView, step i32) bool {
+    if !hasSnippet(editor) return false
+    const target = nextSnippetStop(editor, step > 0)
+    if target < 0 {
+        endSnippet(editor)
+        return step > 0
+    }
+    var start Option<sit.TextMark> = .None
+    var end Option<sit.TextMark> = .None
+    discard editActiveSnippet(editor, fn(&state activeSnippet) void capture(target, &start, &end) {
+        state.current = target
+        state.places.Each(fn(_ i32, place snippetPlace) void capture(target, &start, &end) {
+            if place.stop != target || place.linked return
+            start = .Some(place.start)
+            end = .Some(place.end)
+        })
+    })
+    const buffer = editor.GetBuffer()
+    const first = match start {
+        Some(found): found
+        None: { return false }
+    }
+    const last = match end {
+        Some(found): found
+        None: { return false }
+    }
+    sit.TextBufferSelectRange(buffer, sit.TextBufferIterAtMark(buffer, last), sit.TextBufferIterAtMark(buffer, first))
+    editor.ScrollMarkOnscreen(buffer.GetInsert())
+    if target == 0 { endSnippet(editor) }
+    true
+}
+
+fn hasSnippet(editor sit.TextView) bool { editActiveSnippet(editor, fn(&state activeSnippet) void { state.current += 0 }) }
+
+/// Forgets the active snippet; its text stays.
+fn endSnippet(editor sit.TextView) void {
+    const key = widgetKey(editor)
+    const removed = activeSnippets.Edit(fn(&states col.Map<activeSnippet>) Option<activeSnippet> capture(key) { states.Remove(key) }) else { return }
+    removed.places.Each(fn(_ i32, place snippetPlace) void capture(removed) {
+        removed.buffer.DeleteMark(place.start)
+        removed.buffer.DeleteMark(place.end)
+    })
+}
+
+/// Copies what was typed in the current place to the places linked to it.
+fn snippetTextChanged(editor sit.TextView) void {
+    var value = ""
+    var linked = col.NewVec<snippetPlace>()
+    const buffer = editor.GetBuffer()
+    const active = editActiveSnippet(editor, fn(&state activeSnippet) void capture(&value, &linked, buffer) {
+        if state.busy return
+        const current = state.current
+        state.places.Each(fn(_ i32, place snippetPlace) void capture(&value, &linked, buffer, current) {
+            if place.stop != current return
+            if place.linked {
+                linked.Push(place)
+                return
+            }
+            value = sit.TextBufferRangeText(
+                buffer,
+                sit.TextBufferIterAtMark(buffer, place.start),
+                sit.TextBufferIterAtMark(buffer, place.end),
+                true
+            )
+        })
+        if linked.Len() > 0 { state.busy = true }
+    })
+    if !active || linked.Len() == 0 return
+    linked.Each(fn(_ i32, place snippetPlace) void capture(buffer, value) {
+        const start = sit.TextBufferIterAtMark(buffer, place.start)
+        const end = sit.TextBufferIterAtMark(buffer, place.end)
+        if sit.TextBufferRangeText(buffer, start, end, true) == value return
+        sit.TextBufferDeleteRange(buffer, start, end)
+        sit.TextBufferInsertAt(buffer, sit.TextBufferIterAtMark(buffer, place.start), value)
+    })
+    discard editActiveSnippet(editor, fn(&state activeSnippet) void { state.busy = false })
+}
+
+/// Ends the active snippet when the cursor leaves it.
+fn snippetCursorMoved(editor sit.TextView) void {
+    const buffer = editor.GetBuffer()
+    var inside = false
+    const active = editActiveSnippet(editor, fn(&state activeSnippet) void capture(&inside, buffer) {
+        if state.busy {
+            inside = true
+            return
+        }
+        const cursor = sourceCursor(buffer)
+        var first Option<sit.TextIter> = .None
+        var last Option<sit.TextIter> = .None
+        state.places.Each(fn(_ i32, place snippetPlace) void capture(&first, &last, buffer) {
+            const start = sit.TextBufferIterAtMark(buffer, place.start)
+            const end = sit.TextBufferIterAtMark(buffer, place.end)
+            first = .Some(match first {
+                Some(known): if sit.TextIterCompare(start, known) < 0 { start } else { known }
+                None: start
+            })
+            last = .Some(match last {
+                Some(known): if sit.TextIterCompare(end, known) > 0 { end } else { known }
+                None: end
+            })
+        })
+        const begin = match first {
+            Some(found): found
+            None: { return }
+        }
+        const finish = match last {
+            Some(found): found
+            None: { return }
+        }
+        inside = sit.TextIterCompare(cursor, begin) >= 0 && sit.TextIterCompare(cursor, finish) <= 0
+    })
+    if active && !inside { endSnippet(editor) }
+}

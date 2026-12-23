@@ -1,0 +1,368 @@
+package sinty
+
+import sinty.collections as col
+import sinty.numeric as num
+import sit
+import sit.gio
+import std.format
+import std.text
+import texts
+
+/// What a search in a source buffer looks for.
+struct SourceSearchSettings {
+    Text String
+    CaseSensitive bool
+    WholeWords bool
+    Regex bool
+    Wrap bool
+}
+
+struct sourceSearchState {
+    buffer sit.TextBuffer
+    settings SourceSearchSettings
+    starts num.Numbers
+    ends num.Numbers
+    dirty bool
+    shown bool
+    pending u32
+}
+
+@threadlocal
+var sourceSearches col.Map<sourceSearchState> = col.NewMap<sourceSearchState>()
+
+fn editSourceSearch(key String, change fn(&sourceSearchState) void) void {
+    sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) void capture(key, change) {
+        discard states.Edit(key, change)
+    })
+}
+
+/// A match in a source buffer, and whether the search went past an end of the text to find it.
+struct SourceMatch {
+    Start sit.TextIter
+    End sit.TextIter
+    Wrapped bool
+}
+
+fn sourceSearchPattern(settings SourceSearchSettings) String {
+    var pattern = if settings.Regex { text.Copy(settings.Text) } else { gio.RegexEscapeString(settings.Text) }
+    if settings.WholeWords { pattern = "\\b(?:" + pattern + ")\\b" }
+    pattern
+}
+
+fn sourceSearchRegex(settings SourceSearchSettings) Option<gio.Regex> {
+    var flags = gio.RegexCompileFlagsMultiline()
+    if !settings.CaseSensitive { flags = flags | gio.RegexCompileFlagsCaseless() }
+    match gio.NewRegex(sourceSearchPattern(settings), flags, gio.RegexMatchFlagsDefault()) {
+        Ok(found): .Some(found)
+        Err(problem): {
+            discard problem
+            .None
+        }
+    }
+}
+
+/// Counts the characters between two bytes of a text.
+fn sourceCharsBetween(value String, from i32, to i32) i32 {
+    var count = 0
+    var at = from
+    while at < to {
+        const place = u64.From(at) else { return count }
+        const byte = texts.ByteAt(value, place)
+        if byte < 128 || byte >= 192 { count += 1 }
+        at += 1
+    }
+    count
+}
+
+fn sourceSearchTag(buffer sit.TextBuffer) sit.TextTag {
+    const name = "source:search-match"
+    match buffer.GetTagTable().Lookup(name) {
+        Some(found): { return found }
+        None: {}
+    }
+    const tag = sit.NewTextTag(name)
+    discard buffer.GetTagTable().Add(tag)
+    tag
+}
+
+fn sourceSearchStyle(buffer sit.TextBuffer, tag sit.TextTag) void {
+    const colors = sourceStyleColors(buffer, "search-match")
+    if colors[0] != "" { tag.SetForeground(colors[0]) }
+    tag.SetBackground(sourceTagBackground(colors, "yellow"))
+    tag.SetPriority(buffer.GetTagTable().GetSize() - 1)
+}
+
+/// Finds, counts, highlights and replaces a text in a source buffer.
+struct SourceSearch {
+    key String
+    buffer sit.TextBuffer
+
+    /// Returns what the search looks for.
+    fn Settings(self) SourceSearchSettings {
+        var found = SourceSearchSettings { Text = "" CaseSensitive = false WholeWords = false Regex = false Wrap = false }
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(&found) {
+            found = copySearchSettings(state.settings)
+        })
+        found
+    }
+
+    /// Changes what the search looks for and highlights the new matches.
+    fn SetSettings(self, settings SourceSearchSettings) void {
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(settings) {
+            state.settings = copySearchSettings(settings)
+            state.dirty = true
+        })
+        self.refresh()
+    }
+
+    /// Returns how many times the text occurs.
+    fn Count(self) i32 {
+        self.refresh()
+        var count = 0
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(&count) { count = state.starts.Len() })
+        count
+    }
+
+    fn matchAt(self, index i32, wrapped bool) SourceMatch {
+        var start = 0
+        var end = 0
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(index, &start, &end) {
+            start = sourceWhole(state.starts.At(index))
+            end = sourceWhole(state.ends.At(index))
+        })
+        SourceMatch {
+            Start = sit.TextBufferIterAtOffset(self.buffer, start)
+            End = sit.TextBufferIterAtOffset(self.buffer, end)
+            Wrapped = wrapped
+        }
+    }
+
+    /// Finds the first match that starts at a place or after it.
+    fn Forward(self, from sit.TextIter) Option<SourceMatch> {
+        const count = self.Count()
+        if count == 0 return .None
+        const offset = f64.From(sit.TextIterOffset(from))
+        var index = 0
+        var found = 0 - 1
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(offset, count, &index, &found) {
+            while index < count && found < 0 {
+                if state.starts.At(index) >= offset { found = index }
+                index += 1
+            }
+        })
+        if found >= 0 return .Some(self.matchAt(found, false))
+        if !self.Settings().Wrap return .None
+        .Some(self.matchAt(0, true))
+    }
+
+    /// Finds the last match that ends at a place or before it.
+    fn Backward(self, from sit.TextIter) Option<SourceMatch> {
+        const count = self.Count()
+        if count == 0 return .None
+        const offset = f64.From(sit.TextIterOffset(from))
+        var index = count - 1
+        var found = 0 - 1
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(offset, &index, &found) {
+            while index >= 0 && found < 0 {
+                if state.ends.At(index) <= offset { found = index }
+                index -= 1
+            }
+        })
+        if found >= 0 return .Some(self.matchAt(found, false))
+        if !self.Settings().Wrap return .None
+        .Some(self.matchAt(count - 1, true))
+    }
+
+    /// Replaces a match; a range that is not a match stays as it is.
+    fn Replace(self, start sit.TextIter, end sit.TextIter, replacement String) Result<bool, gio.GioError> {
+        const count = self.Count()
+        const first = f64.From(sit.TextIterOffset(start))
+        const last = f64.From(sit.TextIterOffset(end))
+        var known = false
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(count, first, last, &known) {
+            var index = 0
+            while index < count {
+                if state.starts.At(index) == first && state.ends.At(index) == last { known = true }
+                index += 1
+            }
+        })
+        if !known return .Ok(false)
+        const value = match self.replacementFor(sit.TextBufferRangeText(self.buffer, start, end, true), replacement) {
+            Ok(made): made
+            Err(problem): { return .Err(problem) }
+        }
+        self.buffer.BeginUserAction()
+        const offset = sit.TextIterOffset(start)
+        sit.TextBufferDeleteRange(self.buffer, start, end)
+        sit.TextBufferInsertAt(self.buffer, sit.TextBufferIterAtOffset(self.buffer, offset), value)
+        self.buffer.EndUserAction()
+        .Ok(true)
+    }
+
+    fn replacementFor(self, matched String, replacement String) Result<String, gio.GioError> {
+        const settings = self.Settings()
+        if !settings.Regex return .Ok(text.Copy(replacement))
+        const flags = if settings.CaseSensitive { "(?m)" } else { "(?im)" }
+        gio.RegexReplace(flags + sourceSearchPattern(settings), matched, replacement)
+    }
+
+    /// Replaces every match in one undo step and returns how many there were.
+    fn ReplaceAll(self, replacement String) Result<i32, gio.GioError> {
+        const count = self.Count()
+        if count == 0 return .Ok(0)
+        self.buffer.BeginUserAction()
+        var index = count - 1
+        while index >= 0 {
+            const place = self.matchAt(index, false)
+            match self.replacementFor(sit.TextBufferRangeText(self.buffer, place.Start, place.End, true), replacement) {
+                Ok(value): {
+                    const offset = sit.TextIterOffset(place.Start)
+                    sit.TextBufferDeleteRange(self.buffer, place.Start, place.End)
+                    sit.TextBufferInsertAt(self.buffer, sit.TextBufferIterAtOffset(self.buffer, offset), value)
+                }
+                Err(problem): {
+                    self.buffer.EndUserAction()
+                    return .Err(problem)
+                }
+            }
+            index -= 1
+        }
+        self.buffer.EndUserAction()
+        .Ok(count)
+    }
+
+    fn refresh(self) void { sourceSearchRefresh(self.key, self.buffer) }
+
+    /// Ends the search and removes its highlight.
+    fn Close(self) void {
+        self.SetSettings(SourceSearchSettings { Text = "" CaseSensitive = false WholeWords = false Regex = false Wrap = false })
+        sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) void capture(self) { discard states.Remove(self.key) })
+    }
+}
+
+fn copySearchSettings(from SourceSearchSettings) SourceSearchSettings {
+    SourceSearchSettings {
+        Text = text.Copy(from.Text)
+        CaseSensitive = from.CaseSensitive
+        WholeWords = from.WholeWords
+        Regex = from.Regex
+        Wrap = from.Wrap
+    }
+}
+
+fn sourceSearchRefresh(key String, buffer sit.TextBuffer) void {
+    var dirty = false
+    var shown = false
+    var settings = SourceSearchSettings { Text = "" CaseSensitive = false WholeWords = false Regex = false Wrap = false }
+    editSourceSearch(key, fn(&state sourceSearchState) void capture(&dirty, &shown, &settings) {
+        dirty = state.dirty
+        shown = state.shown
+        settings = copySearchSettings(state.settings)
+        state.dirty = false
+    })
+    if !dirty return
+    var starts = num.NewNumbers()
+    var ends = num.NewNumbers()
+    if settings.Text != "" { sourceSearchCollect(sit.TextBufferText(buffer), settings, &starts, &ends) }
+    const any = starts.Len() > 0
+    if shown || any {
+        const tag = sourceSearchTag(buffer)
+        sit.TextBufferRemoveTag(buffer, tag, sit.TextBufferStartIter(buffer), sit.TextBufferEndIter(buffer))
+        if any { sourceSearchStyle(buffer, tag) }
+        var index = 0
+        while index < starts.Len() {
+            sit.TextBufferApplyTag(
+                buffer,
+                tag,
+                sit.TextBufferIterAtOffset(buffer, sourceWhole(starts.At(index))),
+                sit.TextBufferIterAtOffset(buffer, sourceWhole(ends.At(index)))
+            )
+            index += 1
+        }
+    }
+    var first Option<num.Numbers> = .Some(starts)
+    var second Option<num.Numbers> = .Some(ends)
+    editSourceSearch(key, fn(&state sourceSearchState) void capture(&first, &second, any) {
+        const taken = replace first with .None
+        const other = replace second with .None
+        const begin = taken else { return }
+        const finish = other else { return }
+        state.starts = begin
+        state.ends = finish
+        state.shown = any
+    })
+}
+
+/// Finds every match, as offsets in characters.
+fn sourceSearchCollect(value String, settings SourceSearchSettings, &starts num.Numbers, &ends num.Numbers) void {
+    const regex = sourceSearchRegex(settings) else { return }
+    const subject = gio.NewRegexSubject(value)
+    const length = i32.From(text.ByteLen(value)) else { return }
+    var at = 0
+    var bytes = 0
+    var chars = 0
+    while at <= length {
+        const hit = regex.MatchAt(subject, at) else { return }
+        const from = hit.Start()
+        const to = hit.End()
+        if to <= from {
+            at = hlNextChar(value, from)
+            if at <= from { at = from + 1 }
+            continue
+        }
+        chars += sourceCharsBetween(value, bytes, from)
+        starts.Push(f64.From(chars))
+        chars += sourceCharsBetween(value, from, to)
+        ends.Push(f64.From(chars))
+        bytes = to
+        at = to
+    }
+}
+
+@threadlocal
+var sourceSearchCount sourceCounter = sourceCounter { last = 0 }
+
+/// Starts a search in a buffer; its matches follow every change of the text.
+fn NewSourceSearch(buffer sit.TextBuffer, settings SourceSearchSettings) SourceSearch {
+    const key = format.I32(sourceSearchCount.Edit(fn(&count sourceCounter) i32 {
+        count.last += 1
+        count.last
+    }))
+    sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) void capture(key, buffer, settings) {
+        states.Set(key, sourceSearchState {
+            buffer = buffer
+            settings = copySearchSettings(settings)
+            starts = num.NewNumbers()
+            ends = num.NewNumbers()
+            dirty = true
+            shown = false
+            pending = 0
+        })
+    })
+    const changed = text.Copy(key)
+    discard buffer.OnChanged(fn() void capture($changed, buffer) {
+        var schedule = false
+        editSourceSearch(changed, fn(&state sourceSearchState) void capture(&schedule) {
+            state.dirty = true
+            schedule = state.pending == 0 && state.settings.Text != ""
+        })
+        if !schedule return
+        const later = text.Copy(changed)
+        const source = sit.AddIdle(200, fn() bool capture($later, buffer) {
+            editSourceSearch(later, fn(&state sourceSearchState) void { state.pending = 0 })
+            sourceSearchRefresh(later, buffer)
+            false
+        })
+        editSourceSearch(changed, fn(&state sourceSearchState) void capture(source) { state.pending = source })
+    })
+    const gone = text.Copy(key)
+    discard buffer.OnDestroy(fn() void capture($gone) {
+        const removed = sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) Option<sourceSearchState> capture(gone) {
+            states.Remove(gone)
+        }) else { return }
+        if removed.pending != 0 { discard sit.RemoveSource(removed.pending) }
+    })
+    const search = SourceSearch { key = key buffer = buffer }
+    search.refresh()
+    search
+}

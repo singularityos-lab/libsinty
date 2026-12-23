@@ -1,0 +1,230 @@
+package sinty
+
+import sinty.collections as col
+import sit
+import sit.gio
+import std.text
+
+/// Fills a box with what is known about a place of the text and then tells whether there was anything.
+struct sourceHoverSource {
+    id String
+    populate Option<fn(sit.TextIter, sit.Box, fn(bool) void) void>
+}
+
+struct sourceHoverState {
+    sources col.Vec<sourceHoverSource>
+    x f64
+    y f64
+    timer u32
+    round i32
+    start i32
+    end i32
+}
+
+@threadlocal
+var sourceHovers col.Map<sourceHoverState> = col.NewMap<sourceHoverState>()
+
+fn editSourceHover(editor sit.TextView, change fn(&sourceHoverState) void) void {
+    const key = widgetKey(editor)
+    sourceHovers.Edit(fn(&states col.Map<sourceHoverState>) void capture(key, change) { discard states.Edit(key, change) })
+}
+
+fn sourceHoverHide(editor sit.TextView) void {
+    editSourceHover(editor, fn(&state sourceHoverState) void {
+        state.round += 1
+        state.start = 0 - 1
+    })
+    const widget = widgetReference(editor, "source-hover") else { return }
+    const popover = widget.AsPopover() else { return }
+    popover.Popdown()
+}
+
+fn sourceHoverStop(editor sit.TextView) void {
+    var timer u32 = 0
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(&timer) {
+        timer = state.timer
+        state.timer = 0
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
+}
+
+fn sourceHoverMoved(editor sit.TextView, x f64, y f64) void {
+    var same = false
+    var shown = false
+    var start = 0
+    var end = 0
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(x, y, &same, &shown, &start, &end) {
+        same = state.x == x && state.y == y
+        state.x = x
+        state.y = y
+        shown = state.start >= 0
+        start = state.start
+        end = state.end
+    })
+    if same return
+    if shown {
+        match sourceHoverPlace(editor) {
+            Some(at): {
+                const offset = sit.TextIterOffset(at)
+                if offset >= start && offset <= end return
+            }
+            None: {}
+        }
+        sourceHoverHide(editor)
+    }
+    sourceHoverStop(editor)
+    const timer = sit.AddTimeout(0, 500, fn() bool capture(editor) {
+        editSourceHover(editor, fn(&state sourceHoverState) void { state.timer = 0 })
+        if editor.IsAlive() { sourceHoverSettled(editor) }
+        false
+    })
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(timer) { state.timer = timer })
+}
+
+fn sourceHoverPlace(editor sit.TextView) Option<sit.TextIter> {
+    var x = 0.0
+    var y = 0.0
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(&x, &y) {
+        x = state.x
+        y = state.y
+    })
+    const place = editor.WindowToBufferCoords(.Widget, sourceWhole(x), sourceWhole(y))
+    const at = sit.TextViewIterAtLocation(editor, place.BufferX, place.BufferY) else { return .None }
+    if gio.UnicharIsspace(sit.TextIterChar(at)) return .None
+    .Some(at)
+}
+
+fn sourceHoverBox(editor sit.TextView) sit.Popover {
+    match widgetReference(editor, "source-hover") {
+        Some(widget): {
+            match widget.AsPopover() {
+                Some(popover): { return popover }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const popover = sit.NewPopover()
+    popover.SetAutohide(false)
+    popover.SetCanFocus(false)
+    popover.AddCssClass("context-menu")
+    popover.AddCssClass("source-hover")
+    popover.SetPosition(.Top)
+    popover.SetParent(editor)
+    setWidgetReference(editor, "source-hover", popover)
+    popover
+}
+
+fn sourceHoverSettled(editor sit.TextView) void {
+    const at = sourceHoverPlace(editor) else {
+        sourceHoverHide(editor)
+        return
+    }
+    var first = at
+    while !sit.TextIterStartsLine(first) {
+        const step = sit.TextIterBackwardChar(first)
+        if !step.Done || gio.UnicharIsspace(sit.TextIterChar(step.At)) break
+        first = step.At
+    }
+    var last = at
+    while !sit.TextIterEndsLine(last) && !gio.UnicharIsspace(sit.TextIterChar(last)) {
+        const step = sit.TextIterForwardChar(last)
+        if !step.Done break
+        last = step.At
+    }
+    const start = sit.TextIterOffset(first)
+    const end = sit.TextIterOffset(last)
+    var round = 0
+    var count = 0
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(&round, &count, start, end) {
+        state.round += 1
+        state.start = start
+        state.end = end
+        round = state.round
+        count = state.sources.Len()
+    })
+    const box = sit.NewBox(.Vertical, 0)
+    const from = sit.TextViewIterLocation(editor, first)
+    const to = sit.TextViewIterLocation(editor, last)
+    const place = editor.BufferToWindowCoords(.Widget, from.X, from.Y)
+    const area = sit.Rectangle { X = place.WindowX Y = place.WindowY Width = if to.X > from.X { to.X - from.X } else { 1 } Height = from.Height }
+    var index = 0
+    while index < count {
+        const position = index
+        index += 1
+        var populate Option<fn(sit.TextIter, sit.Box, fn(bool) void) void> = .None
+        editSourceHover(editor, fn(&state sourceHoverState) void capture(position, &populate) {
+            state.sources.Edit(position, fn(&source sourceHoverSource) void capture(&populate) { populate = replace source.populate with .None })
+        })
+        const ask = populate else { continue }
+        ask(at, box, fn(any bool) void capture(editor, box, area, round) {
+            if any && editor.IsAlive() { sourceHoverShow(editor, box, area, round) }
+        })
+        var back Option<fn(sit.TextIter, sit.Box, fn(bool) void) void> = .Some(ask)
+        editSourceHover(editor, fn(&state sourceHoverState) void capture(position, &back) {
+            state.sources.Edit(position, fn(&source sourceHoverSource) void capture(&back) { source.populate = replace back with .None })
+        })
+    }
+}
+
+fn sourceHoverShow(editor sit.TextView, box sit.Box, area sit.Rectangle, round i32) void {
+    var current = false
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(&current, round) { current = state.round == round })
+    if !current || !editor.GetMapped() return
+    const popover = sourceHoverBox(editor)
+    popover.SetChild(box)
+    popover.SetPointingTo(Option<sit.Rectangle>.Some(area))
+    popover.Popup()
+}
+
+/// Adds a source of what is shown when the pointer rests on the text. It gets the place, the box to fill and a callback
+/// to call, now or later, with whether it added anything.
+fn AddSourceHover(source SourceView, id String, $populate fn(sit.TextIter, sit.Box, fn(bool) void) void) void {
+    const editor = source.View
+    RemoveSourceHover(source, id)
+    const key = widgetKey(editor)
+    const known = sourceHovers.Edit(fn(&states col.Map<sourceHoverState>) bool capture(key) {
+        if states.Has(key) return true
+        states.Set(key, sourceHoverState {
+            sources = col.NewVec<sourceHoverSource>()
+            x = -1.0
+            y = -1.0
+            timer = 0
+            round = 0
+            start = 0 - 1
+            end = 0 - 1
+        })
+        false
+    })
+    if !known {
+        const motion = sit.NewEventControllerMotion()
+        discard motion.OnMotion(fn(x f64, y f64) void capture(editor) { sourceHoverMoved(editor, x, y) })
+        discard motion.OnLeave(fn() void capture(editor) { sourceHoverStop(editor) })
+        editor.AddController(motion)
+        const gone = text.Copy(key)
+        discard editor.OnDestroy(fn() void capture($gone) {
+            const removed = sourceHovers.Edit(fn(&states col.Map<sourceHoverState>) Option<sourceHoverState> capture(gone) { states.Remove(gone) }) else { return }
+            if removed.timer != 0 { discard sit.RemoveSource(removed.timer) }
+        })
+    }
+    var pending Option<sourceHoverSource> = .Some(sourceHoverSource { id = text.Copy(id) populate = .Some(populate) })
+    editSourceHover(editor, fn(&state sourceHoverState) void capture(&pending) {
+        const taken = replace pending with .None
+        const ready = taken else { return }
+        state.sources.Push($ready)
+    })
+}
+
+/// Takes a hover source away.
+fn RemoveSourceHover(source SourceView, id String) void {
+    sourceHoverHide(source.View)
+    editSourceHover(source.View, fn(&state sourceHoverState) void capture(id) {
+        var index = state.sources.Len() - 1
+        while index >= 0 {
+            var same = false
+            state.sources.Visit(index, fn(other sourceHoverSource) void capture(id, &same) { same = text.Equal(other.id, id) })
+            if same { discard state.sources.RemoveAt(index) }
+            index -= 1
+        }
+    })
+}

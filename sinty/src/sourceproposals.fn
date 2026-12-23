@@ -1,0 +1,319 @@
+package sinty
+
+import sinty.collections as col
+import sit
+import std.text
+import texts
+
+/// A text that completion offers.
+struct SourceProposal {
+    /// Holds the text shown and matched with what is typed.
+    Label String
+    /// Names the icon before the text, or "".
+    Icon String
+    /// Holds the dimmed text at the end of the row.
+    After String
+    /// Holds the longer explanation shown with Details.
+    Details String
+    /// Holds the short comment below the list.
+    Comment String
+    /// Holds the text compared with the typed word.
+    Filter String
+    /// Ignores the case when comparing with the typed word.
+    AnyCase bool
+    /// Holds the text put in place of the typed word.
+    Insert String
+    /// Treats the inserted text as a snippet with places to fill in.
+    Snippet bool
+}
+
+fn copyProposal(from SourceProposal) SourceProposal {
+    SourceProposal {
+        Label = text.Copy(from.Label)
+        Icon = text.Copy(from.Icon)
+        After = text.Copy(from.After)
+        Details = text.Copy(from.Details)
+        Comment = text.Copy(from.Comment)
+        Filter = text.Copy(from.Filter)
+        AnyCase = from.AnyCase
+        Insert = text.Copy(from.Insert)
+        Snippet = from.Snippet
+    }
+}
+
+/// What a completion provider is asked: the typed word, where the cursor is, and whether the user asked for it.
+struct SourceCompletionRequest {
+    Buffer sit.TextBuffer
+    Word String
+    Offset i32
+    Requested bool
+}
+
+/// A source of proposals: which typed characters start it and how it answers.
+struct sourceProvider {
+    id String
+    priority i32
+    trigger Option<fn(u32) bool>
+    populate Option<fn(SourceCompletionRequest, fn(col.Vec<SourceProposal>) void) void>
+}
+
+struct completionState {
+    providers col.Vec<sourceProvider>
+    proposals col.Vec<SourceProposal>
+    shown col.Vec<i32>
+    start i32
+    round i32
+    details bool
+}
+
+@threadlocal
+var completionStates col.Map<completionState> = col.NewMap<completionState>()
+
+fn editCompletion(editor sit.TextView, change fn(&completionState) void) void {
+    const key = widgetKey(editor)
+    completionStates.Edit(fn(&states col.Map<completionState>) void capture(key, change) {
+        discard states.Edit(key, change)
+    })
+}
+
+fn completionEnsureState(editor sit.TextView) void {
+    const key = widgetKey(editor)
+    const known = completionStates.Edit(fn(&states col.Map<completionState>) bool capture(key) {
+        if states.Has(key) return true
+        states.Set(key, completionState {
+            providers = col.NewVec<sourceProvider>()
+            proposals = col.NewVec<SourceProposal>()
+            shown = col.NewVec<i32>()
+            start = 0
+            round = 0
+            details = false
+        })
+        false
+    })
+    if known return
+    completionInstall(editor)
+    const gone = text.Copy(key)
+    discard editor.OnDestroy(fn() void capture($gone) {
+        completionStates.Edit(fn(&states col.Map<completionState>) void capture(gone) { discard states.Remove(gone) })
+    })
+}
+
+fn completionProviderCount(editor sit.TextView) i32 {
+    var count = 0
+    editCompletion(editor, fn(&state completionState) void capture(&count) { count = state.providers.Len() })
+    count
+}
+
+/// Adds a source of proposals; the higher priority comes first. The answer may come later.
+fn AddSourceCompletion(
+    source SourceView,
+    id String,
+    priority i32,
+    $trigger fn(u32) bool,
+    $populate fn(SourceCompletionRequest, fn(col.Vec<SourceProposal>) void) void
+) void {
+    const editor = source.View
+    completionEnsureState(editor)
+    RemoveSourceCompletion(source, id)
+    var pending Option<sourceProvider> = .Some(sourceProvider {
+        id = text.Copy(id)
+        priority = priority
+        trigger = .Some(trigger)
+        populate = .Some(populate)
+    })
+    editCompletion(editor, fn(&state completionState) void capture(&pending, priority) {
+        var at = 0
+        state.providers.Each(fn(_ i32, other sourceProvider) void capture(priority, &at) {
+            if other.priority >= priority { at += 1 }
+        })
+        const taken = replace pending with .None
+        const provider = taken else { return }
+        state.providers.Insert(at, $provider)
+    })
+}
+
+/// Takes a source of proposals away.
+fn RemoveSourceCompletion(source SourceView, id String) void {
+    editCompletion(source.View, fn(&state completionState) void capture(id) {
+        var index = state.providers.Len() - 1
+        while index >= 0 {
+            var same = false
+            state.providers.Visit(index, fn(other sourceProvider) void capture(id, &same) { same = text.Equal(other.id, id) })
+            if same { discard state.providers.RemoveAt(index) }
+            index -= 1
+        }
+    })
+}
+
+/// Offers the snippets of the language of the text while typing.
+fn AddSourceSnippetCompletion(source SourceView) void {
+    AddSourceCompletion(source, "snippets", 0, fn(code u32) bool {
+        discard code
+        false
+    }, fn(request SourceCompletionRequest, done fn(col.Vec<SourceProposal>) void) void {
+        var found = col.NewVec<SourceProposal>()
+        const least u64 = if request.Requested { 0 } else { 2 }
+        if text.ByteLen(request.Word) >= least {
+            SourceSnippetsFor(SourceBufferLanguage(request.Buffer)).Each(fn(_ i32, item SourceSnippet) void capture(&found) {
+                if item.Trigger == "" return
+                found.Push(SourceProposal {
+                    Label = text.Copy(item.Trigger)
+                    Icon = "completion-snippet-symbolic"
+                    After = ""
+                    Details = text.Copy(item.Description)
+                    Comment = text.Copy(item.Trigger)
+                    Filter = text.Copy(item.Trigger)
+                    AnyCase = false
+                    Insert = text.Copy(item.Text)
+                    Snippet = true
+                })
+            })
+        }
+        done(found)
+    })
+}
+
+fn completionAccepts(trigger Option<fn(u32) bool>, code u32) bool {
+    match trigger {
+        Some(accepts): { return accepts(code) }
+        None: { return false }
+    }
+}
+
+/// Tells whether a typed character starts one of the added sources.
+fn completionTriggered(editor sit.TextView, code u32) bool {
+    var found = false
+    editCompletion(editor, fn(&state completionState) void capture(code, &found) {
+        state.providers.Each(fn(_ i32, provider sourceProvider) void capture(code, &found) {
+            if completionAccepts(provider.trigger, code) { found = true }
+        })
+    })
+    found
+}
+
+/// Asks every added source again for the word at the cursor.
+fn completionPopulate(editor sit.TextView, start i32, word String, requested bool) void {
+    var round = 0
+    editCompletion(editor, fn(&state completionState) void capture(&round, start) {
+        state.round += 1
+        round = state.round
+        state.start = start
+        state.proposals = col.NewVec<SourceProposal>()
+        state.shown = col.NewVec<i32>()
+    })
+    const buffer = editor.GetBuffer()
+    if sourceFlag(editor, "source-completion", false) && text.ByteLen(word) >= completionMinimum() {
+        const words = completionWords(buffer, sit.TextIterLine(sourceCursor(buffer)), word)
+        var found = col.NewVec<SourceProposal>()
+        var index = 0
+        while index < words.Len() && index < completionRows() {
+            found.Push(wordProposal(words.At(index)))
+            index += 1
+        }
+        completionAnswer(editor, round, found)
+    }
+    var index = 0
+    while index < completionProviderCount(editor) {
+        var populate Option<fn(SourceCompletionRequest, fn(col.Vec<SourceProposal>) void) void> = .None
+        const at = index
+        editCompletion(editor, fn(&state completionState) void capture(&populate, at) {
+            state.providers.Edit(at, fn(&provider sourceProvider) void capture(&populate) {
+                populate = replace provider.populate with .None
+            })
+        })
+        const request = SourceCompletionRequest {
+            Buffer = buffer
+            Word = text.Copy(word)
+            Offset = sit.TextIterOffset(sourceCursor(buffer))
+            Requested = requested
+        }
+        match populate {
+            Some(ask): {
+                ask(request, fn(found col.Vec<SourceProposal>) void capture(editor, round) {
+                    if editor.IsAlive() { completionAnswer(editor, round, found) }
+                })
+                var back Option<fn(SourceCompletionRequest, fn(col.Vec<SourceProposal>) void) void> = .Some(ask)
+                editCompletion(editor, fn(&state completionState) void capture(&back, at) {
+                    state.providers.Edit(at, fn(&provider sourceProvider) void capture(&back) {
+                        provider.populate = replace back with .None
+                    })
+                })
+            }
+            None: {}
+        }
+        index += 1
+    }
+}
+
+fn wordProposal(word String) SourceProposal {
+    SourceProposal {
+        Label = text.Copy(word)
+        Icon = ""
+        After = ""
+        Details = ""
+        Comment = ""
+        Filter = text.Copy(word)
+        AnyCase = false
+        Insert = text.Copy(word)
+        Snippet = false
+    }
+}
+
+fn completionAnswer(editor sit.TextView, round i32, found col.Vec<SourceProposal>) void {
+    var current = false
+    editCompletion(editor, fn(&state completionState) void capture(round, found, &current) {
+        if state.round != round return
+        current = true
+        found.Each(fn(_ i32, item SourceProposal) void capture(&state) { state.proposals.Push(copyProposal(item)) })
+    })
+    if current { completionShow(editor) }
+}
+
+/// Keeps the proposals that contain the typed word.
+fn completionFilter(editor sit.TextView, word String) i32 {
+    const lower = texts.Lower(word)
+    var count = 0
+    editCompletion(editor, fn(&state completionState) void capture(word, lower, &count) {
+        var shown = col.NewVec<i32>()
+        state.proposals.Each(fn(index i32, item SourceProposal) void capture(&shown, word, lower) {
+            const fits = if item.AnyCase { text.Contains(texts.Lower(item.Filter), lower) } else { text.Contains(item.Filter, word) }
+            if fits { shown.Push(index) }
+        })
+        count = shown.Len()
+        state.shown = shown
+    })
+    count
+}
+
+fn completionProposalAt(editor sit.TextView, position i32) Option<SourceProposal> {
+    var found Option<SourceProposal> = .None
+    editCompletion(editor, fn(&state completionState) void capture(position, &found) {
+        if position < 0 || position >= state.shown.Len() return
+        state.proposals.Visit(col.IntAt(state.shown, position), fn(item SourceProposal) void capture(&found) {
+            found = .Some(copyProposal(item))
+        })
+    })
+    found
+}
+
+fn completionRow(item SourceProposal) sit.Box {
+    const row = sit.NewBox(.Horizontal, 6)
+    row.SetCanFocus(false)
+    if item.Icon != "" {
+        const icon = sit.NewImageFromIconName(item.Icon)
+        icon.SetPixelSize(16)
+        row.Append(icon)
+    }
+    const label = sit.NewLabel(item.Label)
+    label.SetHalign(.Start)
+    label.SetHexpand(true)
+    row.Append(label)
+    if item.After != "" {
+        const after = sit.NewLabel(item.After)
+        after.AddCssClass("dim-label")
+        after.SetEllipsize(.End)
+        after.SetMaxWidthChars(48)
+        row.Append(after)
+    }
+    row
+}
