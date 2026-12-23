@@ -43,6 +43,9 @@ typedef struct {
 } xpath_object_abi;
 
 extern void *xmlReadMemory(const char *, int, const char *, const char *, int);
+extern void *htmlReadMemory(const char *, int, const char *, const char *, int);
+extern void xmlUnlinkNode(node_abi *);
+extern void xmlFreeNode(node_abi *);
 extern void xmlFreeDoc(void *);
 extern node_abi *xmlDocGetRootElement(const void *);
 extern char *xmlNodeGetContent(const node_abi *);
@@ -74,6 +77,17 @@ uint64_t sinty_xmldoc_read(const fdn_string *source, int32_t options) {
 uint64_t sinty_xmldoc_read_raw(const void *data, uint64_t length, int32_t options) {
     if (data == NULL || length > INT32_MAX) return 0;
     return address(xmlReadMemory(data, (int)length, NULL, NULL, options));
+}
+
+uint64_t sinty_xmldoc_read_html(const fdn_string *source, int32_t options) {
+    if (source->length > INT32_MAX) return 0;
+    return address(htmlReadMemory(source->data ? source->data : "", (int)source->length, "", "UTF-8", options));
+}
+
+void sinty_xmldoc_remove(uint64_t node) {
+    if (node == 0) return;
+    xmlUnlinkNode(at(node));
+    xmlFreeNode(at(node));
 }
 
 void sinty_xmldoc_free(uint64_t document) {
