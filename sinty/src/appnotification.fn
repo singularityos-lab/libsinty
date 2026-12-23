@@ -1,0 +1,278 @@
+package sinty
+
+import sinty.collections as col
+
+import sit
+import std.text
+import texts
+
+/// Says how urgent a notification of an application is.
+enum NotificationPriority {
+    Low
+    Normal
+    High
+    Urgent
+}
+
+struct notificationButton {
+    label String
+    command String
+    target Option<Variant>
+}
+
+/// A notification an application sends, as GNotification.
+struct AppNotification {
+    Title String
+    Body String
+    /// Names a themed icon, or holds the path of an image file.
+    Icon String
+    Category String
+    Priority NotificationPriority
+    defaultAction String
+    defaultTarget Option<Variant>
+    buttons col.Vec<notificationButton>
+
+    /// Sets the action a click activates, such as app.open-queue; without one the application is activated.
+    fn SetDefaultAction(&self, command String, $target Option<Variant>) void {
+        self.defaultAction = text.Copy(command)
+        self.defaultTarget = target
+    }
+
+    /// Adds a button that activates an action.
+    fn AddButton(&self, label String, command String, $target Option<Variant>) void {
+        self.buttons.Push(notificationButton { label = text.Copy(label) command = text.Copy(command) target = target })
+    }
+}
+
+/// Creates a notification with the icon, body and actions still unset.
+fn NewAppNotification(title String) AppNotification {
+    AppNotification {
+        Title = text.Copy(title)
+        Body = ""
+        Icon = ""
+        Category = ""
+        Priority = .Normal
+        defaultAction = ""
+        defaultTarget = .None
+        buttons = col.NewVec<notificationButton>()
+    }
+}
+
+struct sentNotification {
+    serial u32
+    revision u64
+    withdrawn bool
+    defaultAction String
+    defaultTarget Option<Variant>
+    actions col.Map<notificationButton>
+}
+
+struct notificationState {
+    subscribed bool
+    revision u64
+    sent col.Map<sentNotification>
+}
+
+@threadlocal
+var appNotifications notificationState = notificationState {
+    subscribed = false revision = 0 sent = col.NewMap<sentNotification>()
+}
+
+fn notificationsName() String { "org.freedesktop.Notifications" }
+
+fn notificationsPath() String { "/org/freedesktop/Notifications" }
+
+fn notificationUrgency(priority NotificationPriority) u8 {
+    match priority {
+        Low: 0
+        Normal: 1
+        High: 1
+        Urgent: 2
+    }
+}
+
+fn copyTarget(target Option<Variant>) Option<Variant> {
+    match target {
+        Some(value): .Some(value.Copy())
+        None: .None
+    }
+}
+
+fn detailedAction(command String, target Option<Variant>) String {
+    match target {
+        Some(value): sit.ActionPrintDetailedName(command, foundationVariant(value))
+        None: sit.ActionPrintDetailedName(command, .None)
+    }
+}
+
+fn activateNotified(command String, target Option<Variant>) void {
+    const native = sit.ApplicationGetDefault() else { return }
+    if command == "" {
+        native.Activate()
+        return
+    }
+    if !text.StartsWith(command, "app.") return
+    const name = texts.Slice(command, 4, text.ByteLen(command))
+    match target {
+        Some(value): native.ActivateAction(name, foundationVariant(value))
+        None: native.ActivateAction(name, .None)
+    }
+}
+
+fn notificationInvoked(serial u32, key String) void {
+    var command = ""
+    var target Option<Variant> = .None
+    var found = false
+    appNotifications.With(fn(state notificationState) void capture(serial, key, &command, &target, &found) {
+        state.sent.Each(fn(id String, sent sentNotification) void capture(serial, key, &command, &target, &found) {
+            discard id
+            if sent.serial != serial || sent.serial == 0 return
+            if text.Equal(key, "default") {
+                found = true
+                command = text.Copy(sent.defaultAction)
+                target = copyTarget(sent.defaultTarget)
+                return
+            }
+            discard sent.actions.Visit(key, fn(button notificationButton) void capture(&command, &target, &found) {
+                found = true
+                command = text.Copy(button.command)
+                target = copyTarget(button.target)
+            })
+        })
+    })
+    if found { activateNotified(command, target) }
+}
+
+fn forgetNotification(serial u32) void {
+    appNotifications.Edit(fn(&state notificationState) void capture(serial) {
+        var index = state.sent.Len() - 1
+        while index >= 0 {
+            var matches = false
+            state.sent.VisitAt(index, fn(sent sentNotification) void capture(serial, &matches) { matches = sent.serial == serial })
+            if matches {
+                const key = state.sent.KeyAt(index)
+                discard state.sent.Remove(key)
+            }
+            index -= 1
+        }
+    })
+}
+
+fn subscribeNotifications(bus Bus) void {
+    const fresh = appNotifications.Edit(fn(&state notificationState) bool {
+        if state.subscribed return false
+        state.subscribed = true
+        true
+    })
+    if !fresh return
+    discard bus.Subscribe(notificationsName(), notificationsName(), "ActionInvoked", notificationsPath(), "",
+        fn(sender String, parameters Variant) void {
+            discard sender
+            notificationInvoked(parameters.At(0).Uint32(), parameters.At(1).Text())
+        })
+    discard bus.Subscribe(notificationsName(), notificationsName(), "NotificationClosed", notificationsPath(), "",
+        fn(sender String, parameters Variant) void {
+            discard sender
+            forgetNotification(parameters.At(0).Uint32())
+        })
+}
+
+fn notificationSent(id String, revision u64, serial u32) bool {
+    appNotifications.Edit(fn(&state notificationState) bool capture(id, revision, serial) {
+        var withdrawn = false
+        discard state.sent.Edit(id, fn(&sent sentNotification) void capture(serial, &withdrawn) {
+            sent.serial = serial
+            withdrawn = sent.withdrawn
+        })
+        discard revision
+        if withdrawn { discard state.sent.Remove(id) }
+        withdrawn
+    })
+}
+
+fn closeNotification(serial u32) void {
+    const bus = SessionBus() else { return }
+    bus.Call(notificationsName(), notificationsPath(), notificationsName(), "CloseNotification",
+        VariantTuple1(VariantUint32(serial)), -1, fn(reply Option<Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+methods Application {
+    /// Shows a notification; one sent before with the same id is replaced.
+    fn SendNotification(self, id String, notification AppNotification) void {
+        const bus = SessionBus() else { return }
+        subscribeNotifications(bus)
+        var actions = NewVariantBuilder("as")
+        actions.Add(VariantText("default"))
+        actions.Add(VariantText(""))
+        var kept = col.NewMap<notificationButton>()
+        notification.buttons.Each(fn(index i32, button notificationButton) void capture(&actions, &kept) {
+            discard index
+            const key = detailedAction(button.command, button.target)
+            actions.Add(VariantText(key))
+            actions.Add(VariantText(button.label))
+            kept.Set(key, notificationButton {
+                label = text.Copy(button.label)
+                command = text.Copy(button.command)
+                target = copyTarget(button.target)
+            })
+        })
+        var hints = NewVariantBuilder("a{sv}")
+        hints.AddEntry("desktop-entry", VariantText(self.Native.GetApplicationId()))
+        hints.AddEntry("urgency", VariantByte(notificationUrgency(notification.Priority)))
+        if notification.Category != "" { hints.AddEntry("category", VariantText(notification.Category)) }
+        if notification.Icon != "" { hints.AddEntry("image-path", VariantText(notification.Icon)) }
+        var replaced u32 = 0
+        const revision = appNotifications.Edit(fn(&state notificationState) u64 capture(id, notification, &kept, &replaced) {
+            discard state.sent.Visit(id, fn(sent sentNotification) void capture(&replaced) { replaced = sent.serial })
+            state.revision += 1
+            state.sent.Set(id, sentNotification {
+                serial = replaced
+                revision = state.revision
+                withdrawn = false
+                defaultAction = text.Copy(notification.defaultAction)
+                defaultTarget = copyTarget(notification.defaultTarget)
+                actions = replace kept with col.NewMap<notificationButton>()
+            })
+            state.revision
+        })
+        var parameters = NewVariantBuilder("(susssasa{sv}i)")
+        parameters.Add(VariantText(""))
+        parameters.Add(VariantUint32(replaced))
+        parameters.Add(VariantText(""))
+        parameters.Add(VariantText(notification.Title))
+        parameters.Add(VariantText(notification.Body))
+        parameters.Add(actions.End())
+        parameters.Add(hints.End())
+        parameters.Add(VariantInt32(-1))
+        const key = text.Copy(id)
+        bus.Call(notificationsName(), notificationsPath(), notificationsName(), "Notify", parameters.End(), -1,
+            fn(reply Option<Variant>, problem String) void capture($key, revision) {
+                discard problem
+                match reply {
+                    Some(answer): {
+                        const serial = answer.At(0).Uint32()
+                        if notificationSent(key, revision, serial) { closeNotification(serial) }
+                    }
+                    None: {}
+                }
+            })
+    }
+
+    /// Takes back a notification sent with this id.
+    fn WithdrawNotification(self, id String) void {
+        discard self
+        const serial = appNotifications.Edit(fn(&state notificationState) u32 capture(id) {
+            var known u32 = 0
+            discard state.sent.Edit(id, fn(&sent sentNotification) void capture(&known) {
+                known = sent.serial
+                sent.withdrawn = true
+            })
+            if known != 0 { discard state.sent.Remove(id) }
+            known
+        })
+        if serial != 0 { closeNotification(serial) }
+    }
+}
