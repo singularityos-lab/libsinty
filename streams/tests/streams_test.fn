@@ -1,0 +1,243 @@
+package sinty.streams
+
+import sinty.cells
+import sinty.fibers
+import sinty.values
+
+fn read(stream InputStream) String {
+    const data = stream.ReadToEnd(NoCancellable()) else fault { return fault.Message }
+    data.Text()
+}
+
+fn line(stream InputStream) String {
+    const found = stream.ReadLine(NoCancellable()) else fault { return fault.Message }
+    cells.Or(found, "<end>")
+}
+
+fn words(values_ [String]) cells.List<String> { cells.TextsOf(values_) }
+
+test "lines end as asked" {
+    const plain = InputFromText("one\ntwo\r\n\nlast")
+    expect(line(plain) == "one")
+    expect(line(plain) == "two\r")
+    expect(line(plain) == "")
+    expect(line(plain) == "last")
+    expect(line(plain) == "<end>")
+    const any = InputFromText("one\ntwo\r\nthree\rfour")
+    any.SetNewlineType(.Any)
+    expect(line(any) == "one")
+    expect(line(any) == "two")
+    expect(line(any) == "three")
+    expect(line(any) == "four")
+    const pairs = InputFromText("a\rb\r\nc")
+    pairs.SetNewlineType(.CrLf)
+    expect(line(pairs) == "a\rb")
+    expect(line(pairs) == "c")
+}
+
+test "bytes written to memory come back" {
+    const output = NewMemoryOutput()
+    const sent = output.PutString("hello", NoCancellable()) else { panic("no write") }
+    expect(sent)
+    expect(output.DataSize() == 5)
+    expect(output.StealData().Text() == "hello")
+    expect(output.DataSize() == 0)
+}
+
+test "compressed data comes back" {
+    const output = NewMemoryOutput()
+    const zip = DeflateOutput(output, .Gzip, 6)
+    zip.PutString("again and again and again", NoCancellable()) else { panic("no write") }
+    zip.Close(NoCancellable()) else { panic("no close") }
+    const packed = output.StealData()
+    expect(packed.At(0) == 31)
+    expect(read(InflateInput(InputFromOctets(packed), .Gzip)) == "again and again and again")
+    const broken = InflateInput(InputFromText("nothing of the kind"), .Zlib)
+    expect(read(broken) == "Invalid compressed data")
+}
+
+test "a file is replaced when the stream closes" {
+    const path = "streams-test.txt"
+    const first = ReplaceFile(path) else fault { panic(fault.Message) }
+    first.PutString("old", NoCancellable()) else { panic("no write") }
+    first.Close(NoCancellable()) else fault { panic(fault.Message) }
+    const second = ReplaceFile(path) else fault { panic(fault.Message) }
+    second.PutString("new", NoCancellable()) else { panic("no write") }
+    const before = OpenFile(path) else fault { panic(fault.Message) }
+    expect(read(before) == "old")
+    second.Close(NoCancellable()) else fault { panic(fault.Message) }
+    const after = OpenFile(path) else fault { panic(fault.Message) }
+    expect(read(after) == "new")
+    const place = after.Seek(1, .Set) else fault { panic(fault.Message) }
+    expect(place == 1)
+    expect(read(after) == "ew")
+    const missing = OpenFile("streams-missing.txt") else fault {
+        expect(fault.Matches("GLib.IOError.NOT_FOUND"))
+        return
+    }
+    expect(missing.IsNull())
+}
+
+test "a program gives its output and code" {
+    const program = NewSubprocess(words(["sh", "-c", "cat; echo no >&2; exit 3"]), 21) else fault { panic(fault.Message) }
+    var output Option<String> = .None
+    var errors Option<String> = .None
+    program.CommunicateUtf8(.Some("in"), &output, &errors, NoCancellable()) else fault { panic(fault.Message) }
+    expect(cells.OrEmpty(output) == "in")
+    expect(cells.OrEmpty(errors) == "no\n")
+    expect(program.IfExited())
+    expect(program.ExitStatus() == 3)
+    expect(!program.Successful())
+    expect(program.Identifier().IsNone())
+}
+
+test "a program that is missing is a fault" {
+    const program = NewSubprocess(words(["no-such-program-here"]), 0) else fault {
+        expect(fault.Matches("GLib.SpawnError.NOENT"))
+        expect(fault.Message == "Failed to execute child process “no-such-program-here” (No such file or directory)")
+        return
+    }
+    expect(program.IsNull())
+}
+
+test "a launcher sets the environment and the folder" {
+    const launcher = NewSubprocessLauncher(StdoutPipe())
+    launcher.Setenv("STREAMS_WORD", "set", true)
+    launcher.Setenv("STREAMS_WORD", "kept", false)
+    launcher.SetCwd("/")
+    const program = launcher.Spawnv(words(["sh", "-c", "echo $STREAMS_WORD; pwd"])) else fault { panic(fault.Message) }
+    const lines = program.StdoutPipe()
+    expect(line(lines) == "set")
+    expect(line(lines) == "/")
+    expect(line(lines) == "<end>")
+    program.Wait(NoCancellable()) else fault { panic(fault.Message) }
+    expect(program.Successful())
+}
+
+test "a killed program tells its signal" {
+    const program = NewSubprocess(words(["sleep", "60"]), 0) else fault { panic(fault.Message) }
+    expect(program.Identifier().IsSome())
+    program.ForceExit()
+    program.WaitCheck(NoCancellable()) else fault { expect(fault.Message == "Child process killed by signal 9") }
+    expect(program.IfSignaled())
+    expect(program.TermSig() == 9)
+}
+
+test "a connection carries text both ways while the loop runs" {
+    const listener = ListenOn("127.0.0.1", 0) else fault { panic(fault.Message) }
+    const port = u16.From(listener.Port()) else { panic("no port") }
+    const seen = cells.Texts()
+    const heard = seen.Clone()
+    listener.Serve(fn(connection IOStream) void capture($heard) {
+        heard.Add(line(connection.Input()))
+        connection.Output().PutString("answer\n", NoCancellable()) else { return }
+        connection.Close(NoCancellable()) else { return }
+    })
+    const mine = seen.Clone()
+    fibers.Start(fn() void capture($mine, port) {
+        const client = NewSocketClient()
+        const connection = client.ConnectToHost("127.0.0.1", port, NoCancellable()) else fault {
+            mine.Add(fault.Message)
+            return
+        }
+        connection.Output().PutString("question\n", NoCancellable()) else { return }
+        const answer = connection.Input()
+        mine.Add(line(answer))
+        mine.Add(line(answer))
+    })
+    var turns = 0
+    while seen.Size() < 3 && turns < 200 {
+        fibers.Sleep(10)
+        turns += 1
+    }
+    listener.Stop()
+    expect(cells.Join(",", seen) == "question,answer,<end>")
+}
+
+test "a refused connection is a fault" {
+    const listener = ListenOn("127.0.0.1", 0) else fault { panic(fault.Message) }
+    const port = u16.From(listener.Port()) else { panic("no port") }
+    listener.Stop()
+    const connection = NewSocketClient().ConnectToHost("127.0.0.1", port, NoCancellable()) else fault {
+        expect(fault.Matches("GLib.IOError.CONNECTION_REFUSED"))
+        expect(fault.Message == "Could not connect to 127.0.0.1: Connection refused")
+        return
+    }
+    expect(connection.IsNull())
+}
+
+test "cancelling ends a wait inside a fiber" {
+    const program = NewSubprocess(words(["sleep", "60"]), StdoutPipe()) else fault { panic(fault.Message) }
+    const stop = NewCancellable()
+    const said = cells.Texts()
+    const words_said = said.Clone()
+    const pipe = program.StdoutPipe()
+    const theirs = stop.Clone()
+    fibers.Start(fn() void capture($words_said, $pipe, $theirs) {
+        const read_line = pipe.ReadLine(theirs) else fault {
+            words_said.Add("" + fault.Code)
+            return
+        }
+        words_said.Add(cells.Or(read_line, "<end>"))
+    })
+    expect(said.IsEmpty())
+    stop.Cancel()
+    var turns = 0
+    while said.IsEmpty() && turns < 100 {
+        fibers.Sleep(10)
+        turns += 1
+    }
+    program.ForceExit()
+    expect(cells.Join(",", said) == "GLib.IOError.CANCELLED")
+}
+
+test "a certificate survives its text form" {
+    const made = NewSelfSigned("127.0.0.1", 10)
+    const read_back = CertificateFromPem(made.Pem() + made.PrivateKeyPem()) else fault { panic(fault.Message) }
+    expect(read_back.IsSame(made))
+    expect(read_back.SubjectName() == "CN=127.0.0.1")
+    expect(made.Verify("127.0.0.1", NoCertificate()) == UnknownCa())
+    expect(made.Verify("127.0.0.1", read_back) == 0)
+    expect(made.Verify("elsewhere", read_back) == BadIdentity())
+    expect(made.Data().At(0) == 48)
+}
+
+fn askSafely(allowed bool) String {
+    const certificate = NewSelfSigned("127.0.0.1", 10)
+    const listener = ListenOn("127.0.0.1", 0) else fault { panic(fault.Message) }
+    const port = u16.From(listener.Port()) else { panic("no port") }
+    listener.Serve(fn(connection IOStream) void capture($certificate) {
+        const safe = SecureServer(connection, certificate)
+        const asked = safe.Input().ReadLine(NoCancellable()) else { return }
+        safe.Output().PutString(cells.OrEmpty(asked) + " heard\n", NoCancellable()) else { return }
+        safe.Close(NoCancellable()) else { return }
+    })
+    const said = cells.Texts()
+    const mine = said.Clone()
+    fibers.Start(fn() void capture($mine, port, allowed) {
+        const plain = NewSocketClient().ConnectToHost("127.0.0.1", port, NoCancellable()) else fault { panic(fault.Message) }
+        const safe = SecureClient(plain, "127.0.0.1")
+        const notes = mine.Clone()
+        safe.OnAcceptCertificate(fn(_peer Certificate, flags i32) bool capture($notes, allowed) {
+            if flags == UnknownCa() { notes.Add("unknown") }
+            allowed
+        })
+        safe.Output().PutString("word\n", NoCancellable()) else fault {
+            mine.Add("" + fault.Message)
+            return
+        }
+        mine.Add(line(safe.Input()))
+    })
+    var turns = 0
+    while said.Size() < 2 && turns < 300 {
+        fibers.Sleep(10)
+        turns += 1
+    }
+    listener.Stop()
+    cells.Join(",", said)
+}
+
+test "a safe connection asks about an unknown certificate" {
+    expect(askSafely(true) == "unknown,word heard")
+    expect(askSafely(false) == "unknown,Unacceptable TLS certificate")
+}

@@ -1,0 +1,334 @@
+package sinty.streams
+
+import std.text
+import sinty.cells
+import sinty.values
+import std.format
+
+extern c fn wordsNew(environment i32) u64 as sinty_streams_words_new
+extern c fn wordsFree(handle u64) void as sinty_streams_words_free
+extern c fn wordsAdd(handle u64, item String) void as sinty_streams_words_add
+extern c fn wordsSet(handle u64, name String, value String, overwrite i32) void as sinty_streams_words_set
+extern c fn wordsUnset(handle u64, name String) void as sinty_streams_words_unset
+extern c fn processStart(
+    arguments u64,
+    variables u64,
+    folder String,
+    target String,
+    flags i32,
+    death i32,
+    session i32,
+    niceBy i32,
+    given *const i32,
+    givenCount u64,
+    &code i32
+) u64 as sinty_process_start
+extern c fn processRetain(handle u64) u64 as sinty_process_retain
+extern c fn processRelease(handle u64) void as sinty_process_release
+extern c fn processDescriptor(handle u64) i32 as sinty_process_descriptor
+extern c fn processPid(handle u64) i32 as sinty_process_pid
+extern c fn processEnded(handle u64, &status i32) i32 as sinty_process_ended
+extern c fn processSignal(handle u64, number i32) void as sinty_process_signal
+extern c fn processPipe(handle u64, which i32) u64 as sinty_process_pipe
+extern c fn gatherNew(handle u64, data *const u8, length u64) u64 as sinty_gather_new
+extern c fn gatherFree(handle u64) void as sinty_gather_free
+extern c fn gatherDescriptor(handle u64) i32 as sinty_gather_descriptor
+extern c fn gatherStep(handle u64) i32 as sinty_gather_step
+extern c fn gatherSize(handle u64, which i32) u64 as sinty_gather_size
+extern c fn gatherCopy(handle u64, which i32, target *u8) void as sinty_gather_copy
+
+/// Gives the program a pipe to read from; without it or StdinInherit it reads nothing.
+fn StdinPipe() i32 { 1 }
+
+fn StdinInherit() i32 { 2 }
+
+fn StdoutPipe() i32 { 4 }
+
+fn StdoutSilence() i32 { 8 }
+
+fn StderrPipe() i32 { 16 }
+
+fn StderrSilence() i32 { 32 }
+
+/// Sends the errors of the program where its output goes.
+fn StderrMerge() i32 { 64 }
+
+struct launch {
+    variables u64
+    flags i32
+    folder String
+    target String
+    death i32
+    session bool
+    nice i32
+    given cells.List<i32>
+
+    fn drop(&self) void { wordsFree(self.variables) }
+}
+
+/// Prepares how programs start. Clones are the same launcher.
+struct SubprocessLauncher {
+    state cells.Cell<launch>
+
+    fn Clone(self) SubprocessLauncher { SubprocessLauncher { state = self.state.Clone() } }
+
+    fn Same(self, other SubprocessLauncher) bool { self.state.Same(other.state) }
+
+    fn IsNull(self) bool { self.state.IsNull() }
+
+    fn SetFlags(self, flags i32) void { self.state.Edit(fn(&state launch) void capture(flags) { state.flags = flags }) }
+
+    fn Setenv(self, name String, value String, overwrite bool) void {
+        const kept i32 = if overwrite { 1 } else { 0 }
+        self.state.With(fn(state launch) void capture(name, value, kept) { wordsSet(state.variables, name, value, kept) })
+    }
+
+    fn Unsetenv(self, name String) void {
+        self.state.With(fn(state launch) void capture(name) { wordsUnset(state.variables, name) })
+    }
+
+    /// Replaces the whole environment by NAME=value entries.
+    fn SetEnviron(self, entries cells.List<String>) void {
+        const fresh = wordsNew(0)
+        for entry in entries.Items() { wordsAdd(fresh, entry) }
+        self.state.Edit(fn(&state launch) void capture(fresh) {
+            wordsFree(state.variables)
+            state.variables = fresh
+        })
+    }
+
+    fn SetCwd(self, folder String) void {
+        self.state.Edit(fn(&state launch) void capture(folder) { state.folder = text.Copy(folder) })
+    }
+
+    fn SetStdoutFilePath(self, path String) void {
+        self.state.Edit(fn(&state launch) void capture(path) { state.target = text.Copy(path) })
+    }
+
+    /// Gives a descriptor of this program to the started one under another number.
+    fn TakeFd(self, source i32, target i32) void {
+        self.state.With(fn(state launch) void capture(source, target) {
+            state.given.Add(source)
+            state.given.Add(target)
+        })
+    }
+
+    /// Sends the started program a signal when this one ends.
+    fn SetDeathSignal(self, number i32) void {
+        self.state.Edit(fn(&state launch) void capture(number) { state.death = number })
+    }
+
+    /// Starts the program in a session of its own.
+    fn SetOwnSession(self) void { self.state.Edit(fn(&state launch) void { state.session = true }) }
+
+    /// Starts the program with a lower priority.
+    fn SetNice(self, amount i32) void {
+        self.state.Edit(fn(&state launch) void capture(amount) { state.nice = amount })
+    }
+
+    /// Starts a program given by its name and arguments.
+    fn Spawnv(self, arguments cells.List<String>) Result<Subprocess, values.Fault> {
+        cells.Read<launch, Result<Subprocess, values.Fault>>(
+            self.state,
+            fn(state launch) Result<Subprocess, values.Fault> capture(arguments) { startProgram(state, arguments) }
+        )
+    }
+}
+
+fn startProgram(state launch, arguments cells.List<String>) Result<Subprocess, values.Fault> {
+    const line = wordsNew(0)
+    for argument in arguments.Items() { wordsAdd(line, argument) }
+    const given = values.NewOctets(0)
+    for number in state.given.Items() { addNumber(given, number) }
+    var code = 0
+    var handle u64 = 0
+    const count = amountOf(state.given.Size())
+    const session i32 = if state.session { 1 } else { 0 }
+    // SAFETY: the bytes hold count numbers and outlive the call.
+    unsafe {
+        handle = processStart(
+            line,
+            state.variables,
+            state.folder,
+            state.target,
+            state.flags,
+            state.death,
+            session,
+            state.nice,
+            pointerCast<*const i32>(given.Data()),
+            count,
+            &code
+        )
+    }
+    wordsFree(line)
+    if handle != 0 return .Ok(Subprocess { handle = handle })
+    if arguments.IsEmpty() return .Err(values.NewFault("GLib.SpawnError.INVAL", "No program to start"))
+    const name = arguments.At(0)
+    const message = "Failed to execute child process “" + name + "” (" + systemText(code) + ")"
+    .Err(values.NewFault("GLib.SpawnError.NOENT" if code == 2 else "GLib.SpawnError.FAILED", message))
+}
+
+fn addNumber(target values.Octets, number i32) void {
+    var left = number
+    var index = 0
+    while index < 4 {
+        const low = u8.From(left % 256) else { 0 }
+        target.Add(low)
+        left /= 256
+        index += 1
+    }
+}
+
+/// Makes a launcher with the environment of this program.
+fn NewSubprocessLauncher(flags i32) SubprocessLauncher {
+    SubprocessLauncher {
+        state = cells.NewCell<launch>(
+            launch {
+                variables = wordsNew(1)
+                flags = flags
+                folder = ""
+                target = ""
+                death = 0
+                session = false
+                nice = 0
+                given = cells.Ints()
+            }
+        )
+    }
+}
+
+fn NoSubprocessLauncher() SubprocessLauncher { SubprocessLauncher { state = cells.NullCell<launch>() } }
+
+/// Starts a program given by its name and arguments.
+fn NewSubprocess(arguments cells.List<String>, flags i32) Result<Subprocess, values.Fault> {
+    NewSubprocessLauncher(flags).Spawnv(arguments)
+}
+
+fn NoSubprocess() Subprocess { Subprocess { handle = 0 } }
+
+/// What a finished program wrote.
+struct Outputs {
+    Output values.Octets
+    Errors values.Octets
+}
+
+/// A started program. It goes on when the last clone is dropped. Clones are the same program.
+struct Subprocess {
+    handle u64
+
+    fn Clone(self) Subprocess { Subprocess { handle = processRetain(self.handle) } }
+
+    fn Same(self, other Subprocess) bool { self.handle == other.handle }
+
+    fn IsNull(self) bool { self.handle == 0 }
+
+    /// Returns the process number as text, or nothing once the program ended.
+    fn Identifier(self) Option<String> {
+        const pid = processPid(self.handle)
+        if pid == 0 return .None
+        .Some(format.I32(pid))
+    }
+
+    fn StdinPipe(self) OutputStream { OutputStream { handle = processPipe(self.handle, 0) } }
+
+    fn StdoutPipe(self) InputStream { InputStream { handle = processPipe(self.handle, 1) } }
+
+    fn StderrPipe(self) InputStream { InputStream { handle = processPipe(self.handle, 2) } }
+
+    fn SendSignal(self, number i32) void { processSignal(self.handle, number) }
+
+    fn ForceExit(self) void { processSignal(self.handle, 9) }
+
+    /// Waits until the program ended, pausing a fiber.
+    fn Wait(self, cancellable Cancellable) Result<bool, values.Fault> {
+        var status = 0
+        while processEnded(self.handle, &status) == 0 {
+            const ready = waitFor(processDescriptor(self.handle), readable(), 0, cancellable) else fault {
+                return .Err(fault)
+            }
+            discard ready
+        }
+        .Ok(true)
+    }
+
+    /// Waits as Wait does and fails when the program did not end well.
+    fn WaitCheck(self, cancellable Cancellable) Result<bool, values.Fault> {
+        const waited = self.Wait(cancellable) else fault { return .Err(fault) }
+        discard waited
+        if self.IfSignaled() {
+            const message = "Child process killed by signal " + format.I32(self.TermSig())
+            return .Err(values.NewFault("GLib.SpawnError.FAILED", message))
+        }
+        const code = self.ExitStatus()
+        if code != 0 {
+            const number = format.I32(code)
+            return .Err(values.NewFault("GLib.SpawnExitError." + number, "Child process exited with code " + number))
+        }
+        .Ok(true)
+    }
+
+    fn status(self) i32 {
+        var status = 0
+        discard processEnded(self.handle, &status)
+        status
+    }
+
+    /// Tells whether the program ended with code 0.
+    fn Successful(self) bool {
+        var status = 0
+        processEnded(self.handle, &status) != 0 && status == 0
+    }
+
+    fn IfExited(self) bool { self.status() % 128 == 0 }
+
+    fn ExitStatus(self) i32 { self.status() / 256 % 256 }
+
+    fn IfSignaled(self) bool { self.status() % 128 != 0 }
+
+    fn TermSig(self) i32 { self.status() % 128 }
+
+    /// Writes the input, collects what the program writes and waits for its end.
+    fn Communicate(self, input values.Octets, cancellable Cancellable) Result<Outputs, values.Fault> {
+        const data = values.NewOctets(0) if input.IsNull() else input.Clone()
+        var gather u64 = 0
+        // SAFETY: the bytes are copied before the call returns.
+        unsafe { gather = gatherNew(self.handle, pointerCast<*const u8>(data.Data()), amountOf(data.Size())) }
+        while gatherStep(gather) > 0 {
+            const ready = waitFor(gatherDescriptor(gather), readable(), 0, cancellable) else fault {
+                gatherFree(gather)
+                return .Err(fault)
+            }
+            discard ready
+        }
+        const output = collected(gather, 0)
+        const errors = collected(gather, 1)
+        gatherFree(gather)
+        const waited = self.Wait(cancellable) else fault { return .Err(fault) }
+        discard waited
+        .Ok(Outputs { Output = output Errors = errors })
+    }
+
+    /// Does what Communicate does with text; pipes that were not asked for give nothing.
+    fn CommunicateUtf8(
+        self,
+        input Option<String>,
+        &output Option<String>,
+        &errors Option<String>,
+        cancellable Cancellable
+    ) Result<bool, values.Fault> {
+        const data = values.OctetsOfText(cells.OrEmpty(input))
+        const made = self.Communicate(data, cancellable) else fault { return .Err(fault) }
+        output = .None if self.StdoutPipe().IsNull() else .Some(made.Output.Text())
+        errors = .None if self.StderrPipe().IsNull() else .Some(made.Errors.Text())
+        .Ok(true)
+    }
+
+    fn drop(&self) void { processRelease(self.handle) }
+}
+
+fn collected(gather u64, which i32) values.Octets {
+    const data = values.NewOctets(countOf(gatherSize(gather, which)))
+    // SAFETY: the buffer was made with room for every byte.
+    unsafe { gatherCopy(gather, which, pointerCast<*u8>(data.Data())) }
+    data
+}

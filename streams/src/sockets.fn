@@ -1,0 +1,465 @@
+package sinty.streams
+
+import sinty.cells
+import sinty.fibers
+import sinty.values
+import std.shared
+import std.text
+
+extern c fn addressesResolve(host String, port u16) u64 as sinty_addresses_resolve
+extern c fn addressesUnix(path String, abstract i32) u64 as sinty_addresses_unix
+extern c fn addressesInet(address String, port u16) u64 as sinty_addresses_inet
+extern c fn addressesFree(handle u64) void as sinty_addresses_free
+extern c fn addressesCount(handle u64) i32 as sinty_addresses_count
+extern c fn addressesCode(handle u64) i32 as sinty_addresses_code
+extern c fn addressesMessage(handle u64, &result String) void as sinty_addresses_message
+extern c fn addressesConnect(handle u64, index i32, &descriptor i32) i32 as sinty_addresses_connect
+extern c fn addressesListen(handle u64, &code i32) i32 as sinty_addresses_listen
+extern c fn socketResult(descriptor i32) i32 as sinty_socket_result
+extern c fn socketAccept(descriptor i32, &code i32) i32 as sinty_socket_accept
+extern c fn socketPort(descriptor i32, remote i32) i32 as sinty_socket_port
+extern c fn socketAddress(descriptor i32, remote i32, &result String) void as sinty_socket_address
+extern c fn socketClose(descriptor i32) i32 as sinty_socket_close
+extern c fn streamPeer(handle u64) u64 as sinty_streams_peer
+extern c fn streamSecure(handle u64, server i32, host String) void as sinty_streams_secure
+extern c fn streamIsServer(handle u64) i32 as sinty_streams_is_server
+extern c fn streamIsSecure(handle u64) i32 as sinty_streams_is_secure
+extern c fn streamHost(handle u64, &result String) void as sinty_streams_host
+extern c fn streamSetCertificate(handle u64, certificate u64) void as sinty_streams_set_certificate
+extern c fn streamCertificate(handle u64) u64 as sinty_streams_certificate
+extern c fn streamSetAuthority(handle u64, authority u64) void as sinty_streams_set_authority
+extern c fn streamAuthority(handle u64) u64 as sinty_streams_authority
+extern c fn streamSetRule(
+    handle u64,
+    rule extern c fn(u64, i32, *void) i32,
+    data *void,
+    destroy extern c fn(*void) void
+) void as sinty_streams_set_rule
+extern c fn streamAskRule(handle u64, certificate u64, flags i32) i32 as sinty_streams_ask_rule
+extern c fn streamTrust(handle u64) void as sinty_streams_trust
+extern c fn streamBeginTls(handle u64) i32 as sinty_streams_begin_tls
+extern c fn streamHandshake(handle u64) i64 as sinty_streams_handshake
+extern c fn certificateRead(data *const u8, length u64) u64 as sinty_certificate_read
+extern c fn certificateMake(name String, days i32) u64 as sinty_certificate_make
+extern c fn certificateKey(handle u64, &result String) void as sinty_certificate_key
+extern c fn certificateRetain(handle u64) u64 as sinty_certificate_retain
+extern c fn certificateRelease(handle u64) void as sinty_certificate_release
+extern c fn certificateDer(handle u64, target *u8, room u64) u64 as sinty_certificate_der
+extern c fn certificatePem(handle u64, &result String) void as sinty_certificate_pem
+extern c fn certificateName(handle u64, issuer i32, &result String) void as sinty_certificate_name
+extern c fn certificateVerify(handle u64, host String, authority u64) i32 as sinty_certificate_verify
+extern c fn certificateSame(left u64, right u64) i32 as sinty_certificate_same
+
+/// A flag of a certificate that is not signed by a known authority.
+fn UnknownCa() i32 { 1 }
+
+/// A flag of a certificate that belongs to another host.
+fn BadIdentity() i32 { 2 }
+
+fn NotActivated() i32 { 4 }
+
+fn Expired() i32 { 8 }
+
+fn Revoked() i32 { 16 }
+
+fn Insecure() i32 { 32 }
+
+/// A flag of a certificate with any other fault.
+fn GenericError() i32 { 64 }
+
+/// A certificate with its chain, and its private key when the text it came from has one. Clones are the same one.
+struct Certificate {
+    handle u64
+
+    fn Clone(self) Certificate { Certificate { handle = certificateRetain(self.handle) } }
+
+    fn Same(self, other Certificate) bool { self.handle == other.handle }
+
+    fn IsNull(self) bool { self.handle == 0 }
+
+    /// Tells whether another one is the same certificate.
+    fn IsSame(self, other Certificate) bool {
+        if self.handle == 0 || other.handle == 0 return self.handle == other.handle
+        certificateSame(self.handle, other.handle) != 0
+    }
+
+    /// Returns the certificate in DER form.
+    fn Data(self) values.Octets {
+        const handle = self.handle
+        const size = measureCertificate(handle)
+        const data = values.NewOctets(countOf(size))
+        // SAFETY: the buffer was made with room for the whole certificate.
+        unsafe { discard certificateDer(handle, pointerCast<*u8>(data.Data()), size) }
+        data
+    }
+
+    fn Pem(self) String {
+        var found = ""
+        certificatePem(self.handle, &found)
+        found
+    }
+
+    /// Returns the private key in PEM form, or nothing when it is not known.
+    fn PrivateKeyPem(self) String {
+        var found = ""
+        certificateKey(self.handle, &found)
+        found
+    }
+
+    fn SubjectName(self) String {
+        var found = ""
+        certificateName(self.handle, 0, &found)
+        found
+    }
+
+    fn IssuerName(self) String {
+        var found = ""
+        certificateName(self.handle, 1, &found)
+        found
+    }
+
+    /// Returns the flags of what is wrong with the certificate for a host, or 0. The authorities are those of the
+    /// system unless one is given.
+    fn Verify(self, host String, authority Certificate) i32 {
+        certificateVerify(self.handle, host, authority.handle)
+    }
+
+    fn drop(&self) void { certificateRelease(self.handle) }
+}
+
+fn measureCertificate(handle u64) u64 {
+    // SAFETY: with no room nothing is written.
+    unsafe { return certificateDer(handle, null<*u8>(), 0) }
+}
+
+fn NoCertificate() Certificate { Certificate { handle = 0 } }
+
+/// Reads a certificate, with its chain and private key when they are there, from PEM text or DER bytes.
+fn CertificateFromData(data values.Octets) Result<Certificate, values.Fault> {
+    var handle u64 = 0
+    // SAFETY: the bytes are read before the call returns.
+    unsafe { handle = certificateRead(pointerCast<*const u8>(data.Data()), amountOf(data.Size())) }
+    if handle == 0 return .Err(values.NewFault("GLib.TlsError.BAD_CERTIFICATE", "No PEM-encoded certificate found"))
+    .Ok(Certificate { handle = handle })
+}
+
+/// Makes a new key and a certificate for a name or address that it signs itself.
+fn NewSelfSigned(name String, days i32) Certificate { Certificate { handle = certificateMake(name, days) } }
+
+fn CertificateFromPem(pem String) Result<Certificate, values.Fault> {
+    CertificateFromData(values.OctetsOfText(pem))
+}
+
+fn CertificateFromFile(path String) Result<Certificate, values.Fault> {
+    const file = OpenFile(path) else fault { return .Err(fault) }
+    const data = file.ReadToEnd(NoCancellable()) else fault { return .Err(fault) }
+    CertificateFromData(data)
+}
+
+/// A pair of streams, such as a connection. TLS turns the same connection into a safe one. Clones are the same one.
+struct IOStream {
+    handle u64
+
+    fn Clone(self) IOStream { IOStream { handle = streamRetain(self.handle) } }
+
+    fn Same(self, other IOStream) bool { self.handle == other.handle }
+
+    fn IsNull(self) bool { self.handle == 0 }
+
+    fn Input(self) InputStream { InputStream { handle = streamRetain(self.handle) } }
+
+    fn Output(self) OutputStream { OutputStream { handle = streamRetain(self.handle) } }
+
+    fn Close(self, cancellable Cancellable) Result<bool, values.Fault> { closeStream(self.handle, 1, 1, cancellable) }
+
+    fn IsClosed(self) bool { streamIsClosed(self.handle) != 0 }
+
+    /// Limits how many seconds a read or a write may wait; 0 waits for ever.
+    fn SetTimeout(self, seconds u32) void { streamSetTimeout(self.handle, seconds) }
+
+    fn LocalAddress(self) String { addressText(streamDescriptor(self.handle, 0), 0) }
+
+    fn LocalPort(self) i32 { socketPort(streamDescriptor(self.handle, 0), 0) }
+
+    fn RemoteAddress(self) String { addressText(streamDescriptor(self.handle, 0), 1) }
+
+    fn RemotePort(self) i32 { socketPort(streamDescriptor(self.handle, 0), 1) }
+
+    /// Decides about a certificate that has something wrong, told by its flags. Without a rule it is refused.
+    fn OnAcceptCertificate(self, $rule fn(Certificate, i32) bool) void {
+        const callback = cCallback<extern c fn(u64, i32, *void) i32>(fn(certificate u64, flags i32) i32 capture($rule) {
+            if rule(Certificate { handle = certificate }, flags) return 1
+            0
+        })
+        const native = $callback.IntoNative()
+        // SAFETY: the stream keeps the data until it is freed or the rule is replaced, and destroys it once.
+        unsafe { streamSetRule(self.handle, native.Function, native.Data, native.Destroy) }
+    }
+
+    /// Shows this certificate to the other side; it needs its private key.
+    fn SetCertificate(self, certificate Certificate) void { streamSetCertificate(self.handle, certificate.handle) }
+
+    fn GetCertificate(self) Certificate { Certificate { handle = streamCertificate(self.handle) } }
+
+    /// Trusts this authority in place of those of the system.
+    fn SetAuthority(self, authority Certificate) void { streamSetAuthority(self.handle, authority.handle) }
+
+    /// Agrees on the safe connection now; otherwise the first read or write does.
+    fn Handshake(self, cancellable Cancellable) Result<bool, values.Fault> { shakeHands(self.handle, cancellable) }
+
+    fn IsSecure(self) bool { streamIsSecure(self.handle) != 0 }
+
+    /// Returns the certificate of the other side of a TLS connection.
+    fn PeerCertificate(self) Certificate { Certificate { handle = streamPeer(self.handle) } }
+
+    fn drop(&self) void { streamRelease(self.handle) }
+}
+
+fn addressText(descriptor i32, remote i32) String {
+    var found = ""
+    socketAddress(descriptor, remote, &found)
+    found
+}
+
+/// Makes the client side of a safe connection on an open one, for the host whose certificate is expected.
+fn SecureClient(connection IOStream, host String) IOStream {
+    streamSecure(connection.handle, 0, host)
+    connection.Clone()
+}
+
+/// Makes the server side of a safe connection on an open one, with a certificate that has its private key.
+fn SecureServer(connection IOStream, certificate Certificate) IOStream {
+    streamSecure(connection.handle, 1, "")
+    connection.SetCertificate(certificate)
+    connection.Clone()
+}
+
+fn shakeHands(handle u64, cancellable Cancellable) Result<bool, values.Fault> {
+    if streamUnsafe(handle) == 0 return .Ok(true)
+    if streamBeginTls(handle) != 0 return .Err(faultOf(handle))
+    const shaken = repeat(handle, cancellable, fn() i64 capture(handle) { streamHandshake(handle) }) else fault {
+        return .Err(fault)
+    }
+    discard shaken
+    const peer = Certificate { handle = streamPeer(handle) }
+    if streamIsServer(handle) == 0 && !trusted(handle, peer) {
+        discard streamClose(handle, 1, 1)
+        return .Err(values.NewFault("GLib.TlsError.BAD_CERTIFICATE", "Unacceptable TLS certificate"))
+    }
+    streamTrust(handle)
+    .Ok(true)
+}
+
+fn trusted(handle u64, peer Certificate) bool {
+    if peer.IsNull() return false
+    var host = ""
+    streamHost(handle, &host)
+    const flags = peer.Verify(host, Certificate { handle = streamAuthority(handle) })
+    flags == 0 || streamAskRule(handle, peer.handle, flags) != 0
+}
+
+fn NoIOStream() IOStream { IOStream { handle = 0 } }
+
+/// Makes a connection from an open socket, which is closed with it.
+fn ConnectionFromDescriptor(descriptor i32) IOStream { IOStream { handle = streamAdopt(descriptor, descriptor, 1) } }
+
+/// Where to connect: a host with a port, or the path of a socket of this computer.
+struct Address {
+    Host String
+    Port u16
+    Path String
+
+    fn Clone(self) Address { Address { Host = text.Copy(self.Host) Port = self.Port Path = text.Copy(self.Path) } }
+
+    fn Same(self, other Address) bool {
+        self.Port == other.Port && text.Equal(self.Host, other.Host) && text.Equal(self.Path, other.Path)
+    }
+
+    fn IsNull(self) bool { text.IsEmpty(self.Host) && text.IsEmpty(self.Path) }
+}
+
+fn HostAddress(host String, port u16) Address { Address { Host = text.Copy(host) Port = port Path = "" } }
+
+fn UnixAddress(path String) Address { Address { Host = "" Port = 0 Path = text.Copy(path) } }
+
+fn NoAddress() Address { UnixAddress("") }
+
+/// Opens connections, giving up after some seconds; 0 waits for ever.
+struct clientOptions {
+    patience u32
+}
+
+struct SocketClient {
+    options cells.Cell<clientOptions>
+
+    fn Clone(self) SocketClient { SocketClient { options = self.options.Clone() } }
+
+    /// Sets after how many seconds a connection is given up; 0 waits for the system.
+    fn SetTimeout(self, seconds u32) void {
+        self.options.Edit(fn(&held clientOptions) void capture(seconds) { held.patience = seconds })
+    }
+
+    fn patience(self) u32 { cells.Read(self.options, fn(held clientOptions) u32 { held.patience }) }
+
+    fn Connect(self, address Address, cancellable Cancellable) Result<IOStream, values.Fault> {
+        if !text.IsEmpty(address.Path) return self.ConnectUnix(address.Path, cancellable)
+        self.ConnectToHost(address.Host, address.Port, cancellable)
+    }
+
+    /// Connects to the first address of a host that answers.
+    fn ConnectToHost(self, host String, port u16, cancellable Cancellable) Result<IOStream, values.Fault> {
+        const passed = cancellable.Check() else fault { return .Err(fault) }
+        discard passed
+        const found = resolveAddresses(host, port)
+        self.connect(found, "Could not connect to " + host, cancellable)
+    }
+
+    /// Connects to a socket of this computer by its path.
+    fn ConnectUnix(self, path String, cancellable Cancellable) Result<IOStream, values.Fault> {
+        self.connect(addressesUnix(path, 0), "Could not connect", cancellable)
+    }
+
+    fn connect(self, found u64, what String, cancellable Cancellable) Result<IOStream, values.Fault> {
+        const made = self.tryEach(found, what, cancellable)
+        addressesFree(found)
+        made
+    }
+
+    fn tryEach(self, found u64, what String, cancellable Cancellable) Result<IOStream, values.Fault> {
+        if addressesCount(found) == 0 return .Err(addressFault(found))
+        var last = values.NoFault()
+        var index = 0
+        while index < addressesCount(found) {
+            var descriptor = -1
+            var code = addressesConnect(found, index, &descriptor)
+            if code != 0 && descriptor >= 0 {
+                const ready = waitFor(descriptor, writable(), self.patience(), cancellable) else fault {
+                    discard socketClose(descriptor)
+                    if fault.Matches("GLib.IOError.CANCELLED") return .Err(fault)
+                    last = $fault
+                    index += 1
+                    continue
+                }
+                discard ready
+                code = socketResult(descriptor)
+                if code != 0 { discard socketClose(descriptor) }
+            }
+            if code == 0 {
+                const connection = ConnectionFromDescriptor(descriptor)
+                connection.SetTimeout(self.patience())
+                return .Ok(connection)
+            }
+            last = systemFault(code, what)
+            index += 1
+        }
+        .Err(last)
+    }
+}
+
+fn NewSocketClient() SocketClient { SocketClient { options = cells.NewCell(clientOptions { patience = 0 }) } }
+
+fn addressFault(found u64) values.Fault {
+    var message = ""
+    addressesMessage(found, &message)
+    const code = "GLib.ResolverError.TEMPORARY_FAILURE" if addressesCode(found) == 2 else "GLib.ResolverError.NOT_FOUND"
+    values.NewFault(code, message)
+}
+
+fn resolveAddresses(host String, port u16) u64 {
+    const known = addressesInet(host, port)
+    if host != "" && addressesCount(known) > 0 return known
+    addressesFree(known)
+    if !fibers.CanPause() return addressesResolve(host, port)
+    const name = "" + host
+    fibers.InWorker<u64>(fn() u64 capture($name, port) { addressesResolve(name, port) })
+}
+
+/// Waits for connections. Clones are the same listener.
+struct SocketListener {
+    handle u64
+    ending Cancellable
+
+    fn Clone(self) SocketListener { SocketListener { handle = streamRetain(self.handle) ending = self.ending.Clone() } }
+
+    fn Same(self, other SocketListener) bool { self.handle == other.handle }
+
+    fn IsNull(self) bool { self.handle == 0 }
+
+    /// Returns the port it listens on.
+    fn Port(self) i32 { socketPort(streamDescriptor(self.handle, 0), 0) }
+
+    /// Returns the next connection.
+    fn Accept(self, cancellable Cancellable) Result<IOStream, values.Fault> {
+        while true {
+            const listening = streamDescriptor(self.handle, 0)
+            if self.ending.IsCancelled() || listening < 0 return .Err(cancelledFault())
+            var code = 0
+            const descriptor = socketAccept(listening, &code)
+            if descriptor >= 0 return .Ok(ConnectionFromDescriptor(descriptor))
+            if code > 0 return .Err(systemFault(code, "Error accepting connection"))
+            const other = self.ending.Clone() if cancellable.IsNull() else cancellable.Clone()
+            const ready = waitFor(listening, readable(), 0, other) else fault { return .Err(fault) }
+            discard ready
+        }
+        .Err(cancelledFault())
+    }
+
+    /// Hands every connection to a function, each in work of its own, until the listener is stopped.
+    fn Serve(self, $incoming fn(IOStream) void) void {
+        const mine = self.Clone()
+        const share = shared.New<fn(IOStream) void>($incoming)
+        fibers.Start(fn() void capture($mine, $share) {
+            while true {
+                const connection = mine.Accept(NoCancellable()) else fault {
+                    if fault.Matches("GLib.IOError.CANCELLED") break
+                    fibers.Sleep(100)
+                    continue
+                }
+                const each = share.Clone()
+                fibers.Start(fn() void capture($each, $connection) {
+                    each.With(fn(call fn(IOStream) void) void capture(connection) { call(connection) })
+                })
+            }
+        })
+    }
+
+    /// Stops listening and frees the address.
+    fn Stop(self) void {
+        self.ending.Cancel()
+        discard streamClose(self.handle, 1, 1)
+    }
+
+    fn drop(&self) void { streamRelease(self.handle) }
+}
+
+fn NoSocketListener() SocketListener { SocketListener { handle = 0 ending = NoCancellable() } }
+
+fn listen(found u64) Result<SocketListener, values.Fault> {
+    if addressesCount(found) == 0 {
+        const fault = addressFault(found)
+        addressesFree(found)
+        return .Err(fault)
+    }
+    var code = 0
+    const descriptor = addressesListen(found, &code)
+    addressesFree(found)
+    if descriptor < 0 return .Err(systemFault(code, "Error binding to address"))
+    .Ok(SocketListener { handle = streamAdopt(descriptor, descriptor, 1) ending = NewCancellable() })
+}
+
+/// Returns a port of this computer that nothing uses now.
+fn FreePort() Result<i32, values.Fault> {
+    const listener = ListenOn("127.0.0.1", 0) else fault { return .Err(fault) }
+    const port = listener.Port()
+    listener.Stop()
+    .Ok(port)
+}
+
+/// Listens on a port of every address; port 0 takes a free one.
+fn ListenOnPort(port u16) Result<SocketListener, values.Fault> { listen(addressesInet("", port)) }
+
+/// Listens on a port of one address, such as 127.0.0.1; port 0 takes a free one.
+fn ListenOn(address String, port u16) Result<SocketListener, values.Fault> { listen(addressesInet(address, port)) }
+
+/// Listens on a socket of this computer at a path.
+fn ListenOnPath(path String) Result<SocketListener, values.Fault> { listen(addressesUnix(path, 0)) }

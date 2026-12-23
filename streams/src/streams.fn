@@ -1,0 +1,568 @@
+package sinty.streams
+
+import sinty.values
+import std.concurrent
+
+extern c fn dataSum(sum u32, data *const u8, length u64) u32 as sinty_streams_crc32
+extern c fn streamAdopt(input i32, output i32, kind i32) u64 as sinty_streams_adopt
+extern c fn streamMemory(data *const u8, length u64) u64 as sinty_streams_memory
+extern c fn streamRetain(handle u64) u64 as sinty_streams_retain
+extern c fn streamRelease(handle u64) void as sinty_streams_release
+extern c fn streamRead(handle u64, target *u8, count u64) i64 as sinty_streams_read
+extern c fn streamWrite(handle u64, data *const u8, count u64) i64 as sinty_streams_write
+extern c fn streamFlush(handle u64) i64 as sinty_streams_flush
+extern c fn streamFill(handle u64, count u64) i64 as sinty_streams_fill
+extern c fn streamBuffered(handle u64) u64 as sinty_streams_buffered
+extern c fn streamFind(handle u64, stops String, from u64) i64 as sinty_streams_find
+extern c fn streamPeek(handle u64, at u64) i32 as sinty_streams_peek
+extern c fn streamTakeText(handle u64, count u64, skipped u64, &result String) void as sinty_streams_take_text
+extern c fn streamNewline(handle u64) i32 as sinty_streams_newline
+extern c fn streamSetNewline(handle u64, value i32) void as sinty_streams_set_newline
+extern c fn streamTimeout(handle u64) u32 as sinty_streams_timeout
+extern c fn streamSetTimeout(handle u64, seconds u32) void as sinty_streams_set_timeout
+extern c fn streamDescriptor(handle u64, output i32) i32 as sinty_streams_descriptor
+extern c fn streamUnsafe(handle u64) i32 as sinty_streams_unsafe
+extern c fn streamCode(handle u64) i32 as sinty_streams_code
+extern c fn streamMessage(handle u64, &result String) void as sinty_streams_message
+extern c fn streamIsClosed(handle u64) i32 as sinty_streams_is_closed
+extern c fn streamClose(handle u64, input i32, output i32) i64 as sinty_streams_close
+extern c fn streamZip(base u64, inflating i32, format i32, level i32) u64 as sinty_streams_zip
+extern c fn streamOpenFile(path String, how i32, &code i32) u64 as sinty_streams_open_file
+extern c fn streamSeek(handle u64, offset i64, from i32) i64 as sinty_streams_seek
+extern c fn streamTruncate(handle u64, size i64) i32 as sinty_streams_truncate
+
+/// How lines end: a line feed, a carriage return, both, or any of them.
+enum Newline {
+    Lf
+    Cr
+    CrLf
+    Any
+}
+
+/// How compressed data is wrapped.
+enum ZipFormat {
+    Zlib
+    Gzip
+    Raw
+}
+
+/// What a compressor needs: how the data is wrapped and how hard to press it, from 0 to 9 or -1.
+struct ZipSettings {
+    Format ZipFormat
+    Level i32
+}
+
+/// Where a position in a stream is counted from.
+enum SeekType {
+    Cur
+    Set
+    End
+}
+
+fn failed() i64 { -1 }
+
+fn wantsInput() i64 { -2 }
+
+fn wantsOutput() i64 { -3 }
+
+fn amountOf(value i32) u64 {
+    const size = u64.From(value) else { return 0 }
+    size
+}
+
+fn placeOf(value i32) usize {
+    const place = usize.From(value) else { panic("the place is before the start") }
+    place
+}
+
+fn countOf(value u64) i32 {
+    const count = i32.From(value) else { panic("the run is too long") }
+    count
+}
+
+fn faultOf(handle u64) values.Fault {
+    var message = ""
+    streamMessage(handle, &message)
+    values.NewFault(FaultCode(streamCode(handle)), message)
+}
+
+fn persist(handle u64, cancellable Cancellable, step fn() i64) Result<i64, values.Fault> {
+    const passed = shakeHands(handle, cancellable) else fault { return .Err(fault) }
+    discard passed
+    repeat(handle, cancellable, step)
+}
+
+/// Repeats a step of a stream, waiting whenever it asks for more, until it gives a count or fails.
+fn repeat(handle u64, cancellable Cancellable, step fn() i64) Result<i64, values.Fault> {
+    const passed = cancellable.Check() else fault { return .Err(fault) }
+    discard passed
+    var made = step()
+    while made == wantsInput() || made == wantsOutput() {
+        const output = made == wantsOutput()
+        const descriptor = streamDescriptor(handle, 1 if output else 0)
+        const events = writable() if output else readable()
+        const ready = waitFor(descriptor, events, streamTimeout(handle), cancellable) else fault { return .Err(fault) }
+        discard ready
+        made = step()
+    }
+    if made == failed() return .Err(faultOf(handle))
+    .Ok(made)
+}
+
+fn closeStream(handle u64, input i32, output i32, cancellable Cancellable) Result<bool, values.Fault> {
+    if handle == 0 return .Ok(true)
+    const closed = repeat(handle, cancellable, fn() i64 capture(handle, input, output) {
+        streamClose(handle, input, output)
+    }) else fault {
+        if fault.Matches("GLib.IOError.CANCELLED") { discard streamClose(handle, input, output) }
+        return .Err(fault)
+    }
+    discard closed
+    .Ok(true)
+}
+
+/// Gives bytes. Reads pause a fiber and block elsewhere; lines can be read from every stream. Clones are the same
+/// stream.
+struct InputStream {
+    handle u64
+
+    fn Clone(self) InputStream { InputStream { handle = streamRetain(self.handle) } }
+
+    fn Same(self, other InputStream) bool { self.handle == other.handle }
+
+    fn IsNull(self) bool { self.handle == 0 }
+
+    /// Fills the start of a buffer with what has arrived and returns the number of bytes, 0 at the end.
+    fn Read(self, buffer values.Octets, cancellable Cancellable) Result<i64, values.Fault> {
+        self.ReadPart(buffer, 0, buffer.Size(), cancellable)
+    }
+
+    /// Reads as Read does into a part of a buffer.
+    fn ReadPart(
+        self,
+        buffer values.Octets,
+        offset i32,
+        amount i32,
+        cancellable Cancellable
+    ) Result<i64, values.Fault> {
+        const handle = self.handle
+        const start = amountOf(offset)
+        const count = amountOf(amount)
+        if start + count > amountOf(buffer.Size()) { panic("reading past the end of the buffer") }
+        const place = placeOf(offset)
+        persist(handle, cancellable, fn() i64 capture(handle, place, count, buffer) {
+            // SAFETY: the buffer holds count bytes after start, checked above.
+            unsafe { return streamRead(handle, pointerCast<*u8>(buffer.Data()) + place, count) }
+        })
+    }
+
+    /// Fills a buffer unless the stream ends first, and tells how many bytes were read.
+    fn ReadAll(self, buffer values.Octets, &count i64, cancellable Cancellable) Result<bool, values.Fault> {
+        count = 0
+        const whole = i64.From(buffer.Size())
+        while count < whole {
+            const at = i32.From(count + 0) else { break }
+            const got = self.ReadPart(buffer, at, buffer.Size() - at, cancellable) else fault { return .Err(fault) }
+            if got == 0 break
+            count += got
+        }
+        .Ok(true)
+    }
+
+    /// Returns at most so many bytes, none at the end.
+    fn ReadBytes(self, amount i32, cancellable Cancellable) Result<values.Octets, values.Fault> {
+        const buffer = values.NewOctets(amount)
+        const got = self.Read(buffer, cancellable) else fault { return .Err(fault) }
+        const size = i32.From(got) else { return .Ok(buffer) }
+        buffer.Resize(size)
+        .Ok(buffer)
+    }
+
+    /// Returns everything up to the end of the stream.
+    fn ReadToEnd(self, cancellable Cancellable) Result<values.Octets, values.Fault> {
+        const all = values.NewOctets(0)
+        const chunk = values.NewOctets(65536)
+        while true {
+            const got = self.Read(chunk, cancellable) else fault { return .Err(fault) }
+            if got == 0 break
+            const size = i32.From(got) else { break }
+            all.AddRange(chunk, 0, size)
+        }
+        .Ok(all)
+    }
+
+    fn Skip(self, amount i64, cancellable Cancellable) Result<i64, values.Fault> {
+        const size = i32.From(amount if amount < 65536 else 65536) else { return .Ok(0) }
+        self.Read(values.NewOctets(size), cancellable)
+    }
+
+    /// Returns one byte and fails at the end.
+    fn ReadByte(self, cancellable Cancellable) Result<u8, values.Fault> {
+        const buffer = values.NewOctets(1)
+        const got = self.Read(buffer, cancellable) else fault { return .Err(fault) }
+        if got == 0 return .Err(values.NewFault("GLib.IOError.FAILED", "Unexpected early end-of-stream"))
+        .Ok(buffer.At(0))
+    }
+
+    /// Returns so many bytes and fails when the stream ends first.
+    fn ReadExactly(self, amount i32, cancellable Cancellable) Result<values.Octets, values.Fault> {
+        const buffer = values.NewOctets(amount)
+        var count i64 = 0
+        const passed = self.ReadAll(buffer, &count, cancellable) else fault { return .Err(fault) }
+        discard passed
+        if count < i64.From(amount) {
+            return .Err(values.NewFault("GLib.IOError.FAILED", "Unexpected early end-of-stream"))
+        }
+        .Ok(buffer)
+    }
+
+    fn SetNewlineType(self, value Newline) void { streamSetNewline(self.handle, newlineNumber(value)) }
+
+    /// Returns the next line without its end, or nothing at the end of the stream.
+    fn ReadLine(self, cancellable Cancellable) Result<Option<String>, values.Fault> {
+        const kind = streamNewline(self.handle)
+        if kind == 1 return self.readUpTo("\r", 1, cancellable)
+        if kind == 2 return self.readPairs(cancellable)
+        if kind == 3 return self.readAnyLine(cancellable)
+        self.readUpTo("\n", 1, cancellable)
+    }
+
+    /// Returns the text up to one of the characters, which stays in the stream.
+    fn ReadUpto(self, stops String, cancellable Cancellable) Result<Option<String>, values.Fault> {
+        self.readUpTo(stops, 0, cancellable)
+    }
+
+    /// Returns the text up to one of the characters, which is taken from the stream too.
+    fn ReadUntil(self, stops String, cancellable Cancellable) Result<Option<String>, values.Fault> {
+        self.readUpTo(stops, 1, cancellable)
+    }
+
+    fn fill(self, cancellable Cancellable) Result<i64, values.Fault> {
+        const handle = self.handle
+        persist(handle, cancellable, fn() i64 capture(handle) { streamFill(handle, 8192) })
+    }
+
+    fn take(self, count u64, skipped u64) String {
+        var text = ""
+        streamTakeText(self.handle, count, skipped, &text)
+        text
+    }
+
+    fn rest(self) Option<String> {
+        const size = streamBuffered(self.handle)
+        if size == 0 return .None
+        .Some(self.take(size, 0))
+    }
+
+    fn readUpTo(self, stops String, skipped u64, cancellable Cancellable) Result<Option<String>, values.Fault> {
+        var from u64 = 0
+        while true {
+            const found = streamFind(self.handle, stops, from)
+            if found >= 0 {
+                const size = u64.From(found) else { return .Ok(.None) }
+                return .Ok(.Some(self.take(size, skipped)))
+            }
+            from = streamBuffered(self.handle)
+            const got = self.fill(cancellable) else fault { return .Err(fault) }
+            if got == 0 return .Ok(self.rest())
+        }
+        .Ok(.None)
+    }
+
+    fn readPairs(self, cancellable Cancellable) Result<Option<String>, values.Fault> {
+        var from u64 = 0
+        while true {
+            const found = streamFind(self.handle, "\r", from)
+            const size = u64.From(found) else { streamBuffered(self.handle) }
+            if found >= 0 && streamPeek(self.handle, size + 1) == 10 return .Ok(.Some(self.take(size, 2)))
+            if found >= 0 && streamPeek(self.handle, size + 1) >= 0 {
+                from = size + 1
+                continue
+            }
+            from = size
+            const got = self.fill(cancellable) else fault { return .Err(fault) }
+            if got == 0 return .Ok(self.rest())
+        }
+        .Ok(.None)
+    }
+
+    fn readAnyLine(self, cancellable Cancellable) Result<Option<String>, values.Fault> {
+        var from u64 = 0
+        while true {
+            const found = streamFind(self.handle, "\r\n", from)
+            const size = u64.From(found) else { streamBuffered(self.handle) }
+            const ending = streamPeek(self.handle, size)
+            const next = streamPeek(self.handle, size + 1)
+            if found >= 0 && (ending == 10 || next >= 0) {
+                const skipped u64 = 2 if ending == 13 && next == 10 else 1
+                return .Ok(.Some(self.take(size, skipped)))
+            }
+            from = size
+            const got = self.fill(cancellable) else fault { return .Err(fault) }
+            if got == 0 && found >= 0 return .Ok(.Some(self.take(size, 1)))
+            if got == 0 return .Ok(self.rest())
+        }
+        .Ok(.None)
+    }
+
+    /// Returns how many bytes can be read without waiting.
+    fn Available(self) i64 {
+        const size = i64.From(streamBuffered(self.handle)) else { return 0 }
+        size
+    }
+
+    fn Seek(self, offset i64, from SeekType) Result<i64, values.Fault> { seekStream(self.handle, offset, from) }
+
+    fn Tell(self) i64 { streamSeek(self.handle, 0, 0) }
+
+    /// Returns the descriptor under the stream, or -1.
+    fn Descriptor(self) i32 {
+        if self.handle == 0 return -1
+        streamDescriptor(self.handle, 0)
+    }
+
+    fn Close(self, cancellable Cancellable) Result<bool, values.Fault> { closeStream(self.handle, 1, 0, cancellable) }
+
+    fn drop(&self) void { streamRelease(self.handle) }
+}
+
+fn newlineNumber(value Newline) i32 {
+    match value {
+        Lf: 0
+        Cr: 1
+        CrLf: 2
+        Any: 3
+    }
+}
+
+fn seekStream(handle u64, offset i64, from SeekType) Result<i64, values.Fault> {
+    const origin = match from {
+        Cur: 0
+        Set: 1
+        End: 2
+    }
+    const at = streamSeek(handle, offset, origin)
+    if at < 0 return .Err(faultOf(handle))
+    .Ok(at)
+}
+
+/// Takes bytes. Writes pause a fiber and block elsewhere. Clones are the same stream.
+@concurrent.Transferable()
+struct OutputStream {
+    handle u64
+
+    fn Clone(self) OutputStream { OutputStream { handle = streamRetain(self.handle) } }
+
+    fn Same(self, other OutputStream) bool { self.handle == other.handle }
+
+    fn IsNull(self) bool { self.handle == 0 }
+
+    /// Writes what the stream takes now and returns the number of bytes.
+    fn Write(self, data values.Octets, cancellable Cancellable) Result<i64, values.Fault> {
+        self.WritePart(data, 0, data.Size(), cancellable)
+    }
+
+    /// Writes as Write does from a part of the bytes.
+    fn WritePart(self, data values.Octets, offset i32, amount i32, cancellable Cancellable) Result<i64, values.Fault> {
+        const handle = self.handle
+        const start = amountOf(offset)
+        const count = amountOf(amount)
+        if start + count > amountOf(data.Size()) { panic("writing past the end of the bytes") }
+        const place = placeOf(offset)
+        persist(handle, cancellable, fn() i64 capture(handle, place, count, data) {
+            // SAFETY: the bytes hold count of them after start, checked above.
+            unsafe { return streamWrite(handle, pointerCast<*const u8>(data.Data()) + place, count) }
+        })
+    }
+
+    /// Writes all the bytes and tells how many went out.
+    fn WriteAll(self, data values.Octets, &count i64, cancellable Cancellable) Result<bool, values.Fault> {
+        count = 0
+        const whole = i64.From(data.Size())
+        while count < whole {
+            const at = i32.From(count + 0) else { break }
+            const sent = self.WritePart(data, at, data.Size() - at, cancellable) else fault { return .Err(fault) }
+            count += sent
+        }
+        .Ok(true)
+    }
+
+    /// Writes all the bytes.
+    fn Send(self, data values.Octets, cancellable Cancellable) Result<bool, values.Fault> {
+        var count i64 = 0
+        self.WriteAll(data, &count, cancellable)
+    }
+
+    fn PutString(self, value String, cancellable Cancellable) Result<bool, values.Fault> {
+        self.Send(values.OctetsOfText(value), cancellable)
+    }
+
+    fn PutByte(self, value u8, cancellable Cancellable) Result<bool, values.Fault> {
+        const data = values.NewOctets(1)
+        data.Set(0, value)
+        self.Send(data, cancellable)
+    }
+
+    fn Flush(self, cancellable Cancellable) Result<bool, values.Fault> {
+        const handle = self.handle
+        const flushed = persist(handle, cancellable, fn() i64 capture(handle) { streamFlush(handle) }) else fault {
+            return .Err(fault)
+        }
+        discard flushed
+        .Ok(true)
+    }
+
+    /// Copies a stream to its end and returns the number of bytes.
+    fn Splice(
+        self,
+        source InputStream,
+        closeSource bool,
+        closeTarget bool,
+        cancellable Cancellable
+    ) Result<i64, values.Fault> {
+        const chunk = values.NewOctets(65536)
+        var total i64 = 0
+        while true {
+            const got = source.Read(chunk, cancellable) else fault { return .Err(fault) }
+            if got == 0 break
+            const size = i32.From(got) else { break }
+            const passed = self.Send(chunk.Slice(0, size), cancellable) else fault { return .Err(fault) }
+            discard passed
+            total += got
+        }
+        if closeSource {
+            const closed = source.Close(cancellable) else fault { return .Err(fault) }
+            discard closed
+        }
+        if closeTarget {
+            const closed = self.Close(cancellable) else fault { return .Err(fault) }
+            discard closed
+        }
+        .Ok(total)
+    }
+
+    /// Takes the bytes written to a stream in memory.
+    fn StealData(self) values.Octets {
+        const buffer = values.NewOctets(self.DataSize())
+        const handle = self.handle
+        const count = amountOf(buffer.Size())
+        // SAFETY: the buffer was made with room for every byte.
+        unsafe { discard streamRead(handle, pointerCast<*u8>(buffer.Data()), count) }
+        buffer
+    }
+
+    /// Returns the number of bytes written to a stream in memory.
+    fn DataSize(self) i32 { countOf(streamBuffered(self.handle)) }
+
+    fn Seek(self, offset i64, from SeekType) Result<i64, values.Fault> { seekStream(self.handle, offset, from) }
+
+    fn Tell(self) i64 { streamSeek(self.handle, 0, 0) }
+
+    fn Truncate(self, size i64) Result<bool, values.Fault> {
+        if streamTruncate(self.handle, size) != 0 return .Err(faultOf(self.handle))
+        .Ok(true)
+    }
+
+    fn IsClosed(self) bool { streamIsClosed(self.handle) != 0 }
+
+    fn Descriptor(self) i32 {
+        if self.handle == 0 return -1
+        streamDescriptor(self.handle, 1)
+    }
+
+    fn Close(self, cancellable Cancellable) Result<bool, values.Fault> { closeStream(self.handle, 0, 1, cancellable) }
+
+    fn drop(&self) void { streamRelease(self.handle) }
+}
+
+fn NoInputStream() InputStream { InputStream { handle = 0 } }
+
+fn NoOutputStream() OutputStream { OutputStream { handle = 0 } }
+
+/// Reads from bytes in memory.
+fn InputFromOctets(data values.Octets) InputStream {
+    // SAFETY: the bytes are copied before the call returns.
+    unsafe {
+        return InputStream { handle = streamMemory(pointerCast<*const u8>(data.Data()), amountOf(data.Size())) }
+    }
+}
+
+fn InputFromText(value String) InputStream { InputFromOctets(values.OctetsOfText(value)) }
+
+/// Writes to memory; StealData gives the bytes.
+fn NewMemoryOutput() OutputStream {
+    const none = values.NewOctets(0)
+    // SAFETY: no byte is read from the empty buffer.
+    unsafe { return OutputStream { handle = streamMemory(pointerCast<*const u8>(none.Data()), 0) } }
+}
+
+/// Reads from an open descriptor, which is closed with the stream when owned is set.
+fn InputFromDescriptor(descriptor i32, owned bool) InputStream {
+    InputStream { handle = streamAdopt(descriptor, -1, 0 if owned else 5) }
+}
+
+/// Writes to an open descriptor, which is closed with the stream when owned is set.
+fn OutputToDescriptor(descriptor i32, owned bool) OutputStream {
+    OutputStream { handle = streamAdopt(-1, descriptor, 0 if owned else 5) }
+}
+
+fn zipNumber(format ZipFormat) i32 {
+    match format {
+        Zlib: 0
+        Gzip: 1
+        Raw: 2
+    }
+}
+
+/// Reads what a stream holds in compressed form.
+fn InflateInput(source InputStream, format ZipFormat) InputStream {
+    InputStream { handle = streamZip(source.handle, 1, zipNumber(format), 0) }
+}
+
+/// Compresses what is written into another stream, which is complete once this one is closed.
+fn DeflateOutput(target OutputStream, format ZipFormat, level i32) OutputStream {
+    OutputStream { handle = streamZip(target.handle, 0, zipNumber(format), level) }
+}
+
+fn openFile(path String, how i32) Result<u64, values.Fault> {
+    var code = 0
+    const handle = streamOpenFile(path, how, &code)
+    if handle == 0 return .Err(systemFault(code, "Error opening file “" + path + "”"))
+    .Ok(handle)
+}
+
+/// Opens a file for reading.
+fn OpenFile(path String) Result<InputStream, values.Fault> {
+    const handle = openFile(path, 0) else fault { return .Err(fault) }
+    .Ok(InputStream { handle = handle })
+}
+
+/// Makes a new file and fails when it exists.
+fn CreateFile(path String) Result<OutputStream, values.Fault> {
+    const handle = openFile(path, 1) else fault { return .Err(fault) }
+    .Ok(OutputStream { handle = handle })
+}
+
+/// Opens a file to write at its end, making it when missing.
+fn AppendFile(path String) Result<OutputStream, values.Fault> {
+    const handle = openFile(path, 2) else fault { return .Err(fault) }
+    .Ok(OutputStream { handle = handle })
+}
+
+/// Writes a file anew; the old one is there until the stream is closed.
+fn ReplaceFile(path String) Result<OutputStream, values.Fault> {
+    const handle = openFile(path, 3) else fault { return .Err(fault) }
+    .Ok(OutputStream { handle = handle })
+}
+
+/// Opens a file to read and write it in place.
+fn EditFile(path String) Result<IOStream, values.Fault> {
+    const handle = openFile(path, 4) else fault { return .Err(fault) }
+    .Ok(IOStream { handle = handle })
+}
+
+/// Returns the CRC-32 of the bytes, going on from the sum of those before them or from 0.
+fn Crc32(sum u32, data values.Octets) u32 {
+    // SAFETY: the bytes are only read and the length is theirs.
+    unsafe { return dataSum(sum, pointerCast<*const u8>(data.Data()), amountOf(data.Size())) }
+}
