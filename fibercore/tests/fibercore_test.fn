@@ -1,0 +1,253 @@
+package sinty.fibercore
+
+import std.collections
+import std.text
+
+@threadlocal
+var written String = ""
+
+struct laterWork {
+    handle u64
+    ticket u64
+}
+
+struct turnQueue {
+    items own collections.Queue<laterWork>
+}
+
+@threadlocal
+var stalled laterWork = laterWork { handle = 0 ticket = 0 }
+
+@threadlocal
+var turns turnQueue = turnQueue { items = collections.NewQueue<laterWork>() }
+
+fn note(value String) void {
+    const joined = seen() + value
+    written.Edit(fn(&held String) void capture(joined) { held = text.Copy(joined) })
+}
+
+fn clear() void { written.Edit(fn(&held String) void { held = "" }) }
+
+fn seen() String { written.With(fn(held String) String { text.Copy(held) }) }
+
+fn later(handle u64, ticket u64) void {
+    const kept = Retain(handle)
+    turns.Edit(fn(&held turnQueue) void capture(kept, ticket) {
+        held.items.Enqueue(laterWork { handle = kept ticket = ticket })
+    })
+}
+
+fn turnLoop() void {
+    const count = turns.With(fn(held turnQueue) i32 { held.items.Len() })
+    for turn in range(0, count, 1) {
+        discard turn
+        const next = turns.Edit(fn(&held turnQueue) Option<laterWork> { held.items.Dequeue() }) else { return }
+        Resume(next.handle, next.ticket, 7)
+        Release(next.handle)
+    }
+}
+
+fn park() void {
+    const ticket = OpenTicket()
+    later(Current(), ticket)
+    while !TakeArrival(ticket) {
+        if !Pause(ticket) { turnLoop() }
+    }
+}
+
+struct noisy {
+    name String
+
+    fn drop(&self) void { note(self.name) }
+}
+
+test "work runs until it pauses and goes on when resumed" {
+    clear()
+    const word = "held"
+    Start(fn() void capture($word) {
+        note("a")
+        park()
+        note(word)
+        park()
+        note("c")
+    })
+    note("1")
+    turnLoop()
+    note("2")
+    turnLoop()
+    note("3")
+    expect(seen() == "a1held2c3")
+}
+
+test "two works interleave" {
+    clear()
+    Start(fn() void {
+        note("a")
+        park()
+        note("b")
+        park()
+        note("c")
+    })
+    Start(fn() void {
+        note("x")
+        park()
+        note("y")
+    })
+    turnLoop()
+    turnLoop()
+    expect(seen() == "axbyc")
+}
+
+test "a resume before the pause is kept" {
+    clear()
+    Start(fn() void {
+        Resume(Current(), 0, 0)
+        while !TakeArrival(0) { discard Pause(0) }
+        note("x")
+    })
+    expect(seen() == "x")
+}
+
+test "a second resume and one after the end do nothing" {
+    clear()
+    const before = Live()
+    Start(fn() void {
+        const ticket = OpenTicket()
+        const me = Current()
+        later(me, ticket)
+        later(me, ticket)
+        while !TakeArrival(ticket) { discard Pause(ticket) }
+        note("x")
+        park()
+        note("y")
+    })
+    turnLoop()
+    expect(seen() == "x")
+    turnLoop()
+    expect(seen() == "xy")
+    expect(Live() == before)
+}
+
+test "a late answer does not end another wait" {
+    clear()
+    Start(fn() void {
+        const first = OpenTicket()
+        const second = OpenTicket()
+        const mine = Current()
+        later(mine, first)
+        stalled.Edit(fn(&held laterWork) void capture(mine, second) { held = laterWork { handle = mine ticket = second } })
+        while !TakeArrival(second) {
+            note("w")
+            if !Pause(second) { break }
+            note("!")
+        }
+        note("end")
+    })
+    turnLoop()
+    expect(seen() == "w")
+    const waiting = stalled.With(fn(held laterWork) laterWork { held })
+    Resume(waiting.handle, waiting.ticket, 1)
+    expect(seen() == "w!end")
+}
+
+test "work can start other work" {
+    clear()
+    Start(fn() void {
+        note("a")
+        Start(fn() void {
+            note("b")
+            park()
+            note("d")
+        })
+        note("c")
+    })
+    turnLoop()
+    note("e")
+    expect(seen() == "abcde")
+}
+
+test "what the work holds is dropped once, when it ends" {
+    clear()
+    const held = noisy { name = "!" }
+    Start(fn() void capture($held) {
+        park()
+        note(held.name)
+    })
+    expect(seen() == "")
+    turnLoop()
+    expect(seen() == "!!")
+}
+
+test "the calls of a work are its own before and after a pause" {
+    clear()
+    Start(fn() void {
+        if FramesInside() > 0 { note("a") }
+        park()
+        if FramesInside() > 0 { note("b") }
+    })
+    expect(FramesInside() == -1)
+    turnLoop()
+    expect(seen() == "ab")
+}
+
+test "ended work leaves nothing behind" {
+    const before = Live()
+    var count = 0
+    while count < 10000 {
+        Start(fn() void {
+            park()
+            note("")
+        })
+        turnLoop()
+        count += 1
+    }
+    expect(Live() == before)
+}
+
+test "outside of work a pause turns the loop" {
+    clear()
+    expect(!CanPause())
+    expect(!Pause(0))
+    Start(fn() void {
+        park()
+        note("a")
+    })
+    park()
+    expect(seen() == "a")
+    expect(LastAnswer() == 7)
+}
+
+task double(value i32) i32 { value * 2 }
+
+test "a task can be waited for inside work, before and after a pause" {
+    clear()
+    Start(fn() void {
+        const first = spawn double(2)
+        if $first.wait() == 4 { note("a") }
+        park()
+        const second = spawn double(4)
+        if $second.wait() == 8 { note("b") }
+    })
+    turnLoop()
+    expect(seen() == "ab")
+}
+
+task pausing() i32 {
+    if !CanPause() { note("n") }
+    park()
+    note("t")
+    3
+}
+
+test "inside a task the work turns the loop instead of leaving the scheduler" {
+    clear()
+    Start(fn() void {
+        const waited = spawn pausing()
+        if $waited.wait() == 3 { note("a") }
+        park()
+        note("b")
+    })
+    expect(seen() == "nta")
+    turnLoop()
+    expect(seen() == "ntab")
+}

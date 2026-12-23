@@ -25,6 +25,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.qr` | `qr` | QR code encoding and drawing |
 | `sinty.charts` | `charts` | Trend lines and statistics for charts |
 | `sinty.plugins` | `plugins` | The signed plugin catalog and per-app plugin folders |
+| `sinty.fibercore` | `fibercore` | Work with a stack of its own that pauses and goes on, without a main loop |
 | `sinty.i18n` | `i18n` | Translated strings and placeholders |
 | `sinty.textrecognition` | `textrecognition` | Text recognition in images and a view with selectable text |
 | `sinty.pdf` | `pdf` | PDF reading, writing, signing, redaction and archival conversion |
