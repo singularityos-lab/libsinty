@@ -1,0 +1,311 @@
+package sinty.services
+
+import sit
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import std.text
+import texts
+
+struct collectionsState {
+    followed texts.List
+    ready texts.List
+    watched texts.List
+    network u32
+}
+
+@threadlocal
+var collectionsFollowed collectionsState = collectionsState {
+    followed = texts.NewList()
+    ready = texts.NewList()
+    watched = texts.NewList()
+    network = 0
+}
+
+fn collectionsHas(pick fn(collectionsState) bool) bool {
+    collectionsFollowed.With(fn(state collectionsState) bool capture(pick) { pick(state) })
+}
+
+fn calendarWatched(content String) bool {
+    collectionsHas(fn(state collectionsState) bool capture(content) { state.watched.Contains(content) })
+}
+
+fn calendarUnwatch(owner calendarOwner) void {
+    var held Option<sinty.FileWatch> = .None
+    var notice u32 = 0
+    calendarSetChange(owner, fn(&set calendarSet) void capture(&held, &notice) {
+        held = replace set.watch with .None
+        notice = set.notice
+        set.notice = 0
+    })
+    if notice != 0 { discard sit.RemoveSource(notice) }
+    match held {
+        Some(watch): watch.Stop()
+        None: {}
+    }
+}
+
+// Announces what other processes wrote to the mirrors, once for a burst of writes.
+fn calendarWatch(owner calendarOwner) void {
+    const directory = AccountContentDirectory(owner.account, owner.content)
+    if directory == "" || gio.MkdirWithParents(directory, 448) != 0 return
+    const held = calendarOwnerCopy(owner)
+    const opened = sinty.WatchPath(directory, true, fn(name String, other String, event sinty.FileEvent) void capture($held) {
+        discard event
+        if !text.EndsWith(name, ".json") && !text.EndsWith(other, ".json") return
+        calendarNotice(held)
+    })
+    const watch = opened else { return }
+    var pending Option<sinty.FileWatch> = .Some(watch)
+    calendarSetChange(owner, fn(&set calendarSet) void capture(&pending) { set.watch = replace pending with .None })
+}
+
+fn calendarNotice(owner calendarOwner) void {
+    const waiting = calendarSetRead<bool>(owner, true, fn(&set calendarSet) bool { set.notice != 0 })
+    if waiting return
+    const held = calendarOwnerCopy(owner)
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 100, $fn() bool capture($held) {
+        calendarSetChange(held, fn(&set calendarSet) void { set.notice = 0 })
+        if calendarCurrent(held) { calendarEmitChanged(held.content) }
+        false
+    })
+    calendarSetChange(owner, fn(&set calendarSet) void capture(timer) { set.notice = timer })
+}
+
+/// Announces the edits and syncs other processes make to the collections of one capability.
+fn WatchAccountCollections(content String) void {
+    if calendarWatched(content) return
+    collectionsFollowed.Edit(fn(&state collectionsState) void capture(content) { state.watched.Append(text.Copy(content)) })
+    const ids = calendarAccounts(content)
+    var i = 0
+    while i < ids.Len() {
+        match calendarOwnerOf(calendarSetKey(content, ids.At(i))) {
+            Some(owner): calendarWatch(owner)
+            None: {}
+        }
+        i += 1
+    }
+}
+
+fn collectionsMarkReady(content String) void {
+    collectionsFollowed.Edit(fn(&state collectionsState) void capture(content) {
+        if !state.ready.Contains(content) { state.ready.Append(text.Copy(content)) }
+    })
+    calendarEmitChanged(content)
+}
+
+fn collectionsReload(content String) void {
+    const bus = sinty.SessionBus() else {
+        collectionsMarkReady(content)
+        return
+    }
+    const wanted = text.Copy(content)
+    bus.Call("dev.sinty.Accounts", "/dev/sinty/Accounts", "dev.sinty.Accounts", "ListAccounts", sinty.VariantTuple0(),
+        120000, fn(reply Option<sinty.Variant>, problem String) void capture($wanted) {
+            discard problem
+            match reply {
+                Some(value): {
+                    if value.Is("(aa{sv})") { discard TrackAccountCollections(wanted, value.At(0)) }
+                }
+                None: {}
+            }
+            collectionsMarkReady(wanted)
+        })
+}
+
+fn collectionsFollowNetwork() void {
+    const known = collectionsHas(fn(state collectionsState) bool { state.network != 0 })
+    if known return
+    const bus = sinty.SystemBus() else { return }
+    const remote = NewRemote("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager")
+    const id = WatchSignal(bus, remote, "StateChanged", fn(parameters sinty.Variant) void {
+        if parameters.Len() == 0 || parameters.At(0).Uint32() < 70 return
+        const list = collectionsFollowed.With(fn(state collectionsState) texts.List { copyTextList(state.followed) })
+        var i = 0
+        while i < list.Len() {
+            calendarSyncAll(list.At(i))
+            i += 1
+        }
+    })
+    collectionsFollowed.Edit(fn(&state collectionsState) void capture(id) { state.network = id })
+}
+
+/// Keeps the collections of one capability (calendar, tasks or contacts) in step with the online accounts.
+///
+/// Every enabled account is synced at once, every five minutes and when the network comes back; subscribe with ConnectCollections.
+fn StartAccountCollections(content String) void {
+    const running = collectionsHas(fn(state collectionsState) bool capture(content) { state.followed.Contains(content) })
+    if running return
+    collectionsFollowed.Edit(fn(&state collectionsState) void capture(content) { state.followed.Append(text.Copy(content)) })
+    WatchAccountCollections(content)
+    const accounts = sinty.AccountsManagerDefault()
+    const added = text.Copy(content)
+    const removed = text.Copy(content)
+    const changed = text.Copy(content)
+    const reloaded = text.Copy(content)
+    discard accounts.OnAccountAdded(fn(account sinty.Account) void capture($added) {
+        discard account
+        collectionsReload(added)
+    })
+    discard accounts.OnAccountRemoved(fn(account sinty.Account) void capture($removed) {
+        discard account
+        collectionsReload(removed)
+    })
+    discard accounts.OnAccountChanged(fn(account sinty.Account) void capture($changed) {
+        discard account
+        collectionsReload(changed)
+    })
+    discard accounts.OnReloaded(fn() void capture($reloaded) { collectionsReload(reloaded) })
+    collectionsFollowNetwork()
+    const loaded = text.Copy(content)
+    accounts.Load(fn() void capture($loaded) { collectionsReload(loaded) })
+}
+
+/// Tells whether the accounts were read, so an empty list means there is no account.
+fn AccountCollectionsReady(content String) bool {
+    collectionsHas(fn(state collectionsState) bool capture(content) { state.ready.Contains(content) })
+}
+
+/// Returns the ids of the followed accounts that offer the capability, in the order the service lists them.
+fn CollectionAccounts(content String) texts.List { calendarAccounts(content) }
+
+/// Discovers the collections of every followed account again and syncs them.
+fn RefreshAccountCollections(content String) void {
+    const ids = calendarAccounts(content)
+    var i = 0
+    while i < ids.Len() {
+        match calendarOwnerOf(calendarSetKey(content, ids.At(i))) {
+            Some(owner): {
+                calendarSetChange(owner, fn(&set calendarSet) void { set.discovered = "" })
+                calendarBeginRefresh(owner)
+            }
+            None: {}
+        }
+        i += 1
+    }
+}
+
+/// Syncs the account that owns the collection now.
+fn SyncCollection(remote CalendarRemote) void {
+    const owner = calendarOwnerOf(calendarSetKey(remoteContent(remote.Kind), remote.AccountId)) else { return }
+    calendarBeginRefresh(owner)
+}
+
+/// Uploads the edits of a collection and downloads what changed, returning the edits the server refused.
+///
+/// Blocks: call it from a worker with a profile from AccountProfile.
+fn SyncCollectionNow(account sinty.Variant, remote CalendarRemote) Result<i32, CalendarSyncError> {
+    calendarSyncCollection(account, remote)
+}
+
+/// Reads the profile of an account for one capability; blocks, call it from a worker.
+fn AccountProfile(id String, content String) Option<sinty.Variant> {
+    const reply = calendarAccountCall("ListAccounts", sinty.VariantTuple0()) else { return .None }
+    if !reply.Is("(aa{sv})") return .None
+    const rows = reply.At(0)
+    var i = 0
+    while i < rows.Len() {
+        const row = rows.At(i)
+        i += 1
+        if row.LookupText("id", "") == id return .Some(accountProfile(row, content))
+    }
+    .None
+}
+
+/// Returns the web interface behind a capability of an account: caldav, carddav, graph, google, ews or an empty text.
+fn AccountContentApi(account sinty.Variant) String { calendarApi(account) }
+
+/// Reads one item that is not deleted.
+fn CollectionItem(remote CalendarRemote, uid String) Option<CalendarItem> {
+    const mirror = calendarMirrorRead(remote) else { return .None }
+    const item = col.Get(mirror.items, uid) else { return .None }
+    if item.State == "deleted" return .None
+    .Some(item)
+}
+
+/// Counts the local edits the server does not have yet.
+fn CollectionPending(remote CalendarRemote) i32 {
+    const mirror = calendarMirrorRead(remote) else { return 0 }
+    var count = 0
+    mirror.items.Each(fn(uid String, item CalendarItem) void capture(&count) {
+        discard uid
+        if item.State != "clean" { count += 1 }
+    })
+    count
+}
+
+/// Returns the Unix time of the last successful sync, or 0.
+fn CollectionLastSync(remote CalendarRemote) i64 {
+    const mirror = calendarMirrorRead(remote) else { return 0 }
+    mirror.lastSync
+}
+
+fn collectionEdited(remote CalendarRemote) void {
+    const content = remoteContent(remote.Kind)
+    calendarEmitChanged(content)
+    calendarScheduleSync(calendarSetKey(content, remote.AccountId))
+}
+
+fn collectionLocked(remote CalendarRemote, $change fn(&calendarMirror) void) bool {
+    const file = remote.MirrorPath()
+    if file == "" || gio.MkdirWithParents(gio.PathDirname(file), 448) != 0 return false
+    calendarEditMirror(remote, $change)
+}
+
+/// Creates or replaces an item locally and schedules a sync; it works offline.
+fn PutCollectionItem(remote CalendarRemote, uid String, data String) bool {
+    if uid == "" return false
+    const key = text.Copy(uid)
+    const payload = text.Copy(data)
+    const saved = collectionLocked(remote, fn(&mirror calendarMirror) void capture($key, $payload) {
+        var item = match col.Get(mirror.items, key) {
+            Some(found): found
+            None: CalendarItem { Uid = text.Copy(key) Href = "" Etag = "" Data = "" State = "new" }
+        }
+        item.State = if item.Href == "" { "new" } else { "modified" }
+        item.Data = text.Copy(payload)
+        mirror.items.Set(key, $item)
+    })
+    if saved { collectionEdited(remote) }
+    saved
+}
+
+/// Deletes an item locally and schedules a sync.
+fn RemoveCollectionItem(remote CalendarRemote, uid String) bool {
+    const key = text.Copy(uid)
+    const saved = collectionLocked(remote, fn(&mirror calendarMirror) void capture($key) {
+        var item = match col.Get(mirror.items, key) {
+            Some(found): found
+            None: { return }
+        }
+        if item.Href == "" {
+            discard mirror.items.Remove(key)
+            return
+        }
+        item.State = "deleted"
+        mirror.items.Set(key, $item)
+    })
+    if saved { collectionEdited(remote) }
+    saved
+}
+
+/// Lists a collection made with CreateAccountTaskList next to the known ones.
+fn AddAccountCollection(remote CalendarRemote) bool {
+    const content = remoteContent(remote.Kind)
+    var remotes = AccountCollections(remote.AccountId, content)
+    var known = false
+    remotes.Each(fn(index i32, other CalendarRemote) void capture(remote, &known) {
+        discard index
+        if other.Id() == remote.Id() { known = true }
+    })
+    if known return true
+    remotes.Push(remote.Clone())
+    if !accountWriteIndex(remote.AccountId, content, remotes) return false
+    const data = calendarIndexData(remote.AccountId, remotes)
+    match calendarOwnerOf(calendarSetKey(content, remote.AccountId)) {
+        Some(owner): calendarSetChange(owner, fn(&set calendarSet) void capture(data) { set.discovered = text.Copy(data) })
+        None: {}
+    }
+    calendarEmitChanged(content)
+    true
+}

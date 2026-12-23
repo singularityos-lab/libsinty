@@ -78,12 +78,14 @@ fn davIsCalendar(doc xml.Tree, row i32) bool {
     types >= 0 && doc.Child(types, "calendar") >= 0
 }
 
-fn davHasEvents(doc xml.Tree, row i32) bool {
+fn davHasEvents(doc xml.Tree, row i32) bool { davHasComponent(doc, row, "VEVENT") }
+
+fn davHasComponent(doc xml.Tree, row i32, component String) bool {
     const supported = davProperty(doc, row, "supported-calendar-component-set")
     if supported < 0 return true
     var child = doc.First(supported)
     while child >= 0 {
-        if doc.Attr(child, "name") == "VEVENT" return true
+        if doc.Attr(child, "name") == component return true
         child = doc.Next(child)
     }
     false
@@ -131,12 +133,14 @@ fn davList(
         "<d:current-user-privilege-set/>") else problem {
         return .Err($problem)
     }
+    const tasks = accountContent(account) == "tasks"
+    const component = if tasks { "VTODO" } else { "VEVENT" }
     var calendars = col.NewVec<CalendarRemote>()
     var node = doc.First(doc.Root)
     while node >= 0 {
         const row = node
         node = doc.Next(node)
-        if !davIsCalendar(doc, row) || !davHasEvents(doc, row) continue
+        if !davIsCalendar(doc, row) || !davHasComponent(doc, row, component) continue
         var href = davHref(doc, row)
         if href == "" return .Err(calendarError("Missing calendar address"))
         if !text.EndsWith(href, "/") { href += "/" }
@@ -147,7 +151,7 @@ fn davList(
         const name = davName(doc, row, href)
         const color = davColor(doc, row)
         calendars.Push(CalendarRemote {
-            AccountId = account.LookupText("id", "") Kind = "dav" Url = $address
+            AccountId = account.LookupText("id", "") Kind = if tasks { "dav-tasks" } else { "dav" } Url = $address
             RemoteId = "" Name = $name Color = $color ReadOnly = davReadOnly(
                 doc, row)
         })
@@ -248,19 +252,36 @@ fn davItemUrl(base String, path String) String {
     calendarResolve(base, encoded)
 }
 
-fn davIndex(
-    account sinty.Variant,
-    base String
-) Result<texts.List, CalendarSyncError> {
-    const doc = davRead(account, base, "1", "REPORT", "<c:calendar-query" +
+struct davEntry implements col.Cloner<davEntry> {
+    raw String
+    path String
+    etag String
+
+    fn Clone(self) davEntry {
+        davEntry { raw = text.Copy(self.raw) path = text.Copy(self.path) etag = text.Copy(self.etag) }
+    }
+}
+
+fn davListing(account sinty.Variant, remote CalendarRemote) Result<xml.Tree, CalendarSyncError> {
+    if remote.Kind == "carddav" {
+        return davRead(account, remote.Url, "1", "PROPFIND", bookRequest("<d:getetag/><d:resourcetype/>"))
+    }
+    const component = if remote.Kind == "dav-tasks" { "VTODO" } else { "VEVENT" }
+    davRead(account, remote.Url, "1", "REPORT", "<c:calendar-query" +
         davPrefix() +
         "><d:prop><d:getetag/></d:prop>" +
         "<c:filter><c:comp-filter name=\"VCALENDAR\">" +
-        "<c:comp-filter name=\"VEVENT\"/></c:comp-filter>" +
-        "</c:filter></c:calendar-query>") else problem {
-        return .Err($problem)
-    }
-    var links = texts.NewList()
+        "<c:comp-filter name=\"" + component + "\"/></c:comp-filter>" +
+        "</c:filter></c:calendar-query>")
+}
+
+fn davIndex(
+    account sinty.Variant,
+    remote CalendarRemote
+) Result<col.Vec<davEntry>, CalendarSyncError> {
+    const base = text.Copy(remote.Url)
+    const doc = davListing(account, remote) else problem { return .Err($problem) }
+    var links = col.NewVec<davEntry>()
     var node = doc.First(doc.Root)
     while node >= 0 {
         const row = node
@@ -273,41 +294,72 @@ fn davIndex(
         if resolved == base || resolved + "/" == base continue
         const types = davProperty(doc, row, "resourcetype")
         if types >= 0 && doc.Child(types, "collection") >= 0 continue
-        if davItemPath(base, raw) == "" {
+        const path = davItemPath(base, raw)
+        if path == "" {
+            if remote.Kind == "carddav" continue
             return .Err(calendarError("Invalid CalDAV event address"))
         }
-        links.Append($raw)
+        links.Push(davEntry { raw = $raw path = $path etag = davValue(doc, row, "getetag") })
     }
     .Ok($links)
 }
 
+fn davMultiget(remote CalendarRemote, hrefs String) String {
+    if remote.Kind == "carddav" {
+        return "<a:addressbook-multiget" + bookPrefix() + "><d:prop><d:getetag/><a:address-data/></d:prop>" +
+            hrefs + "</a:addressbook-multiget>"
+    }
+    "<c:calendar-multiget" + davPrefix() + "><d:prop><d:getetag/><c:calendar-data/></d:prop>" + hrefs +
+        "</c:calendar-multiget>"
+}
+
 fn davFetch(
     account sinty.Variant,
-    remote CalendarRemote
+    remote CalendarRemote,
+    known col.Map<CalendarItem>
 ) Result<col.Vec<CalendarItem>, CalendarSyncError> {
-    const ids = davIndex(account, remote.Url) else problem {
+    const listed = davIndex(account, remote) else problem {
         return .Err($problem)
     }
+    var tags = col.NewMap<String>()
+    known.Each(fn(uid String, item CalendarItem) void capture(&tags) {
+        if item.State == "clean" && item.Etag != "" && item.Href != "" { tags.Set(item.Href, text.Copy(uid)) }
+    })
     var items = col.NewVec<CalendarItem>()
+    var ids = col.NewVec<davEntry>()
+    listed.Each(fn(index i32, entry davEntry) void capture(known, tags, &items, &ids) {
+        discard index
+        var uid = ""
+        discard tags.Visit(entry.path, fn(value String) void capture(&uid) { uid = text.Copy(value) })
+        var kept Option<CalendarItem> = .None
+        if uid != "" && entry.etag != "" {
+            discard known.Visit(uid, fn(item CalendarItem) void capture(entry, &kept) {
+                if item.Etag == entry.etag { kept = .Some(item.Clone()) }
+            })
+        }
+        match kept {
+            Some(item): items.Push($item)
+            None: ids.Push(entry.Clone())
+        }
+    })
+    const field = if remote.Kind == "carddav" { "address-data" } else { "calendar-data" }
     var i = 0
     while i < ids.Len() {
-        var request = "<c:calendar-multiget" + davPrefix() +
-            "><d:prop><d:getetag/><c:calendar-data/></d:prop>"
+        var hrefs = ""
         var batch = texts.NewList()
         while batch.Len() < 50 && i < ids.Len() {
-            const raw = ids.At(i)
+            const entry = col.At(ids, i)
             i += 1
-            batch.Append(davItemPath(remote.Url, raw))
-            request += "<d:href>" + gio.MarkupEscapeText(raw) + "</d:href>"
+            batch.Append(text.Copy(entry.path))
+            hrefs += "<d:href>" + gio.MarkupEscapeText(entry.raw) + "</d:href>"
         }
-        const doc = davRead(account, remote.Url, "1", "REPORT",
-            request + "</c:calendar-multiget>") else problem {
+        const doc = davRead(account, remote.Url, "1", "REPORT", davMultiget(remote, hrefs)) else problem {
             return .Err($problem)
         }
         var row = doc.First(doc.Root)
         while row >= 0 {
             const href = davItemPath(remote.Url, davHref(doc, row))
-            const data = davValue(doc, row, "calendar-data")
+            const data = davValue(doc, row, field)
             if batch.Contains(href) && data != "" {
                 items.Push(calendarReceived(href, davValue(doc, row, "getetag"),
                         data))
@@ -333,7 +385,7 @@ fn davFetch(
     .Ok($items)
 }
 
-fn davFileName(uid String) String {
+fn davFileName(uid String, extension String) String {
     var name = ""
     var i u64 = 0
     while i < text.ByteLen(uid) {
@@ -346,11 +398,17 @@ fn davFileName(uid String) String {
         i += rune.Width
     }
     if name == "" { name = gio.UuidStringRandom() }
-    gio.UriEscapeString(name, "", false) + ".ics"
+    gio.UriEscapeString(name, "", false) + extension
+}
+
+fn davMediaType(kind String) String {
+    if kind == "carddav" return "text/vcard; charset=utf-8"
+    "text/calendar; charset=utf-8"
 }
 
 fn davWrite(
     account sinty.Variant,
+    remote CalendarRemote,
     url String,
     item CalendarItem,
     create bool
@@ -359,7 +417,7 @@ fn davWrite(
     const method = if remove { "DELETE" } else { "PUT" }
     const tag = if create { "*" } else { text.Copy(item.Etag) }
     const data = if remove { "" } else { text.Copy(item.Data) }
-    calendarHttp(account, method, url, "text/calendar; charset=utf-8",
+    calendarHttp(account, method, url, davMediaType(remote.Kind),
         data, "", tag)
 }
 
@@ -378,7 +436,7 @@ fn davSavedTag(
 }
 
 fn davTarget(remote CalendarRemote, item CalendarItem, create bool) String {
-    if create return remote.Url + davFileName(item.Uid)
+    if create return remote.Url + davFileName(item.Uid, if remote.Kind == "carddav" { ".vcf" } else { ".ics" })
     davItemUrl(remote.Url, item.Href)
 }
 
@@ -394,7 +452,7 @@ fn davPush(
         attempt += 1
         const url = davTarget(remote, item, create)
         if url == "" return .Err(calendarError("Invalid CalDAV event address"))
-        const reply = davWrite(account, url, item, create) else problem {
+        const reply = davWrite(account, remote, url, item, create) else problem {
             return .Err($problem)
         }
         if reply.status == 404 || reply.status == 410 {
@@ -422,7 +480,7 @@ fn CalendarRemoteTag(
     if !calendarMatches(account, remote) {
         return .Err(calendarError("Calendar account changed"))
     }
-    if remote.Kind != "dav" return .Ok("")
+    if !remoteDav(remote.Kind) return .Ok("")
     const body = "<d:propfind xmlns:d=\"DAV:\"" +
         " xmlns:cs=\"http://calendarserver.org/ns/\">" +
         "<d:prop><cs:getctag/><d:sync-token/></d:prop></d:propfind>"

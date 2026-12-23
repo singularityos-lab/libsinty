@@ -9,6 +9,7 @@ import texts
 
 struct calendarSet {
     generation u64
+    content String
     account String
     profile String
     busy bool
@@ -21,25 +22,40 @@ struct calendarSet {
     conflicts col.Map<i32>
     delay u32
     periodic u32
+    watch Option<sinty.FileWatch>
+    notice u32
 }
 
 struct calendarTrackerState {
     sets col.Map<calendarSet>
     accounts texts.List
-    changed sinty.Handlers
+    changed col.Map<sinty.Handlers>
 }
 
 @threadlocal
 var calendarTracking calendarTrackerState = calendarTrackerState {
     sets = col.NewMap<calendarSet>()
     accounts = texts.NewList()
-    changed = sinty.NewHandlers()
+    changed = col.NewMap<sinty.Handlers>()
 }
 
 struct calendarOwner {
     account String
+    content String
     generation u64
 }
+
+// Calendars keep the plain account id, other capabilities put their name in front.
+fn calendarSetKey(content String, account String) String {
+    if content == "calendar" return text.Copy(account)
+    content + ":" + account
+}
+
+fn calendarOwnerCopy(owner calendarOwner) calendarOwner {
+    calendarOwner { account = text.Copy(owner.account) content = text.Copy(owner.content) generation = owner.generation }
+}
+
+fn calendarOwnerKey(owner calendarOwner) String { calendarSetKey(owner.content, owner.account) }
 
 fn calendarRead<T>(read fn(&calendarTrackerState) T) T {
     calendarTracking.Edit(fn(&state calendarTrackerState) T capture(read) { read(&state) })
@@ -53,7 +69,7 @@ fn calendarSetRead<T>(owner calendarOwner, $fallback T, read fn(&calendarSet) T)
     const generation = owner.generation
     var found Option<T> = .None
     calendarChange(fn(&state calendarTrackerState) void capture(owner, generation, read, &found) {
-        discard state.sets.Edit(owner.account, fn(&set calendarSet) void capture(generation, read, &found) {
+        discard state.sets.Edit(calendarOwnerKey(owner), fn(&set calendarSet) void capture(generation, read, &found) {
             if set.generation != generation return
             found = .Some(read(&set))
         })
@@ -66,33 +82,45 @@ fn calendarSetRead<T>(owner calendarOwner, $fallback T, read fn(&calendarSet) T)
 
 fn calendarSetChange(owner calendarOwner, change fn(&calendarSet) void) void {
     calendarChange(fn(&state calendarTrackerState) void capture(owner, change) {
-        discard state.sets.Edit(owner.account, fn(&set calendarSet) void capture(owner, change) {
+        discard state.sets.Edit(calendarOwnerKey(owner), fn(&set calendarSet) void capture(owner, change) {
             if set.generation != owner.generation return
             change(&set)
         })
     })
 }
 
-fn calendarOwnerOf(account String) Option<calendarOwner> {
-    calendarRead<Option<calendarOwner>>(fn(&state calendarTrackerState) Option<calendarOwner> capture(account) {
+fn calendarOwnerOf(key String) Option<calendarOwner> {
+    calendarRead<Option<calendarOwner>>(fn(&state calendarTrackerState) Option<calendarOwner> capture(key) {
         var found Option<calendarOwner> = .None
-        discard state.sets.Visit(account, fn(set calendarSet) void capture(&found) {
-            found = .Some(calendarOwner { account = text.Copy(set.account) generation = set.generation })
+        discard state.sets.Visit(key, fn(set calendarSet) void capture(&found) {
+            found = .Some(calendarOwner {
+                account = text.Copy(set.account)
+                content = text.Copy(set.content)
+                generation = set.generation
+            })
         })
         found
     })
 }
 
-fn calendarEmitChanged() void {
-    const handlers = calendarRead<sinty.HandlerBatch>(fn(&state calendarTrackerState) sinty.HandlerBatch {
-        state.changed.Take()
+fn calendarEmitChanged(content String) void {
+    const handlers = calendarRead<Option<sinty.HandlerBatch>>(fn(&state calendarTrackerState) Option<sinty.HandlerBatch> capture(content) {
+        var batch Option<sinty.HandlerBatch> = .None
+        discard state.changed.Edit(content, fn(&list sinty.Handlers) void capture(&batch) { batch = .Some(list.Take()) })
+        batch
     })
-    handlers.Call()
-    var restored Option<sinty.HandlerBatch> = .Some(handlers)
-    calendarChange(fn(&state calendarTrackerState) void capture(&restored) {
+    const batch = handlers else { return }
+    batch.Call()
+    var restored Option<sinty.HandlerBatch> = .Some(batch)
+    calendarChange(fn(&state calendarTrackerState) void capture(content, &restored) {
         const back = replace restored with .None
         const found = back else { return }
-        state.changed.Restore($found)
+        var pending Option<sinty.HandlerBatch> = .Some(found)
+        discard state.changed.Edit(content, fn(&list sinty.Handlers) void capture(&pending) {
+            const taken = replace pending with .None
+            const kept = taken else { return }
+            list.Restore($kept)
+        })
     })
 }
 
@@ -120,7 +148,7 @@ fn calendarIdleStatus() CalendarSyncStatus {
 // Reads the last sync result for one collection.
 fn CalendarStatus(remote CalendarRemote) CalendarSyncStatus {
     const key = remote.ProviderId()
-    const account = text.Copy(remote.AccountId)
+    const account = calendarSetKey(remoteContent(remote.Kind), remote.AccountId)
     calendarRead<CalendarSyncStatus>(fn(&state calendarTrackerState) CalendarSyncStatus capture(account, key) {
         var status = calendarIdleStatus()
         discard state.sets.Visit(account, fn(set calendarSet) void capture(key, &status) {
@@ -140,7 +168,11 @@ fn CalendarStatus(remote CalendarRemote) CalendarSyncStatus {
 }
 
 // Returns the most recent error listing calendars for this account.
-fn CalendarDiscoveryError(account String) String {
+fn CalendarDiscoveryError(account String) String { CollectionsDiscoveryError("calendar", account) }
+
+// Returns the most recent error listing the collections of one capability of an account.
+fn CollectionsDiscoveryError(content String, id String) String {
+    const account = calendarSetKey(content, id)
     calendarRead<String>(fn(&state calendarTrackerState) String capture(account) {
         var found = ""
         discard state.sets.Visit(account, fn(set calendarSet) void capture(&found) {
@@ -151,20 +183,31 @@ fn CalendarDiscoveryError(account String) String {
 }
 
 // Subscribes to account calendar changes on the main thread.
-fn ConnectCalendarStatus($changed fn() void) i32 {
+fn ConnectCalendarStatus($changed fn() void) i32 { ConnectCollections("calendar", $changed) }
+
+// Subscribes to the collections of one capability (calendar, tasks or contacts) on the main thread.
+fn ConnectCollections(content String, $changed fn() void) i32 {
     var id = 0
     var pending Option<fn() void> = .Some(changed)
-    calendarChange(fn(&state calendarTrackerState) void capture(&id, &pending) {
-        const taken = replace pending with .None
-        const callback = taken else { return }
-        id = state.changed.Add($callback)
+    calendarChange(fn(&state calendarTrackerState) void capture(content, &id, &pending) {
+        if !state.changed.Has(content) { state.changed.Set(text.Copy(content), sinty.NewHandlers()) }
+        discard state.changed.Edit(content, fn(&list sinty.Handlers) void capture(&id, &pending) {
+            const taken = replace pending with .None
+            const callback = taken else { return }
+            id = list.Add($callback)
+        })
     })
     id
 }
 
 // Removes a calendar status subscription.
-fn DisconnectCalendarStatus(id i32) void {
-    calendarChange(fn(&state calendarTrackerState) void capture(id) { state.changed.Remove(id) })
+fn DisconnectCalendarStatus(id i32) void { DisconnectCollections("calendar", id) }
+
+// Removes a subscription made with ConnectCollections.
+fn DisconnectCollections(content String, id i32) void {
+    calendarChange(fn(&state calendarTrackerState) void capture(content, id) {
+        discard state.changed.Edit(content, fn(&list sinty.Handlers) void capture(id) { list.Remove(id) })
+    })
 }
 
 fn calendarCurrent(owner calendarOwner) bool {
@@ -202,8 +245,9 @@ fn calendarNextCollection(
     const remote = col.At(remotes, index)
     const key = remote.ProviderId()
     calendarSetChange(owner, fn(&set calendarSet) void capture(key) { set.syncing = text.Copy(key) })
+    if owner.content != "calendar" { calendarEmitChanged(owner.content) }
     const target = text.Copy(key)
-    const held = calendarOwner { account = text.Copy(owner.account) generation = owner.generation }
+    const held = calendarOwnerCopy(owner)
     const list = col.CloneVec(remotes)
     const queued = sinty.RunWithResult<Result<i32, CalendarSyncError>>(
         fn() Result<i32, CalendarSyncError> capture($row, $remote) {
@@ -241,7 +285,7 @@ fn calendarNextCollection(
                     })
                 }
             }
-            calendarEmitChanged()
+            calendarEmitChanged(held.content)
             calendarNextCollection(held, list, index + 1)
         })
     if !queued {
@@ -249,7 +293,7 @@ fn calendarNextCollection(
             set.errors.Set(text.Copy(key), calendarQueueError())
         })
         calendarEndRefresh(owner)
-        calendarEmitChanged()
+        calendarEmitChanged(owner.content)
     }
 }
 
@@ -267,13 +311,13 @@ fn calendarBeginRefresh(owner calendarOwner) void {
     const row = calendarSetRead<String>(owner, "", fn(&set calendarSet) String { text.Copy(set.profile) })
     const known = calendarSetRead<String>(owner, "", fn(&set calendarSet) String { text.Copy(set.discovered) })
     if known != "" {
-        const remotes = calendarDescriptors(owner.account, known)
+        const remotes = accountDescriptors(owner.account, owner.content, known)
         if remotes.Len() > 0 {
             calendarNextCollection(owner, remotes, 0)
             return
         }
     }
-    const held = calendarOwner { account = text.Copy(owner.account) generation = owner.generation }
+    const held = calendarOwnerCopy(owner)
     const queued = sinty.RunWithResult<Result<col.Vec<CalendarRemote>,
     CalendarSyncError>>(
         fn() Result<col.Vec<CalendarRemote>, CalendarSyncError> capture($row) {
@@ -294,7 +338,7 @@ fn calendarBeginRefresh(owner calendarOwner) void {
                         set.discoveryError = ""
                         set.discovered = text.Copy(discovered)
                     })
-                    calendarEmitChanged()
+                    calendarEmitChanged(held.content)
                     calendarNextCollection(held, remotes, 0)
                 }
                 Err(problem): {
@@ -303,7 +347,7 @@ fn calendarBeginRefresh(owner calendarOwner) void {
                         set.discoveryError = text.Copy(message)
                     })
                     calendarEndRefresh(held)
-                    calendarEmitChanged()
+                    calendarEmitChanged(held.content)
                 }
             }
         })
@@ -312,7 +356,7 @@ fn calendarBeginRefresh(owner calendarOwner) void {
             set.discoveryError = calendarQueueError()
         })
         calendarEndRefresh(owner)
-        calendarEmitChanged()
+        calendarEmitChanged(owner.content)
     }
 }
 
@@ -325,24 +369,36 @@ fn calendarCancelDelay(owner calendarOwner) void {
     if timer != 0 { discard sit.RemoveSource(timer) }
 }
 
-fn calendarDropSet(id String) void {
-    const owner = calendarOwnerOf(id) else { return }
+fn calendarDropSet(key String) void {
+    const owner = calendarOwnerOf(key) else { return }
     calendarCancelDelay(owner)
+    calendarUnwatch(owner)
     var timer u32 = 0
-    calendarChange(fn(&state calendarTrackerState) void capture(id, &timer) {
-        const removed = state.sets.Remove(id) else { return }
+    calendarChange(fn(&state calendarTrackerState) void capture(key, &timer) {
+        const removed = state.sets.Remove(key) else { return }
         timer = removed.periodic
     })
     if timer != 0 { discard sit.RemoveSource(timer) }
 }
 
-fn calendarAccounts() texts.List {
-    calendarRead<texts.List>(fn(&state calendarTrackerState) texts.List { copyTextList(state.accounts) })
+fn calendarAccounts(content String) texts.List {
+    calendarRead<texts.List>(fn(&state calendarTrackerState) texts.List capture(content) {
+        var ids = texts.NewList()
+        var i = 0
+        while i < state.accounts.Len() {
+            const key = state.accounts.At(i)
+            i += 1
+            discard state.sets.Visit(key, fn(set calendarSet) void capture(content, &ids) {
+                if text.Equal(set.content, content) { ids.Append(text.Copy(set.account)) }
+            })
+        }
+        ids
+    })
 }
 
-fn calendarCapability(row sinty.Variant, key String) bool {
+fn calendarCapability(row sinty.Variant, key String, content String) bool {
     match row.Lookup(key) {
-        Some(values): values.Is("as") && values.Strings().Contains("calendar")
+        Some(values): values.Is("as") && values.Strings().Contains(content)
         None: false
     }
 }
@@ -356,9 +412,12 @@ fn calendarProfileOf(id String) Option<String> {
 }
 
 // Starts and retires account sets from a ListAccounts reply.
-fn TrackAccountCalendars(rows sinty.Variant) texts.List {
-    if !rows.Is("aa{sv}") return calendarAccounts()
-    const previous = calendarAccounts()
+fn TrackAccountCalendars(rows sinty.Variant) texts.List { TrackAccountCollections("calendar", rows) }
+
+// Follows the accounts that offer one capability (calendar, tasks or contacts), from a ListAccounts reply.
+fn TrackAccountCollections(content String, rows sinty.Variant) texts.List {
+    if !rows.Is("aa{sv}") return calendarAccounts(content)
+    const previous = calendarAccounts(content)
     var ids = texts.NewList()
     var i = 0
     while i < rows.Len() {
@@ -366,23 +425,24 @@ fn TrackAccountCalendars(rows sinty.Variant) texts.List {
         i += 1
         const id = row.LookupText("id", "")
         if AccountCalendarDirectory(id) == "" || ids.Contains(id) continue
-        if !calendarCapability(row, "enabled") || !calendarCapability(row,
-            "capabilities") {
+        if !calendarCapability(row, "enabled", content) || !calendarCapability(row, "capabilities", content) {
             continue
         }
         ids.Append(text.Copy(id))
-        const profile = row.Print()
-        match calendarProfileOf(id) {
+        const key = calendarSetKey(content, id)
+        const profile = accountProfile(row, content).Print()
+        match calendarProfileOf(key) {
             Some(known): {
                 if known == profile continue
             }
             None: {}
         }
-        calendarDropSet(id)
-        const owner = calendarOwner { account = text.Copy(id) generation = sinty.NewStateId() }
+        calendarDropSet(key)
+        const owner = calendarOwner { account = text.Copy(id) content = text.Copy(content) generation = sinty.NewStateId() }
         calendarChange(fn(&state calendarTrackerState) void capture(owner, profile) {
-            state.sets.Set(text.Copy(owner.account), calendarSet {
+            state.sets.Set(calendarOwnerKey(owner), calendarSet {
                 generation = owner.generation
+                content = text.Copy(owner.content)
                 account = text.Copy(owner.account)
                 profile = text.Copy(profile)
                 busy = false
@@ -395,9 +455,11 @@ fn TrackAccountCalendars(rows sinty.Variant) texts.List {
                 conflicts = col.NewMap<i32>()
                 delay = 0
                 periodic = 0
+                watch = .None
+                notice = 0
             })
         })
-        const held = calendarOwner { account = text.Copy(id) generation = owner.generation }
+        const held = calendarOwnerCopy(owner)
         const timer = sit.AddTimeoutSeconds(sit.PriorityDefault(), 300,
             $fn() bool capture($held) {
                 if !calendarCurrent(held) return false
@@ -405,29 +467,56 @@ fn TrackAccountCalendars(rows sinty.Variant) texts.List {
                 true
             })
         calendarSetChange(owner, fn(&set calendarSet) void capture(timer) { set.periodic = timer })
+        if calendarWatched(content) { calendarWatch(owner) }
         calendarBeginRefresh(owner)
     }
     i = 0
     while i < previous.Len() {
-        if !ids.Contains(previous.At(i)) { calendarDropSet(previous.At(i)) }
+        if !ids.Contains(previous.At(i)) { calendarDropSet(calendarSetKey(content, previous.At(i))) }
         i += 1
     }
-    const kept = copyTextList(ids)
-    var pending Option<texts.List> = .Some(kept)
-    calendarChange(fn(&state calendarTrackerState) void capture(&pending) {
-        const taken = replace pending with .None
-        const list = taken else { return }
-        state.accounts = list
-    })
+    calendarKeep(content, ids)
     ids
 }
 
-// Requests an immediate sync for each active account.
-fn RefreshAccountCalendars() void {
-    const ids = calendarAccounts()
+// Replaces the listed accounts of one capability and leaves the others.
+fn calendarKeep(content String, ids texts.List) void {
+    var keys = texts.NewList()
     var i = 0
     while i < ids.Len() {
-        match calendarOwnerOf(ids.At(i)) {
+        keys.Append(calendarSetKey(content, ids.At(i)))
+        i += 1
+    }
+    var pending Option<texts.List> = .Some(keys)
+    calendarChange(fn(&state calendarTrackerState) void capture(content, &pending) {
+        const taken = replace pending with .None
+        const added = taken else { return }
+        var list = texts.NewList()
+        var at = 0
+        while at < state.accounts.Len() {
+            const key = state.accounts.At(at)
+            at += 1
+            var other = false
+            discard state.sets.Visit(key, fn(set calendarSet) void capture(content, &other) { other = !text.Equal(set.content, content) })
+            if other { list.Append($key) }
+        }
+        at = 0
+        while at < added.Len() {
+            list.Append(added.At(at))
+            at += 1
+        }
+        state.accounts = list
+    })
+}
+
+// Requests an immediate sync for each active account.
+fn RefreshAccountCalendars() void { calendarSyncAll("calendar") }
+
+fn calendarSyncAll(content String) void {
+    const ids = calendarAccounts(content)
+    var i = 0
+    while i < ids.Len() {
+        match calendarOwnerOf(calendarSetKey(content, ids.At(i))) {
             Some(owner): calendarBeginRefresh(owner)
             None: {}
         }
@@ -439,9 +528,13 @@ fn RefreshAccountCalendars() void {
 fn ScheduleCalendarSync(provider String) void {
     const id = calendarProviderAccount(provider)
     if id == "" return
-    const owner = calendarOwnerOf(id) else { return }
+    calendarScheduleSync(id)
+}
+
+fn calendarScheduleSync(key String) void {
+    const owner = calendarOwnerOf(key) else { return }
     calendarCancelDelay(owner)
-    const held = calendarOwner { account = text.Copy(owner.account) generation = owner.generation }
+    const held = calendarOwnerCopy(owner)
     const timer = sit.AddTimeout(sit.PriorityDefault(), 1200, $fn() bool capture($held) {
         calendarSetChange(held, fn(&set calendarSet) void { set.delay = 0 })
         if calendarCurrent(held) { calendarBeginRefresh(held) }
@@ -451,12 +544,15 @@ fn ScheduleCalendarSync(provider String) void {
 }
 
 // Retires the active account sets and their timers.
-fn StopAccountCalendars() void {
-    const ids = calendarAccounts()
+fn StopAccountCalendars() void { StopAccountCollections("calendar") }
+
+// Retires the account sets of one capability and their timers.
+fn StopAccountCollections(content String) void {
+    const ids = calendarAccounts(content)
     var i = 0
     while i < ids.Len() {
-        calendarDropSet(ids.At(i))
+        calendarDropSet(calendarSetKey(content, ids.At(i)))
         i += 1
     }
-    calendarChange(fn(&state calendarTrackerState) void { state.accounts = texts.NewList() })
+    calendarKeep(content, texts.NewList())
 }

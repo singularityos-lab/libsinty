@@ -1,0 +1,236 @@
+package sinty.services
+
+import foundation.httpx
+import sinty
+import sinty.collections as col
+import sinty.xml as xml
+import std.bytes
+import std.text
+import texts
+
+/// The answer of a server to an account request.
+struct AccountReply {
+    /// HTTP status.
+    Status u32
+    /// Address that answered, after redirects.
+    Url String
+    response httpx.Response
+
+    /// Tells whether the status is 2xx.
+    fn Ok(self) bool { self.Status >= 200 && self.Status < 300 }
+
+    /// Returns a response header.
+    fn Header(&self, name String) Option<String> { self.response.Header(name) }
+
+    /// Returns the body as text, or an empty text when it is not UTF-8.
+    fn Text(self) String {
+        match self.response.Body.Text() {
+            Ok(found): found
+            Err(problem): {
+                discard problem
+                ""
+            }
+        }
+    }
+
+    /// Returns the body.
+    fn Bytes(self) own bytes.Bytes { accountBytes(self.response.Body) }
+}
+
+/// A request header of an account request.
+struct AccountHeader implements col.Cloner<AccountHeader> {
+    Name String
+    Value String
+
+    fn Clone(self) AccountHeader { AccountHeader { Name = text.Copy(self.Name) Value = text.Copy(self.Value) } }
+}
+
+/// Makes a header list with one entry.
+fn AccountHeaders(name String, value String) col.Vec<AccountHeader> {
+    var list = col.NewVec<AccountHeader>()
+    list.Push(AccountHeader { Name = text.Copy(name) Value = text.Copy(value) })
+    list
+}
+
+fn accountBytes(source bytes.Bytes) own bytes.Bytes {
+    const copied = source.Copy() else problem {
+        discard problem
+        return bytes.FromText("")
+    }
+    copied
+}
+
+fn accountSendOnce(
+    auth sinty.Variant,
+    address String,
+    method String,
+    trusted bool,
+    mime String,
+    body bytes.Bytes,
+    headers col.Vec<AccountHeader>
+) Result<httpx.Response, CalendarSyncError> {
+    const created = sinty.NewHttpRequest(method, address, accountBytes(body), 60, 268435456) else problem {
+        discard problem
+        return .Err(calendarError("The address " + address + " is not valid"))
+    }
+    var request = created
+    request.FollowRedirects = false
+    calendarHeader(&request, "User-Agent", "Singularity/1.0")
+    var credentials = calendarCredentials.None
+    if trusted {
+        const chosen = calendarAuthorize(&request, auth) else { return .Err(calendarError("Invalid account authorization")) }
+        credentials = chosen
+    }
+    var i = 0
+    while i < headers.Len() {
+        const header = col.At(headers, i)
+        calendarHeader(&request, header.Name, header.Value)
+        i += 1
+    }
+    if mime != "" { calendarHeader(&request, "Content-Type", mime) }
+    const sent = match credentials {
+        None: sinty.HttpExchange($request)
+        Ntlm(login): sinty.HttpExchangeNtlm($request, login.user, login.secret)
+    }
+    match sent {
+        Ok(found): .Ok(found)
+        Err(problem): {
+            discard problem
+            .Err(calendarStatusError(0))
+        }
+    }
+}
+
+/// Sends a request with the credentials of an account and returns the answer whatever its status.
+///
+/// A rejected token is renewed once; a second rejection asks the user to sign in again. Credentials stay on the original host.
+/// Blocks: call it from a worker with a profile from AccountProfile.
+fn AccountSend(
+    account sinty.Variant,
+    method String,
+    url String,
+    mime String,
+    body bytes.Bytes,
+    headers col.Vec<AccountHeader>
+) Result<AccountReply, CalendarSyncError> {
+    const first = calendarAuth(account, false) else problem { return .Err($problem) }
+    var auth = $first
+    var refreshed = false
+    var address = text.Copy(url)
+    var verb = text.Copy(method)
+    const origin = calendarOrigin(url)
+    var hop = 0
+    while hop < 8 {
+        hop += 1
+        const trusted = calendarOrigin(address) == origin && origin != ""
+        const answered = accountSendOnce(auth, address, verb, trusted, mime, body, headers) else problem { return .Err($problem) }
+        var response = $answered
+        const status = u32.From(response.Status) else { return .Err(calendarStatusError(0)) }
+        if status == 401 && trusted {
+            if !refreshed && (auth.Is("(si)") || auth.At(auth.Len() - 1).Text() == "oauth2") {
+                refreshed = true
+                const renewed = calendarAuth(account, true) else problem { return .Err($problem) }
+                auth = $renewed
+                address = text.Copy(url)
+                verb = text.Copy(method)
+                continue
+            }
+            discard calendarAccountCall("ReportProblem", sinty.VariantTuple3(
+                sinty.VariantText(account.LookupText("id", "")), sinty.VariantText(accountContent(account)),
+                sinty.VariantText("reauth")))
+            return .Err(calendarError("Sign in again in Online Accounts"))
+        }
+        if calendarRedirect(status) {
+            const location = match response.Header("Location") {
+                Some(found): found
+                None: ""
+            }
+            if location != "" {
+                address = calendarResolve(address, location)
+                if status == 303 { verb = "GET" }
+                continue
+            }
+        }
+        return .Ok(AccountReply { Status = status Url = text.Copy(address) response = $response })
+    }
+    .Err(calendarError("Too many redirects"))
+}
+
+/// Turns a refused answer into the matching error; answers with a 2xx status pass.
+fn AccountCheck(reply AccountReply) Option<CalendarSyncError> {
+    if reply.Ok() return .None
+    .Some(calendarStatusError(reply.Status))
+}
+
+/// Resolves a reference of a response against the address it came from.
+fn AccountResolve(base String, reference String) String { calendarResolve(base, reference) }
+
+/// Sends PROPFIND or REPORT and parses the multistatus answer.
+fn AccountDavQuery(account sinty.Variant, method String, url String, depth String, body String) Result<xml.Tree, CalendarSyncError> {
+    const reply = AccountSend(account, method, url, "application/xml; charset=utf-8", bytes.FromText(body),
+        AccountHeaders("Depth", depth)) else problem { return .Err($problem) }
+    if reply.Status != 207 return .Err(calendarStatusError(reply.Status))
+    const doc = xml.ParseStrict(reply.Text()) else { return .Err(calendarError("The server sent malformed XML")) }
+    if doc.Local(doc.Root) != "multistatus" return .Err(calendarError("The server did not answer with a multistatus"))
+    .Ok($doc)
+}
+
+/// Returns the text of a property the server reported with a 2xx status in a multistatus response, or an empty text.
+fn AccountDavValue(doc xml.Tree, response i32, name String) String { texts.Trim(davValue(doc, response, name)) }
+
+/// Returns the property node of a multistatus response, or -1.
+fn AccountDavProperty(doc xml.Tree, response i32, name String) i32 { davProperty(doc, response, name) }
+
+/// Returns the address of a multistatus response as the server wrote it.
+fn AccountDavHref(doc xml.Tree, response i32) String { davHref(doc, response) }
+
+/// Uploads a resource and returns its new tag, empty when the server sent none.
+fn AccountDavPut(
+    account sinty.Variant,
+    url String,
+    mime String,
+    body bytes.Bytes,
+    ifMatch String,
+    createOnly bool
+) Result<String, CalendarSyncError> {
+    var headers = col.NewVec<AccountHeader>()
+    if ifMatch != "" { headers.Push(AccountHeader { Name = "If-Match" Value = text.Copy(ifMatch) }) }
+    if createOnly { headers.Push(AccountHeader { Name = "If-None-Match" Value = "*" }) }
+    const reply = AccountSend(account, "PUT", url, mime, body, headers) else problem { return .Err($problem) }
+    match AccountCheck(reply) {
+        Some(problem): { return .Err(problem) }
+        None: {}
+    }
+    var answered = reply
+    match answered.Header("ETag") {
+        Some(found): .Ok(found)
+        None: .Ok("")
+    }
+}
+
+/// Deletes a resource; one that is already gone is not an error.
+fn AccountDavDelete(account sinty.Variant, url String, ifMatch String) Result<void, CalendarSyncError> {
+    const headers = if ifMatch != "" { AccountHeaders("If-Match", ifMatch) } else { col.NewVec<AccountHeader>() }
+    accountDavDone(AccountSend(account, "DELETE", url, "", bytes.FromText(""), headers), true)
+}
+
+/// Creates a folder.
+fn AccountDavMkcol(account sinty.Variant, url String) Result<void, CalendarSyncError> {
+    accountDavDone(AccountSend(account, "MKCOL", url, "", bytes.FromText(""), col.NewVec<AccountHeader>()), false)
+}
+
+/// Moves or renames a resource.
+fn AccountDavMove(account sinty.Variant, url String, destination String, overwrite bool) Result<void, CalendarSyncError> {
+    var headers = AccountHeaders("Destination", destination)
+    headers.Push(AccountHeader { Name = "Overwrite" Value = if overwrite { "T" } else { "F" } })
+    accountDavDone(AccountSend(account, "MOVE", url, "", bytes.FromText(""), headers), false)
+}
+
+fn accountDavDone($sent Result<AccountReply, CalendarSyncError>, gone bool) Result<void, CalendarSyncError> {
+    const reply = sent else problem { return .Err($problem) }
+    if gone && (reply.Status == 404 || reply.Status == 410) return .Ok
+    match AccountCheck(reply) {
+        Some(problem): .Err(problem)
+        None: .Ok
+    }
+}

@@ -1,0 +1,286 @@
+package sinty.services
+
+import sit.gio as gio
+import sinty.collections as col
+import sinty.json as sjson
+import std.json as json
+import std.text
+import texts
+
+fn converterFirst(source String, name String) Option<Component> {
+    const root = ComponentParse(source) else { return .None }
+    if root.Name == name return .Some(root)
+    root.GetChild(name)
+}
+
+fn converterStamp(part Component, name String) Option<i64> {
+    const line = part.GetLine(name) else { return .None }
+    graphIcsStamp(texts.Trim(line.ToText()))
+}
+
+fn converterDateOnly(part Component, name String) bool {
+    const line = part.GetLine(name) else { return false }
+    graphDateOnly(texts.Trim(line.ToText()))
+}
+
+fn converterNull(&writer sjson.Writer, name String) void {
+    writer.SetMemberName(name)
+    writer.AddNullValue()
+}
+
+fn converterDone(todo Component) bool {
+    texts.Lower(todo.GetValue("STATUS")) == "completed" || todo.GetLine("COMPLETED").IsSome()
+}
+
+fn converterNow() i64 { gio.GetRealTime() / 1000000 }
+
+/// Converts the first VTODO of an iCalendar text into a Microsoft To Do task body.
+fn TodoToGraph(source String) Result<String, CalendarSyncError> {
+    const todo = converterFirst(source, "VTODO") else { return .Err(calendarError("The task has no VTODO")) }
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    calendarMember(&writer, "title", todo.GetText("SUMMARY"))
+    writer.SetMemberName("body")
+    writer.BeginObject()
+    calendarMember(&writer, "contentType", "text")
+    calendarMember(&writer, "content", todo.GetText("DESCRIPTION"))
+    writer.EndObject()
+    const done = converterDone(todo)
+    calendarMember(&writer, "status", if done { "completed" } else { "notStarted" })
+    const priority = graphNumber(texts.Trim(todo.GetValue("PRIORITY")), 0)
+    var importance = "normal"
+    if priority >= 1 && priority <= 4 { importance = "high" }
+    if priority >= 6 { importance = "low" }
+    calendarMember(&writer, "importance", importance)
+    match converterStamp(todo, "DUE") {
+        Some(due): graphDateField(&writer, "dueDateTime", due, converterDateOnly(todo, "DUE"))
+        None: converterNull(&writer, "dueDateTime")
+    }
+    if done {
+        const finished = match converterStamp(todo, "COMPLETED") {
+            Some(found): found
+            None: converterNow()
+        }
+        graphDateField(&writer, "completedDateTime", finished, false)
+    }
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+/// Converts the first VTODO of an iCalendar text into a Google Tasks resource.
+fn TodoToGoogle(source String) Result<String, CalendarSyncError> {
+    const todo = converterFirst(source, "VTODO") else { return .Err(calendarError("The task has no VTODO")) }
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    calendarMember(&writer, "title", todo.GetText("SUMMARY"))
+    calendarMember(&writer, "notes", todo.GetText("DESCRIPTION"))
+    const done = converterDone(todo)
+    calendarMember(&writer, "status", if done { "completed" } else { "needsAction" })
+    match converterStamp(todo, "DUE") {
+        Some(due): calendarMember(&writer, "due", graphFormat(due, "%Y-%m-%dT00:00:00.000Z"))
+        None: converterNull(&writer, "due")
+    }
+    if done {
+        const finished = match converterStamp(todo, "COMPLETED") {
+            Some(found): found
+            None: converterNow()
+        }
+        calendarMember(&writer, "completed", graphFormat(finished, "%Y-%m-%dT%H:%M:%S.000Z"))
+    } else {
+        converterNull(&writer, "completed")
+    }
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+fn converterTime(&row json.Object, key String) Option<i64> {
+    var entry = match sjson.TakeObject(&row, key) {
+        Some(found): found
+        None: { return .None }
+    }
+    const value = sjson.TakeText(&entry, "dateTime", "")
+    const zone = sjson.TakeText(&entry, "timeZone", "")
+    graphStamp(value, zone, false)
+}
+
+fn converterStamps(&todo Component, modified Option<i64>, created Option<i64>) void {
+    const pattern = "%Y%m%dT%H%M%SZ"
+    const stamp = match modified {
+        Some(found): found
+        None: converterNow()
+    }
+    todo.SetValue("DTSTAMP", graphFormat(stamp, pattern))
+    if modified.IsSome() { todo.SetValue("LAST-MODIFIED", graphFormat(stamp, pattern)) }
+    match created {
+        Some(found): todo.SetValue("CREATED", graphFormat(found, pattern))
+        None: {}
+    }
+}
+
+fn converterDay(&todo Component, name String, stamp i64) void {
+    todo.Remove(name)
+    var line = NewContentLine(name, graphFormat(stamp, "%Y%m%d"))
+    line.SetParam("VALUE", "DATE")
+    todo.Lines.Push($line)
+}
+
+fn converterCalendar($part Component) String {
+    var root = NewComponent("VCALENDAR")
+    root.AddValue("VERSION", "2.0")
+    root.AddValue("PRODID", "-//Singularity//Online Accounts//EN")
+    root.Children.Push($part)
+    root.ToText()
+}
+
+// Converts a Microsoft To Do task into a VTODO whose UID is the task id.
+fn graphTodoIcs(&row json.Object, id String) String {
+    var todo = NewComponent("VTODO")
+    todo.SetText("UID", id)
+    const modified = graphStamp(sjson.TakeText(&row, "lastModifiedDateTime", ""), "UTC", false)
+    const created = graphStamp(sjson.TakeText(&row, "createdDateTime", ""), "UTC", false)
+    converterStamps(&todo, modified, created)
+    todo.SetText("SUMMARY", sjson.TakeText(&row, "title", ""))
+    match sjson.TakeObject(&row, "body") {
+        Some(found): {
+            var body = found
+            var content = sjson.TakeText(&body, "content", "")
+            if texts.Trim(content) != "" {
+                if texts.Lower(sjson.TakeText(&body, "contentType", "")) == "html" { content = graphStripHtml(content) }
+                todo.SetText("DESCRIPTION", texts.Trim(content))
+            }
+        }
+        None: {}
+    }
+    const status = sjson.TakeText(&row, "status", "")
+    var state = "NEEDS-ACTION"
+    if status == "completed" { state = "COMPLETED" }
+    if status == "inProgress" { state = "IN-PROCESS" }
+    todo.SetValue("STATUS", state)
+    const importance = sjson.TakeText(&row, "importance", "")
+    if importance == "high" { todo.SetValue("PRIORITY", "1") }
+    if importance == "low" { todo.SetValue("PRIORITY", "9") }
+    match converterTime(&row, "dueDateTime") {
+        Some(due): converterDay(&todo, "DUE", due)
+        None: {}
+    }
+    match converterTime(&row, "completedDateTime") {
+        Some(finished): todo.SetValue("COMPLETED", graphFormat(finished, "%Y%m%dT%H%M%SZ"))
+        None: {}
+    }
+    converterCalendar($todo)
+}
+
+// Converts a Google Tasks resource into a VTODO whose UID is the task id.
+fn googleTaskIcs(&row json.Object, id String) String {
+    var todo = NewComponent("VTODO")
+    todo.SetText("UID", id)
+    const updated = graphStamp(sjson.TakeText(&row, "updated", ""), "UTC", false)
+    converterStamps(&todo, updated, .None)
+    todo.SetText("SUMMARY", sjson.TakeText(&row, "title", ""))
+    const notes = sjson.TakeText(&row, "notes", "")
+    if notes != "" { todo.SetText("DESCRIPTION", notes) }
+    const done = sjson.TakeText(&row, "status", "") == "completed"
+    todo.SetValue("STATUS", if done { "COMPLETED" } else { "NEEDS-ACTION" })
+    match graphStamp(sjson.TakeText(&row, "due", ""), "UTC", false) {
+        Some(due): converterDay(&todo, "DUE", due)
+        None: {}
+    }
+    match graphStamp(sjson.TakeText(&row, "completed", ""), "UTC", false) {
+        Some(finished): todo.SetValue("COMPLETED", graphFormat(finished, "%Y%m%dT%H%M%SZ"))
+        None: {}
+    }
+    const parent = sjson.TakeText(&row, "parent", "")
+    if parent != "" { todo.AddValue("RELATED-TO", ContentLineEscapeText(parent)) }
+    converterCalendar($todo)
+}
+
+fn converterPart(value String, index i32) String {
+    const parts = texts.Split(value, 59)
+    if index >= parts.Len() return ""
+    ContentLineUnescapeText(parts.At(index))
+}
+
+fn converterType(line ContentLine) String {
+    const kind = line.Param("TYPE") else { return "" }
+    texts.Lower(kind)
+}
+
+fn converterList(&writer sjson.Writer, name String, values texts.List) void {
+    writer.SetMemberName(name)
+    writer.BeginArray()
+    var i = 0
+    while i < values.Len() {
+        writer.AddStringValue(values.At(i))
+        i += 1
+    }
+    writer.EndArray()
+}
+
+/// Converts a vCard into a Microsoft Graph contact body.
+fn ContactToGraph(source String) Result<String, CalendarSyncError> {
+    const parsed = ComponentParse(source)
+    const card = parsed else { return .Err(calendarError("The contact is not a vCard")) }
+    if card.Name != "VCARD" return .Err(calendarError("The contact is not a vCard"))
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    const name = card.GetValue("N")
+    const display = card.GetText("FN")
+    calendarMember(&writer, "surname", converterPart(name, 0))
+    calendarMember(&writer, "givenName", converterPart(name, 1))
+    calendarMember(&writer, "middleName", converterPart(name, 2))
+    calendarMember(&writer, "displayName", display)
+    calendarMember(&writer, "nickName", card.GetText("NICKNAME"))
+    writer.SetMemberName("emailAddresses")
+    writer.BeginArray()
+    card.GetLines("EMAIL").Each(fn(index i32, line ContentLine) void capture(&writer, display) {
+        discard index
+        writer.BeginObject()
+        calendarMember(&writer, "address", line.Text())
+        calendarMember(&writer, "name", display)
+        writer.EndObject()
+    })
+    writer.EndArray()
+    var business = texts.NewList()
+    var home = texts.NewList()
+    var mobile = ""
+    const phones = card.GetLines("TEL")
+    var i = 0
+    while i < phones.Len() {
+        const line = col.At(phones, i)
+        i += 1
+        const kind = converterType(line)
+        if text.Contains(kind, "cell") && mobile == "" {
+            mobile = line.Text()
+            continue
+        }
+        if text.Contains(kind, "work") { business.Append(line.Text()) } else { home.Append(line.Text()) }
+    }
+    converterList(&writer, "businessPhones", business)
+    converterList(&writer, "homePhones", home)
+    if mobile != "" { calendarMember(&writer, "mobilePhone", mobile) } else { converterNull(&writer, "mobilePhone") }
+    calendarMember(&writer, "companyName", converterPart(card.GetValue("ORG"), 0))
+    calendarMember(&writer, "jobTitle", card.GetText("TITLE"))
+    calendarMember(&writer, "personalNotes", card.GetText("NOTE"))
+    const born = texts.Replace(card.GetValue("BDAY"), "-", "")
+    if text.ByteLen(born) >= 8 {
+        calendarMember(&writer, "birthday", texts.Slice(born, 0, 4) + "-" + texts.Slice(born, 4, 6) + "-" +
+            texts.Slice(born, 6, 8) + "T00:00:00Z")
+    } else {
+        converterNull(&writer, "birthday")
+    }
+    match card.GetLine("ADR") {
+        Some(line): {
+            writer.SetMemberName(if text.Contains(converterType(line), "work") { "businessAddress" } else { "homeAddress" })
+            writer.BeginObject()
+            calendarMember(&writer, "street", converterPart(line.Value, 2))
+            calendarMember(&writer, "city", converterPart(line.Value, 3))
+            calendarMember(&writer, "state", converterPart(line.Value, 4))
+            calendarMember(&writer, "postalCode", converterPart(line.Value, 5))
+            calendarMember(&writer, "countryOrRegion", converterPart(line.Value, 6))
+            writer.EndObject()
+        }
+        None: {}
+    }
+    writer.EndObject()
+    .Ok(writer.Text())
+}

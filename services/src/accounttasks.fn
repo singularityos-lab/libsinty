@@ -1,0 +1,145 @@
+package sinty.services
+
+import sit.gio as gio
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import std.json as json
+import std.text
+import texts
+
+fn taskListRemote(account sinty.Variant, base String, kind String, id String, name String) CalendarRemote {
+    CalendarRemote {
+        AccountId = account.LookupText("id", "") Kind = text.Copy(kind) Url = text.Copy(base)
+        RemoteId = text.Copy(id) Name = text.Copy(name) Color = "" ReadOnly = false
+    }
+}
+
+fn tasksDiscover(account sinty.Variant, base String) Result<col.Vec<CalendarRemote>, CalendarSyncError> {
+    const api = calendarApi(account)
+    var lists = col.NewVec<CalendarRemote>()
+    if api == "graph" {
+        const owner = account.Copy()
+        const origin = text.Copy(base)
+        const count = graphPages(account, base + "me/todo/lists",
+            fn(&row json.Object, id String) bool capture(&lists, $owner, $origin) {
+                const name = match graphField(&row, "displayName", true) {
+                    Some(found): found
+                    None: { return false }
+                }
+                lists.Push(taskListRemote(owner, origin, "graph-todo", id, name))
+                true
+            }) else problem { return .Err($problem) }
+        discard count
+    }
+    if api == "google" {
+        const owner = account.Copy()
+        const origin = text.Copy(base)
+        const count = googlePages(account, base + "users/@me/lists?maxResults=100",
+            fn(&row json.Object, id String) bool capture(&lists, $owner, $origin) {
+                const name = match graphField(&row, "title", true) {
+                    Some(found): found
+                    None: { return false }
+                }
+                lists.Push(taskListRemote(owner, origin, "google-tasks", id, name))
+                true
+            }) else problem { return .Err($problem) }
+        discard count
+    }
+    .Ok($lists)
+}
+
+// Google pages carry a token instead of an address.
+fn googlePages(
+    account sinty.Variant,
+    url String,
+    read fn(&json.Object, String) bool
+) Result<i32, CalendarSyncError> {
+    var token = ""
+    var pages = texts.NewList()
+    var ids = col.NewMap<bool>()
+    while true {
+        if pages.Contains(token) || pages.Len() >= 200 {
+            return .Err(calendarError("The server repeated a collection page"))
+        }
+        pages.Append(text.Copy(token))
+        const address = if token == "" { text.Copy(url) } else {
+            url + "&pageToken=" + gio.UriEscapeString(token, "", false)
+        }
+        const response = calendarHttp(account, "GET", address, "application/json", "", "", "") else problem {
+            return .Err($problem)
+        }
+        if response.status != 200 return .Err(calendarStatusError(response.status))
+        var root = UpdatedObject(response.data)
+        match sjson.TakeArray(&root, "items") {
+            Some(found): {
+                var rows = found
+                while true {
+                    const item = match rows.PopFront() {
+                        Some(value): value
+                        None: { break }
+                    }
+                    var fields = match $item {
+                        Object(values): values
+                        _: { return .Err(calendarError("The server returned an invalid collection")) }
+                    }
+                    const id = match graphField(&fields, "id", true) {
+                        Some(value): value
+                        None: { return .Err(calendarError("The server returned an invalid collection")) }
+                    }
+                    if ids.Has(id) || !read(&fields, id) {
+                        return .Err(calendarError("The server repeated a collection"))
+                    }
+                    ids.Set(id, true)
+                }
+            }
+            None: {}
+        }
+        token = sjson.TakeText(&root, "nextPageToken", "")
+        if token == "" break
+    }
+    .Ok(ids.Len())
+}
+
+fn googleFetch(account sinty.Variant, remote CalendarRemote) Result<col.Vec<CalendarItem>, CalendarSyncError> {
+    var items = col.NewVec<CalendarItem>()
+    const count = googlePages(account, graphEventsUrl(remote) + "?showCompleted=true&showHidden=true&maxResults=100",
+        fn(&row json.Object, id String) bool capture(&items) {
+            if sjson.TakeBool(&row, "deleted", false) return true
+            items.Push(graphEventItem("google-tasks", &row, id))
+            true
+        }) else problem { return .Err($problem) }
+    discard count
+    .Ok($items)
+}
+
+/// Creates a task list on a Google or Microsoft account and returns it; blocks, call it from a worker.
+fn CreateAccountTaskList(account sinty.Variant, name String) Result<CalendarRemote, CalendarSyncError> {
+    const api = calendarApi(account)
+    if accountContent(account) != "tasks" || (api != "google" && api != "graph") {
+        return .Err(calendarError("This account cannot create task lists"))
+    }
+    const title = texts.Trim(name)
+    if !calendarEnabled(account) || title == "" {
+        return .Err(calendarError("Choose a signed-in task account and a list name"))
+    }
+    const base = calendarBase(account)
+    const field = if api == "google" { "title" } else { "displayName" }
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    calendarMember(&writer, field, title)
+    writer.EndObject()
+    const path = if api == "google" { "users/@me/lists" } else { "me/todo/lists" }
+    const reply = calendarHttp(account, "POST", base + path, "application/json", writer.Text(), "", "") else problem {
+        return .Err($problem)
+    }
+    if reply.status < 200 || reply.status >= 300 return .Err(calendarStatusError(reply.status))
+    var row = UpdatedObject(reply.data)
+    const id = match graphField(&row, "id", true) {
+        Some(found): found
+        None: { return .Err(calendarError("The server response has no id")) }
+    }
+    const saved = sjson.TakeText(&row, field, "")
+    .Ok(taskListRemote(account, base, if api == "google" { "google-tasks" } else { "graph-todo" }, id,
+        if saved != "" { saved } else { title }))
+}
