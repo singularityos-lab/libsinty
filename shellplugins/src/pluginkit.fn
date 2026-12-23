@@ -1,0 +1,233 @@
+package sinty.shellplugins
+
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import std.text
+import texts
+
+/// A label with style classes.
+fn PluginLabel(value String, classes [String]) sit.Label {
+    const label = sit.NewLabel(value)
+    var index usize = 0
+    while index < len(classes) {
+        label.AddCssClass(classes[index])
+        index += 1
+    }
+    label
+}
+
+fn PluginIcon(name String, pixels i32) sit.Image {
+    const icon = sit.NewImageFromIconName(name)
+    icon.SetPixelSize(pixels)
+    icon
+}
+
+fn SetPluginMargins(widget sit.Widget, horizontal i32, vertical i32) void {
+    widget.SetMarginStart(horizontal)
+    widget.SetMarginEnd(horizontal)
+    widget.SetMarginTop(vertical)
+    widget.SetMarginBottom(vertical)
+}
+
+/// A line of text with the margins of a plugin page.
+fn PluginNote(message String) sit.WidgetRef {
+    const label = sit.NewLabel(message)
+    SetPluginMargins(label, 12, 12)
+    label.SetWrap(true)
+    label.SetHalign(.Start)
+    label.AsWidget()
+}
+
+/// The box a settings page of a plugin starts from.
+fn PluginPage() sit.Box {
+    const box = sit.NewBox(.Vertical, 12)
+    SetPluginMargins(box, 12, 12)
+    box
+}
+
+/// A flat button for the top panel.
+fn PluginPanelButton(icon String, tooltip String) sit.Button {
+    const button = sit.NewButton()
+    button.AddCssClass("flat")
+    button.AddCssClass("panel-button")
+    if icon != "" { button.SetIconName(icon) }
+    if tooltip != "" { button.SetTooltipText(tooltip) }
+    button
+}
+
+/// The icon and title line of a sidebar widget.
+fn PluginSidebarHeader(icon String, title String) sit.Box {
+    const header = sit.NewBox(.Horizontal, 8)
+    header.Append(PluginIcon(icon, 16))
+    const label = PluginLabel(title, ["caption-heading"])
+    label.SetHalign(.Start)
+    label.SetHexpand(true)
+    header.Append(label)
+    header
+}
+
+/// Adds the style a plugin brings with it, above the theme and below the user overrides.
+fn AddPluginStyle(css String) sit.CssProvider {
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(css)
+    match sit.DisplayGetDefault() {
+        Some(display): sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityApplication())
+        None: {}
+    }
+    provider
+}
+
+fn RemovePluginStyle(provider sit.CssProvider) void {
+    const display = sit.DisplayGetDefault() else { return }
+    sit.StyleContextRemoveProviderForDisplay(display, provider)
+}
+
+/// An app id as desktop files and windows spell it, in lower case and without the suffix.
+fn PluginAppKey(appId String) String {
+    const lowered = texts.Lower(appId)
+    if !text.EndsWith(lowered, ".desktop") return lowered
+    texts.Slice(lowered, 0, text.ByteLen(lowered) - 8)
+}
+
+struct pluginTickState {
+    seconds u32
+    timer u32
+    update Option<fn() void>
+}
+
+struct pluginTickTable {
+    next u64
+    entries col.Map<pluginTickState>
+}
+
+@threadlocal
+var pluginTicks pluginTickTable = pluginTickTable { next = 0 entries = col.NewMap<pluginTickState>() }
+
+/// Runs the update of a widget now.
+fn RunWidgetTick(key String) void {
+    var taken Option<fn() void> = .None
+    pluginTicks.Edit(fn(&table pluginTickTable) void capture(key, &taken) {
+        discard table.entries.Edit(key, fn(&state pluginTickState) void capture(&taken) { taken = replace state.update with .None })
+    })
+    const update = taken else { return }
+    update()
+    var back Option<fn() void> = .Some(update)
+    pluginTicks.Edit(fn(&table pluginTickTable) void capture(key, &back) {
+        discard table.entries.Edit(key, fn(&state pluginTickState) void capture(&back) { state.update = replace back with .None })
+    })
+}
+
+fn pluginTickKeep(key String, timer u32) void {
+    pluginTicks.Edit(fn(&table pluginTickTable) void capture(key, timer) {
+        discard table.entries.Edit(key, fn(&state pluginTickState) void capture(timer) { state.timer = timer })
+    })
+}
+
+fn pluginTickRepeat(key String, seconds u32) void {
+    const id = text.Copy(key)
+    pluginTickKeep(key, sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool capture($id) {
+        RunWidgetTick(id)
+        true
+    }))
+}
+
+fn pluginTickStart(key String) void {
+    var seconds u32 = 0
+    var running = true
+    pluginTicks.Edit(fn(&table pluginTickTable) void capture(key, &seconds, &running) {
+        discard table.entries.Visit(key, fn(state pluginTickState) void capture(&seconds, &running) {
+            seconds = state.seconds
+            running = state.timer != 0
+        })
+    })
+    if running || seconds == 0 return
+    pluginTickRepeat(key, seconds)
+}
+
+fn pluginTickStop(key String) void {
+    const timer = pluginTicks.Edit(fn(&table pluginTickTable) u32 capture(key) {
+            var held u32 = 0
+            discard table.entries.Edit(key, fn(&state pluginTickState) void capture(&held) {
+                held = state.timer
+                state.timer = 0
+            })
+            held
+        })
+    if timer != 0 { sit.RemoveSource(timer) }
+}
+
+/// Keeps the update of a widget until the widget goes away and returns its key.
+fn AddWidgetTick(widget sit.Widget, seconds u32, $update fn() void) String {
+    var pending Option<fn() void> = .Some(update)
+    const key = pluginTicks.Edit(fn(&table pluginTickTable) String capture(seconds, &pending) {
+            table.next += 1
+            const made = format.U64(table.next)
+            table.entries.Set(made, pluginTickState {
+                seconds = seconds timer = 0 update = replace pending with .None
+            })
+            made
+        })
+    const gone = text.Copy(key)
+    discard widget.OnDestroy(fn() void capture($gone) {
+        pluginTickStop(gone)
+        pluginTicks.Edit(fn(&table pluginTickTable) void capture(gone) { discard table.entries.Remove(gone) })
+    })
+    key
+}
+
+/// Runs update now and every so many seconds until the widget goes away.
+fn RepeatForWidget(widget sit.Widget, seconds u32, $update fn() void) String {
+    const key = AddWidgetTick(widget, seconds, $update)
+    RunWidgetTick(key)
+    pluginTickStart(key)
+    key
+}
+
+/// A list of the sizes an overview widget comes in.
+fn WidgetSizes(sizes [sinty.WidgetSize]) col.Vec<sinty.WidgetSize> {
+    var list = col.NewVec<sinty.WidgetSize>()
+    var index usize = 0
+    while index < len(sizes) {
+        list.Push(sizes[index])
+        index += 1
+    }
+    list
+}
+
+/// An overview widget whose instances have nothing to configure.
+fn PlainOverviewWidget(
+    id String, owner String, name String, icon String, sizes col.Vec<sinty.WidgetSize>, $create fn(sinty.WidgetSize) sit.WidgetRef
+) sinty.OverviewWidgetProvider {
+    sinty.NewOverviewWidgetProvider(id, owner, name, icon, sizes,
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef capture($create) {
+            discard instance
+            discard config
+            create(size)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        })
+}
+
+/// A count for a text with a plural form.
+fn PluralCount(count i32) u64 {
+    match u64.From(count) {
+        Ok(value): value
+        Err(_): 0
+    }
+}
+
+/// Another handle of an extension a plugin may hold.
+fn SameExtension(extension Option<DockItemExtension>) Option<DockItemExtension> {
+    match extension {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// Tells whether two widgets are the same one.
+fn IsSameWidget(first sit.Widget, second sit.Widget) bool { sameWidget(first.AsWidget().Id(), second.AsWidget().Id()) }
