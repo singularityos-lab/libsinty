@@ -1,0 +1,262 @@
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <foundation/runtime.h>
+#include <limits.h>
+#include <pwd.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+void sinty_values_give(fdn_string *result, const char *data, size_t length);
+uint64_t sinty_values_buffer_new(uint64_t unit, uint64_t length);
+void sinty_values_buffer_append_raw(uint64_t handle, const uint8_t *data, uint64_t length);
+uint64_t sinty_values_buffer_length(uint64_t handle);
+void *sinty_values_buffer_data(uint64_t handle);
+
+static char *path_of(const fdn_string *value)
+{
+    return strndup(value->data ? value->data : "", value->length);
+}
+
+int64_t sinty_values_time(_Bool wall)
+{
+    struct timespec now;
+    clock_gettime(wall ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+uint32_t sinty_values_random(void)
+{
+    uint32_t value = 0;
+    while (getrandom(&value, sizeof value, 0) != sizeof value)
+        ;
+    return value;
+}
+
+_Bool sinty_values_environment(const fdn_string *name, fdn_string *result)
+{
+    char *key = path_of(name);
+    const char *value = key ? getenv(key) : NULL;
+    if (value)
+        sinty_values_give(result, value, strlen(value));
+    free(key);
+    return value != NULL;
+}
+
+void sinty_values_person(int32_t part, fdn_string *result)
+{
+    struct passwd entry, *found = NULL;
+    char room[4096];
+    if (getpwuid_r(getuid(), &entry, room, sizeof room, &found) != 0 || !found)
+        return;
+    const char *value = part == 0 ? found->pw_name : part == 1 ? found->pw_dir : found->pw_gecos;
+    if (!value)
+        return;
+    size_t size = part == 2 ? strcspn(value, ",") : strlen(value);
+    sinty_values_give(result, value, size);
+}
+
+int32_t sinty_values_remove(const fdn_string *path)
+{
+    char *name = path_of(path);
+    int32_t done = name ? remove(name) : -1;
+    free(name);
+    return done;
+}
+
+int32_t sinty_values_make_directories(const fdn_string *path)
+{
+    char *name = path_of(path);
+    int32_t done = 0;
+    if (!name)
+        return -1;
+    for (char *at = name + 1; done == 0; at++) {
+        char kept = *at;
+        if (kept != '/' && kept != 0)
+            continue;
+        *at = 0;
+        if (*name && mkdir(name, 0755) != 0) {
+            struct stat info;
+            if (stat(name, &info) != 0 || !S_ISDIR(info.st_mode))
+                done = -1;
+        }
+        *at = kept;
+        if (kept == 0)
+            break;
+    }
+    free(name);
+    return done;
+}
+
+int32_t sinty_values_file_kind(const fdn_string *path)
+{
+    struct stat info;
+    char *name = path_of(path);
+    int32_t kind = !name || stat(name, &info) != 0 ? 0 : S_ISDIR(info.st_mode) ? 2 : S_ISREG(info.st_mode) ? 1 : 3;
+    free(name);
+    return kind;
+}
+
+uint64_t sinty_values_read_file(const fdn_string *path, fdn_string *fault)
+{
+    char *name = path_of(path);
+    int file = name ? open(name, O_RDONLY | O_CLOEXEC) : -1;
+    struct stat info;
+    int error = errno;
+    free(name);
+    if (file >= 0 && fstat(file, &info) == 0 && S_ISDIR(info.st_mode)) {
+        close(file);
+        file = -1;
+        error = EISDIR;
+    }
+    if (file < 0) {
+        const char *text = strerror(error);
+        sinty_values_give(fault, text, strlen(text));
+        return 0;
+    }
+    uint64_t handle = sinty_values_buffer_new(1, 0);
+    uint8_t *room = malloc(1 << 20);
+    for (;;) {
+        ssize_t got = room ? read(file, room, 1 << 20) : 0;
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            break;
+        sinty_values_buffer_append_raw(handle, room, (uint64_t)got);
+    }
+    free(room);
+    close(file);
+    return handle;
+}
+
+_Bool sinty_values_write_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
+{
+    char *name = path_of(path), *draft = NULL, *target = name ? realpath(name, NULL) : NULL;
+    const char *goal = target ? target : name;
+    struct stat info;
+    int known = goal && stat(goal, &info) == 0;
+    int file = goal && asprintf(&draft, "%s.XXXXXX", goal) >= 0 ? mkostemp(draft, O_CLOEXEC) : -1;
+    _Bool good = file >= 0;
+    const uint8_t *data = sinty_values_buffer_data(handle);
+    uint64_t left = sinty_values_buffer_length(handle);
+    while (good && left > 0) {
+        ssize_t put = write(file, data, left);
+        if (put < 0 && errno == EINTR)
+            continue;
+        if (put <= 0)
+            good = 0;
+        else {
+            data += put;
+            left -= (uint64_t)put;
+        }
+    }
+    if (good) {
+        mode_t mask = umask(0);
+        umask(mask);
+        good = fchmod(file, known ? info.st_mode & 07777 : 0666 & ~mask) == 0 && fsync(file) == 0;
+    }
+    int error = errno;
+    if (file >= 0)
+        close(file);
+    if (good && rename(draft, goal) != 0) {
+        good = 0;
+        error = errno;
+    }
+    if (!good) {
+        const char *text = strerror(error);
+        sinty_values_give(fault, text, strlen(text));
+        if (file >= 0)
+            unlink(draft);
+    }
+    free(draft);
+    free(target);
+    free(name);
+    return good;
+}
+
+int64_t sinty_values_long_of_ulong(uint64_t value)
+{
+    return (int64_t)value;
+}
+
+uint64_t sinty_values_ulong_of_long(int64_t value)
+{
+    return (uint64_t)value;
+}
+
+double sinty_values_real_of_long(int64_t value)
+{
+    return (double)value;
+}
+
+double sinty_values_real_of_ulong(uint64_t value)
+{
+    return (double)value;
+}
+
+int64_t sinty_values_long_of_real(double value)
+{
+    if (value != value)
+        return INT64_MIN;
+    if (value >= 9223372036854775808.0)
+        return INT64_MAX;
+    if (value <= -9223372036854775808.0)
+        return INT64_MIN;
+    return (int64_t)value;
+}
+
+_Bool sinty_values_executable(const fdn_string *path)
+{
+    char *name = path_of(path);
+    _Bool found = name && access(name, X_OK) == 0;
+    free(name);
+    return found;
+}
+
+int32_t sinty_values_rename(const fdn_string *from, const fdn_string *to)
+{
+    char *a = path_of(from), *b = path_of(to);
+    int32_t done = a && b ? rename(a, b) : -1;
+    free(a);
+    free(b);
+    return done;
+}
+
+_Bool sinty_values_list(const fdn_string *path, fdn_string *names, fdn_string *fault)
+{
+    char *name = path_of(path), *all = NULL;
+    size_t size = 0;
+    struct dirent **entries = NULL;
+    int count = name ? scandir(name, &entries, NULL, alphasort) : -1;
+    int error = errno;
+    free(name);
+    if (count < 0) {
+        const char *text = strerror(error);
+        sinty_values_give(fault, text, strlen(text));
+        return 0;
+    }
+    FILE *out = open_memstream(&all, &size);
+    _Bool started = 0;
+    for (int i = 0; i < count; i++) {
+        const char *entry = entries[i]->d_name;
+        if (out && strcmp(entry, ".") != 0 && strcmp(entry, "..") != 0) {
+            fprintf(out, "%s%s", started ? "/" : "", entry);
+            started = 1;
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    if (out) {
+        fclose(out);
+        sinty_values_give(names, all, size);
+    }
+    free(all);
+    return 1;
+}
