@@ -1,0 +1,312 @@
+package sinty.print
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import std.format
+import std.text
+
+/// A watched job that finished, with the queue it was in.
+struct FinishedJob {
+    Job JobInfo
+    Printer String
+}
+
+/// A printer that started needing the person, with the reason.
+struct PrinterAttention {
+    Printer Printer
+    Reason String
+}
+
+struct watchedJob implements col.Cloner<watchedJob> {
+    printer String
+    id i32
+    title String
+
+    fn Clone(self) watchedJob {
+        watchedJob { printer = text.Copy(self.printer) id = self.id title = text.Copy(self.title) }
+    }
+}
+
+struct monitorState {
+    watched col.Map<watchedJob>
+    lastReason col.Map<String>
+    jobTimer u32
+    printerTimer u32
+    polling bool
+    jobFinished sinty.HandlersOf<FinishedJob>
+    printerAttention sinty.HandlersOf<PrinterAttention>
+    printersUpdated sinty.HandlersOf<col.Vec<Printer>>
+}
+
+@threadlocal
+var printMonitors col.Map<monitorState> = col.NewMap<monitorState>()
+
+fn editMonitor(key String, change fn(&monitorState) void) void {
+    printMonitors.Edit(fn(&table col.Map<monitorState>) void capture(key, change) {
+        discard table.Edit(key, change)
+    })
+}
+
+struct polledQueue {
+    name String
+    active col.Vec<JobInfo>
+    done col.Vec<JobInfo>
+}
+
+/// Follows jobs and printers by polling the print service. A watched job
+/// is reported once when it finishes, and a printer when it starts needing
+/// the person, such as running out of paper or running low on supplies.
+struct PrintMonitor {
+    key String
+    /// Holds the seconds between two looks at the watched jobs.
+    JobInterval u32
+    /// Holds the seconds between two looks at the printers.
+    PrinterInterval u32
+
+    /// Another handle to the same monitor.
+    fn Clone(self) PrintMonitor {
+        PrintMonitor {
+            key = text.Copy(self.key)
+            JobInterval = self.JobInterval
+            PrinterInterval = self.PrinterInterval
+        }
+    }
+
+    /// Connects a handler run once for each watched job that finishes.
+    fn OnJobFinished(self, $handler fn(FinishedJob) void) void {
+        var pending Option<fn(FinishedJob) void> = .Some(handler)
+        editMonitor(self.key, fn(&state monitorState) void capture(&pending) {
+            const found = replace pending with .None else { return }
+            discard state.jobFinished.Add($found)
+        })
+    }
+
+    /// Connects a handler run when a printer starts needing the person.
+    fn OnPrinterAttention(self, $handler fn(PrinterAttention) void) void {
+        var pending Option<fn(PrinterAttention) void> = .Some(handler)
+        editMonitor(self.key, fn(&state monitorState) void capture(&pending) {
+            const found = replace pending with .None else { return }
+            discard state.printerAttention.Add($found)
+        })
+    }
+
+    /// Connects a handler run with every list of printers read.
+    fn OnPrintersUpdated(self, $handler fn(col.Vec<Printer>) void) void {
+        var pending Option<fn(col.Vec<Printer>) void> = .Some(handler)
+        editMonitor(self.key, fn(&state monitorState) void capture(&pending) {
+            const found = replace pending with .None else { return }
+            discard state.printersUpdated.Add($found)
+        })
+    }
+
+    /// Starts looking at the printers.
+    fn Start(self) void {
+        var running = false
+        editMonitor(self.key, fn(&state monitorState) void capture(&running) { running = state.printerTimer != 0 })
+        if running return
+        self.pollPrinters()
+        const monitor = self.Clone()
+        const timer = sit.AddTimeoutSeconds(0, self.PrinterInterval, fn() bool capture($monitor) {
+            monitor.pollPrinters()
+            true
+        })
+        editMonitor(self.key, fn(&state monitorState) void capture(timer) { state.printerTimer = timer })
+    }
+
+    /// Stops looking at the printers and the jobs.
+    fn Stop(self) void {
+        var printers u32 = 0
+        var jobs u32 = 0
+        editMonitor(self.key, fn(&state monitorState) void capture(&printers, &jobs) {
+            printers = state.printerTimer
+            jobs = state.jobTimer
+            state.printerTimer = 0
+            state.jobTimer = 0
+        })
+        if printers != 0 { discard sit.RemoveSource(printers) }
+        if jobs != 0 { discard sit.RemoveSource(jobs) }
+    }
+
+    /// Tells whether a watched job has not finished yet.
+    fn HasJobs(self) bool {
+        var found = false
+        editMonitor(self.key, fn(&state monitorState) void capture(&found) { found = state.watched.Len() > 0 })
+        found
+    }
+
+    /// Follows a job until it finishes.
+    fn Watch(self, printer String, id i32, title String) void {
+        var timed = false
+        editMonitor(self.key, fn(&state monitorState) void capture(printer, id, title, &timed) {
+            state.watched.Set(format.I32(id), watchedJob {
+                printer = text.Copy(printer) id = id title = text.Copy(title)
+            })
+            timed = state.jobTimer != 0
+        })
+        if timed return
+        const monitor = self.Clone()
+        const timer = sit.AddTimeoutSeconds(0, self.JobInterval, fn() bool capture($monitor) {
+            monitor.pollJobs()
+            if monitor.HasJobs() return true
+            editMonitor(monitor.key, fn(&state monitorState) void { state.jobTimer = 0 })
+            false
+        })
+        editMonitor(self.key, fn(&state monitorState) void capture(timer) { state.jobTimer = timer })
+    }
+
+    fn pollJobs(self) void {
+        var names = col.NewVec<String>()
+        editMonitor(self.key, fn(&state monitorState) void capture(&names) {
+            if state.polling || state.watched.Len() == 0 return
+            state.polling = true
+            state.watched.Each(fn(id String, job watchedJob) void capture(&names) {
+                discard id
+                if !col.HasText(names, job.printer) { names.Push(text.Copy(job.printer)) }
+            })
+        })
+        if names.Len() == 0 return
+        const monitor = self.Clone()
+        const queued = sinty.RunWithResult<col.Vec<polledQueue>>(
+            fn() col.Vec<polledQueue> capture($names) { pollQueues(names) },
+            fn(polled col.Vec<polledQueue>) void capture($monitor) {
+                polled.Each(fn(index i32, queue polledQueue) void capture(monitor) {
+                    discard index
+                    monitor.settle(queue)
+                })
+                editMonitor(monitor.key, fn(&state monitorState) void { state.polling = false })
+            })
+        if !queued { editMonitor(self.key, fn(&state monitorState) void { state.polling = false }) }
+    }
+
+    fn settle(self, queue polledQueue) void {
+        queue.done.Each(fn(index i32, job JobInfo) void capture(self, queue) {
+            discard index
+            if hasJob(queue.active, job.Id) || !JobFinished(job.State) return
+            var taken Option<watchedJob> = .None
+            editMonitor(self.key, fn(&state monitorState) void capture(job, &taken) {
+                taken = state.watched.Remove(format.I32(job.Id))
+            })
+            const watched = taken else { return }
+            var finished = job.Clone()
+            if finished.Title == "" || finished.Title == i18n.Tr("Untitled Document") {
+                finished.Title = text.Copy(watched.title)
+            }
+            self.emitJob(FinishedJob { Job = finished Printer = text.Copy(queue.name) })
+        })
+    }
+
+    fn emitJob(self, finished FinishedJob) void {
+        var batch Option<sinty.HandlerBatchOf<FinishedJob>> = .None
+        editMonitor(self.key, fn(&state monitorState) void capture(&batch) { batch = .Some(state.jobFinished.Take()) })
+        const handlers = batch else { return }
+        handlers.Call(finished)
+    }
+
+    fn emitAttention(self, attention PrinterAttention) void {
+        var batch Option<sinty.HandlerBatchOf<PrinterAttention>> = .None
+        editMonitor(self.key, fn(&state monitorState) void capture(&batch) { batch = .Some(state.printerAttention.Take()) })
+        const handlers = batch else { return }
+        handlers.Call(attention)
+    }
+
+    fn emitPrinters(self, printers col.Vec<Printer>) void {
+        var batch Option<sinty.HandlerBatchOf<col.Vec<Printer>>> = .None
+        editMonitor(self.key, fn(&state monitorState) void capture(&batch) { batch = .Some(state.printersUpdated.Take()) })
+        const handlers = batch else { return }
+        handlers.Call(printers)
+    }
+
+    fn pollPrinters(self) void {
+        const monitor = self.Clone()
+        discard sinty.RunWithResult<Option<col.Vec<Printer>>>(
+            fn() Option<col.Vec<Printer>> {
+                const listing = spawn ListPrinters()
+                const listed = $listing.wait()
+                match listed {
+                    Ok(printers): .Some(printers)
+                    Err(problem): {
+                        discard problem
+                        .None
+                    }
+                }
+            },
+            fn(listed Option<col.Vec<Printer>>) void capture($monitor) {
+                match listed {
+                    Some(printers): monitor.noticePrinters(printers)
+                    None: {}
+                }
+            })
+    }
+
+    fn noticePrinters(self, printers col.Vec<Printer>) void {
+        self.emitPrinters(printers)
+        printers.Each(fn(index i32, printer Printer) void capture(self) {
+            discard index
+            var reason = printer.AttentionReason()
+            if reason == "" && printer.LowSupplies() { reason = LowSupplyText(printer) }
+            var before = ""
+            editMonitor(self.key, fn(&state monitorState) void capture(printer, reason, &before) {
+                discard state.lastReason.Visit(printer.Name, fn(old String) void capture(&before) { before = text.Copy(old) })
+                state.lastReason.Set(printer.Name, text.Copy(reason))
+            })
+            if reason != "" && reason != before {
+                self.emitAttention(PrinterAttention { Printer = printer.Clone() Reason = text.Copy(reason) })
+            }
+        })
+    }
+}
+
+fn hasJob(jobs col.Vec<JobInfo>, id i32) bool {
+    var found = false
+    jobs.Each(fn(index i32, job JobInfo) void capture(id, &found) {
+        discard index
+        if job.Id == id { found = true }
+    })
+    found
+}
+
+fn readJobs(name String, completed bool) Option<col.Vec<JobInfo>> {
+    const asking = spawn ListJobs(text.Copy(name), completed)
+    const answer = $asking.wait()
+    match answer {
+        Ok(jobs): .Some(jobs)
+        Err(problem): {
+            discard problem
+            .None
+        }
+    }
+}
+
+fn pollQueues(names col.Vec<String>) col.Vec<polledQueue> {
+    var polled = col.NewVec<polledQueue>()
+    var index = 0
+    while index < names.Len() {
+        const name = col.TextAt(names, index)
+        index += 1
+        const active = readJobs(name, false) else { continue }
+        const done = readJobs(name, true) else { continue }
+        polled.Push(polledQueue { name = name active = active done = done })
+    }
+    polled
+}
+
+/// Creates a monitor that looks at jobs every 2 seconds and at printers
+/// every 20 seconds once started.
+fn NewPrintMonitor() PrintMonitor {
+    const key = format.U64(sinty.NewStateId())
+    printMonitors.Edit(fn(&table col.Map<monitorState>) void capture(key) {
+        table.Set(key, monitorState {
+            watched = col.NewMap<watchedJob>()
+            lastReason = col.NewMap<String>()
+            jobTimer = 0
+            printerTimer = 0
+            polling = false
+            jobFinished = sinty.NewHandlersOf<FinishedJob>()
+            printerAttention = sinty.NewHandlersOf<PrinterAttention>()
+            printersUpdated = sinty.NewHandlersOf<col.Vec<Printer>>()
+        })
+    })
+    PrintMonitor { key = key JobInterval = 2 PrinterInterval = 20 }
+}
