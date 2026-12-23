@@ -6,6 +6,7 @@
 
 #include <jpeglib.h>
 #include <png.h>
+#include <webp/encode.h>
 
 typedef struct {
     int32_t width;
@@ -455,6 +456,86 @@ uint64_t sinty_codec_encode_png(uint64_t handle) {
         return 0;
     }
     return codec_blob_new(data, size);
+}
+
+uint64_t sinty_codec_encode_webp(uint64_t handle, double quality) {
+    codec_raster *raster = codec_of(handle);
+    uint8_t *data = NULL;
+    size_t size = 0;
+    if (raster->channels == 4) {
+        size = WebPEncodeRGBA(raster->pixels, raster->width, raster->height,
+                              raster->width * 4, (float)quality, &data);
+    } else if (raster->channels == 3) {
+        size = WebPEncodeRGB(raster->pixels, raster->width, raster->height,
+                             raster->width * 3, (float)quality, &data);
+    }
+    if (size == 0) {
+        WebPFree(data);
+        return 0;
+    }
+    uint8_t *copy = malloc(size);
+    if (copy != NULL) {
+        memcpy(copy, data, size);
+    }
+    WebPFree(data);
+    return copy == NULL ? 0 : codec_blob_new(copy, size);
+}
+
+static void codec_put(uint8_t **at, uint32_t value, int bytes) {
+    for (int i = 0; i < bytes; i++) {
+        *(*at)++ = (uint8_t)(value >> (8 * i));
+    }
+}
+
+static void codec_entry(uint8_t **at, uint32_t tag, uint32_t kind,
+                        uint32_t count, uint32_t value) {
+    codec_put(at, tag, 2);
+    codec_put(at, kind, 2);
+    codec_put(at, count, 4);
+    codec_put(at, value, 4);
+}
+
+/* Writes one uncompressed strip with the alpha kept apart from the colours. */
+uint64_t sinty_codec_encode_tiff(uint64_t handle) {
+    codec_raster *raster = codec_of(handle);
+    uint32_t channels = (uint32_t)raster->channels;
+    uint64_t body =
+        (uint64_t)raster->width * (uint64_t)raster->height * channels;
+    if ((channels != 1 && channels != 3 && channels != 4) ||
+        body > UINT32_MAX - 512) {
+        return 0;
+    }
+    uint32_t entries = channels == 4 ? 11 : 10;
+    uint32_t depths = 8 + 2 + entries * 12 + 4;
+    uint32_t start = depths + 8;
+    uint8_t *data = malloc(start + body);
+    if (data == NULL) {
+        return 0;
+    }
+    uint8_t *at = data;
+    memcpy(at, "II*\0", 4);
+    at += 4;
+    codec_put(&at, 8, 4);
+    codec_put(&at, entries, 2);
+    codec_entry(&at, 256, 4, 1, (uint32_t)raster->width);
+    codec_entry(&at, 257, 4, 1, (uint32_t)raster->height);
+    codec_entry(&at, 258, 3, channels, channels == 1 ? 8 : depths);
+    codec_entry(&at, 259, 3, 1, 1);
+    codec_entry(&at, 262, 3, 1, channels == 1 ? 1 : 2);
+    codec_entry(&at, 273, 4, 1, start);
+    codec_entry(&at, 277, 3, 1, channels);
+    codec_entry(&at, 278, 4, 1, (uint32_t)raster->height);
+    codec_entry(&at, 279, 4, 1, (uint32_t)body);
+    codec_entry(&at, 284, 3, 1, 1);
+    if (channels == 4) {
+        codec_entry(&at, 338, 3, 1, 2);
+    }
+    codec_put(&at, 0, 4);
+    for (int i = 0; i < 4; i++) {
+        codec_put(&at, 8, 2);
+    }
+    memcpy(at, raster->pixels, body);
+    return codec_blob_new(data, start + body);
 }
 
 const uint8_t *sinty_codec_blob_data(uint64_t handle) {
