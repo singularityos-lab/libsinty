@@ -23,7 +23,7 @@
 #include <openssl/x509v3.h>
 #include <zlib.h>
 
-enum { KIND_DESCRIPTOR = 0, KIND_SOCKET = 1, KIND_MEMORY = 2, KIND_INFLATE = 3, KIND_DEFLATE = 4, KIND_BORROWED = 5 };
+enum { KIND_DESCRIPTOR = 0, KIND_SOCKET = 1, KIND_MEMORY = 2, KIND_INFLATE = 3, KIND_DEFLATE = 4, KIND_BORROWED = 5, KIND_EXPAND = 6 };
 
 typedef struct {
     uint8_t *data;
@@ -58,6 +58,7 @@ typedef struct stream {
     uint64_t base;
     z_stream *zip;
     int zip_ended;
+    size_t stolen;
     char *temporary;
     char *final;
     char message[512];
@@ -305,7 +306,7 @@ void sinty_streams_release(uint64_t handle) {
     sinty_certificate_release(s->certificate);
     sinty_certificate_release(s->authority);
     if (s->zip != NULL) {
-        if (s->kind == KIND_INFLATE) {
+        if (s->kind == KIND_INFLATE || s->kind == KIND_EXPAND) {
             inflateEnd(s->zip);
         } else {
             deflateEnd(s->zip);
@@ -476,6 +477,35 @@ static int64_t deflate_run(stream *s, const uint8_t *data, size_t count, int flu
     return (int64_t)count;
 }
 
+static int64_t inflate_run(stream *s, const uint8_t *data, size_t count) {
+    int64_t pushed = push_behind(s);
+    if (pushed < 0) {
+        return pushed;
+    }
+    s->zip->next_in = (Bytef *)(uintptr_t)data;
+    s->zip->avail_in = (uInt)count;
+    while (!s->zip_ended) {
+        uint8_t *room = run_room(&s->behind, 65536);
+        if (room == NULL) {
+            fail(s, ENOMEM, "Error decompressing data");
+            return SINTY_FAILED;
+        }
+        s->zip->next_out = room;
+        s->zip->avail_out = 65536;
+        int status = inflate(s->zip, Z_NO_FLUSH);
+        s->behind.end += 65536 - s->zip->avail_out;
+        if (status == Z_STREAM_END) {
+            s->zip_ended = 1;
+        } else if (status != Z_OK && status != Z_BUF_ERROR) {
+            complain(s, EILSEQ, "Invalid compressed data");
+            return SINTY_FAILED;
+        } else if (s->zip->avail_out != 0) {
+            break;
+        }
+    }
+    return (int64_t)count;
+}
+
 static int64_t raw_write(stream *s, const uint8_t *data, size_t count) {
     if (count == 0) {
         return 0;
@@ -492,6 +522,9 @@ static int64_t raw_write(stream *s, const uint8_t *data, size_t count) {
     }
     if (s->kind == KIND_DEFLATE) {
         return deflate_run(s, data, count > (1u << 30) ? (1u << 30) : count, Z_NO_FLUSH);
+    }
+    if (s->kind == KIND_EXPAND) {
+        return inflate_run(s, data, count > (1u << 30) ? (1u << 30) : count);
     }
     if (s->ssl != NULL) {
         size_t sent = 0;
@@ -554,7 +587,7 @@ int64_t sinty_streams_flush(uint64_t handle) {
     int64_t done = 0;
     if (refuse_closed(s, s->output_closed)) {
         done = SINTY_FAILED;
-    } else if (s->kind == KIND_DEFLATE) {
+    } else if (s->kind == KIND_DEFLATE || s->kind == KIND_EXPAND) {
         done = push_behind(s);
     }
     pthread_mutex_unlock(&s->lock);
@@ -670,6 +703,13 @@ int64_t sinty_streams_close(uint64_t handle, int32_t input, int32_t output) {
                 done = push_behind(s);
             }
         }
+        if (s->kind == KIND_EXPAND) {
+            done = push_behind(s);
+            if (done >= 0 && !s->zip_ended) {
+                complain(s, EPIPE, "Need more input");
+                done = SINTY_FAILED;
+            }
+        }
         if (done == SINTY_WANTS_INPUT || done == SINTY_WANTS_OUTPUT) {
             pthread_mutex_unlock(&s->lock);
             return done;
@@ -710,7 +750,20 @@ int64_t sinty_streams_close(uint64_t handle, int32_t input, int32_t output) {
     return done;
 }
 
-uint64_t sinty_streams_memory_size(uint64_t handle) { return sinty_streams_buffered(handle); }
+uint64_t sinty_streams_memory_size(uint64_t handle) {
+    stream *s = of(handle);
+    pthread_mutex_lock(&s->lock);
+    uint64_t size = run_size(&s->ahead) + s->stolen;
+    pthread_mutex_unlock(&s->lock);
+    return size;
+}
+
+void sinty_streams_steal(uint64_t handle, uint8_t *target, uint64_t count) {
+    stream *s = of(handle);
+    pthread_mutex_lock(&s->lock);
+    s->stolen += run_take(&s->ahead, target, (size_t)count);
+    pthread_mutex_unlock(&s->lock);
+}
 
 uint64_t sinty_streams_zip(uint64_t base, int32_t inflating, int32_t format, int32_t level) {
     static const int windows[] = {15, 15 + 16, -15};
@@ -731,6 +784,16 @@ uint64_t sinty_streams_zip(uint64_t base, int32_t inflating, int32_t format, int
     s->input_closed = !inflating;
     s->output_closed = inflating;
     s->base = sinty_streams_retain(base);
+    return (uint64_t)(uintptr_t)s;
+}
+
+uint64_t sinty_streams_expand(uint64_t base, int32_t format) {
+    stream *s = of(sinty_streams_zip(base, 1, format, 0));
+    if (s != NULL) {
+        s->kind = KIND_EXPAND;
+        s->input_closed = 1;
+        s->output_closed = 0;
+    }
     return (uint64_t)(uintptr_t)s;
 }
 
