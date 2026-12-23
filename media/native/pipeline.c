@@ -114,6 +114,8 @@ typedef struct {
     X(int, gst_element_seek, (void *, double, int, int, int, int64_t, int, int64_t)) \
     X(int, gst_element_send_event, (void *, void *)) \
     X(void *, gst_event_new_eos, (void)) \
+    X(void *, gst_event_new_seek, (double, int, int, int, int64_t, int, int64_t)) \
+    X(int, gst_pad_send_event, (void *, void *)) \
     X(void *, gst_element_get_bus, (void *)) \
     X(void, gst_bus_get_pollfd, (void *, bus_poll_abi *)) \
     X(void *, gst_bus_timed_pop, (void *, uint64_t)) \
@@ -173,9 +175,11 @@ typedef struct {
     X(size_t, gst_tag_get_type, (const char *)) \
     X(void, gst_tag_setter_add_tag_value, (void *, int, const char *, const value_abi *)) \
     X(size_t, gst_tag_setter_get_type, (void)) \
-    X(void *, gst_registry_get, (void)) \
     X(void *, gst_registry_lookup_feature, (void *, const char *)) \
     X(void, gst_plugin_feature_set_rank, (void *, unsigned)) \
+    X(void *, gst_registry_get, (void)) \
+    X(list_abi *, gst_registry_get_feature_list_by_plugin, (void *, const char *)) \
+    X(void, gst_plugin_feature_list_free, (list_abi *)) \
     X(void *, gst_device_monitor_new, (void)) \
     X(unsigned, gst_device_monitor_add_filter, (void *, const char *, void *)) \
     X(int, gst_device_monitor_start, (void *)) \
@@ -382,6 +386,15 @@ int sinty_gst_has_element(const char *factory) {
         return 0;
     p_gst_object_unref(found);
     return 1;
+}
+
+void sinty_gst_silence_plugin(const char *plugin) {
+    if (!core_ready())
+        return;
+    list_abi *features = p_gst_registry_get_feature_list_by_plugin(p_gst_registry_get(), plugin);
+    for (list_abi *item = features; item != NULL; item = item->next)
+        p_gst_plugin_feature_set_rank(item->data, 0);
+    p_gst_plugin_feature_list_free(features);
 }
 
 int sinty_gst_set_rank(const char *factory, unsigned rank) {
@@ -593,6 +606,15 @@ int64_t sinty_gst_latency(void *element) {
 
 int sinty_gst_seek(void *element, double rate, int flags, int64_t start, int64_t stop) {
     return p_gst_element_seek(element, rate, 3, flags, 1, start, stop < 0 ? 0 : 1, stop);
+}
+
+int sinty_gst_seek_pad(void *element, const char *name, double rate, int flags, int64_t start, int64_t stop) {
+    void *pad = p_gst_element_get_static_pad(element, name);
+    if (pad == NULL)
+        return 0;
+    int done = p_gst_pad_send_event(pad, p_gst_event_new_seek(rate, 3, flags, 1, start, stop < 0 ? 0 : 1, stop));
+    p_gst_object_unref(pad);
+    return done;
 }
 
 int sinty_gst_send_eos(void *element) {
