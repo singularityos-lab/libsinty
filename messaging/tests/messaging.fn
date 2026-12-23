@@ -1,0 +1,142 @@
+package sinty.messaging
+
+import sinty.cells
+import sinty.jsondoc
+import sinty.platform
+import sinty.streams
+import sinty.values
+import std.format
+import std.text as strings
+
+struct roomData {
+    log cells.List<Message>
+}
+
+struct roomChannel {
+    base ChatChannel
+    cell cells.Cell<roomData>
+
+    fn Post(self, author String, text String, replyTo Option<String>) Message {
+        const log = cells.Read(self.cell, fn(data roomData) cells.List<Message> { data.log.Clone() })
+        const message = NewMessage()
+        message.SetIdValue("m" + format.I32(log.Size() + 1))
+        message.SetConversation("room")
+        message.SetAuthorId(author)
+        message.SetText(text)
+        message.SetOutgoing(author == "me")
+        message.SetReplyTo(cells.Or(replyTo, ""))
+        log.Add(message)
+        const batch = cells.Handles<Message>()
+        batch.Add(message)
+        self.base.EmitIncoming("room", batch)
+        message
+    }
+
+    fn Listed(self) cells.List<Message> { cells.Read(self.cell, fn(data roomData) cells.List<Message> { data.log.Clone() }) }
+}
+
+fn newRoom() ChatChannel {
+    const base = FreshChannel()
+    base.SetIdValue("echo:local")
+    base.SetProviderId("echo")
+    base.SetFeatures(4)
+    const cell = cells.NewCell(roomData { log = cells.Handles<Message>() })
+    const owner = base.Weak()
+    const held = cell.Clone()
+    const listed = cell.Clone()
+    const nobody = base.Weak()
+    var actions = NewChannelActions(
+        fn(_cancel streams.Cancellable) Result<cells.List<Conversation>, values.Fault> {
+            const list = cells.Handles<Conversation>()
+            const room = NewConversation()
+            room.SetIdValue("room")
+            list.Add(room)
+            .Ok(list)
+        },
+        fn(_conversation String, _after Option<String>, _limit i32, _cancel streams.Cancellable) Result<cells.List<Message>, values.Fault> capture($listed, $nobody) {
+            .Ok(roomChannel { base = nobody.Get() cell = listed.Clone() }.Listed())
+        },
+        fn(_conversation String, text String, replyTo Option<String>, _cancel streams.Cancellable) Result<Message, values.Fault> capture($held, $owner) {
+            .Ok(roomChannel { base = owner.Get() cell = held.Clone() }.Post("me", text, replyTo))
+        }
+    )
+    actions.Wait = .Some(fn(_conversation String, after String, _cancel streams.Cancellable) Result<bool, values.Fault> { .Ok(after == "m1") })
+    base.Implement($actions)
+    base
+}
+
+test "a channel runs its own operations" {
+    const channel = newRoom()
+    const heard = cells.NewCell(0)
+    const count = heard.Clone()
+    discard channel.OnIncoming(fn(conversation String, messages cells.List<Message>) void capture($count) {
+        if conversation == "room" && messages.Size() == 1 { count.Edit(fn(&value i32) void { value += 1 }) }
+    })
+    const sent = channel.Send("room", "hello", .Some("m0"), streams.NoCancellable()) else { panic("send failed") }
+    if sent.Text() != "hello" { panic("sent.Text()") }
+    if sent.ReplyTo() != "m0" { panic("sent.ReplyTo()") }
+    if !(sent.Outgoing()) { panic("sent.Outgoing()") }
+    if cells.Read(heard, fn(value i32) i32 { value }) != 1 { panic("cells.Read(heard, fn(value i32) i32 { value })") }
+    const listed = channel.Messages("room", .None, 50, streams.NoCancellable()) else { panic("list failed") }
+    if listed.Size() != 1 { panic("listed.Size()") }
+    const rooms = channel.Conversations(streams.NoCancellable()) else { panic("no conversations") }
+    if rooms.At(0).IdValue() != "room" { panic("rooms.At(0).IdValue()") }
+    const news = channel.Wait("room", "m1", streams.NoCancellable()) else { panic("wait failed") }
+    if !(news) { panic("news") }
+    if !(channel.Supports(4)) { panic("channel.Supports(4)") }
+    if channel.Supports(5) { panic("channel.Supports(5)") }
+}
+
+test "missing operations answer as not supported" {
+    const channel = newRoom()
+    var refused = ""
+    const reacted = channel.React("room", "m1", "x", true, streams.NoCancellable()) else problem {
+        refused = strings.Copy(problem.Message)
+        false
+    }
+    if reacted { panic("reacted") }
+    if refused != "This service has no reactions" { panic("refused") }
+    const read = channel.MarkRead("room", "m1", streams.NoCancellable()) else { panic("mark read failed") }
+    if !(read) { panic("read") }
+    const people = channel.SearchPeople("a", streams.NoCancellable()) else { panic("search failed") }
+    if people.Size() != 0 { panic("people.Size()") }
+    channel.Close()
+}
+
+test "a provider finds channels" {
+    const provider = FreshProvider()
+    provider.Implement("echo", "Echo", "chat-message-new-symbolic", fn() Result<cells.List<ChatChannel>, values.Fault> {
+        const list = cells.Handles<ChatChannel>()
+        list.Add(newRoom())
+        .Ok(list)
+    })
+    if provider.IdValue() != "echo" { panic("provider.IdValue()") }
+    if provider.Name() != "Echo" { panic("provider.Name()") }
+    const found = provider.Discover() else { panic("discover failed") }
+    if found.At(0).IdValue() != "echo:local" { panic("found.At(0).IdValue()") }
+}
+
+test "messages keep their record" {
+    const message = NewMessage()
+    message.SetIdValue("7")
+    message.SetConversation("room")
+    message.SetText("  two\nlines ")
+    message.SetTime(1700000000)
+    message.SetState(MessageState.Failed)
+    message.Reactions().Set("+1", 2)
+    discard message.OwnReactions().Add("+1")
+    const file = NewAttachment()
+    file.SetName("photo.png")
+    file.SetMime("image/png")
+    file.SetSize(12)
+    message.Attachments().Add(file)
+    const back = MessageFromJson(message.ToJson())
+    if back.IdValue() != "7" { panic("back.IdValue()") }
+    if back.Preview() != "two lines" { panic("back.Preview()") }
+    if back.Time() != 1700000000 { panic("back.Time()") }
+    if !(back.State() == MessageState.Failed) { panic("back.State() == MessageState.Failed") }
+    if back.Reactions().At("+1") != 2 { panic("back.Reactions().At(+1)") }
+    if !(back.OwnReactions().Contains("+1")) { panic("back.OwnReactions().Contains(+1)") }
+    if !(back.Attachments().At(0).IsImage()) { panic("back.Attachments().At(0).IsImage()") }
+    if back.Attachments().At(0).Size() != 12 { panic("back.Attachments().At(0).Size()") }
+}
