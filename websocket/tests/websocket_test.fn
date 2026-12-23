@@ -1,0 +1,146 @@
+package sinty.websocket
+
+import sinty.cells
+import sinty.fibers
+import sinty.streams
+import sinty.values
+import std.format
+
+fn settle(seen cells.List<String>, wanted i32) void {
+    var turns = 0
+    while seen.Size() < wanted && turns < 500 {
+        fibers.Sleep(10)
+        turns += 1
+    }
+}
+
+fn echoServer(certificate streams.Certificate, seen cells.List<String>) Server {
+    const server = NewServer()
+    server.SetServerHeader("Echo")
+    if !certificate.IsNull() { server.SetCertificate(certificate) }
+    const notes = seen.Clone()
+    server.AddHandler("/echo", "", cells.TextsOf(["words"]), fn(connection Connection, request Request) void capture($notes) {
+        notes.Add("open " + request.Path + " " + request.Query)
+        const back = connection.Clone()
+        connection.SetMaxIncomingPayloadSize(1048576)
+        discard connection.OnMessage(fn(kind DataType, data values.Octets) void capture($back) { back.SendMessage(kind, data) })
+        const ended = notes.Clone()
+        const mine = connection.Clone()
+        discard connection.OnClosed(fn() void capture($ended, $mine) { ended.Add("server closed " + format.I32(mine.CloseCode())) })
+    })
+    const listening = server.Listen(0) else fault { panic(fault.Message) }
+    discard listening
+    server
+}
+
+fn listenTo(connection Connection, seen cells.List<String>) void {
+    const notes = seen.Clone()
+    discard connection.OnMessage(fn(kind DataType, data values.Octets) void capture($notes) {
+        const word = match kind {
+            Text: "text "
+            Binary: "binary "
+        }
+        notes.Add(word + (data.Text() if data.Size() < 100 else format.I32(data.Size())))
+    })
+    const ended = seen.Clone()
+    const mine = connection.Clone()
+    discard connection.OnClosed(fn() void capture($ended, $mine) { ended.Add("client closed " + format.I32(mine.CloseCode())) })
+}
+
+test "the key of the standard gets its answer" {
+    expect(acceptKey("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "frames carry their length in the shortest form" {
+    expect(frameOf(1, values.OctetsOfText("Hello"), false).Text() == "\u{fffd}\u{5}Hello")
+    expect(frameOf(2, values.NewOctets(126), false).Size() == 130)
+    expect(frameOf(2, values.NewOctets(65536), false).Size() == 65546)
+    const masked = frameOf(1, values.OctetsOfText("Hello"), true)
+    expect(masked.Size() == 11)
+    mask(masked, 6, values.UintOfU64(numberAt(masked, 2, 4)))
+    expect(masked.TextAt(6, 5) == "Hello")
+}
+
+test "messages go both ways in order and both sides close" {
+    const seen = cells.Texts()
+    const server = echoServer(streams.NoCertificate(), seen)
+    const address = "ws://127.0.0.1:" + format.I32(server.Port()) + "/echo?key=1"
+    const mine = seen.Clone()
+    fibers.Start(fn() void capture($mine, $address) {
+        const client = NewClient(address)
+        client.SetProtocols(cells.TextsOf(["other", "words"]))
+        const connection = client.Connect(streams.NoCancellable()) else fault { panic(fault.Message) }
+        mine.Add("protocol " + connection.Protocol())
+        connection.SetMaxIncomingPayloadSize(0)
+        listenTo(connection, mine)
+        connection.SendText("one")
+        connection.SendText("due \u{e8}")
+        connection.SendBinary(values.NewOctets(200000))
+        fibers.Sleep(200)
+        connection.Close(CloseNormal(), "done")
+    })
+    settle(seen, 7)
+    server.Disconnect()
+    expect(seen.Size() == 7)
+    expect(seen.At(0) == "open /echo key=1")
+    expect(seen.At(1) == "protocol words")
+    expect(seen.At(2) == "text one")
+    expect(seen.At(3) == "text due \u{e8}")
+    expect(seen.At(4) == "binary 200000")
+    expect(seen.Contains("server closed 1000"))
+    expect(seen.Contains("client closed 1000"))
+}
+
+test "a safe server is trusted by its certificate only" {
+    const seen = cells.Texts()
+    const server = echoServer(streams.NewSelfSigned("live", 10), seen)
+    const address = "wss://127.0.0.1:" + format.I32(server.Port()) + "/echo"
+    const mine = seen.Clone()
+    fibers.Start(fn() void capture($mine, $address) {
+        const refused = NewClient(address).Connect(streams.NoCancellable()) else fault {
+            mine.Add(fault.Message)
+            const client = NewClient(address)
+            client.OnAcceptCertificate(fn(_peer streams.Certificate, _flags i32) bool { true })
+            const connection = client.Connect(streams.NoCancellable()) else problem { panic(problem.Message) }
+            listenTo(connection, mine)
+            connection.SendText("safe")
+            return
+        }
+        panic("accepted " + refused.Protocol())
+    })
+    settle(seen, 3)
+    server.Disconnect()
+    expect(cells.Join(",", seen) == "Unacceptable TLS certificate,open /echo ,text safe")
+}
+
+test "a wrong path is refused" {
+    const seen = cells.Texts()
+    const server = echoServer(streams.NoCertificate(), seen)
+    const address = "ws://127.0.0.1:" + format.I32(server.Port()) + "/elsewhere"
+    const mine = seen.Clone()
+    fibers.Start(fn() void capture($mine, $address) {
+        const connection = NewClient(address).Connect(streams.NoCancellable()) else fault {
+            mine.Add("" + fault.Code)
+            return
+        }
+        mine.Add(connection.Protocol())
+    })
+    settle(seen, 1)
+    server.Disconnect()
+    expect(seen.At(0) == "Soup.WebsocketError.NOT_WEBSOCKET")
+}
+
+test "a message over the limit closes the connection" {
+    const seen = cells.Texts()
+    const server = echoServer(streams.NoCertificate(), seen)
+    const address = "ws://127.0.0.1:" + format.I32(server.Port()) + "/echo"
+    const mine = seen.Clone()
+    fibers.Start(fn() void capture($mine, $address) {
+        const connection = NewClient(address).Connect(streams.NoCancellable()) else fault { panic(fault.Message) }
+        listenTo(connection, mine)
+        connection.SendBinary(values.NewOctets(1048577))
+    })
+    settle(seen, 3)
+    server.Disconnect()
+    expect(seen.Contains("client closed 1009"))
+}

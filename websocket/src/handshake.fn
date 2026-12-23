@@ -1,0 +1,142 @@
+package sinty.websocket
+
+import sinty
+import sinty.cells
+import sinty.platform
+import sinty.streams
+import sinty.values
+import sit.gio
+import std.format
+import std.text
+
+/// Returns the answer a server gives to the key of a client.
+fn acceptKey(key String) String {
+    const digest = platform.DigestOf(.Sha1, values.OctetsOfText(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    sinty.Base64EncodeBytes(digest.ToBytes())
+}
+
+fn freshKey() String {
+    const key = values.NewOctets(0)
+    for at in range(0, 4, 1) { addNumber(key, u64.From(values.RandomUint()), 4) }
+    sinty.Base64EncodeBytes(key.ToBytes())
+}
+
+/// Reads the lines of an HTTP head: the first line goes to `start`, the fields to `fields` with names in lower case.
+fn readHead(stream streams.IOStream, &start String, fields cells.Map<String, String>) Result<bool, values.Fault> {
+    const input = stream.Input()
+    var first = true
+    for at in range(0, 200, 1) {
+        const found = input.ReadLine(streams.NoCancellable()) else fault { return .Err(fault) }
+        const line = cells.Chomp(cells.OrEmpty(found))
+        if found.IsNone() return .Err(values.NewFault("GLib.IOError.CONNECTION_CLOSED", "Connection terminated unexpectedly"))
+        if first {
+            start = line
+            first = false
+            continue
+        }
+        if line == "" return .Ok(true)
+        const colon = cells.IndexOf(line, ":", 0)
+        if colon < 0 continue
+        const name = values.Down(cells.Strip(cells.Between(line, 0, colon)))
+        const value = cells.Strip(cells.Substring(line, colon + 1, -1))
+        const known = cells.OrEmpty(fields.Get(name))
+        const joined = value if known == "" else known + ", " + value
+        fields.Set($name, $joined)
+    }
+    .Err(values.NewFault("GLib.IOError.INVALID_DATA", "Too many header lines"))
+}
+
+/// Tells whether a list of words separated by commas has one, whatever the case.
+fn hasWord(list String, wanted String) bool {
+    for part in cells.Split(list, ",", 0).Items() {
+        if values.Down(cells.Strip(part)) == wanted return true
+    }
+    false
+}
+
+struct clientState {
+    address String
+    headers cells.Map<String, String>
+    protocols cells.List<String>
+    rule Option<fn(streams.Certificate, i32) bool>
+}
+
+/// Opens web socket connections to an address that starts with ws:// or wss://.
+struct Client {
+    cell cells.Cell<clientState>
+
+    fn Clone(self) Client { Client { cell = self.cell.Clone() } }
+
+    /// Sends a header field with the request.
+    fn SetHeader(self, name String, value String) void {
+        const headers = cells.Read(self.cell, fn(data clientState) cells.Map<String, String> { data.headers.Clone() })
+        headers.Set(text.Copy(name), text.Copy(value))
+    }
+
+    fn SetProtocols(self, protocols cells.List<String>) void {
+        self.cell.Edit(fn(&data clientState) void capture(protocols) { data.protocols = protocols.Clone() })
+    }
+
+    /// Decides about a certificate that has something wrong. Without a rule it is refused.
+    fn OnAcceptCertificate(self, $rule fn(streams.Certificate, i32) bool) void {
+        var pending Option<fn(streams.Certificate, i32) bool> = .Some(rule)
+        self.cell.Edit(fn(&data clientState) void capture(&pending) { data.rule = replace pending with .None })
+    }
+
+    /// Opens the connection. The running work waits; elsewhere the program does.
+    fn Connect(self, cancellable streams.Cancellable) Result<Connection, values.Fault> {
+        const address = cells.Read(self.cell, fn(data clientState) String { text.Copy(data.address) })
+        const parts = gio.ParseUriEncoded(address) else problem { return .Err(values.NewFault("GLib.UriError", problem.Message)) }
+        const secure = parts.Scheme == "wss" || parts.Scheme == "https"
+        const host = cells.OrEmpty(parts.Host)
+        if host == "" || !secure && parts.Scheme != "ws" && parts.Scheme != "http" return .Err(values.NewFault("Soup.WebsocketError.FAILED", "Invalid web socket address"))
+        const usual = 443 if secure else 80
+        const port = parts.Port if parts.Port > 0 else usual
+        const socket = streams.NewSocketClient()
+        const plain = socket.ConnectToHost(host, values.UshortOfI32(port), cancellable) else fault { return .Err(fault) }
+        const stream = streams.SecureClient(plain, host) if secure else plain.Clone()
+        var rule = cells.Change<clientState, Option<fn(streams.Certificate, i32) bool>>(self.cell, fn(&data clientState) Option<fn(streams.Certificate, i32) bool> { replace data.rule with .None })
+        match rule {
+            Some(given): { stream.OnAcceptCertificate($given) }
+            None: {}
+        }
+        const shaken = stream.Handshake(cancellable) else fault { return .Err(fault) }
+        discard shaken
+        const key = freshKey()
+        const wanted = cells.Read(self.cell, fn(data clientState) cells.List<String> { data.protocols.Clone() })
+        const headers = cells.Read(self.cell, fn(data clientState) cells.Map<String, String> { data.headers.Clone() })
+        const query = cells.OrEmpty(parts.Query)
+        const target = (text.Copy(parts.Path) if parts.Path != "" else "/") + ("?" + query if query != "" else "")
+        const named = "[" + host + "]" if text.Contains(host, ":") else host
+        const request = cells.NewWriter()
+        request.Append("GET " + target + " HTTP/1.1\r\nHost: " + named + ("" if port == usual else ":" + format.I32(port)) + "\r\n")
+        request.Append("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n")
+        if wanted.Size() > 0 { request.Append("Sec-WebSocket-Protocol: " + cells.Join(", ", wanted) + "\r\n") }
+        for name in headers.Keys().Items() { request.Append(name + ": " + headers.At(name) + "\r\n") }
+        request.Append("\r\n")
+        const sent = stream.Output().PutString(request.Text(), cancellable) else fault { return .Err(fault) }
+        discard sent
+        var start = ""
+        const fields = cells.TextTable()
+        const read = readHead(stream, &start, fields) else fault { return .Err(fault) }
+        discard read
+        const words = cells.Split(start, " ", 3)
+        const upgraded = words.Size() > 1 && words.At(1) == "101" && hasWord(cells.OrEmpty(fields.Get("upgrade")), "websocket")
+        if !upgraded {
+            discard stream.Close(streams.NoCancellable())
+            return .Err(values.NewFault("Soup.WebsocketError.NOT_WEBSOCKET", "The server did not accept the WebSocket handshake."))
+        }
+        const chosen = cells.OrEmpty(fields.Get("sec-websocket-protocol"))
+        if cells.OrEmpty(fields.Get("sec-websocket-accept")) != acceptKey(key) || chosen != "" && !wanted.Contains(chosen) {
+            discard stream.Close(streams.NoCancellable())
+            return .Err(values.NewFault("Soup.WebsocketError.BAD_HANDSHAKE", "The server returned an invalid WebSocket handshake."))
+        }
+        const made = connectionOn(stream, true, chosen)
+        made.begin()
+        .Ok(made)
+    }
+}
+
+fn NewClient(address String) Client {
+    Client { cell = cells.NewCell<clientState>(clientState { address = text.Copy(address) headers = cells.TextTable() protocols = cells.Texts() rule = .None }) }
+}

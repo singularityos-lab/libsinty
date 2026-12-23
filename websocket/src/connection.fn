@@ -1,0 +1,317 @@
+package sinty.websocket
+
+import sinty.cells
+import sinty.fibers
+import sinty.streams
+import sinty.values
+import std.text
+
+/// What a message holds.
+enum DataType {
+    Text
+    Binary
+}
+
+/// Where a connection is in its life.
+enum State {
+    Open
+    Closing
+    Closed
+}
+
+/// The close code of a connection that did its work.
+fn CloseNormal() i32 { 1000 }
+
+/// The close code of a side that goes away.
+fn CloseGoingAway() i32 { 1001 }
+
+fn CloseProtocolError() i32 { 1002 }
+
+/// The code told when the other side closed without one.
+fn CloseNoStatus() i32 { 1005 }
+
+/// The code told when the connection broke.
+fn CloseAbnormal() i32 { 1006 }
+
+fn CloseBadData() i32 { 1007 }
+
+fn ClosePolicyViolation() i32 { 1008 }
+
+fn CloseTooBig() i32 { 1009 }
+
+struct message {
+    kind DataType
+    data values.Octets
+}
+
+struct connectionState {
+    stream streams.IOStream
+    masks bool
+    state State
+    outgoing cells.List<values.Octets>
+    writing bool
+    ending bool
+    limit u64
+    protocol String
+    code i32
+    reason String
+    arrived cells.Signal<message>
+    closed cells.Signal0
+}
+
+/// A web socket connection. Messages arrive in the main loop; what is sent is queued in order. Clones are the same
+/// connection.
+struct Connection implements cells.Handle<Connection> {
+    cell cells.Cell<connectionState>
+
+    fn Clone(self) Connection { Connection { cell = self.cell.Clone() } }
+
+    fn Same(self, other Connection) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn State(self) State { cells.Read(self.cell, fn(data connectionState) State { data.state }) }
+
+    fn IsOpen(self) bool {
+        match self.State() {
+            Open: true
+            _: false
+        }
+    }
+
+    /// Returns the protocol both sides agreed on, or nothing.
+    fn Protocol(self) String { cells.Read(self.cell, fn(data connectionState) String { text.Copy(data.protocol) }) }
+
+    /// Returns the code the other side closed with.
+    fn CloseCode(self) i32 { cells.Read(self.cell, fn(data connectionState) i32 { data.code }) }
+
+    fn CloseData(self) String { cells.Read(self.cell, fn(data connectionState) String { text.Copy(data.reason) }) }
+
+    /// Returns the stream below, with the addresses and the certificate of the other side.
+    fn Stream(self) streams.IOStream { cells.Read(self.cell, fn(data connectionState) streams.IOStream { data.stream.Clone() }) }
+
+    /// Refuses messages longer than this many bytes; 0 takes all of them.
+    fn SetMaxIncomingPayloadSize(self, size u64) void { self.cell.Edit(fn(&data connectionState) void capture(size) { data.limit = size }) }
+
+    fn OnMessage(self, $handler fn(DataType, values.Octets) void) u64 {
+        self.arrived().Connect(fn(one message) void capture($handler) { handler(one.kind, one.data) })
+    }
+
+    fn ForgetMessage(self, id u64) void { self.arrived().Disconnect(id) }
+
+    fn OnClosed(self, $handler fn() void) u64 { self.closed().Connect($handler) }
+
+    fn ForgetClosed(self, id u64) void { self.closed().Disconnect(id) }
+
+    fn arrived(self) cells.Signal<message> { cells.Read(self.cell, fn(data connectionState) cells.Signal<message> { data.arrived.Clone() }) }
+
+    fn closed(self) cells.Signal0 { cells.Read(self.cell, fn(data connectionState) cells.Signal0 { data.closed.Clone() }) }
+
+    fn SendText(self, value String) void { self.SendMessage(.Text, values.OctetsOfText(value)) }
+
+    fn SendBinary(self, data values.Octets) void { self.SendMessage(.Binary, data) }
+
+    fn SendMessage(self, kind DataType, data values.Octets) void {
+        if !self.IsOpen() return
+        const number = match kind {
+            Text: textFrame()
+            Binary: binaryFrame()
+        }
+        self.queue(number, data)
+    }
+
+    /// Closes the connection after what is queued was sent, and waits a while for the other side to agree.
+    fn Close(self, code i32, reason String) void {
+        if !self.IsOpen() return
+        self.cell.Edit(fn(&data connectionState) void { data.state = .Closing })
+        self.queue(closeFrame(), closePayload(code, reason))
+        const mine = self.Clone()
+        fibers.Start(fn() void capture($mine) {
+            fibers.Sleep(5000)
+            mine.finish()
+        })
+    }
+
+    fn queue(self, kind i32, payload values.Octets) void {
+        const masks = cells.Read(self.cell, fn(data connectionState) bool { data.masks })
+        const frame = frameOf(kind, payload, masks)
+        const idle = cells.Change<connectionState, bool>(self.cell, fn(&data connectionState) bool capture(frame) {
+            data.outgoing.Add(frame.Clone())
+            const idle = !data.writing
+            data.writing = true
+            idle
+        })
+        if !idle return
+        const mine = self.Clone()
+        fibers.Start(fn() void capture($mine) { mine.write() })
+    }
+
+    fn write(self) void {
+        const output = self.Stream().Output()
+        while true {
+            const frames = cells.Read(self.cell, fn(data connectionState) cells.List<values.Octets> { data.outgoing.Clone() })
+            if frames.Size() == 0 break
+            const sent = output.Send(frames.RemoveAt(0), streams.NoCancellable()) else {
+                self.fail()
+                break
+            }
+            discard sent
+        }
+        const ending = cells.Change<connectionState, bool>(self.cell, fn(&data connectionState) bool {
+            data.writing = false
+            data.ending
+        })
+        if ending { self.finish() }
+    }
+
+    fn fail(self) void {
+        self.cell.Edit(fn(&data connectionState) void {
+            data.outgoing.Clear()
+            if data.code == 0 { data.code = CloseAbnormal() }
+        })
+        self.finish()
+    }
+
+    fn finish(self) void {
+        const first = cells.Change<connectionState, bool>(self.cell, fn(&data connectionState) bool {
+            const first = match data.state {
+                Closed: false
+                _: true
+            }
+            data.state = .Closed
+            first
+        })
+        if !first return
+        discard self.Stream().Close(streams.NoCancellable())
+        self.closed().Emit()
+        self.cell.Edit(fn(&data connectionState) void {
+            data.arrived = cells.NewSignal<message>()
+            data.closed = cells.NewSignal0()
+        })
+    }
+
+    /// Answers a close frame and ends once the answer is out.
+    fn agree(self, code i32, reason String) void {
+        const wasOpen = self.IsOpen()
+        self.cell.Edit(fn(&data connectionState) void capture(code, reason) {
+            data.code = code
+            data.reason = text.Copy(reason)
+            data.state = .Closing
+            data.ending = true
+        })
+        if wasOpen {
+            self.queue(closeFrame(), closePayload(0 if code == CloseNoStatus() else code, ""))
+            return
+        }
+        const writing = cells.Read(self.cell, fn(data connectionState) bool { data.writing })
+        if !writing { self.finish() }
+    }
+
+    fn refuse(self, code i32) void {
+        self.Close(code, "")
+        self.cell.Edit(fn(&data connectionState) void capture(code) { data.code = code })
+    }
+
+    fn begin(self) void {
+        const mine = self.Clone()
+        fibers.Start(fn() void capture($mine) {
+            fibers.Yield()
+            mine.read()
+        })
+    }
+
+    fn read(self) void {
+        const input = self.Stream().Input()
+        const none = streams.NoCancellable()
+        const masks = cells.Read(self.cell, fn(data connectionState) bool { data.masks })
+        var kind = 0
+        var parts = values.NewOctets(0)
+        while true {
+            const head = input.ReadExactly(2, none) else { break }
+            const first = i32.From(head.At(0))
+            const second = i32.From(head.At(1))
+            const frame = first % 16
+            const last = first >= 128
+            const masked = second >= 128
+            var size = u64.From(values.UintOfI32(second % 128))
+            if (first / 16) % 8 != 0 || masked == masks {
+                self.refuse(CloseProtocolError())
+                break
+            }
+            if size == 126 || size == 127 {
+                const count = 2 if size == 126 else 8
+                const wide = input.ReadExactly(count, none) else { break }
+                size = numberAt(wide, 0, count)
+            }
+            const limit = cells.Read(self.cell, fn(data connectionState) u64 { data.limit })
+            if limit > 0 && size + values.UlongOfI32(parts.Size()) > limit || size > 2147483647 {
+                self.refuse(CloseTooBig())
+                break
+            }
+            var key u32 = 0
+            if masked {
+                const word = input.ReadExactly(4, none) else { break }
+                key = values.UintOfU64(numberAt(word, 0, 4))
+            }
+            const payload = input.ReadExactly(values.IntOfU64(size), none) else { break }
+            if masked { mask(payload, 0, key) }
+            if frame >= 8 {
+                if frame == closeFrame() {
+                    self.agree(values.IntOfU64(numberAt(payload, 0, 2)) if payload.Size() >= 2 else CloseNoStatus(), values.TextFrom(payload, 2) if payload.Size() > 2 else "")
+                    return
+                }
+                if frame == pingFrame() && self.IsOpen() { self.queue(pongFrame(), payload) }
+                continue
+            }
+            if (frame == continuation()) == (kind == 0) || frame > binaryFrame() {
+                self.refuse(CloseProtocolError())
+                break
+            }
+            if frame != continuation() { kind = frame }
+            if frame != continuation() && last {
+                parts = payload.Clone()
+            } else {
+                parts.AddAll(payload)
+            }
+            if !last continue
+            const whole = parts.Clone()
+            parts = values.NewOctets(0)
+            const wasText = kind == textFrame()
+            kind = 0
+            if wasText && !values.IsUtf8(values.TextFrom(whole, 0)) {
+                self.refuse(CloseBadData())
+                break
+            }
+            if self.IsOpen() { self.arrived().Emit(message { kind = .Text if wasText else .Binary data = whole.Clone() }) }
+        }
+        const writing = cells.Read(self.cell, fn(data connectionState) bool { data.writing })
+        if writing {
+            self.cell.Edit(fn(&data connectionState) void { data.ending = true })
+            return
+        }
+        self.fail()
+    }
+}
+
+fn NoConnection() Connection { Connection { cell = cells.NullCell<connectionState>() } }
+
+fn connectionOn(stream streams.IOStream, masks bool, protocol String) Connection {
+    Connection {
+        cell = cells.NewCell<connectionState>(connectionState {
+            stream = stream.Clone()
+            masks = masks
+            state = .Open
+            outgoing = cells.NewList<values.Octets>(fn(value values.Octets) values.Octets { value.Clone() }, fn(left values.Octets, right values.Octets) bool { left.Same(right) })
+            writing = false
+            ending = false
+            limit = 131072
+            protocol = text.Copy(protocol)
+            code = 0
+            reason = ""
+            arrived = cells.NewSignal<message>()
+            closed = cells.NewSignal0()
+        })
+    }
+}

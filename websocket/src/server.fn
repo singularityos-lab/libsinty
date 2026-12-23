@@ -1,0 +1,168 @@
+package sinty.websocket
+
+import sinty.cells
+import sinty.streams
+import sinty.values
+import std.shared
+import std.text
+
+/// What a client asked for when it opened a connection.
+struct Request {
+    Path String
+    Query String
+    Peer String
+    fields cells.Map<String, String>
+
+    /// Returns a header field by its name in lower case, or nothing.
+    fn Header(self, name String) String { cells.OrEmpty(self.fields.Get(name)) }
+}
+
+struct route {
+    path String
+    origin String
+    protocols cells.List<String>
+    run shared.Shared<fn(Connection, Request) void>
+}
+
+fn copyRoute(value route) route { route { path = text.Copy(value.path) origin = text.Copy(value.origin) protocols = value.protocols.Clone() run = value.run.Clone() } }
+
+struct serverState {
+    certificate streams.Certificate
+    listener streams.SocketListener
+    routes cells.List<route>
+    name String
+}
+
+/// Waits for web socket connections, over TLS when it has a certificate. Clones are the same server.
+struct Server implements cells.Handle<Server> {
+    cell cells.Cell<serverState>
+
+    fn Clone(self) Server { Server { cell = self.cell.Clone() } }
+
+    fn Same(self, other Server) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    /// Names the server in the header of its answers.
+    fn SetServerHeader(self, name String) void { self.cell.Edit(fn(&data serverState) void capture(name) { data.name = text.Copy(name) }) }
+
+    /// Makes the server speak TLS with a certificate that has its private key.
+    fn SetCertificate(self, certificate streams.Certificate) void { self.cell.Edit(fn(&data serverState) void capture(certificate) { data.certificate = certificate.Clone() }) }
+
+    /// Hands the connections to a path, and to what is below it, to a function. An empty origin takes every origin.
+    fn AddHandler(self, path String, origin String, protocols cells.List<String>, $run fn(Connection, Request) void) void {
+        const routes = cells.Read(self.cell, fn(data serverState) cells.List<route> { data.routes.Clone() })
+        routes.Add(route { path = text.Copy(path) origin = text.Copy(origin) protocols = protocols.Clone() run = shared.New<fn(Connection, Request) void>($run) })
+    }
+
+    /// Listens on a port of every address; port 0 takes a free one.
+    fn Listen(self, port u16) Result<bool, values.Fault> {
+        const listener = streams.ListenOnPort(port) else fault { return .Err(fault) }
+        self.cell.Edit(fn(&data serverState) void capture(listener) { data.listener = listener.Clone() })
+        const mine = self.Clone()
+        listener.Serve(fn(stream streams.IOStream) void capture($mine) { mine.meet(stream) })
+        .Ok(true)
+    }
+
+    fn Port(self) i32 {
+        const listener = self.listener()
+        if listener.IsNull() return 0
+        listener.Port()
+    }
+
+    /// Stops taking connections; those that are open stay.
+    fn Disconnect(self) void {
+        const listener = self.listener()
+        self.cell.Edit(fn(&data serverState) void { data.listener = streams.NoSocketListener() })
+        if !listener.IsNull() { listener.Stop() }
+    }
+
+    fn listener(self) streams.SocketListener { cells.Read(self.cell, fn(data serverState) streams.SocketListener { data.listener.Clone() }) }
+
+    fn find(self, path String) i32 {
+        const routes = cells.Read(self.cell, fn(data serverState) cells.List<route> { data.routes.Clone() })
+        var best = -1
+        var length = -1
+        for at in range(0, routes.Size(), 1) {
+            const place = routes.At(at)
+            const size = cells.Length(place.path)
+            const below = place.path == "" || place.path == "/" || path == place.path || text.StartsWith(path, place.path + ("" if text.EndsWith(place.path, "/") else "/"))
+            if below && size > length {
+                best = at
+                length = size
+            }
+        }
+        best
+    }
+
+    fn meet(self, plain streams.IOStream) void {
+        const certificate = cells.Read(self.cell, fn(data serverState) streams.Certificate { data.certificate.Clone() })
+        const stream = plain.Clone() if certificate.IsNull() else streams.SecureServer(plain, certificate)
+        const shaken = stream.Handshake(streams.NoCancellable()) else { return }
+        discard shaken
+        var start = ""
+        const fields = cells.TextTable()
+        const read = readHead(stream, &start, fields) else {
+            discard stream.Close(streams.NoCancellable())
+            return
+        }
+        discard read
+        const words = cells.Split(start, " ", 3)
+        const target = words.At(1) if words.Size() > 1 else "/"
+        const mark = cells.IndexOf(target, "?", 0)
+        const path = cells.Between(target, 0, mark) if mark >= 0 else text.Copy(target)
+        const at = self.find(path)
+        const asked = values.Down(cells.OrEmpty(fields.Get("upgrade"))) == "websocket"
+        if at < 0 || !asked {
+            self.turnAway(stream, "404 Not Found")
+            return
+        }
+        const place = cells.Read(self.cell, fn(data serverState) route capture(at) { data.routes.At(at) })
+        const key = cells.OrEmpty(fields.Get("sec-websocket-key"))
+        if words.At(0) != "GET" || key == "" || cells.OrEmpty(fields.Get("sec-websocket-version")) != "13" || !hasWord(cells.OrEmpty(fields.Get("connection")), "upgrade") {
+            self.turnAway(stream, "400 Bad Request")
+            return
+        }
+        if place.origin != "" && values.Down(cells.OrEmpty(fields.Get("origin"))) != values.Down(place.origin) {
+            self.turnAway(stream, "403 Forbidden")
+            return
+        }
+        var chosen = ""
+        for wanted in cells.Split(cells.OrEmpty(fields.Get("sec-websocket-protocol")), ",", 0).Items() {
+            if chosen == "" && place.protocols.Contains(cells.Strip(wanted)) { chosen = cells.Strip(wanted) }
+        }
+        const answer = "HTTP/1.1 101 Switching Protocols\r\n" + self.serverLine() + "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey(key) + "\r\n" +
+            ("" if chosen == "" else "Sec-WebSocket-Protocol: " + chosen + "\r\n") + "\r\n"
+        const sent = stream.Output().PutString(answer, streams.NoCancellable()) else { return }
+        discard sent
+        const made = connectionOn(stream, false, chosen)
+        const request = Request { Path = path Query = cells.Substring(target, mark + 1, -1) if mark >= 0 else "" Peer = stream.RemoteAddress() fields = fields }
+        place.run.With(fn(call fn(Connection, Request) void) void capture(made, request) { call(made, request) })
+        made.begin()
+    }
+
+    fn serverLine(self) String {
+        const name = cells.Read(self.cell, fn(data serverState) String { text.Copy(data.name) })
+        if name == "" { "" } else { "Server: " + name + "\r\n" }
+    }
+
+    fn turnAway(self, stream streams.IOStream, status String) void {
+        discard stream.Output().PutString("HTTP/1.1 " + status + "\r\n" + self.serverLine() + "Content-Length: 0\r\nConnection: close\r\n\r\n", streams.NoCancellable())
+        discard stream.Close(streams.NoCancellable())
+    }
+}
+
+fn NewServer() Server {
+    Server {
+        cell = cells.NewCell<serverState>(serverState {
+            certificate = streams.NoCertificate()
+            listener = streams.NoSocketListener()
+            routes = cells.NewList<route>(copyRoute, fn(left route, right route) bool { left.path == right.path })
+            name = ""
+        })
+    }
+}
+
+fn NoServer() Server { Server { cell = cells.NullCell<serverState>() } }
