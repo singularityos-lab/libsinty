@@ -1,91 +1,14 @@
 package sinty.keychain
 
+import sinty
+import sinty.collections as col
+import std.bytes as bytes
+import std.format as format
 import std.text
 import texts
 
-extern c fn stringHash(key *const void) u32 as g_str_hash
-
-extern c fn stringEqual(
-    left *const void,
-    right *const void
-) i32 as g_str_equal
-
-extern c fn freeText(value *void) void as g_free
-
-extern c fn newTable(
-    hash extern c fn(*const void) u32,
-    equal extern c fn(*const void, *const void) i32,
-    freeKey extern c fn(*void) void,
-    freeValue extern c fn(*void) void
-) *void as g_hash_table_new_full
-
-extern c fn releaseTable(table *void) void as g_hash_table_unref
-
-extern c fn tableInsert(
-    table *void,
-    key *void,
-    value *void
-) i32 as g_hash_table_insert
-
-extern c fn copyText(value *const u8) *void as g_strdup
-
-extern c fn newSchema(
-    name *const u8,
-    flags i32,
-    attributes *void
-) *void as secret_schema_newv
-
-extern c fn releaseSchema(schema *void) void as secret_schema_unref
-
-extern c fn lookupPassword(
-    schema *void,
-    attributes *void,
-    cancellable *void,
-    callback extern c fn(*void, *void, *void) void,
-    data *void
-) void as secret_password_lookupv
-
-extern c fn lookupFinish(
-    result *void,
-    failure **void
-) *u8 as secret_password_lookup_finish
-
-extern c fn storePassword(
-    schema *void,
-    attributes *void,
-    collection *const u8,
-    label *const u8,
-    password *const u8,
-    cancellable *void,
-    callback extern c fn(*void, *void, *void) void,
-    data *void
-) void as secret_password_storev
-
-extern c fn storeFinish(
-    result *void,
-    failure **void
-) i32 as secret_password_store_finish
-
-extern c fn clearPassword(
-    schema *void,
-    attributes *void,
-    cancellable *void,
-    callback extern c fn(*void, *void, *void) void,
-    data *void
-) void as secret_password_clearv
-
-extern c fn clearFinish(
-    result *void,
-    failure **void
-) i32 as secret_password_clear_finish
-
-extern c fn freePassword(password *u8) void as secret_password_free
-
-extern c fn freeError(failure *void) void as g_error_free
-
-// Names a secret in the system keychain: the schema of the application,
-// such as "dev.sinty.leafs.Ssh", and the attributes that tell its
-// secrets apart, as name and value pairs.
+/// Names a secret in the system keychain: the schema of the application, such as
+/// "dev.sinty.leafs.Ssh", and the attributes that tell its secrets apart, as name and value pairs.
 struct SecretKey {
     // Holds the schema name.
     Schema String
@@ -93,7 +16,7 @@ struct SecretKey {
     Attributes texts.List
 }
 
-// Creates a key for a schema with one attribute.
+/// Creates a key for a schema with one attribute.
 fn NewSecretKey(schema String, name String, value String) SecretKey {
     var attributes = texts.NewList()
     attributes.Append(text.Copy(name))
@@ -101,183 +24,722 @@ fn NewSecretKey(schema String, name String, value String) SecretKey {
     SecretKey { Schema = text.Copy(schema) Attributes = attributes }
 }
 
-fn nullPointer() *void {
-    // SAFETY: null is only passed where libsecret and GLib allow it.
-    unsafe {
-        return null<*void>()
+/// A collection of the keychain, such as the login one.
+struct SecretCollection implements col.Cloner<SecretCollection> {
+    Path String
+    Label String
+    Locked bool
+
+    fn Clone(self) SecretCollection {
+        SecretCollection { Path = text.Copy(self.Path) Label = text.Copy(self.Label) Locked = self.Locked }
     }
 }
 
-fn textTable() *void {
-    // SAFETY: the functions match the GLib hash table callback types.
-    unsafe {
-        return newTable(stringHash, stringEqual, freeText, freeText)
-    }
-}
+/// A stored item with what it is saved under; the secret itself is read apart.
+struct SecretItem implements col.Cloner<SecretItem> {
+    Path String
+    Label String
+    Attributes texts.List
 
-fn schemaOf(key SecretKey) *void {
-    const types = textTable()
-    var index = 0
-    while index + 1 < key.Attributes.Len() {
-        const name = texts.NewCText(key.Attributes.At(index))
-        // SAFETY: the table owns the name; null is the string type.
-        unsafe {
-            discard tableInsert(types, copyText(name.Pointer()), null<*void>())
+    fn Clone(self) SecretItem {
+        SecretItem { Path = text.Copy(self.Path) Label = text.Copy(self.Label) Attributes = copyList(self.Attributes) }
+    }
+
+    /// The value of an attribute, or an empty text.
+    fn Attribute(self, name String) String {
+        var index = 0
+        while index + 1 < self.Attributes.Len() {
+            if self.Attributes.At(index) == name return self.Attributes.At(index + 1)
+            index += 2
         }
-        index += 2
-    }
-    const named = texts.NewCText(key.Schema)
-    // SAFETY: libsecret copies the names; the table is released here.
-    unsafe {
-        const schema = newSchema(named.Pointer(), 0, types)
-        releaseTable(types)
-        return schema
+        ""
     }
 }
 
-fn attributesOf(key SecretKey) *void {
-    const table = textTable()
+struct promptEntry {
+    subscription u32
+    next Option<fn(Option<sinty.Variant>) void>
+}
+
+@threadlocal
+var prompts col.Map<promptEntry> = col.NewMap<promptEntry>()
+
+fn serviceName() String { "org.freedesktop.secrets" }
+
+fn servicePath() String { "/org/freedesktop/secrets" }
+
+fn serviceInterface() String { "org.freedesktop.Secret.Service" }
+
+fn itemInterface() String { "org.freedesktop.Secret.Item" }
+
+fn collectionInterface() String { "org.freedesktop.Secret.Collection" }
+
+fn propertiesInterface() String { "org.freedesktop.DBus.Properties" }
+
+fn copyList(source texts.List) texts.List {
+    var copied = texts.NewList()
     var index = 0
-    while index + 1 < key.Attributes.Len() {
-        const name = texts.NewCText(key.Attributes.At(index))
-        const value = texts.NewCText(key.Attributes.At(index + 1))
-        // SAFETY: the table owns both copied strings.
-        unsafe {
-            discard tableInsert(
-                table,
-                copyText(name.Pointer()),
-                copyText(value.Pointer())
-            )
-        }
-        index += 2
+    while index < source.Len() {
+        copied.Append(source.At(index))
+        index += 1
     }
-    table
+    copied
 }
 
-fn dropError(failure *void) void {
-    if isNull(failure) return
-    // SAFETY: the error was set by libsecret and is freed once.
-    unsafe {
-        freeError(failure)
-    }
-}
-
-fn finishLookup(result *void) Option<String> {
-    var failure = nullPointer()
-    var secret = ""
-    // SAFETY: the result is this lookup's; the password is freed once.
-    unsafe {
-        const found = lookupFinish(result, addressOf(failure))
-        dropError(failure)
-        if isNull(found) return .None
-        secret = texts.TextFromPointer(found)
-        freePassword(found)
-    }
-    .Some(secret)
-}
-
-// Reads a secret from the keychain. done gets the secret, or nothing when
-// the keychain holds none or cannot be reached.
-fn LookupSecret(key SecretKey, $done fn(Option<String>) void) void {
-    const callback = cCallback<extern c fn(*void, *void, *void) void>(
-        fn(source *void, result *void) void capture($done) {
-            discard source
-            done(finishLookup(result))
-        },
-        userData = 3
-    )
-    const native = $callback.IntoNativeOnce()
-    const schema = schemaOf(key)
-    const attributes = attributesOf(key)
-    // SAFETY: libsecret refs the schema and copies the attributes.
-    unsafe {
-        lookupPassword(
-            schema,
-            attributes,
-            null<*void>(),
-            native.Function,
-            native.Data
-        )
-        releaseSchema(schema)
-        releaseTable(attributes)
-    }
-}
-
-// Saves a secret in the default keychain collection, replacing the one
-// stored under the same key. label is what keychain managers show. done
-// tells whether it was saved.
-fn StoreSecret(
-    key SecretKey,
-    label String,
-    secret String,
-    $done fn(bool) void
+fn call(
+    path String, iface String, method String, parameters sinty.Variant,
+    $done fn(Option<sinty.Variant>, String) void
 ) void {
-    const callback = cCallback<extern c fn(*void, *void, *void) void>(
-        fn(source *void, result *void) void capture($done) {
-            discard source
-            var failure = nullPointer()
-            var stored = 0
-            // SAFETY: the result is this store's; the error slot is local.
-            unsafe {
-                stored = storeFinish(result, addressOf(failure))
+    const bus = sinty.SessionBus() else {
+        done(.None, "No session bus")
+        return
+    }
+    bus.CallWith(serviceName(), path, iface, method, parameters, 0, 25000, $done)
+}
+
+fn attributesOf(key SecretKey) sinty.Variant {
+    var table = sinty.NewVariantBuilder("a{ss}")
+    var index = 0
+    while index + 1 < key.Attributes.Len() {
+        table.Add(textEntry(key.Attributes.At(index), key.Attributes.At(index + 1)))
+        index += 2
+    }
+    if key.Schema != "" { table.Add(textEntry("xdg:schema", key.Schema)) }
+    table.End()
+}
+
+fn textEntry(name String, value String) sinty.Variant {
+    var entry = sinty.NewVariantBuilder("{ss}")
+    entry.Add(sinty.VariantText(name))
+    entry.Add(sinty.VariantText(value))
+    entry.End()
+}
+
+fn objectPaths(paths texts.List) sinty.Variant {
+    var list = sinty.NewVariantBuilder("ao")
+    var index = 0
+    while index < paths.Len() {
+        list.Add(sinty.VariantObjectPath(paths.At(index)))
+        index += 1
+    }
+    list.End()
+}
+
+fn pathsOf(value sinty.Variant) texts.List {
+    var found = texts.NewList()
+    var index = 0
+    while index < value.Len() {
+        found.Append(value.At(index).Text())
+        index += 1
+    }
+    found
+}
+
+fn single(value String) texts.List {
+    var list = texts.NewList()
+    list.Append(text.Copy(value))
+    list
+}
+
+fn finishPrompt(path String, result Option<sinty.Variant>) void {
+    const taken = prompts.Edit(fn(&held col.Map<promptEntry>) Option<promptEntry> capture(path) { held.Remove(path) })
+    const kept = taken else { return }
+    var entry = kept
+    match sinty.SessionBus() {
+        Some(bus): bus.Unsubscribe(entry.subscription)
+        None: {}
+    }
+    const next = replace entry.next with .None else { return }
+    next(result)
+}
+
+/// Shows the prompt the keychain asked for and hands on its result; none when it was dismissed.
+fn runPrompt(path String, $next fn(Option<sinty.Variant>) void) void {
+    if path == "/" || path == "" {
+        next(.Some(sinty.VariantText("")))
+        return
+    }
+    const bus = sinty.SessionBus() else {
+        next(.None)
+        return
+    }
+    const key = text.Copy(path)
+    const subscription = bus.Subscribe("", "org.freedesktop.Secret.Prompt", "Completed", path, "",
+        fn(sender String, parameters sinty.Variant) void capture($key) {
+            discard sender
+            if parameters.At(0).Bool() {
+                finishPrompt(key, .None)
+                return
             }
-            dropError(failure)
-            done(stored != 0)
-        },
-        userData = 3
-    )
-    const native = $callback.IntoNativeOnce()
-    const schema = schemaOf(key)
-    const attributes = attributesOf(key)
-    const shown = texts.NewCText(label)
-    const value = texts.NewCText(secret)
-    // SAFETY: libsecret copies every input and refs the schema.
-    unsafe {
-        storePassword(
-            schema,
-            attributes,
-            null<*const u8>(),
-            shown.Pointer(),
-            value.Pointer(),
-            null<*void>(),
-            native.Function,
-            native.Data
-        )
-        releaseSchema(schema)
-        releaseTable(attributes)
+            finishPrompt(key, .Some(parameters.At(1).Unboxed()))
+        })
+    var pending Option<fn(Option<sinty.Variant>) void> = .Some(next)
+    prompts.Edit(fn(&held col.Map<promptEntry>) void capture(path, subscription, &pending) {
+        held.Set(path, promptEntry { subscription = subscription next = replace pending with .None })
+    })
+    const asked = text.Copy(path)
+    call(path, "org.freedesktop.Secret.Prompt", "Prompt", sinty.VariantTuple1(sinty.VariantText("")),
+        fn(reply Option<sinty.Variant>, problem String) void capture($asked) {
+            discard problem
+            if reply.IsNone() { finishPrompt(asked, .None) }
+        })
+}
+
+fn taken(reply Option<sinty.Variant>) Option<sinty.Variant> {
+    match reply {
+        Some(found): .Some(found.Copy())
+        None: .None
     }
 }
 
-// Removes the secrets stored under a key. done tells whether any was
-// removed.
-fn ClearSecret(key SecretKey, $done fn(bool) void) void {
-    const callback = cCallback<extern c fn(*void, *void, *void) void>(
-        fn(source *void, result *void) void capture($done) {
-            discard source
-            var failure = nullPointer()
-            var cleared = 0
-            // SAFETY: the result is this clear's; the error slot is local.
-            unsafe {
-                cleared = clearFinish(result, addressOf(failure))
-            }
-            dropError(failure)
-            done(cleared != 0)
-        },
-        userData = 3
-    )
-    const native = $callback.IntoNativeOnce()
-    const schema = schemaOf(key)
-    const attributes = attributesOf(key)
-    // SAFETY: libsecret refs the schema and copies the attributes.
-    unsafe {
-        clearPassword(
-            schema,
-            attributes,
-            null<*void>(),
-            native.Function,
-            native.Data
-        )
-        releaseSchema(schema)
-        releaseTable(attributes)
+fn takenAnswer(result Result<sinty.Variant, String>) Result<sinty.Variant, String> {
+    match result {
+        Ok(found): .Ok(found.Copy())
+        Err(problem): .Err(text.Copy(problem))
     }
+}
+
+fn takenPath(result Result<String, String>) Result<String, String> {
+    match result {
+        Ok(found): .Ok(text.Copy(found))
+        Err(problem): .Err(text.Copy(problem))
+    }
+}
+
+/// Opens a session, runs work with its path and closes it when the work calls its closer.
+fn withSession($work fn(String) void, $failed fn(String) void) void {
+    call(servicePath(), serviceInterface(), "OpenSession",
+        sinty.VariantTuple2(sinty.VariantText("plain"), sinty.VariantBoxed(sinty.VariantText(""))),
+        fn(reply Option<sinty.Variant>, problem String) void capture($work, $failed) {
+            const answer = taken(reply) else {
+                failed(sinty.StripRemoteError(problem))
+                return
+            }
+            work(answer.At(1).Text())
+        })
+}
+
+fn closeSession(session String) void {
+    call(session, "org.freedesktop.Secret.Session", "Close", sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+}
+
+/// Unlocks the objects, asking the user when needed.
+fn unlock(paths texts.List, $next fn(Result<void, String>) void) void {
+    call(servicePath(), serviceInterface(), "Unlock", sinty.VariantTuple1(objectPaths(paths)),
+        fn(reply Option<sinty.Variant>, problem String) void capture(var $next) {
+            const answer = taken(reply) else {
+                next(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const prompt = answer.At(1).Text()
+            if prompt == "/" {
+                next(.Ok)
+                return
+            }
+            const following = replace next with fn(result Result<void, String>) void { discard result }
+            runPrompt(prompt, fn(result Option<sinty.Variant>) void capture($following) {
+                if result.IsNone() {
+                    following(.Err("The keychain was not unlocked"))
+                    return
+                }
+                following(.Ok)
+            })
+        })
+}
+
+fn search(key SecretKey, $done fn(Result<sinty.Variant, String>) void) void {
+    call(servicePath(), serviceInterface(), "SearchItems", sinty.VariantTuple1(attributesOf(key)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            done(.Ok(answer))
+        })
+}
+
+fn noReply() fn(Result<Option<String>, String>) void {
+    fn(result Result<Option<String>, String>) void { discard result }
+}
+
+fn readSecret(item String, $done fn(Result<Option<String>, String>) void) void {
+    var held = done
+    const path = text.Copy(item)
+    var kept Option<fn(Result<Option<String>, String>) void> = .Some(held)
+    const slot = keepReply(replace kept with .None)
+    withSession(fn(session String) void capture($path, slot) {
+        const opened = text.Copy(session)
+        call(path, itemInterface(), "GetSecret", sinty.VariantTuple1(sinty.VariantObjectPath(session)),
+            fn(reply Option<sinty.Variant>, problem String) void capture($opened, slot) {
+                closeSession(opened)
+                const answer = taken(reply) else {
+                    answerReply(slot, .Err(sinty.StripRemoteError(problem)))
+                    return
+                }
+                answerReply(slot, .Ok(.Some(answer.At(0).At(2).ByteText())))
+            })
+    }, fn(problem String) void capture(slot) { answerReply(slot, .Err(text.Copy(problem))) })
+}
+
+struct replyTable {
+    next u64
+    entries col.Vec<replyEntry>
+}
+
+struct replyEntry {
+    id u64
+    done Option<fn(Result<Option<String>, String>) void>
+}
+
+@threadlocal
+var replies replyTable = replyTable { next = 0 entries = col.NewVec<replyEntry>() }
+
+/// Keeps a reply so that several steps can lead to it; it is answered once.
+fn keepReply($done Option<fn(Result<Option<String>, String>) void>) u64 {
+    var pending = done
+    replies.Edit(fn(&table replyTable) u64 capture(&pending) {
+        table.next += 1
+        table.entries.Push(replyEntry { id = table.next done = replace pending with .None })
+        table.next
+    })
+}
+
+fn answerReply(id u64, result Result<Option<String>, String>) void {
+    var taken Option<fn(Result<Option<String>, String>) void> = .None
+    replies.Edit(fn(&table replyTable) void capture(id, &taken) {
+        var at = -1
+        table.entries.Each(fn(index i32, entry replyEntry) void capture(id, &at) { if entry.id == id { at = index } })
+        if at < 0 return
+        const kept = table.entries.RemoveAt(at)
+        var entry = kept
+        taken = replace entry.done with .None
+    })
+    const done = taken else { return }
+    done(result)
+}
+
+/// Reads a secret. done gets the secret, none when the keychain holds none, or the reason it cannot be read.
+fn FetchSecret(key SecretKey, $done fn(Result<Option<String>, String>) void) void {
+    const slot = keepReply(.Some(done))
+    search(key, fn(found Result<sinty.Variant, String>) void capture(slot) {
+        const answer = takenAnswer(found) else problem {
+            answerReply(slot, .Err(text.Copy(problem)))
+            return
+        }
+        const open = pathsOf(answer.At(0))
+        if open.Len() > 0 {
+            readSecret(open.At(0), fn(result Result<Option<String>, String>) void capture(slot) { answerCopy(slot, result) })
+            return
+        }
+        const locked = pathsOf(answer.At(1))
+        if locked.Len() == 0 {
+            answerReply(slot, .Ok(.None))
+            return
+        }
+        const item = locked.At(0)
+        unlock(single(item), fn(result Result<void, String>) void capture($item, slot) {
+            match result {
+                Ok: readSecret(item, fn(read Result<Option<String>, String>) void capture(slot) { answerCopy(slot, read) })
+                Err(problem): answerReply(slot, .Err(text.Copy(problem)))
+            }
+        })
+    })
+}
+
+fn answerCopy(slot u64, result Result<Option<String>, String>) void {
+    match result {
+        Ok(found): {
+            match found {
+                Some(value): answerReply(slot, .Ok(.Some(text.Copy(value))))
+                None: answerReply(slot, .Ok(.None))
+            }
+        }
+        Err(problem): answerReply(slot, .Err(text.Copy(problem)))
+    }
+}
+
+/// Reads a secret from the keychain. done gets the secret, or nothing when the keychain holds none
+/// or cannot be reached.
+fn LookupSecret(key SecretKey, $done fn(Option<String>) void) void {
+    FetchSecret(key, fn(result Result<Option<String>, String>) void capture($done) {
+        match result {
+            Ok(found): {
+                match found {
+                    Some(value): done(.Some(text.Copy(value)))
+                    None: done(.None)
+                }
+            }
+            Err(problem): {
+                discard problem
+                done(.None)
+            }
+        }
+    })
+}
+
+/// Gives the default collection, creating it when there is none.
+fn defaultCollection($done fn(Result<String, String>) void) void {
+    call(servicePath(), serviceInterface(), "ReadAlias", sinty.VariantTuple1(sinty.VariantText("default")),
+        fn(reply Option<sinty.Variant>, problem String) void capture(var $done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const path = answer.At(0).Text()
+            if path != "/" {
+                done(.Ok(path))
+                return
+            }
+            const following = replace done with fn(result Result<String, String>) void { discard result }
+            createCollection($following)
+        })
+}
+
+fn createCollection($done fn(Result<String, String>) void) void {
+    var properties = sinty.NewVariantBuilder("a{sv}")
+    properties.AddEntry("org.freedesktop.Secret.Collection.Label", sinty.VariantText("Default keyring"))
+    call(servicePath(), serviceInterface(), "CreateCollection",
+        sinty.VariantTuple2(properties.End(), sinty.VariantText("default")),
+        fn(reply Option<sinty.Variant>, problem String) void capture(var $done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const made = answer.At(0).Text()
+            if made != "/" {
+                done(.Ok(made))
+                return
+            }
+            const following = replace done with fn(result Result<String, String>) void { discard result }
+            runPrompt(answer.At(1).Text(), fn(result Option<sinty.Variant>) void capture($following) {
+                const path = taken(result) else {
+                    following(.Err("The keychain was not created"))
+                    return
+                }
+                following(.Ok(path.Text()))
+            })
+        })
+}
+
+/// Saves a secret like StoreSecret and tells why it was not saved.
+fn SaveSecret(key SecretKey, label String, secret String, $done fn(Result<void, String>) void) void {
+    const slot = keepReply(.Some(fn(result Result<Option<String>, String>) void capture($done) {
+        match result {
+            Ok(_): done(.Ok)
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    }))
+    const attributes = attributesOf(key)
+    const shown = text.Copy(label)
+    const value = text.Copy(secret)
+    defaultCollection(fn(result Result<String, String>) void capture($attributes, $shown, $value, slot) {
+        const found = takenPath(result) else problem {
+            answerReply(slot, .Err(text.Copy(problem)))
+            return
+        }
+        const collection = text.Copy(found)
+        const saved = attributes.Copy()
+        const name = text.Copy(shown)
+        const content = text.Copy(value)
+        unlock(single(found), fn(opened Result<void, String>) void capture($collection, $saved, $name, $content, slot) {
+            match opened {
+                Ok: createItem(collection, saved, name, content, slot)
+                Err(problem): answerReply(slot, .Err(text.Copy(problem)))
+            }
+        })
+    })
+}
+
+fn createItem(collection String, attributes sinty.Variant, label String, secret String, slot u64) void {
+    const target = text.Copy(collection)
+    const saved = attributes.Copy()
+    const name = text.Copy(label)
+    const content = text.Copy(secret)
+    withSession(fn(session String) void capture($target, $saved, $name, $content, slot) {
+        var properties = sinty.NewVariantBuilder("a{sv}")
+        properties.AddEntry("org.freedesktop.Secret.Item.Label", sinty.VariantText(name))
+        properties.AddEntry("org.freedesktop.Secret.Item.Attributes", saved)
+        var packed = sinty.NewVariantBuilder("(oayays)")
+        packed.Add(sinty.VariantObjectPath(session))
+        packed.Add(sinty.VariantByteString(bytes.FromText("")))
+        packed.Add(sinty.VariantByteString(bytes.FromText(content)))
+        packed.Add(sinty.VariantText("text/plain"))
+        const opened = text.Copy(session)
+        call(target, collectionInterface(), "CreateItem",
+            sinty.VariantTuple3(properties.End(), packed.End(), sinty.VariantBool(true)),
+            fn(reply Option<sinty.Variant>, problem String) void capture($opened, slot) {
+                closeSession(opened)
+                const answer = taken(reply) else {
+                    answerReply(slot, .Err(sinty.StripRemoteError(problem)))
+                    return
+                }
+                runPrompt(answer.At(1).Text(), fn(result Option<sinty.Variant>) void capture(slot) {
+                    if result.IsNone() {
+                        answerReply(slot, .Err("The secret was not saved"))
+                        return
+                    }
+                    answerReply(slot, .Ok(.None))
+                })
+            })
+    }, fn(problem String) void capture(slot) { answerReply(slot, .Err(text.Copy(problem))) })
+}
+
+/// Saves a secret in the default keychain collection, replacing the one stored under the same key.
+/// label is what keychain managers show. done tells whether it was saved.
+fn StoreSecret(key SecretKey, label String, secret String, $done fn(bool) void) void {
+    SaveSecret(key, label, secret, fn(result Result<void, String>) void capture($done) {
+        match result {
+            Ok: done(true)
+            Err(problem): {
+                discard problem
+                done(false)
+            }
+        }
+    })
+}
+
+fn deletePaths(paths texts.List, at i32, slot u64) void {
+    if at >= paths.Len() {
+        answerReply(slot, .Ok(if paths.Len() > 0 { .Some("") } else { .None }))
+        return
+    }
+    const rest = copyList(paths)
+    call(paths.At(at), itemInterface(), "Delete", sinty.VariantTuple0(),
+        fn(reply Option<sinty.Variant>, problem String) void capture($rest, at, slot) {
+            const answer = taken(reply) else {
+                answerReply(slot, .Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const left = copyList(rest)
+            runPrompt(answer.At(0).Text(), fn(result Option<sinty.Variant>) void capture($left, at, slot) {
+                if result.IsNone() {
+                    answerReply(slot, .Ok(if at > 0 { .Some("") } else { .None }))
+                    return
+                }
+                deletePaths(left, at + 1, slot)
+            })
+        })
+}
+
+/// Removes secrets like ClearSecret and tells why they were not removed.
+fn RemoveSecret(key SecretKey, $done fn(Result<bool, String>) void) void {
+    const slot = keepReply(.Some(fn(result Result<Option<String>, String>) void capture($done) {
+        match result {
+            Ok(removed): done(.Ok(removed.IsSome()))
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    }))
+    search(key, fn(found Result<sinty.Variant, String>) void capture(slot) {
+        const answer = takenAnswer(found) else problem {
+            answerReply(slot, .Err(text.Copy(problem)))
+            return
+        }
+        deletePaths(pathsOf(answer.At(0)), 0, slot)
+    })
+}
+
+/// Removes the secrets stored under a key. done tells whether any was removed.
+fn ClearSecret(key SecretKey, $done fn(bool) void) void {
+    RemoveSecret(key, fn(result Result<bool, String>) void capture($done) {
+        match result {
+            Ok(removed): done(removed)
+            Err(problem): {
+                discard problem
+                done(false)
+            }
+        }
+    })
+}
+
+fn readProperties(path String, iface String, $done fn(Option<sinty.Variant>) void) void {
+    call(path, propertiesInterface(), "GetAll", sinty.VariantTuple1(sinty.VariantText(iface)),
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            discard problem
+            match reply {
+                Some(answer): done(.Some(answer.At(0)))
+                None: done(.None)
+            }
+        })
+}
+
+struct listWait {
+    left i32
+    collections col.Vec<SecretCollection>
+    items col.Vec<SecretItem>
+    collectionsDone Option<fn(Result<col.Vec<SecretCollection>, String>) void>
+    itemsDone Option<fn(Result<col.Vec<SecretItem>, String>) void>
+}
+
+struct listWaits {
+    next u64
+    entries col.Map<listWait>
+}
+
+@threadlocal
+var waits listWaits = listWaits { next = 0 entries = col.NewMap<listWait>() }
+
+fn addWait($entry listWait) String {
+    var pending Option<listWait> = .Some(entry)
+    waits.Edit(fn(&table listWaits) String capture(&pending) {
+        table.next += 1
+        const key = format.U64(table.next)
+        match replace pending with .None {
+            Some(held): table.entries.Set(key, $held)
+            None: {}
+        }
+        key
+    })
+}
+
+fn finishWait(key String) void {
+    const taken = waits.Edit(fn(&table listWaits) Option<listWait> capture(key) {
+            var done = false
+            discard table.entries.Edit(key, fn(&entry listWait) void capture(&done) {
+                entry.left -= 1
+                done = entry.left <= 0
+            })
+            if !done return .None
+            table.entries.Remove(key)
+        })
+    const entry = taken else { return }
+    var ready = entry
+    match replace ready.collectionsDone with .None {
+        Some(done): done(.Ok(replace ready.collections with col.NewVec<SecretCollection>()))
+        None: {}
+    }
+    match replace ready.itemsDone with .None {
+        Some(done): done(.Ok(replace ready.items with col.NewVec<SecretItem>()))
+        None: {}
+    }
+}
+
+/// Lists the collections of the keychain.
+fn ListSecretCollections($done fn(Result<col.Vec<SecretCollection>, String>) void) void {
+    call(servicePath(), propertiesInterface(), "Get",
+        sinty.VariantTuple2(sinty.VariantText(serviceInterface()), sinty.VariantText("Collections")),
+        fn(reply Option<sinty.Variant>, problem String) void capture(var $done) {
+            const answer = taken(reply) else {
+                done(.Err(sinty.StripRemoteError(problem)))
+                return
+            }
+            const paths = pathsOf(answer.At(0).Unboxed())
+            const following = replace done with fn(result Result<col.Vec<SecretCollection>, String>) void { discard result }
+            const key = addWait(listWait {
+                left = paths.Len() + 1 collections = col.NewVec<SecretCollection>() items = col.NewVec<SecretItem>()
+                collectionsDone = .Some(following) itemsDone = .None
+            })
+            var index = 0
+            while index < paths.Len() {
+                const path = paths.At(index)
+                const wait = text.Copy(key)
+                readProperties(paths.At(index), collectionInterface(), fn(found Option<sinty.Variant>) void capture($path, $wait) {
+                    match found {
+                        Some(properties): {
+                            const entry = SecretCollection {
+                                Path = text.Copy(path) Label = properties.LookupText("Label", "")
+                                Locked = properties.LookupBool("Locked", false)
+                            }
+                            waits.Edit(fn(&table listWaits) void capture(wait, entry) {
+                                discard table.entries.Edit(wait, fn(&held listWait) void capture(entry) {
+                                    held.collections.Push(entry.Clone())
+                                })
+                            })
+                        }
+                        None: {}
+                    }
+                    finishWait(wait)
+                })
+                index += 1
+            }
+            finishWait(key)
+        })
+}
+
+/// Lists the items stored under a key, unlocking them first; the key may leave attributes out.
+fn ListSecretItems(key SecretKey, $done fn(Result<col.Vec<SecretItem>, String>) void) void {
+    const wait = addWait(listWait {
+        left = 1 collections = col.NewVec<SecretCollection>() items = col.NewVec<SecretItem>()
+        collectionsDone = .None itemsDone = .Some(done)
+    })
+    search(key, fn(found Result<sinty.Variant, String>) void capture($wait) {
+        const answer = takenAnswer(found) else problem {
+            failItems(wait, problem)
+            return
+        }
+        const open = pathsOf(answer.At(0))
+        const locked = pathsOf(answer.At(1))
+        const held = text.Copy(wait)
+        if locked.Len() == 0 {
+            readItems(open, held)
+            return
+        }
+        var every = copyList(open)
+        var index = 0
+        while index < locked.Len() {
+            every.Append(locked.At(index))
+            index += 1
+        }
+        unlock(locked, fn(result Result<void, String>) void capture($every, $open, $held) {
+            match result {
+                Ok: readItems(every, held)
+                Err(problem): {
+                    discard problem
+                    readItems(open, held)
+                }
+            }
+        })
+    })
+}
+
+fn failItems(key String, problem String) void {
+    const taken = waits.Edit(fn(&table listWaits) Option<listWait> capture(key) { table.entries.Remove(key) })
+    const kept = taken else { return }
+    var entry = kept
+    const done = replace entry.itemsDone with .None else { return }
+    done(.Err(text.Copy(problem)))
+}
+
+fn readItems(paths texts.List, key String) void {
+    const count = paths.Len()
+    waits.Edit(fn(&table listWaits) void capture(key, count) {
+        discard table.entries.Edit(key, fn(&held listWait) void capture(count) { held.left += count })
+    })
+    var index = 0
+    while index < count {
+        const path = paths.At(index)
+        const wait = text.Copy(key)
+        readProperties(paths.At(index), itemInterface(), fn(found Option<sinty.Variant>) void capture($path, $wait) {
+            match found {
+                Some(properties): keepItem(path, properties, wait)
+                None: {}
+            }
+            finishWait(wait)
+        })
+        index += 1
+    }
+    finishWait(key)
+}
+
+fn keepItem(path String, properties sinty.Variant, key String) void {
+    var attributes = texts.NewList()
+    match properties.Lookup("Attributes") {
+        Some(table): {
+            var index = 0
+            while index < table.Len() {
+                const entry = table.At(index)
+                attributes.Append(entry.At(0).Text())
+                attributes.Append(entry.At(1).Text())
+                index += 1
+            }
+        }
+        None: {}
+    }
+    const item = SecretItem { Path = text.Copy(path) Label = properties.LookupText("Label", "") Attributes = attributes }
+    waits.Edit(fn(&table listWaits) void capture(key, item) {
+        discard table.entries.Edit(key, fn(&held listWait) void capture(item) { held.items.Push(item.Clone()) })
+    })
 }
