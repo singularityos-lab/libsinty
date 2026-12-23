@@ -1,0 +1,259 @@
+package sinty.services
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn screenCore() String { "dev.sinty.Core1" }
+
+fn screenCorePath() String { "/dev/sinty/Core1" }
+
+fn screenDevicePrefix() String { "nearby:" }
+
+fn screenFreshness() i64 { 60000000 }
+
+/// A screen that can show this one: a device nearby, or a television or projector of the network.
+struct ScreenTarget implements col.Cloner<ScreenTarget> {
+    Id String
+    Name String
+    IconName String
+    OnNetwork bool
+
+    /// Says what happens when the screen is chosen.
+    fn Description(self) String {
+        if self.OnNetwork { i18n.Tr("Shows the whole screen there") } else { i18n.Tr("Shows this desktop there after it accepts") }
+    }
+
+    fn Clone(self) ScreenTarget {
+        ScreenTarget {
+            Id = text.Copy(self.Id) Name = text.Copy(self.Name) IconName = text.Copy(self.IconName) OnNetwork = self.OnNetwork
+        }
+    }
+}
+
+struct screenTargetsState {
+    followed bool
+    started bool
+    searchedAt i64
+    searching bool
+    showing String
+    renderers col.Vec<ScreenTarget>
+    changed sinty.Handlers
+    failed sinty.HandlersOf<String>
+}
+
+@threadlocal
+var screenTargets screenTargetsState = screenTargetsState {
+    followed = false started = false searchedAt = 0 searching = false showing = ""
+    renderers = col.NewVec<ScreenTarget>() changed = sinty.NewHandlers() failed = sinty.NewHandlersOf<String>()
+}
+
+/// The screens this desktop can be shown on.
+struct ScreenTargets {
+    /// Tells whether the network is being searched now.
+    fn Searching(self) bool { screenTargets.With(fn(state screenTargetsState) bool { state.searching }) }
+
+    /// Returns the screen of the network that shows this one, or an empty text.
+    fn Showing(self) String { screenTargets.With(fn(state screenTargetsState) String { text.Copy(state.showing) }) }
+
+    /// Calls a handler when the screens or their state change.
+    fn OnChanged(self, $handler fn() void) void {
+        var pending Option<fn() void> = .Some(handler)
+        screenTargets.Edit(fn(&state screenTargetsState) void capture(&pending) {
+            const run = replace pending with .None else { return }
+            discard state.changed.Add($run)
+        })
+    }
+
+    /// Calls a handler with the reason when a screen could not be used.
+    fn OnFailed(self, $handler fn(String) void) void {
+        var pending Option<fn(String) void> = .Some(handler)
+        screenTargets.Edit(fn(&state screenTargetsState) void capture(&pending) {
+            const run = replace pending with .None else { return }
+            discard state.failed.Add($run)
+        })
+    }
+
+    /// Lists the devices that can show this desktop, then the screens of the network.
+    fn Targets(self) col.Vec<ScreenTarget> {
+        var result = col.NewVec<ScreenTarget>()
+        NearbyClientDefault().Devices().Each(fn(index i32, device NearbyDevice) void capture(&result) {
+            discard index
+            if !device.Usable() || !device.CanShowDesktopOn { return }
+            result.Push(ScreenTarget {
+                Id = screenDevicePrefix() + device.Id Name = text.Copy(device.Name) IconName = text.Copy(device.IconName) OnNetwork = false
+            })
+        })
+        screenTargets.With(fn(state screenTargetsState) void capture(&result) {
+            state.renderers.Each(fn(index i32, target ScreenTarget) void capture(&result) {
+                discard index
+                result.Push(target.Clone())
+            })
+        })
+        result
+    }
+
+    /// Tells whether a screen shows this one now.
+    fn IsShowing(self, target ScreenTarget) bool { target.OnNetwork && target.Id == self.Showing() }
+
+    /// Follows the service that finds the screens.
+    fn Start(self) void {
+        NearbyClientDefault().Start()
+        const first = screenTargets.Edit(fn(&state screenTargetsState) bool {
+            const fresh = !state.started
+            state.started = true
+            fresh
+        })
+        if !first { return }
+        const bus = sinty.SystemBus() else {
+            sit.Warning("", "screens: no system bus")
+            screenTargets.Edit(fn(&state screenTargetsState) void { state.started = false })
+            return
+        }
+        discard bus.Subscribe(screenCore(), "org.freedesktop.DBus.Properties", "PropertiesChanged", screenCorePath(), "",
+            fn(sender String, parameters sinty.Variant) void {
+                discard sender
+                discard parameters
+                ScreenTargetsDefault().refresh()
+            })
+        discard bus.Subscribe(screenCore(), screenCore(), "RendererFailed", screenCorePath(), "",
+            fn(sender String, parameters sinty.Variant) void {
+                discard sender
+                emitScreenFailure(parameters.At(0).Text())
+            })
+        self.refresh()
+    }
+
+    /// Looks for the screens of the network.
+    fn Search(self) void {
+        self.Start()
+        if self.Searching() { return }
+        const now = gio.GetMonotonicTime()
+        screenTargets.Edit(fn(&state screenTargetsState) void capture(now) { state.searchedAt = now })
+        callScreenCore("FindRenderers", sinty.VariantTuple0(), 10000, fn(problem String) void {
+            if problem != "" { sit.Warning("", "screens: " + problem) }
+        })
+    }
+
+    /// Looks for the screens again when the last search is more than a minute old.
+    fn SearchIfStale(self) void {
+        const searched = screenTargets.With(fn(state screenTargetsState) i64 { state.searchedAt })
+        if gio.GetMonotonicTime() - searched < screenFreshness() { return }
+        self.Search()
+    }
+
+    /// Shows this desktop on a screen.
+    fn Show(self, target ScreenTarget) void {
+        if !target.OnNetwork {
+            const id = texts.Slice(target.Id, text.ByteLen(screenDevicePrefix()), text.ByteLen(target.Id))
+            NearbyClientDefault().Simple("ShowDesktopOn", sinty.VariantTuple1(sinty.VariantText(id)), fn() void {})
+            return
+        }
+        self.Start()
+        callScreenCore("ShowOnRenderer", sinty.VariantTuple1(sinty.VariantText(target.Id)), 60000, fn(problem String) void {
+            if problem != "" { emitScreenFailure(plainBusError(problem)) }
+        })
+    }
+
+    /// Stops showing this desktop on a screen of the network.
+    fn Stop(self) void {
+        if !screenTargets.With(fn(state screenTargetsState) bool { state.started }) { return }
+        callScreenCore("StopRenderer", sinty.VariantTuple0(), 10000, fn(problem String) void {
+            if problem != "" { sit.Warning("", "screens: " + problem) }
+        })
+    }
+
+    fn refresh(self) void {
+        const bus = sinty.SystemBus() else { return }
+        bus.Call(screenCore(), screenCorePath(), "org.freedesktop.DBus.Properties", "GetAll",
+            sinty.VariantTuple1(sinty.VariantText(screenCore())), 5000, fn(reply Option<sinty.Variant>, problem String) void {
+                discard problem
+                match reply {
+                    Some(value): { if value.Is("(a{sv})") { keepScreens(value.At(0)) } }
+                    None: {}
+                }
+            })
+    }
+}
+
+/// Removes the name a remote error starts with, as g_dbus_error_strip_remote_error does.
+fn plainBusError(problem String) String {
+    const prefix = "GDBus.Error:"
+    if !text.StartsWith(problem, prefix) { return text.Copy(problem) }
+    const rest = texts.Slice(problem, text.ByteLen(prefix), text.ByteLen(problem))
+    const halves = texts.Cut(rest, ": ")
+    if halves.Found { text.Copy(halves.After) } else { rest }
+}
+
+fn callScreenCore(method String, parameters sinty.Variant, limit i32, $done fn(String) void) void {
+    const bus = sinty.SystemBus() else { return }
+    bus.Call(screenCore(), screenCorePath(), screenCore(), method, parameters, limit,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            match reply {
+                Some(value): {
+                    discard value
+                    done("")
+                }
+                None: done(problem)
+            }
+        })
+}
+
+fn keepScreens(all sinty.Variant) void {
+    const searching = all.LookupBool("Searching", false)
+    const showing = all.LookupText("RendererShowing", "")
+    var found = col.NewVec<ScreenTarget>()
+    match all.Lookup("Renderers") {
+        Some(list): {
+            var index = 0
+            while list.Is("a(ss)") && index < list.Len() {
+                const entry = list.At(index)
+                index += 1
+                found.Push(ScreenTarget {
+                    Id = entry.At(0).Text() Name = entry.At(1).Text() IconName = "video-display-symbolic" OnNetwork = true
+                })
+            }
+        }
+        None: {}
+    }
+    var pending Option<col.Vec<ScreenTarget>> = .Some(found)
+    screenTargets.Edit(fn(&state screenTargetsState) void capture(searching, showing, &pending) {
+        state.searching = searching
+        state.showing = text.Copy(showing)
+        const fresh = replace pending with .None else { return }
+        state.renderers = fresh
+    })
+    emitScreensChanged()
+}
+
+fn emitScreensChanged() void {
+    var batch = screenTargets.Edit(fn(&state screenTargetsState) sinty.HandlerBatch { state.changed.Take() })
+    batch.Call()
+}
+
+fn emitScreenFailure(reason String) void {
+    var batch = screenTargets.Edit(fn(&state screenTargetsState) sinty.HandlerBatchOf<String> { state.failed.Take() })
+    batch.Call(reason)
+}
+
+/// Returns the screens this desktop can be shown on.
+fn ScreenTargetsDefault() ScreenTargets {
+    const first = screenTargets.Edit(fn(&state screenTargetsState) bool {
+        const fresh = !state.followed
+        state.followed = true
+        fresh
+    })
+    if first {
+        const nearby = NearbyClientDefault()
+        nearby.OnChanged(fn() void { emitScreensChanged() })
+        nearby.OnDeviceChanged(fn(id String) void {
+            discard id
+            emitScreensChanged()
+        })
+    }
+    ScreenTargets {}
+}
