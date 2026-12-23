@@ -7,6 +7,8 @@ typedef struct {
     float *data;
     uint64_t length;
     atomic_uint shares;
+    uint64_t owner;
+    void (*release)(uint64_t);
 } floats;
 
 static floats *from_handle(uint64_t handle) {
@@ -42,8 +44,25 @@ void sinty_floats_free(uint64_t handle) {
     if (list == NULL || atomic_fetch_sub(&list->shares, 1) > 0) {
         return;
     }
-    free(list->data);
+    if (list->release != NULL) {
+        list->release(list->owner);
+    } else {
+        free(list->data);
+    }
     free(list);
+}
+
+uint64_t sinty_floats_lend(float *data, uint64_t length, uint64_t owner, void (*release)(uint64_t)) {
+    floats *list = calloc(1, sizeof(floats));
+    if (list == NULL) {
+        release(owner);
+        return 0;
+    }
+    list->data = data;
+    list->length = length;
+    list->owner = owner;
+    list->release = release;
+    return (uint64_t)(uintptr_t)list;
 }
 
 uint64_t sinty_floats_length(uint64_t handle) {

@@ -14,6 +14,8 @@ typedef struct {
         double *doubles;
         char *bytes;
     } at;
+    uint64_t owner;
+    void (*release)(uint64_t);
 } run;
 
 static run *of(uint64_t handle) {
@@ -47,6 +49,30 @@ uint64_t sinty_samples_new(uint32_t unit, uint64_t length) {
     return (uint64_t)(uintptr_t)list;
 }
 
+uint64_t sinty_samples_lend(void *data, uint32_t unit, uint64_t length, uint64_t owner, void (*release)(uint64_t)) {
+    run *list = calloc(1, sizeof *list);
+    if (list == NULL) {
+        abort();
+    }
+    list->owners = 1;
+    list->unit = unit;
+    list->length = length;
+    list->room = length;
+    list->at.bytes = data;
+    list->owner = owner;
+    list->release = release;
+    return (uint64_t)(uintptr_t)list;
+}
+
+static void give_back(run *list) {
+    if (list->release != NULL) {
+        list->release(list->owner);
+        list->release = NULL;
+    } else {
+        free(list->at.bytes);
+    }
+}
+
 uint64_t sinty_samples_retain(uint64_t handle) {
     if (handle != 0) {
         __atomic_add_fetch(&of(handle)->owners, 1, __ATOMIC_RELAXED);
@@ -60,7 +86,7 @@ void sinty_samples_release(uint64_t handle) {
     }
     run *list = of(handle);
     if (__atomic_sub_fetch(&list->owners, 1, __ATOMIC_ACQ_REL) == 0) {
-        free(list->at.bytes);
+        give_back(list);
         free(list);
     }
 }
@@ -97,9 +123,13 @@ void sinty_samples_resize(uint64_t handle, uint64_t length) {
     run *list = of(handle);
     if (length > list->room) {
         uint64_t room = list->room * 2 > length ? list->room * 2 : length;
-        char *bytes = realloc(list->at.bytes, room * list->unit);
+        char *bytes = list->release != NULL ? malloc(room * list->unit) : realloc(list->at.bytes, room * list->unit);
         if (bytes == NULL) {
             abort();
+        }
+        if (list->release != NULL) {
+            memcpy(bytes, list->at.bytes, list->length * list->unit);
+            give_back(list);
         }
         list->at.bytes = bytes;
         list->room = room;
