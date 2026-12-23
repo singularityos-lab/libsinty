@@ -1,0 +1,180 @@
+package sinty.cells
+
+import std.shared
+
+/// What a cell keeps until the last owner goes.
+struct slot<T> {
+    value Option<T>
+}
+
+struct identities {
+    last u64
+}
+
+@threadlocal
+var issued identities = identities { last = 0 }
+
+fn nextIdentity() u64 {
+    issued.Edit(fn(&state identities) u64 {
+        state.last += 1
+        state.last
+    })
+}
+
+/// A handle to something several owners share. Lists, maps and records are handles.
+contract Handle<T> {
+    /// Returns another owner of the same thing.
+    fn Clone(self) T
+
+    /// Tells whether both reach the same thing.
+    fn Same(self, other T) bool
+}
+
+/// Keeps a record that several owners read and change. Clones reach the same record, which is dropped with
+/// the last of them. The null cell holds nothing.
+struct Cell<T> {
+    id u64
+    inner Option<shared.Shared<fn(fn(&slot<T>) void) void>>
+    holders Option<shared.Shared<fn(i32) i32>>
+
+    /// Returns another owner of the same record.
+    fn Clone(self) Cell<T> {
+        discard tally(self.holders, 1)
+        Cell<T> { id = self.id inner = shareSlot<T>(self.inner) holders = shareTally(self.holders) }
+    }
+
+    /// Tells whether both reach the same record.
+    fn Same(self, other Cell<T>) bool { self.id == other.id }
+
+    /// Tells whether this cell holds nothing.
+    fn IsNull(self) bool { self.id == 0 }
+
+    /// Returns a number no other record of the thread has, or 0 for the null cell.
+    fn Id(self) u64 { self.id }
+
+    /// Reads the record. The visitor must not reach the same record again.
+    fn With(self, visit fn(T) void) void {
+        openSlot<T>(self.inner, fn(&held slot<T>) void capture(visit) {
+            visitHeld<T>(held.value, visit)
+        })
+    }
+
+    /// Changes the record. The visitor must not reach the same record again.
+    fn Edit(self, change fn(&T) void) void {
+        openSlot<T>(self.inner, fn(&held slot<T>) void capture(change) {
+            const taken = replace held.value with .None else { panic("record already dropped") }
+            var value = taken
+            change(&value)
+            held.value = .Some(value)
+        })
+    }
+
+    /// Returns a reference that does not keep the record.
+    fn Weak(self) Weak<T> {
+        Weak<T> { id = self.id inner = shareSlot<T>(self.inner) holders = shareTally(self.holders) }
+    }
+
+    fn drop(&self) void {
+        if self.id == 0 || tally(self.holders, -1) > 0 return
+        var gone Option<T> = .None
+        openSlot<T>(self.inner, fn(&held slot<T>) void capture(&gone) { gone = replace held.value with .None })
+    }
+}
+
+/// Reaches a record without keeping it.
+struct Weak<T> {
+    id u64
+    inner Option<shared.Shared<fn(fn(&slot<T>) void) void>>
+    holders Option<shared.Shared<fn(i32) i32>>
+
+    fn Clone(self) Weak<T> {
+        Weak<T> { id = self.id inner = shareSlot<T>(self.inner) holders = shareTally(self.holders) }
+    }
+
+    /// Returns an owner of the record, or the null cell when the record is gone.
+    fn Get(self) Cell<T> {
+        if tally(self.holders, 0) == 0 return NullCell<T>()
+        discard tally(self.holders, 1)
+        Cell<T> { id = self.id inner = shareSlot<T>(self.inner) holders = shareTally(self.holders) }
+    }
+}
+
+fn shareSlot<T>(inner Option<shared.Shared<fn(fn(&slot<T>) void) void>>) Option<shared.Shared<fn(fn(&slot<T>) void) void>> {
+    match inner {
+        Some(held): .Some(held.Clone())
+        None: .None
+    }
+}
+
+fn shareTally(holders Option<shared.Shared<fn(i32) i32>>) Option<shared.Shared<fn(i32) i32>> {
+    match holders {
+        Some(held): .Some(held.Clone())
+        None: .None
+    }
+}
+
+fn openSlot<T>(inner Option<shared.Shared<fn(fn(&slot<T>) void) void>>, use fn(&slot<T>) void) void {
+    match inner {
+        Some(held): {
+            held.With(fn(open fn(fn(&slot<T>) void) void) void capture(use) { open(use) })
+        }
+        None: { panic("null reference") }
+    }
+}
+
+fn visitHeld<T>(held Option<T>, visit fn(T) void) void {
+    match held {
+        Some(value): { visit(value) }
+        None: { panic("record already dropped") }
+    }
+}
+
+fn tally(holders Option<shared.Shared<fn(i32) i32>>, change i32) i32 {
+    var total i32 = 0
+    match holders {
+        Some(held): {
+            held.With(fn(count fn(i32) i32) void capture(change, &total) { total = count(change) })
+        }
+        None: {}
+    }
+    total
+}
+
+/// Puts a value in a new cell.
+fn NewCell<T>($value T) Cell<T> {
+    const first = slot<T> { value = .Some(value) }
+    const open = fn(visit fn(&slot<T>) void) void capture(var $first) { visit(&first) }
+    const start = identities { last = 1 }
+    const count = fn(change i32) i32 capture(var start) {
+        if change > 0 { start.last += 1 }
+        if change < 0 { start.last -= 1 }
+        narrow(start.last)
+    }
+    Cell<T> {
+        id = nextIdentity()
+        inner = .Some(shared.New<fn(fn(&slot<T>) void) void>($open))
+        holders = .Some(shared.New<fn(i32) i32>($count))
+    }
+}
+
+/// Returns the cell that holds nothing.
+fn NullCell<T>() Cell<T> { Cell<T> { id = 0 inner = .None holders = .None } }
+
+/// Returns the weak reference to nothing.
+fn NullWeak<T>() Weak<T> { Weak<T> { id = 0 inner = .None holders = .None } }
+
+/// Computes a value from the record.
+fn Read<T, R>(cell Cell<T>, compute fn(T) R) R {
+    var result Option<R> = .None
+    cell.With(fn(value T) void capture(compute, &result) { result = .Some(compute(value)) })
+    const computed = replace result with .None else { panic("no value") }
+    computed
+}
+
+/// Changes the record and returns what the change computes.
+fn Change<T, R>(cell Cell<T>, change fn(&T) R) R {
+    var result Option<R> = .None
+    cell.Edit(fn(&value T) void capture(change, &result) { result = .Some(change(&value)) })
+    const computed = replace result with .None else { panic("no value") }
+    computed
+}
