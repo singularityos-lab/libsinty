@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <foundation/runtime.h>
 #include <stdint.h>
 #include <stdlib.h>

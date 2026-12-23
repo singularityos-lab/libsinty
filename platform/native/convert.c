@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <foundation/runtime.h>
 #include <iconv.h>
