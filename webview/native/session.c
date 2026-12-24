@@ -115,7 +115,7 @@ void sinty_web_memory(uint32_t limit, double conservative, double strict, double
     web.webkit_memory_pressure_settings_set_kill_threshold(settings, kill);
     web.webkit_memory_pressure_settings_set_strict_threshold(settings, strict);
     web.webkit_memory_pressure_settings_set_conservative_threshold(settings, conservative);
-    web.webkit_memory_pressure_settings_set_poll_interval(settings, poll);
+    if (poll > 0) web.webkit_memory_pressure_settings_set_poll_interval(settings, poll);
     if (network) web.webkit_network_session_set_memory_pressure_settings(settings);
     web.webkit_memory_pressure_settings_free(settings);
 }
@@ -152,7 +152,7 @@ uint64_t sinty_web_context_new(uint32_t limit, double conservative, double stric
         web.webkit_memory_pressure_settings_set_kill_threshold(settings, kill);
         web.webkit_memory_pressure_settings_set_strict_threshold(settings, strict);
         web.webkit_memory_pressure_settings_set_conservative_threshold(settings, conservative);
-        web.webkit_memory_pressure_settings_set_poll_interval(settings, poll);
+        if (poll > 0) web.webkit_memory_pressure_settings_set_poll_interval(settings, poll);
     }
     context = web.g_object_new(web.webkit_web_context_get_type(), "time-zone-override", time_zone, settings != NULL ? "memory-pressure-settings" : NULL,
                                settings, NULL);
