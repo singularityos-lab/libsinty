@@ -1,6 +1,7 @@
 package sinty.markup
 
 import sinty
+import sinty.cells
 import sinty.collections as col
 import sinty.i18n
 import sinty.numeric as num
@@ -10,69 +11,547 @@ import std.format
 import std.text
 import texts
 
-fn paletteText() String {
-    "#e01b24 #ff7800 #f6d32d #33d17a #3584e4 #9141ac #000000 #ffffff"
-}
-
 fn paletteAt(index i32) String {
-    texts.Split(paletteText(), 32).At(index)
+    texts.Split("#e01b24 #ff7800 #f6d32d #33d17a #3584e4 #9141ac #000000 #ffffff", 32).At(index)
 }
 
 fn colorName(index i32) String {
-    const names = texts.Split(
-        "Red Orange Yellow Green Blue Purple Black White",
-        32
-    )
-    i18n.Tr(names.At(index))
+    i18n.Tr(texts.Split("Red Orange Yellow Green Blue Purple Black White", 32).At(index))
 }
 
-fn toolOffset() u64 {
-    CanvasCodeCount()
+/// Returns the position of a colour in the palette, 0 for any other colour.
+fn paletteIndex(color sinty.Color) i32 {
+    const spec = "#" + roundedByte(color.Red) + roundedByte(color.Green) + roundedByte(color.Blue)
+    var index = 0
+    while index < 8 {
+        if paletteAt(index) == spec return index
+        index += 1
+    }
+    0
 }
 
-fn colorOffset() u64 {
-    toolOffset() + 10
+fn roundedByte(value f64) String { hexByte(num.Round(value * 255.0) / 255.0 + 0.0001) }
+
+struct editorData {
+    buttons col.Vec<sit.ToggleButton>
+    entry Option<sit.Entry>
+    editing i32
+    restored u64
+    place Bounds
+    syncing bool
+    signature String
 }
 
-fn sizeOffset() u64 {
-    colorOffset() + 8
+/// Edits a markup document: the canvas, the floating toolbar with tools, colours, sizes and history, and Live Text over the image.
+struct MarkupEditor {
+    /// The widget to put in the window.
+    Root sit.Box
+    /// The canvas the marks are drawn on.
+    Canvas MarkupCanvas
+    /// Selects text in the image.
+    LiveText ocr.SharedLiveText
+    /// Tells what was copied, in words to show.
+    Copied cells.Signal<String>
+    overlay sit.Overlay
+    undo sit.Button
+    redo sit.Button
+    swatch sit.Box
+    popover sit.Popover
+    redactRow sit.Box
+    cell cells.Cell<editorData>
+
+    fn Clone(self) MarkupEditor {
+        MarkupEditor {
+            Root = self.Root
+            Canvas = self.Canvas.Clone()
+            LiveText = self.LiveText.Clone()
+            Copied = self.Copied.Clone()
+            overlay = self.overlay
+            undo = self.undo
+            redo = self.redo
+            swatch = self.swatch
+            popover = self.popover
+            redactRow = self.redactRow
+            cell = self.cell.Clone()
+        }
+    }
+
+    fn syncHistory(self) void {
+        self.undo.SetSensitive(self.Canvas.CanUndo())
+        self.redo.SetSensitive(self.Canvas.CanRedo())
+    }
+
+    fn refreshLiveText(self) void {
+        const key = self.Canvas.ReadText(redactionKey)
+        const known = cells.Read<editorData, bool>(self.cell, fn(data editorData) bool capture(key) { data.signature == key })
+        if known return
+        self.cell.Edit(fn(&data editorData) void capture(key) { data.signature = text.Copy(key) })
+        self.LiveText.SetTexture(self.Canvas.SourceTexture())
+    }
+
+    fn syncing(self) bool { cells.Read<editorData, bool>(self.cell, fn(data editorData) bool { data.syncing }) }
+
+    fn setSyncing(self, active bool) void { self.cell.Edit(fn(&data editorData) void capture(active) { data.syncing = active }) }
+
+    fn button(self, index i32) Option<sit.ToggleButton> {
+        cells.Read<editorData, Option<sit.ToggleButton>>(self.cell, fn(data editorData) Option<sit.ToggleButton> capture(index) {
+            if index < 0 || index >= data.buttons.Len() return .None
+            var found Option<sit.ToggleButton> = .None
+            data.buttons.Each(fn(at i32, button sit.ToggleButton) void capture(index, &found) {
+                if at == index { found = .Some(button) }
+            })
+            found
+        })
+    }
+
+    fn markTool(self, selected i32) void {
+        self.setSyncing(true)
+        var index = 0
+        while index < 10 {
+            match self.button(index) {
+                Some(found): found.SetActive(index == selected)
+                None: {}
+            }
+            index += 1
+        }
+        self.setSyncing(false)
+    }
+
+    fn toolToggled(self, index i32) void {
+        if self.syncing() return
+        const button = self.button(index) else { return }
+        if button.GetActive() {
+            self.SetTool(toolAt(index))
+            return
+        }
+        if toolIndex(self.Canvas.Tool()) != index return
+        self.setSyncing(true)
+        button.SetActive(true)
+        self.setSyncing(false)
+    }
+
+    /// Switches tool and shows it as pressed in the toolbar.
+    fn SetTool(self, tool Tool) void {
+        self.CommitText()
+        if self.LiveText.Active() && !toolIs(tool, .Select) { self.LiveText.SetActive(false) }
+        self.Canvas.SetTool(tool)
+        self.markTool(toolIndex(tool))
+        self.redactRow.SetVisible(toolIndex(tool) == 8)
+    }
+
+    fn updateSwatch(self) void {
+        var index = 0
+        while index < 8 {
+            self.swatch.RemoveCssClass(colorClass(index))
+            index += 1
+        }
+        self.swatch.AddCssClass(colorClass(paletteIndex(self.Canvas.Color())))
+    }
+
+    fn liveToggled(self) void {
+        const active = self.LiveText.Active()
+        if active && !toolIs(self.Canvas.Tool(), .Select) { self.SetTool(.Select) }
+        self.Canvas.Widget.SetCanTarget(!active)
+    }
+
+    fn typing(self) bool { cells.Read<editorData, bool>(self.cell, fn(data editorData) bool { data.entry.IsSome() }) }
+
+    fn keyPressed(self, value u32, state u32) bool {
+        if self.typing() return false
+        const control = (state & 4) != 0
+        const shift = (state & 1) != 0
+        if control && (value == 122 || value == 90) {
+            discard if shift { self.Canvas.Redo() } else { self.Canvas.Undo() }
+            return true
+        }
+        if control && (value == 121 || value == 89) {
+            discard self.Canvas.Redo()
+            return true
+        }
+        if control || (state & 8) != 0 || self.LiveText.Active() return false
+        if value == 65535 || value == 65288 {
+            self.Canvas.DeleteSelected()
+            return true
+        }
+        const index = toolForKey(value)
+        if index < 0 return false
+        self.SetTool(toolAt(index))
+        true
+    }
+
+    fn beginText(self, asked TextRequest) void {
+        self.CommitText()
+        var place = at(asked.X, asked.Y - (12.0 + self.Canvas.Stroke() * 3.0) / 2.0)
+        var typed = ""
+        match self.Canvas.ItemAtIndex(asked.Index) {
+            Some(item): {
+                place = at(item.X, item.Y)
+                typed = text.Copy(item.Text)
+            }
+            None: {}
+        }
+        const shown = self.Canvas.ToView(place.X, place.Y)
+        const entry = self.textEntry()
+        entry.SetMarginStart(num.MaxInt(0, num.Int(shown.X) - 6))
+        entry.SetMarginTop(num.MaxInt(0, num.Int(shown.Y) - 6))
+        if asked.Index >= 0 { entry.SetText(typed) }
+        const restored = self.Canvas.Restored()
+        self.cell.Edit(fn(&data editorData) void capture(place, asked, restored, entry) {
+            data.place = place
+            data.editing = asked.Index
+            data.restored = restored
+            data.entry = .Some(entry)
+        })
+        self.overlay.AddOverlay(entry)
+        discard entry.GrabFocus()
+    }
+
+    fn textEntry(self) sit.Entry {
+        const entry = sit.NewEntry()
+        entry.AddCssClass("markup-text-entry")
+        entry.SetPlaceholderText(i18n.Tr("Type text"))
+        entry.SetWidthChars(16)
+        entry.SetHalign(.Start)
+        entry.SetValign(.Start)
+        const activated = self.Clone()
+        discard entry.OnActivate(fn() void capture($activated) { activated.CommitText() })
+        const keys = sit.NewEventControllerKey()
+        const escaped = self.Clone()
+        discard keys.OnKeyPressed(fn(value u32, code u32, state u32) bool capture($escaped) {
+            discard code
+            discard state
+            if value != 65307 return false
+            escaped.cancelText()
+            true
+        })
+        entry.AddController(keys)
+        const focus = sit.NewEventControllerFocus()
+        const left = self.Clone()
+        discard focus.OnLeave(fn() void capture($left) {
+            const later = left.Clone()
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($later) {
+                later.CommitText()
+                false
+            })
+        })
+        entry.AddController(focus)
+        entry
+    }
+
+    fn takeEntry(self) Option<sit.Entry> {
+        var found Option<sit.Entry> = .None
+        self.cell.Edit(fn(&data editorData) void capture(&found) { found = replace data.entry with .None })
+        found
+    }
+
+    fn cancelText(self) void {
+        const entry = self.takeEntry() else { return }
+        self.overlay.RemoveOverlay(entry)
+        discard self.Canvas.Widget.GrabFocus()
+    }
+
+    /// Places the text being typed, if any.
+    fn CommitText(self) void {
+        const entry = self.takeEntry() else { return }
+        const value = texts.Trim(entry.GetText())
+        self.overlay.RemoveOverlay(entry)
+        var place = at(0.0, 0.0)
+        var index = -1
+        var current = true
+        const restored = self.Canvas.Restored()
+        self.cell.Edit(fn(&data editorData) void capture(&place, &index, &current, restored) {
+            place = data.place
+            index = data.editing
+            current = data.restored == restored
+            data.editing = -1
+        })
+        if index >= 0 && current { self.changeText(index, value) }
+        if index < 0 && value != "" {
+            const color = self.Canvas.Color()
+            const stroke = self.Canvas.Stroke()
+            self.Canvas.EditDocument(fn(&document Document) void capture(color, stroke, place, value) {
+                document.Add(NewText(color, stroke, place, value))
+            })
+        }
+        discard self.Canvas.Widget.GrabFocus()
+    }
+
+    fn changeText(self, index i32, value String) void {
+        if value == "" {
+            self.Canvas.RemoveItem(index)
+            return
+        }
+        const item = self.Canvas.ItemAtIndex(index) else { return }
+        if item.Text == value return
+        self.Canvas.EditDocument(fn(&document Document) void capture(index, value) {
+            document.Checkpoint()
+            var edited = col.At(document.Items, index)
+            edited.Text = text.Copy(value)
+            document.Replace(index, $edited)
+        })
+    }
+
+    /// Copies the selected Live Text, or else the marked up image.
+    fn CopyImage(self) bool {
+        self.CommitText()
+        if self.LiveText.Active() && self.LiveText.CopySelection() return true
+        const texture = self.Canvas.Texture() else { return true }
+        self.Root.GetClipboard().SetTexture(texture)
+        self.Copied.Emit(i18n.Tr("Image copied"))
+        true
+    }
+
+    fn connect(self) void {
+        const changed = self.Clone()
+        discard self.Canvas.DocumentChanged.Connect(fn() void capture($changed) {
+            changed.syncHistory()
+            changed.refreshLiveText()
+        })
+        const asked = self.Clone()
+        discard self.Canvas.TextRequested.Connect(fn(request TextRequest) void capture($asked) { asked.beginText(request) })
+        const colored = self.Clone()
+        discard self.Canvas.ColorChanged.Connect(fn() void capture($colored) { colored.updateSwatch() })
+        const shown = self.LiveText.Shown()
+        discard self.Canvas.GeometryChanged.Connect(fn() void capture(shown) { shown.QueueDraw() })
+        const placing = self.Canvas.Clone()
+        self.LiveText.SetPlace(fn() Option<ocr.LivePlace> capture($placing) {
+            const geometry = placing.Geometry()
+            if !geometry.Shown return .None
+            .Some(ocr.LivePlace { X = geometry.X Y = geometry.Y Scale = geometry.Scale })
+        })
+        const live = self.Clone()
+        discard self.LiveText.Toggle().OnToggled(fn() void capture($live) { live.liveToggled() })
+        const undoing = self.Canvas.Clone()
+        discard self.undo.OnClicked(fn() void capture($undoing) { discard undoing.Undo() })
+        const redoing = self.Canvas.Clone()
+        discard self.redo.OnClicked(fn() void capture($redoing) { discard redoing.Redo() })
+        const keys = sit.NewEventControllerKey()
+        keys.SetPropagationPhase(.Bubble)
+        const pressed = self.Clone()
+        discard keys.OnKeyPressed(fn(value u32, code u32, state u32) bool capture($pressed) {
+            discard code
+            pressed.keyPressed(value, state)
+        })
+        self.Root.AddController(keys)
+    }
 }
 
-fn pixelateOffset() u64 {
-    sizeOffset() + 3
+fn redactionKey(document Document) String {
+    var key = ""
+    document.Items.Each(fn(index i32, item MarkupItem) void capture(&key) {
+        discard index
+        if !item.IsRedaction() return
+        const style = match item.Style {
+            Pixelate: "0"
+            Blur: "1"
+        }
+        key += format.I32(num.Int(item.X)) + "," + format.I32(num.Int(item.Y)) + "," + format.I32(num.Int(item.Width)) + "," +
+            format.I32(num.Int(item.Height)) + "," + style + ";"
+    })
+    key
 }
 
-fn blurOffset() u64 {
-    pixelateOffset() + 1
+fn toolButton(index i32) sit.ToggleButton {
+    const button = sit.NewToggleButton()
+    button.SetIconName(toolIcon(index))
+    button.SetTooltipText(toolTip(index))
+    button.AddCssClass("flat")
+    button.AddCssClass("markup-tool")
+    button
 }
 
-fn undoOffset() u64 {
-    blurOffset() + 1
+fn colorRow(canvas MarkupCanvas, popover sit.Popover) sit.Box {
+    const row = sit.NewBox(.Horizontal, 6)
+    var index = 0
+    while index < 8 {
+        const color = sinty.ParseColor(paletteAt(index)) else { sinty.Rgba(0.0, 0.0, 0.0, 1.0) }
+        const swatch = sit.NewButton()
+        swatch.AddCssClass("markup-color")
+        swatch.SetTooltipText(colorName(index))
+        const dot = sit.NewBox(.Horizontal, 0)
+        dot.AddCssClass("markup-color-dot")
+        dot.AddCssClass(colorClass(index))
+        swatch.SetChild(dot)
+        const chosen = canvas.Clone()
+        discard swatch.OnClicked(fn() void capture($chosen, color, popover) {
+            chosen.SetColor(color)
+            popover.Popdown()
+        })
+        row.Append(swatch)
+        index += 1
+    }
+    row
 }
 
-fn redoOffset() u64 {
-    undoOffset() + 1
+fn choicesRow() sit.Box {
+    const row = sit.NewBox(.Horizontal, 6)
+    row.AddCssClass("markup-choices")
+    row.SetHalign(.Center)
+    row
 }
 
-fn liveOffset() u64 {
-    redoOffset() + 1
+fn sizeButton(canvas MarkupCanvas, index i32, id String, name String) sit.ToggleButton {
+    const button = sit.NewToggleButton()
+    button.AddCssClass("markup-choice")
+    button.SetTooltipText(name)
+    const dot = sit.NewBox(.Horizontal, 0)
+    dot.AddCssClass("markup-size-" + id)
+    dot.SetHalign(.Center)
+    dot.SetValign(.Center)
+    button.SetChild(dot)
+    const stroke = strokeAt(index)
+    button.SetActive(stroke == canvas.Stroke())
+    const chosen = canvas.Clone()
+    discard button.OnToggled(fn() void capture($chosen, button, stroke) {
+        if button.GetActive() { chosen.SetStroke(stroke) }
+    })
+    button
 }
 
-fn keyOffset() u64 {
-    liveOffset() + 1
+fn sizeRow(canvas MarkupCanvas) sit.Box {
+    const row = choicesRow()
+    const thin = sizeButton(canvas, 0, "s", i18n.Tr("Thin"))
+    const medium = sizeButton(canvas, 1, "m", i18n.Tr("Medium"))
+    medium.SetGroup(thin)
+    const thick = sizeButton(canvas, 2, "l", i18n.Tr("Thick"))
+    thick.SetGroup(thin)
+    row.Append(thin)
+    row.Append(medium)
+    row.Append(thick)
+    row
 }
 
-fn commitOffset() u64 {
-    keyOffset() + 1
+fn styleButton(canvas MarkupCanvas, label String, style RedactStyle) sit.ToggleButton {
+    const button = sit.NewToggleButtonWithLabel(label)
+    button.AddCssClass("markup-choice")
+    const chosen = canvas.Clone()
+    discard button.OnToggled(fn() void capture($chosen, button, style) {
+        if button.GetActive() { chosen.SetRedaction(style) }
+    })
+    button
 }
 
-fn cancelOffset() u64 {
-    commitOffset() + 1
+fn redactChoices(canvas MarkupCanvas) sit.Box {
+    const row = choicesRow()
+    const pixelate = styleButton(canvas, i18n.Tr("Pixelate"), .Pixelate)
+    pixelate.SetActive(true)
+    const blur = styleButton(canvas, i18n.Tr("Blur"), .Blur)
+    blur.SetGroup(pixelate)
+    row.Append(pixelate)
+    row.Append(blur)
+    row
 }
 
-// How many message codes an editor uses, starting at its base code.
-fn EditorCodeCount() u64 {
-    cancelOffset() + 1
+fn stylePopover(canvas MarkupCanvas, redact sit.Box) sit.Popover {
+    const popover = sit.NewPopover()
+    popover.SetHasArrow(false)
+    popover.SetPosition(.Top)
+    popover.AddCssClass("markup-style-popover")
+    const column = sit.NewBox(.Vertical, 12)
+    column.SetMarginTop(12)
+    column.SetMarginBottom(12)
+    column.SetMarginStart(12)
+    column.SetMarginEnd(12)
+    column.Append(colorRow(canvas, popover))
+    column.Append(sizeRow(canvas))
+    column.Append(redact)
+    popover.SetChild(column)
+    popover
+}
+
+/// Makes an editor for a document.
+fn NewMarkupEditor($document Document) MarkupEditor {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("markup-editor")
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const overlay = sit.NewOverlay()
+    overlay.SetHexpand(true)
+    overlay.SetVexpand(true)
+    root.Append(overlay)
+    const canvas = NewMarkupCanvas()
+    canvas.SetInsets(44.0, 64.0)
+    overlay.SetChild(canvas.Widget)
+    const live = ocr.NewSharedLiveText()
+    overlay.AddOverlay(live.Shown())
+    live.Bar().SetValign(.End)
+    live.Bar().SetMarginBottom(72)
+    overlay.AddOverlay(live.Bar())
+    const toolbar = sit.NewBox(.Horizontal, 2)
+    toolbar.AddCssClass("markup-toolbar")
+    toolbar.SetHalign(.Center)
+    toolbar.SetValign(.End)
+    toolbar.SetMarginBottom(16)
+    overlay.AddOverlay(toolbar)
+    var buttons = col.NewVec<sit.ToggleButton>()
+    var index = 0
+    while index < 10 {
+        const button = toolButton(index)
+        toolbar.Append(button)
+        buttons.Push(button)
+        if index == 0 || index == 9 { separator(toolbar) }
+        index += 1
+    }
+    const style = sit.NewButton()
+    style.AddCssClass("flat")
+    style.AddCssClass("markup-style-button")
+    style.SetTooltipText(i18n.Tr("Color and Size"))
+    const swatch = sit.NewBox(.Horizontal, 0)
+    swatch.AddCssClass("markup-swatch")
+    swatch.SetValign(.Center)
+    swatch.SetHalign(.Center)
+    style.SetChild(swatch)
+    const redact = redactChoices(canvas)
+    const popover = stylePopover(canvas, redact)
+    popover.SetParent(style)
+    discard style.OnClicked(fn() void capture(popover) { popover.Popup() })
+    toolbar.Append(style)
+    separator(toolbar)
+    const undo = iconButton("edit-undo-symbolic", i18n.Tr("Undo (Ctrl+Z)"))
+    const redo = iconButton("edit-redo-symbolic", i18n.Tr("Redo (Shift+Ctrl+Z)"))
+    toolbar.Append(undo)
+    toolbar.Append(redo)
+    separator(toolbar)
+    live.Toggle().SetTooltipText(i18n.Tr("Live Text: select text in the image"))
+    toolbar.Append(live.Toggle())
+    const editor = MarkupEditor {
+        Root = root
+        Canvas = canvas
+        LiveText = live
+        Copied = cells.NewSignal<String>()
+        overlay = overlay
+        undo = undo
+        redo = redo
+        swatch = swatch
+        popover = popover
+        redactRow = redact
+        cell = cells.NewCell<editorData>(editorData {
+            buttons = $buttons
+            entry = .None
+            editing = -1
+            restored = 0
+            place = at(0.0, 0.0)
+            syncing = false
+            signature = ""
+        })
+    }
+    index = 0
+    while index < 10 {
+        const tool = index + 0
+        const owner = editor.Clone()
+        match editor.button(tool) {
+            Some(found): { discard found.OnToggled(fn() void capture($owner, tool) { owner.toolToggled(tool) }) }
+            None: {}
+        }
+        index += 1
+    }
+    editor.connect()
+    editor.SetTool(.Arrow)
+    editor.updateSwatch()
+    editor.Canvas.SetDocument(.Some(document))
+    editor.syncHistory()
+    editor.LiveText.SetTexture(editor.Canvas.SourceTexture())
+    editor
 }
 
 fn toolAt(index i32) Tool {
@@ -92,16 +571,6 @@ fn toolAt(index i32) Tool {
         return .Select
     }
     order[slot]
-}
-
-fn editingText(entry Option<sit.Entry>) bool {
-    match entry {
-        Some(found): {
-            discard found
-            true
-        }
-        None: false
-    }
 }
 
 fn toolIndex(tool Tool) i32 {
@@ -161,7 +630,7 @@ fn toolForKey(value u32) i32 {
         }
         index += 1
     }
-    - 1
+    -1
 }
 
 fn strokeAt(index i32) f64 {
@@ -170,372 +639,8 @@ fn strokeAt(index i32) f64 {
     8.0
 }
 
-// Edits a markup document: the canvas, the floating toolbar with tools,
-// colours, sizes and history, and Live Text over the image.
-//
-// The window owns the editor and passes it every message whose code is
-// between the base code and the base code plus EditorCodeCount.
-struct MarkupEditor {
-    // The widget to put in the window.
-    Root sit.Overlay
-    input String
-    // The canvas the marks are drawn on.
-    Canvas MarkupCanvas
-    // Selects text in the image.
-    LiveText ocr.LiveTextView
-    // Turns Live Text on and shows what it found.
-    LiveBar ocr.LiveTextBar
-    tools col.Vec<sit.ToggleButton>
-    undo sit.Button
-    redo sit.Button
-    swatch sit.Box
-    popover sit.Popover
-    redactRow sit.Box
-    entry Option<sit.Entry>
-    textPlace Bounds
-    textIndex i32
-    syncing bool
-    recognizer ocr.Recognizer
-    emitter sinty.Emitter
-    base u64
-
-    // Handles a message posted by the editor or its canvas; reports
-    // whether it belonged to the editor.
-    fn Handle(&self, code u64) bool {
-        if code < self.base || code >= self.base + EditorCodeCount() {
-            return false
-        }
-        const offset = code - self.base
-        if offset < toolOffset() {
-            const change = self.Canvas.Handle(code)
-            self.afterCanvas(change)
-            return true
-        }
-        self.handleControl(offset)
-        self.syncHistory()
-        true
-    }
-
-    fn handleControl(&self, offset u64) void {
-        if offset < colorOffset() {
-            const tool = i32.From(offset - toolOffset()) else {
-                return
-            }
-            self.toolToggled(tool)
-            return
-        }
-        if offset < sizeOffset() {
-            const color = i32.From(offset - colorOffset()) else {
-                return
-            }
-            self.pickColor(color)
-            return
-        }
-        if offset < pixelateOffset() {
-            const step = i32.From(offset - sizeOffset()) else {
-                return
-            }
-            self.Canvas.SetStroke(strokeAt(step))
-            return
-        }
-        self.handleAction(offset)
-    }
-
-    fn handleAction(&self, offset u64) void {
-        if offset == pixelateOffset() {
-            self.Canvas.Redaction = .Pixelate
-            return
-        }
-        if offset == blurOffset() {
-            self.Canvas.Redaction = .Blur
-            return
-        }
-        if offset == undoOffset() {
-            self.Undo()
-            return
-        }
-        if offset == redoOffset() {
-            self.Redo()
-            return
-        }
-        self.handleTextAction(offset)
-    }
-
-    fn handleTextAction(&self, offset u64) void {
-        if offset == liveOffset() {
-            self.liveToggled()
-        }
-        if offset == keyOffset() {
-            self.keyPressed()
-        }
-        if offset == commitOffset() {
-            self.CommitText()
-        }
-        if offset == cancelOffset() {
-            self.cancelText()
-        }
-    }
-
-    fn afterCanvas(&self, change CanvasChange) void {
-        if change.TextRequested {
-            self.beginText(change.TextPlace, change.TextIndex)
-        }
-        if change.Document {
-            self.refreshLiveText()
-        }
-        self.syncHistory()
-    }
-
-    // Undoes the last change.
-    fn Undo(&self) void {
-        discard self.Canvas.UndoChange()
-        self.Canvas.Selected = -1
-        self.Canvas.Present()
-        self.refreshLiveText()
-    }
-
-    // Redoes the last undone change.
-    fn Redo(&self) void {
-        discard self.Canvas.RedoChange()
-        self.Canvas.Selected = -1
-        self.Canvas.Present()
-        self.refreshLiveText()
-    }
-
-    fn syncHistory(self) void {
-        self.undo.SetSensitive(self.Canvas.CanUndo())
-        self.redo.SetSensitive(self.Canvas.CanRedo())
-    }
-
-    fn toolToggled(&self, index i32) void {
-        if self.syncing return
-        if index < 0 || index >= self.tools.Len() return
-        const button = self.tools.Take(index)
-        const active = button.GetActive()
-        self.tools.Put(index, $button)
-        if active {
-            self.SetTool(toolAt(index))
-            return
-        }
-        if toolIndex(self.Canvas.Tool) == index {
-            self.syncing = true
-            self.markTool(index)
-            self.syncing = false
-        }
-    }
-
-    // Switches tool and shows it as pressed in the toolbar.
-    fn SetTool(&self, tool Tool) void {
-        self.CommitText()
-        const selecting = toolIs(tool, .Select)
-        if self.LiveBar.Active() && !selecting {
-            self.LiveBar.SetActive(false)
-        }
-        self.Canvas.SetTool(tool)
-        self.syncing = true
-        self.markTool(toolIndex(tool))
-        self.syncing = false
-        self.redactRow.SetVisible(toolIndex(tool) == 8)
-    }
-
-    fn pickColor(&self, index i32) void {
-        const color = match sinty.ParseColor(paletteAt(index)) {
-            Some(found): found
-            None: { return }
-        }
-        self.Canvas.SetColor(color)
-        self.showSwatch(index)
-        self.popover.Popdown()
-    }
-
-    fn showSwatch(self, chosen i32) void {
-        var index = 0
-        while index < 8 {
-            self.swatch.RemoveCssClass(colorClass(index))
-            index += 1
-        }
-        self.swatch.AddCssClass(colorClass(chosen))
-    }
-
-    fn liveToggled(&self) void {
-        const active = self.LiveBar.Active()
-        if active && !toolIs(self.Canvas.Tool, .Select) {
-            self.SetTool(.Select)
-        }
-        self.Canvas.Widget.SetCanTarget(!active)
-        self.LiveText.Widget.SetVisible(active)
-        if active {
-            self.recognize()
-        }
-    }
-
-    fn refreshLiveText(&self) void {
-        if self.LiveBar.Active() {
-            self.recognize()
-        }
-    }
-
-    fn recognize(&self) void {
-        if !self.recognizer.Available() {
-            self.LiveBar.ShowUnavailable(self.recognizer.InstallHint())
-            return
-        }
-        self.LiveBar.ShowBusy()
-        const texture = match self.Canvas.SourceTexture() {
-            Some(found): found
-            None: { return }
-        }
-        const found = self.recognizer.RecognizeTexture(texture)
-        match found {
-            Ok(result): {
-                self.LiveText.SetResult(.Some(result))
-                self.placeLiveText()
-                self.LiveBar.ShowResult(self.LiveText)
-            }
-            Err(problem): self.LiveBar.ShowFailed(problem.Message)
-        }
-    }
-
-    fn markTool(&self, selected i32) void {
-        var index = 0
-        while index < self.tools.Len() {
-            const button = self.tools.Take(index)
-            button.SetActive(index == selected)
-            self.tools.Put(index, $button)
-            index += 1
-        }
-    }
-
-    fn placeLiveText(self) void {
-        const geometry = self.Canvas.Geometry()
-        self.LiveText.SetGeometry(geometry.X, geometry.Y, geometry.Scale)
-    }
-
-    fn keyPressed(&self) void {
-        if editingText(self.entry) return
-        const input = inputRead(self.input)
-        const value = input.key
-        const state = input.modifiers
-        const control = (state & 4) != 0
-        const shift = (state & 1) != 0
-        if control && (value == 122 || value == 90) {
-            if shift {
-                self.Redo()
-            } else {
-                self.Undo()
-            }
-            return
-        }
-        if control && (value == 121 || value == 89) {
-            self.Redo()
-            return
-        }
-        if control || (state & 8) != 0 || self.LiveBar.Active() return
-        self.plainKey(value)
-    }
-
-    fn plainKey(&self, value u32) void {
-        if value == 65535 || value == 65288 {
-            self.Canvas.DeleteSelected()
-            return
-        }
-        const index = toolForKey(value)
-        if index >= 0 {
-            self.SetTool(toolAt(index))
-        }
-    }
-
-    fn beginText(&self, place Bounds, index i32) void {
-        self.CommitText()
-        var corner = place
-        var existing = ""
-        if index >= 0 {
-            match self.Canvas.ItemAtIndex(index) {
-                Some(item): {
-                    corner = at(item.X, item.Y)
-                    existing = item.Text + ""
-                }
-                None: {}
-            }
-        } else {
-            corner.Y -= (12.0 + self.Canvas.Stroke * 3.0) / 2.0
-        }
-        self.textPlace = corner
-        self.textIndex = index
-        const shown = self.Canvas.ToView(corner.X, corner.Y)
-        const entry = newTextEntry(self.emitter, self.base, existing)
-        entry.SetMarginStart(num.MaxInt(0, num.Int(shown.X) - 6))
-        entry.SetMarginTop(num.MaxInt(0, num.Int(shown.Y) - 6))
-        self.Root.AddOverlay(entry)
-        discard entry.GrabFocus()
-        self.entry = .Some(entry)
-    }
-
-    fn cancelText(&self) void {
-        const taken = replace self.entry with .None
-        const entry = match taken {
-            Some(found): found
-            None: { return }
-        }
-        self.Root.RemoveOverlay(entry)
-        discard self.Canvas.Widget.GrabFocus()
-    }
-
-    // Places the text being typed, if any.
-    fn CommitText(&self) void {
-        const taken = replace self.entry with .None
-        const entry = match taken {
-            Some(found): found
-            None: { return }
-        }
-        const value = texts.Trim(entry.GetText())
-        self.Root.RemoveOverlay(entry)
-        self.Canvas.PlaceText(self.textPlace, self.textIndex, value)
-        discard self.Canvas.Widget.GrabFocus()
-        self.syncHistory()
-    }
-
-    // Copies the selected Live Text, or else the marked up image.
-    fn CopyImage(&self) bool {
-        self.CommitText()
-        if self.LiveBar.Active() && self.LiveText.CopySelection() return true
-        const texture = match self.Canvas.Texture() {
-            Some(found): found
-            None: { return false }
-        }
-        self.Root.GetClipboard().SetTexture(texture)
-        true
-    }
-}
-
 fn colorClass(index i32) String {
     "markup-color-" + format.I32(index)
-}
-
-fn newTextEntry(emitter sinty.Emitter, base u64, existing String) sit.Entry {
-    const entry = sit.NewEntry()
-    entry.AddCssClass("markup-text-entry")
-    entry.SetPlaceholderText(i18n.Tr("Type text"))
-    entry.SetWidthChars(16)
-    entry.SetHalign(.Start)
-    entry.SetValign(.Start)
-    entry.SetText(existing)
-    discard entry.OnActivate(emitter.Handler(base + commitOffset()))
-    const keys = sit.NewEventControllerKey()
-    discard keys.OnKeyPressed(
-        fn(value u32, code u32, state u32) bool capture(emitter, base) {
-            discard code
-            discard state
-            if value != 65307 return false
-            emitter.Emit(base + cancelOffset())
-            true
-        }
-    )
-    entry.AddController(keys)
-    const focus = sit.NewEventControllerFocus()
-    discard focus.OnLeave(emitter.Handler(base + commitOffset()))
-    entry.AddController(focus)
-    entry
 }
 
 fn separator(toolbar sit.Box) void {
@@ -544,247 +649,9 @@ fn separator(toolbar sit.Box) void {
     toolbar.Append(line)
 }
 
-fn toolButton(emitter sinty.Emitter, base u64, index i32) sit.ToggleButton {
-    const button = sit.NewToggleButton()
-    button.SetIconName(toolIcon(index))
-    button.SetTooltipText(toolTip(index))
-    button.AddCssClass("flat")
-    button.AddCssClass("markup-tool")
-    const position = u64.From(index) else {
-        return button
-    }
-    const code = base + toolOffset() + position
-    discard button.OnToggled(emitter.Handler(code))
-    button
-}
-
-fn iconButton(icon String, tip String, $handler fn() void) sit.Button {
+fn iconButton(icon String, tip String) sit.Button {
     const button = sit.NewButtonFromIconName(icon)
     button.AddCssClass("flat")
     button.SetTooltipText(tip)
-    discard button.OnClicked($handler)
     button
-}
-
-fn colorRow(emitter sinty.Emitter, base u64) sit.Box {
-    const row = sit.NewBox(.Horizontal, 6)
-    var index = 0
-    while index < 8 {
-        const swatch = sit.NewButton()
-        swatch.AddCssClass("markup-color")
-        swatch.SetTooltipText(colorName(index))
-        const dot = sit.NewBox(.Horizontal, 0)
-        dot.AddCssClass("markup-color-dot")
-        dot.AddCssClass(colorClass(index))
-        swatch.SetChild(dot)
-        const position = u64.From(index) else {
-            return row
-        }
-        const code = base + colorOffset() + position
-        discard swatch.OnClicked(emitter.Handler(code))
-        row.Append(swatch)
-        index += 1
-    }
-    row
-}
-
-fn sizeButton(
-    emitter sinty.Emitter,
-    base u64,
-    index i32
-) sit.ToggleButton {
-    const ids = texts.Split("s m l", 32)
-    const names = [i18n.Tr("Thin"), i18n.Tr("Medium"), i18n.Tr("Thick")]
-    const button = sit.NewToggleButton()
-    button.AddCssClass("markup-choice")
-    const slot = usize.From(index) else {
-        return button
-    }
-    button.SetTooltipText(names[slot])
-    const dot = sit.NewBox(.Horizontal, 0)
-    dot.AddCssClass("markup-size-" + ids.At(index))
-    dot.SetHalign(.Center)
-    dot.SetValign(.Center)
-    button.SetChild(dot)
-    button.SetActive(index == 1)
-    const position = u64.From(index) else {
-        return button
-    }
-    const code = base + sizeOffset() + position
-    discard button.OnToggled(emitter.Handler(code))
-    button
-}
-
-fn sizeRow(emitter sinty.Emitter, base u64) sit.Box {
-    const row = sit.NewBox(.Horizontal, 6)
-    row.AddCssClass("markup-choices")
-    row.SetHalign(.Center)
-    const leader = sizeButton(emitter, base, 0)
-    row.Append(leader)
-    var index = 1
-    while index < 3 {
-        const button = sizeButton(emitter, base, index)
-        button.SetGroup(leader)
-        row.Append(button)
-        index += 1
-    }
-    row
-}
-
-fn redactRow(emitter sinty.Emitter, base u64) sit.Box {
-    const row = sit.NewBox(.Horizontal, 6)
-    row.AddCssClass("markup-choices")
-    row.SetHalign(.Center)
-    const pixelate = sit.NewToggleButtonWithLabel(i18n.Tr("Pixelate"))
-    pixelate.AddCssClass("markup-choice")
-    pixelate.SetActive(true)
-    discard pixelate.OnToggled(emitter.Handler(base + pixelateOffset()))
-    const blur = sit.NewToggleButtonWithLabel(i18n.Tr("Blur"))
-    blur.AddCssClass("markup-choice")
-    blur.SetGroup(pixelate)
-    discard blur.OnToggled(emitter.Handler(base + blurOffset()))
-    row.Append(pixelate)
-    row.Append(blur)
-    row
-}
-
-fn stylePopover(emitter sinty.Emitter, base u64, redact sit.Box) sit.Popover {
-    const popover = sit.NewPopover()
-    popover.SetHasArrow(false)
-    popover.SetPosition(.Top)
-    popover.AddCssClass("markup-style-popover")
-    const column = sit.NewBox(.Vertical, 12)
-    column.SetMarginTop(12)
-    column.SetMarginBottom(12)
-    column.SetMarginStart(12)
-    column.SetMarginEnd(12)
-    column.Append(colorRow(emitter, base))
-    column.Append(sizeRow(emitter, base))
-    column.Append(redact)
-    popover.SetChild(column)
-    popover
-}
-
-fn listenKeys(root sit.Overlay, emitter sinty.Emitter, base u64) String {
-    const input = inputOf(root)
-    const keys = sit.NewEventControllerKey()
-    keys.SetPropagationPhase(.Bubble)
-    const keyInput = text.Copy(input)
-    discard keys.OnKeyPressed(
-        fn(
-            value u32,
-            code u32,
-            state u32
-        ) bool capture($keyInput, emitter, base) {
-            discard code
-            inputChange(keyInput, fn(&held markupInput) void capture(value, state) {
-                held.key = value
-                held.modifiers = state
-            })
-            emitter.Emit(base + keyOffset())
-            false
-        }
-    )
-    root.AddController(keys)
-    input
-}
-
-// Makes an editor for a document; it posts its messages with codes from
-// base up to base plus EditorCodeCount.
-fn NewMarkupEditor(
-    $document Document,
-    emitter sinty.Emitter,
-    base u64
-) MarkupEditor {
-    var canvas = NewMarkupCanvas(emitter, base)
-    canvas.TopInset = 44.0
-    canvas.BottomInset = 64.0
-    canvas.SetDocument(.Some(document))
-    const root = sit.NewOverlay()
-    root.AddCssClass("markup-editor")
-    root.SetHexpand(true)
-    root.SetVexpand(true)
-    root.SetChild(canvas.Widget)
-    const live = ocr.NewLiveTextView()
-    live.Widget.SetVisible(false)
-    root.AddOverlay(live.Widget)
-    const bar = ocr.NewLiveTextBar(live)
-    bar.Root.SetValign(.End)
-    bar.Root.SetMarginBottom(72)
-    root.AddOverlay(bar.Root)
-    discard bar.Toggle.OnToggled(emitter.Handler(base + liveOffset()))
-    bar.Toggle.SetTooltipText(i18n.Tr("Live Text: select text in the image"))
-    const toolbar = sit.NewBox(.Horizontal, 2)
-    toolbar.AddCssClass("markup-toolbar")
-    toolbar.SetHalign(.Center)
-    toolbar.SetValign(.End)
-    toolbar.SetMarginBottom(16)
-    root.AddOverlay(toolbar)
-    var tools = col.NewVec<sit.ToggleButton>()
-    var index = 0
-    while index < 10 {
-        const button = toolButton(emitter, base, index)
-        toolbar.Append(button)
-        tools.Push($button)
-        if index == 0 || index == 9 {
-            separator(toolbar)
-        }
-        index += 1
-    }
-    const redact = redactRow(emitter, base)
-    const popover = stylePopover(emitter, base, redact)
-    const swatch = sit.NewBox(.Horizontal, 0)
-    swatch.AddCssClass("markup-swatch")
-    swatch.SetValign(.Center)
-    swatch.SetHalign(.Center)
-    const style = sit.NewButton()
-    style.AddCssClass("flat")
-    style.AddCssClass("markup-style-button")
-    style.SetTooltipText(i18n.Tr("Color and Size"))
-    style.SetChild(swatch)
-    popover.SetParent(style)
-    discard style.OnClicked(fn() void capture(popover) {
-        popover.Popup()
-    })
-    toolbar.Append(style)
-    separator(toolbar)
-    const undo = iconButton(
-        "edit-undo-symbolic",
-        i18n.Tr("Undo (Ctrl+Z)"),
-        emitter.Handler(base + undoOffset())
-    )
-    const redo = iconButton(
-        "edit-redo-symbolic",
-        i18n.Tr("Redo (Shift+Ctrl+Z)"),
-        emitter.Handler(base + redoOffset())
-    )
-    toolbar.Append(undo)
-    toolbar.Append(redo)
-    separator(toolbar)
-    toolbar.Append(bar.Toggle)
-    const input = listenKeys(root, emitter, base)
-    var editor = MarkupEditor {
-        Root = root
-        input = input
-        Canvas = canvas
-        LiveText = live
-        LiveBar = bar
-        tools = tools
-        undo = undo
-        redo = redo
-        swatch = swatch
-        popover = popover
-        redactRow = redact
-        entry = .None
-        textPlace = at(0.0, 0.0)
-        textIndex = -1
-        syncing = false
-        recognizer = ocr.DefaultRecognizer()
-        emitter = emitter
-        base = base
-    }
-    editor.SetTool(.Arrow)
-    editor.showSwatch(0)
-    editor.syncHistory()
-    editor
 }
