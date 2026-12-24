@@ -37,6 +37,7 @@ struct busExport {
     xmlText String
     signatures col.Map<String>
     properties col.Map<String>
+    propertyTypes col.Map<String>
     callback Option<fn(Invocation, $Variant) void>
 }
 
@@ -215,6 +216,7 @@ fn busExportObject(
     var entry = if tree.Name(root) == "interface" { root } else { tree.First(root) }
     var signatures = col.NewMap<String>()
     var properties = col.NewMap<String>()
+    var propertyTypes = col.NewMap<String>()
     var xmlText = ""
     while entry >= 0 {
         if tree.Name(entry) == "interface" && tree.Attr(entry, "name") == iface {
@@ -234,6 +236,7 @@ fn busExportObject(
                 }
                 if tree.Name(method) == "property" {
                     properties.Set(tree.Attr(method, "name"), tree.Attr(method, "access"))
+                    propertyTypes.Set(tree.Attr(method, "name"), tree.Attr(method, "type"))
                 }
                 method = tree.Next(method)
             }
@@ -250,6 +253,7 @@ fn busExportObject(
         xmlText = xmlText
         signatures = $signatures
         properties = $properties
+        propertyTypes = $propertyTypes
         callback = .Some(fn(call Invocation, $parameters Variant) void capture($handler) {
             handler(call, parameters)
         })
@@ -328,6 +332,8 @@ fn busStandardInterfaces() String {
         "</interface>"
 }
 
+fn busInvalidArguments() String { "org.freedesktop.DBus.Error.InvalidArgs" }
+
 fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant) void {
     const call = invocationFor(connection, message)
     const properties = message.Interface == "org.freedesktop.DBus.Properties"
@@ -337,12 +343,13 @@ fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant)
     var signature = ""
     var knownInterface = false
     var access = ""
+    var kind = ""
     var readable = false
-    withBus(connection, fn(&state busState) void capture(message, body, properties, wanted, &exported, &node, &signature, &knownInterface, &access, &readable) {
-        state.exports.Each(fn(key String, entry busExport) void capture(message, body, properties, wanted, &exported, &node, &signature, &knownInterface, &access, &readable) {
+    withBus(connection, fn(&state busState) void capture(message, body, properties, wanted, &exported, &node, &signature, &knownInterface, &access, &kind, &readable) {
+        state.exports.Each(fn(key String, entry busExport) void capture(message, body, properties, wanted, &exported, &node, &signature, &knownInterface, &access, &kind, &readable) {
             if entry.path != message.Path return
             node = node + entry.xmlText
-            if entry.iface != wanted && wanted != "" return
+            if entry.iface != wanted && (properties || wanted != "") return
             knownInterface = true
             if exported != "" return
             if properties {
@@ -360,6 +367,9 @@ fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant)
                     discard entry.properties.Visit(body.At(1).Text(), fn(mode String) void capture(&access) {
                         access = text.Copy(mode)
                     })
+                    discard entry.propertyTypes.Visit(body.At(1).Text(), fn(declared String) void capture(&kind) {
+                        kind = text.Copy(declared)
+                    })
                 }
                 return
             }
@@ -373,39 +383,47 @@ fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant)
         const listed = busChildNodes(connection, message.Path)
         const children = if busShared(connection) { sit.ApplicationBusChildNodes(message.Path, listed) } else { listed }
         const application = if busShared(connection) { sit.ApplicationBusInterfaces(message.Path) } else { "" }
-        if node != "" || children != "" {
-            const standard = if node != "" { busStandardInterfaces() } else { "" }
-            call.Return(VariantTuple1(VariantText("<node>" + standard + node + application + children + "</node>")))
+        const standard = if node != "" { busStandardInterfaces() } else { "" }
+        call.Return(VariantTuple1(VariantText("<node>" + standard + node + application + children + "</node>")))
+        return
+    }
+    if message.Interface == "org.freedesktop.DBus.Peer" && body.Is("()") {
+        if message.Member == "Ping" {
+            call.ReturnEmpty()
+            return
+        }
+        if message.Member == "GetMachineId" {
+            const machine = texts.Trim(ReadTextFile("/etc/machine-id"))
+            if machine == "" {
+                call.Fail(BusErrorFailed(), "Machine ID unavailable")
+                return
+            }
+            call.Return(VariantTuple1(VariantText(machine)))
             return
         }
     }
-    if node != "" {
-        if message.Interface == "org.freedesktop.DBus.Peer" && body.Is("()") {
-            if message.Member == "Ping" {
-                call.ReturnEmpty()
-                return
-            }
-            if message.Member == "GetMachineId" {
-                const machine = texts.Trim(ReadTextFile("/etc/machine-id"))
-                if machine == "" {
-                    call.Fail(BusErrorFailed(), "Machine ID unavailable")
-                    return
-                }
-                call.Return(VariantTuple1(VariantText(machine)))
-                return
-            }
-        }
+    const known = node != "" || (busShared(connection) && sit.ApplicationBusInterfaces(message.Path) != "")
+    if !known {
+        call.Fail(BusErrorUnknownMethod(), "Object does not exist at path “" + message.Path + "”")
+        return
     }
-    if properties && !knownInterface {
-        call.Fail("org.freedesktop.DBus.Error.UnknownInterface", "Unknown interface")
+    const asked = !properties || (message.Member == "GetAll" && body.Is("(s)")) || (message.Member == "Get" && body.Is("(ss)")) ||
+        (message.Member == "Set" && body.Is("(ssv)"))
+    if !asked || (!properties && !knownInterface) {
+        call.Fail(BusErrorUnknownMethod(), "No such interface “" + message.Interface + "” on object at path " + message.Path)
+        return
+    }
+    if !knownInterface {
+        call.Fail(busInvalidArguments(), "No such interface “" + wanted + "”")
         return
     }
     if exported == "" || signature == "" {
-        call.Fail(BusErrorUnknownMethod(), "Unknown method")
+        call.FailUnknownMethod()
         return
     }
     if !body.Is(signature) {
-        call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "Unexpected method arguments")
+        call.Fail(busInvalidArguments(),
+            "Type of message, “" + body.TypeString() + "”, does not match expected type “" + signature + "”")
         return
     }
     if properties {
@@ -415,12 +433,22 @@ fn dispatchBusCall(connection BusConnection, message dbus.Message, body Variant)
             return
         }
         if message.Member != "GetAll" {
-            if access == "" || (message.Member == "Get" && access == "write") {
-                call.Fail("org.freedesktop.DBus.Error.UnknownProperty", "Unknown property")
+            const name = body.At(1).Text()
+            if access == "" {
+                call.FailNoSuchProperty(name)
+                return
+            }
+            if message.Member == "Get" && access == "write" {
+                call.Fail(busInvalidArguments(), "Property “" + name + "” is not readable")
                 return
             }
             if message.Member == "Set" && access == "read" {
-                call.Fail("org.freedesktop.DBus.Error.PropertyReadOnly", "Property is read only")
+                call.Fail(busInvalidArguments(), "Property “" + name + "” is not writable")
+                return
+            }
+            if message.Member == "Set" && !body.At(2).Unboxed().Is(kind) {
+                call.Fail(busInvalidArguments(), "Error setting property “" + name + "”: Expected type “" + kind + "” but got “" +
+                    body.At(2).Unboxed().TypeString() + "”")
                 return
             }
         }

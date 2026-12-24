@@ -1,0 +1,292 @@
+package sinty
+
+import sit
+import sinty.collections as col
+import std.collections
+import std.fs
+import std.text
+import texts
+
+extern c fn endTestProgram(pid i32, signal i32) i32 as kill
+
+struct busReply {
+    done bool = false
+    shown String = ""
+}
+
+@threadlocal
+var busReplyKept busReply = busReply {}
+
+@threadlocal
+var writtenKept col.Map<Variant> = col.NewMap<Variant>()
+
+/// A message bus of its own with a connection that serves and one that calls.
+struct busPair {
+    folder String
+    daemon i32
+    server Bus
+    client Bus
+}
+
+fn busSettings(address String) String {
+    "<busconfig><type>session</type><listen>" + address + "</listen><auth>EXTERNAL</auth><policy context=\"default\">" +
+        "<allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
+}
+
+fn testCommand(settings String) own collections.Queue<String> {
+    var command = collections.NewQueue<String>()
+    command.Enqueue("timeout")
+    command.Enqueue("120")
+    command.Enqueue("dbus-daemon")
+    command.Enqueue("--nofork")
+    command.Enqueue("--config-file=" + settings)
+    command
+}
+
+fn startBusPair() busPair {
+    const temporary = environmentText("TMPDIR")
+    const parent = if temporary == "" { userCacheDir() } else { temporary }
+    const folder = fs.CreateTempDirectory(parent, "bus") else { panic("cannot make the folder of the bus") }
+    const address = "unix:path=" + folder + "/s"
+    const settings = folder + "/bus.conf"
+    fs.WriteTextAtomic(settings, busSettings(address), 4096) else { panic("cannot write the settings of the bus") }
+    const daemon = SpawnWatchedSilent($testCommand(settings), fn(code i32) void { discard code }) else problem { panic(problem) }
+    var tries = 0
+    while tries < 200 && !busAnswers(address) {
+        tries += 1
+        pauseBus(50)
+    }
+    const server = BusAt(address) else problem { panic(problem) }
+    const client = BusAt(address) else problem { panic(problem) }
+    busPair { folder = folder daemon = daemon server = server client = client }
+}
+
+fn busAnswers(address String) bool {
+    BusProbeAddress(address) else { return false }
+    true
+}
+
+fn pauseBus(milliseconds u32) void {
+    busReplyKept.Edit(fn(&kept busReply) void { kept.done = false })
+    discard sit.AddTimeout(0, milliseconds, fn() bool {
+        busReplyKept.Edit(fn(&kept busReply) void { kept.done = true })
+        false
+    })
+    while !busReplyKept.With(fn(kept busReply) bool { kept.done }) { discard sit.Iterate(true) }
+}
+
+methods busPair {
+    fn End(self) void {
+        self.client.Connection.Close()
+        self.server.Connection.Close()
+        discard endTestProgram(self.daemon, 15)
+        fs.RemoveTree(self.folder, 8, 4) else { panic("cannot remove the folder of the bus") }
+    }
+
+    /// Calls the serving connection and gives back the reply printed, or the error with its name.
+    fn Ask(self, path String, iface String, method String, parameters Variant) String {
+        busReplyKept.Edit(fn(&kept busReply) void {
+            kept.done = false
+            kept.shown = ""
+        })
+        self.client.Call(self.server.UniqueName(), path, iface, method, parameters, 5000, fn(value Option<Variant>, problem String) void {
+            const shown = match value {
+                Some(reply): reply.PrintPlain()
+                None: text.Copy(problem)
+            }
+            busReplyKept.Edit(fn(&kept busReply) void capture(shown) {
+                kept.done = true
+                kept.shown = text.Copy(shown)
+            })
+        })
+        while !busReplyKept.With(fn(kept busReply) bool { kept.done }) { discard sit.Iterate(true) }
+        busReplyKept.With(fn(kept busReply) String { text.Copy(kept.shown) })
+    }
+
+    fn Get(self, path String, iface String, name String) String {
+        self.Ask(path, "org.freedesktop.DBus.Properties", "Get", VariantTuple2(VariantText(iface), VariantText(name)))
+    }
+
+    fn GetAll(self, path String, iface String) String {
+        self.Ask(path, "org.freedesktop.DBus.Properties", "GetAll", VariantTuple1(VariantText(iface)))
+    }
+
+    fn Set(self, path String, iface String, name String, value Variant) String {
+        self.Ask(path, "org.freedesktop.DBus.Properties", "Set", VariantTuple3(VariantText(iface), VariantText(name), VariantBoxed(value)))
+    }
+}
+
+fn setWritten(name String, value Variant) void {
+    writtenKept.Edit(fn(&table col.Map<Variant>) void capture(name, value) { table.Set(name, value.Copy()) })
+}
+
+fn writtenText(name String) String {
+    writtenKept.With(fn(table col.Map<Variant>) String capture(name) {
+        var shown = "nothing"
+        discard table.Visit(name, fn(value Variant) void capture(&shown) { shown = value.PrintPlain() })
+        shown
+    })
+}
+
+/// Answers the properties from the written values and any other method with an empty reply.
+fn answerWritten(call Invocation, parameters Variant) void {
+    if call.Interface != "org.freedesktop.DBus.Properties" {
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Set" {
+        setWritten(parameters.At(1).Text(), parameters.At(2).Unboxed())
+        call.ReturnEmpty()
+        return
+    }
+    const values = writtenKept.With(fn(table col.Map<Variant>) Variant {
+        var all = NewVariantBuilder("a{sv}")
+        table.Each(fn(name String, value Variant) void capture(&all) { all.AddEntry(name, value) })
+        all.End()
+    })
+    if call.Method == "GetAll" {
+        call.ReturnPropertiesAll(values)
+        return
+    }
+    const found = values.Lookup(parameters.At(1).Text()) else {
+        call.FailNoSuchProperty(parameters.At(1).Text())
+        return
+    }
+    call.Return(VariantTuple1(VariantBoxed(found)))
+}
+
+fn errorOf(kind String, reason String) String { "GDBus.Error:org.freedesktop.DBus.Error." + kind + ": " + reason }
+
+fn plainInterface() String {
+    "<node><interface name='a.B'><method name='M'><arg type='s' direction='in'/></method><method name='N'/>" +
+        "<property name='R' type='s' access='read'/><property name='W' type='s' access='write'/>" +
+        "<property name='B' type='u' access='readwrite'/><property name='D' type='a{ss}' access='readwrite'/>" +
+        "<property name='V' type='v' access='readwrite'/>" +
+        "</interface></node>"
+}
+
+test "Introspect and Ping answer on every path" {
+    const pair = startBusPair()
+    const export = pair.server.Export("/x/y", plainInterface(), "a.B", answerWritten) else problem { panic(problem) }
+    for path in ["/", "/x", "/x/y", "/x/y/z", "/other"] {
+        expect(pair.Ask(path, "org.freedesktop.DBus.Peer", "Ping", VariantTuple0()) == "()")
+        const described = pair.Ask(path, "org.freedesktop.DBus.Introspectable", "Introspect", VariantTuple0())
+        expect(text.StartsWith(described, "('<node>") && text.Contains(described, "</node>"))
+        expect(text.Contains(described, "a.B") == (path == "/x/y"))
+    }
+    expect(text.Contains(pair.Ask("/", "org.freedesktop.DBus.Introspectable", "Introspect", VariantTuple0()), "<node name=\"x\"/>"))
+    expect(text.Contains(pair.Ask("/x", "org.freedesktop.DBus.Introspectable", "Introspect", VariantTuple0()), "<node name=\"y\"/>"))
+    discard export
+    pair.End()
+}
+
+test "refused calls carry the names and texts of GDBus" {
+    const pair = startBusPair()
+    const export = pair.server.Export("/x/y", plainInterface(), "a.B", answerWritten) else problem { panic(problem) }
+    const word = VariantTuple1(VariantText("w"))
+    const properties = "org.freedesktop.DBus.Properties"
+    expect(pair.Ask("/x/y", "a.B", "N", VariantTuple0()) == "()")
+    expect(pair.Ask("/x/y", "a.B", "M", word) == "()")
+    expect(pair.Ask("/x/y", "a.B", "Q", VariantTuple0()) == errorOf("UnknownMethod", "No such method “Q”"))
+    expect(pair.Ask("/x/y", "a.B", "M", VariantTuple1(VariantUint32(1))) ==
+        errorOf("InvalidArgs", "Type of message, “(u)”, does not match expected type “(s)”"))
+    expect(pair.Ask("/x/y", "a.C", "M", word) == errorOf("UnknownMethod", "No such interface “a.C” on object at path /x/y"))
+    expect(pair.Ask("/z", "a.B", "M", word) == errorOf("UnknownMethod", "Object does not exist at path “/z”"))
+    expect(pair.Ask("/x", "a.B", "M", word) == errorOf("UnknownMethod", "Object does not exist at path “/x”"))
+    expect(pair.Get("/x/y", "a.B", "N") == errorOf("InvalidArgs", "No such property “N”"))
+    expect(pair.Get("/x/y", "a.C", "R") == errorOf("InvalidArgs", "No such interface “a.C”"))
+    expect(pair.Get("/x/y", "a.B", "W") == errorOf("InvalidArgs", "Property “W” is not readable"))
+    expect(pair.Get("/z", "a.B", "R") == errorOf("UnknownMethod", "Object does not exist at path “/z”"))
+    expect(pair.GetAll("/x/y", "a.C") == errorOf("InvalidArgs", "No such interface “a.C”"))
+    expect(pair.Get("/x/y", "", "R") == errorOf("InvalidArgs", "No such interface “”"))
+    expect(pair.GetAll("/x/y", "") == errorOf("InvalidArgs", "No such interface “”"))
+    expect(pair.Set("/x/y", "a.B", "R", VariantText("w")) == errorOf("InvalidArgs", "Property “R” is not writable"))
+    expect(pair.Set("/x/y", "a.B", "N", VariantText("w")) == errorOf("InvalidArgs", "No such property “N”"))
+    const unknown = errorOf("UnknownMethod", "No such interface “org.freedesktop.DBus.Properties” on object at path /x/y")
+    expect(pair.Ask("/x/y", properties, "Get", word) == unknown)
+    expect(pair.Ask("/x/y", properties, "Other", word) == unknown)
+    discard export
+    pair.End()
+}
+
+test "a property takes its own type and no other" {
+    const pair = startBusPair()
+    const export = pair.server.Export("/x/y", plainInterface(), "a.B", answerWritten) else problem { panic(problem) }
+    expect(pair.Set("/x/y", "a.B", "B", VariantUint32(7)) == "()")
+    expect(writtenText("B") == "7")
+    expect(pair.Set("/x/y", "a.B", "B", VariantText("8")) ==
+        errorOf("InvalidArgs", "Error setting property “B”: Expected type “u” but got “s”"))
+    expect(pair.Set("/x/y", "a.B", "B", VariantInt32(8)) ==
+        errorOf("InvalidArgs", "Error setting property “B”: Expected type “u” but got “i”"))
+    expect(writtenText("B") == "7")
+    expect(pair.Get("/x/y", "a.B", "B") == "(<uint32 7>,)")
+    var pairs = NewVariantBuilder("a{ss}")
+    pairs.AddPlainEntry("key", VariantText("value"))
+    expect(pair.Set("/x/y", "a.B", "D", pairs.End()) == "()")
+    expect(writtenText("D") == "{'key': 'value'}")
+    expect(pair.Set("/x/y", "a.B", "D", VariantText("value")) ==
+        errorOf("InvalidArgs", "Error setting property “D”: Expected type “a{ss}” but got “s”"))
+    expect(pair.Set("/x/y", "a.B", "V", VariantBoxed(VariantText("any"))) == "()")
+    expect(pair.Set("/x/y", "a.B", "V", VariantText("any")) ==
+        errorOf("InvalidArgs", "Error setting property “V”: Expected type “v” but got “s”"))
+    expect(pair.Set("/x/y", "a.B", "W", VariantText("seen")) == "()")
+    expect(writtenText("W") == "'seen'")
+    discard export
+    pair.End()
+}
+
+fn profilesInterface() String {
+    const input = "<arg type='s' direction='in'/>"
+    const output = "<arg type='s' direction='out'/>"
+    "<node><interface name='dev.sinty.Profiles1'><property name='ActiveProfile' type='s' access='read'/>" +
+        "<property name='Reason' type='s' access='read'/><signal name='StatusChanged'><arg type='a{sv}'/></signal>" +
+        "<signal name='ProfilesChanged'/><method name='ListProfiles'>" + output + "</method><method name='Activate'>" + input + "</method>" +
+        "<method name='ActivateFrom'>" + input + input + "</method><method name='Deactivate'/>" +
+        "<method name='RegisterArea'>" + input + "<arg type='o' direction='in'/></method></interface></node>"
+}
+
+fn playerProperty(name String, kind String, access String) String {
+    "<property name='" + name + "' type='" + kind + "' access='" + access + "'/>"
+}
+
+fn playerInterface() String {
+    "<node><interface name='org.mpris.MediaPlayer2.Player'><method name='Next'/><method name='Play'/>" +
+        "<method name='Seek'><arg name='offset' type='x' direction='in'/></method>" +
+        playerProperty("PlaybackStatus", "s", "read") + playerProperty("LoopStatus", "s", "readwrite") +
+        playerProperty("Shuffle", "b", "readwrite") + playerProperty("Rate", "d", "readwrite") +
+        playerProperty("Volume", "d", "readwrite") + playerProperty("Position", "x", "read") + "</interface></node>"
+}
+
+test "the interfaces of the desktop are read and written as before" {
+    const pair = startBusPair()
+    setWritten("ActiveProfile", VariantText("work"))
+    setWritten("Reason", VariantText("place"))
+    const profiles = ProfilesServiceInterface()
+    const place = ProfilesServicePath()
+    const first = pair.server.Export(place, profilesInterface(), profiles, answerWritten) else problem { panic(problem) }
+    expect(pair.Get(place, profiles, "ActiveProfile") == "(<'work'>,)")
+    expect(pair.Get(place, profiles, "Reason") == "(<'place'>,)")
+    expect(pair.GetAll(place, profiles) == "({'ActiveProfile': <'work'>, 'Reason': <'place'>},)")
+    expect(pair.Set(place, profiles, "Reason", VariantText("other")) == errorOf("InvalidArgs", "Property “Reason” is not writable"))
+    expect(writtenText("Reason") == "'place'")
+    expect(pair.Ask(place, profiles, "Activate", VariantTuple1(VariantText("home"))) == "()")
+    expect(pair.Ask(place, profiles, "RegisterArea", VariantTuple2(VariantText("sound"), VariantObjectPath("/a"))) == "()")
+    expect(pair.Ask(place, profiles, "Deactivate", VariantTuple0()) == "()")
+    writtenKept.Edit(fn(&table col.Map<Variant>) void { table.Clear() })
+    setWritten("PlaybackStatus", VariantText("Playing"))
+    setWritten("Position", VariantInt64(9))
+    const player = "org.mpris.MediaPlayer2.Player"
+    const path = "/org/mpris/MediaPlayer2"
+    const second = pair.server.Export(path, playerInterface(), player, answerWritten) else problem { panic(problem) }
+    expect(pair.Set(path, player, "Volume", VariantDouble(0.5)) == "()")
+    expect(pair.Set(path, player, "Shuffle", VariantBool(true)) == "()")
+    expect(pair.Set(path, player, "LoopStatus", VariantText("Track")) == "()")
+    expect(pair.Get(path, player, "Volume") == "(<0.5>,)")
+    expect(pair.Get(path, player, "Shuffle") == "(<true>,)")
+    expect(pair.GetAll(path, player) ==
+        "({'LoopStatus': <'Track'>, 'PlaybackStatus': <'Playing'>, 'Position': <int64 9>, 'Shuffle': <true>, 'Volume': <0.5>},)")
+    expect(pair.Ask(path, player, "Seek", VariantTuple1(VariantInt64(-5))) == "()")
+    discard first
+    discard second
+    pair.End()
+}
