@@ -1,0 +1,151 @@
+package sinty
+
+import sinty.collections as col
+import sinty.i18n
+import sit
+import std.format
+import std.text
+
+struct capabilityRequest {
+    provider ContractProvider
+    method String
+    parameters Variant
+    limit i32
+    watch u32
+    timer u32
+
+    fn Copy(self) capabilityRequest {
+        capabilityRequest {
+            provider = self.provider.Copy()
+            method = text.Copy(self.method)
+            parameters = self.parameters.Copy()
+            limit = self.limit
+            watch = self.watch
+            timer = self.timer
+        }
+    }
+}
+
+@threadlocal
+var capabilityRequests col.Map<capabilityRequest> = col.NewMap<capabilityRequest>()
+
+@threadlocal
+var capabilityAnswers col.Map<fn(Option<Variant>, String) void> = col.NewMap<fn(Option<Variant>, String) void>()
+
+@threadlocal
+var nextCapabilityRequest u64 = 0
+
+/// Tells whether a call failed because no service has the name.
+fn capabilityUnserved(problem String) bool {
+    const error = appActionErrorName(problem)
+    error == "org.freedesktop.DBus.Error.ServiceUnknown" || error == "org.freedesktop.DBus.Error.NameHasNoOwner"
+}
+
+/// Calls a provider, which the bus starts as a service; an app without a service is launched and called again.
+fn callProvider(
+    bus Bus,
+    provider ContractProvider,
+    method String,
+    parameters Variant,
+    limit i32,
+    $done fn(Option<Variant>, String) void
+) void {
+    const sequence = nextCapabilityRequest.Edit(fn(&next u64) u64 {
+        const incremented = next + 1
+        next = incremented
+        incremented
+    })
+    const key = format.U64(sequence)
+    const request = capabilityRequest {
+        provider = provider.Copy()
+        method = text.Copy(method)
+        parameters = parameters.Copy()
+        limit = limit
+        watch = 0
+        timer = 0
+    }
+    storeCapabilityRequest(key, request)
+    var pending Option<fn(Option<Variant>, String) void> = .Some($done)
+    capabilityAnswers.Edit(fn(&answers col.Map<fn(Option<Variant>, String) void>) void capture(key, &pending) {
+        const handler = replace pending with .None else { return }
+        answers.Set(key, $handler)
+    })
+    bus.CallWith(provider.BusName, provider.ObjectPath, provider.Interface, method, parameters, 0, limit,
+        fn(reply Option<Variant>, problem String) void capture($key) {
+            if !isPresent(reply) && capabilityUnserved(problem) {
+                launchProvider(key)
+                return
+            }
+            answerCapability(key, reply, problem)
+        })
+}
+
+fn storeCapabilityRequest(key String, request capabilityRequest) void {
+    capabilityRequests.Edit(fn(&requests col.Map<capabilityRequest>) void capture(key, request) {
+        requests.Set(key, request.Copy())
+    })
+}
+
+fn takeCapabilityRequest(key String) Option<capabilityRequest> {
+    capabilityRequests.Edit(fn(&requests col.Map<capabilityRequest>) Option<capabilityRequest> capture(key) {
+        requests.Remove(key)
+    })
+}
+
+/// Gives the reply to the caller and forgets the request.
+fn answerCapability(key String, reply Option<Variant>, problem String) void {
+    discard takeCapabilityRequest(key)
+    const handler = capabilityAnswers.Edit(fn(&answers col.Map<fn(Option<Variant>, String) void>) Option<fn(Option<Variant>, String) void> capture(key) {
+        answers.Remove(key)
+    }) else { return }
+    handler(reply, problem)
+}
+
+fn launchProvider(key String) void {
+    const request = takeCapabilityRequest(key) else { return }
+    const app = text.Copy(request.provider.AppId)
+    const info = AppLookupFind(app) else {
+        answerCapability(key, .None, i18n.Fill1(i18n.Tr("%s is not installed"), app))
+        return
+    }
+    const bus = SessionBus() else {
+        answerCapability(key, .None, i18n.Tr("The session bus is not available"))
+        return
+    }
+    const watched = text.Copy(key)
+    const watch = bus.WatchName(request.provider.BusName, fn(present bool) void capture($watched) {
+        if present { repeatCapabilityCall(watched, true) }
+    })
+    const limited = text.Copy(key)
+    const timer = sit.AddTimeoutSeconds(0, 15, fn() bool capture($limited) {
+        repeatCapabilityCall(limited, false)
+        false
+    })
+    storeCapabilityRequest(key, capabilityRequest {
+        provider = request.provider.Copy()
+        method = text.Copy(request.method)
+        parameters = request.parameters.Copy()
+        limit = request.limit
+        watch = watch
+        timer = timer
+    })
+    const problem = launchAppInfo(info, "")
+    if problem == "" return
+    bus.Unsubscribe(watch)
+    discard sit.RemoveSource(timer)
+    answerCapability(key, .None, problem)
+}
+
+fn repeatCapabilityCall(key String, appeared bool) void {
+    const request = takeCapabilityRequest(key) else { return }
+    if appeared { discard sit.RemoveSource(request.timer) }
+    const bus = SessionBus() else {
+        answerCapability(key, .None, i18n.Tr("The session bus is not available"))
+        return
+    }
+    bus.Unsubscribe(request.watch)
+    const answered = text.Copy(key)
+    const provider = request.provider.Copy()
+    bus.CallWith(provider.BusName, provider.ObjectPath, provider.Interface, request.method, request.parameters, 0, request.limit,
+        fn(reply Option<Variant>, problem String) void capture($answered) { answerCapability(answered, reply, problem) })
+}
