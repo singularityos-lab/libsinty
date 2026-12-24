@@ -313,31 +313,29 @@ fn sourceLineLabel(number i32) String {
     texts.FormatUnsigned(value, 10)
 }
 
-fn sourceDigits(count i32) i32 {
-    var digits = 1
-    var rest = count
-    while rest >= 10 {
-        rest = rest / 10
-        digits += 1
-    }
-    digits
+fn sourceNumberRoom() i32 { 7 }
+
+/// The width of the last line number in bold, two digits at least, with room on both sides.
+fn sourceGutterWidth(gutter sit.Widget, lines i32) i32 {
+    var layout = gutter.CreatePangoLayout(sourceLineLabel(if lines < 99 { 99 } else { lines }))
+    var font = gutter.GetFontDescription()
+    font.SetWeight(.Bold)
+    layout.SetFontDescription(font)
+    layout.PixelSize().Width + sourceNumberRoom() * 2
 }
 
-fn sourceGutterWidth(gutter sit.Widget, lines i32) i32 {
-    var sample = ""
-    var count = 0
-    while count < sourceDigits(lines) {
-        sample = sample + "0"
-        count += 1
-    }
-    var layout = gutter.CreatePangoLayout(sample)
-    layout.PixelSize().Width + 20
+/// Returns the next line, the empty one after the last line break too.
+fn sourceNextLine(line sit.TextIter) Option<sit.TextIter> {
+    const step = sit.TextIterForwardLine(line)
+    if !step.Done && sit.TextIterLine(step.At) == sit.TextIterLine(line) return .None
+    .Some(step.At)
 }
 
 fn sourceDrawGutter(editor sit.TextView, gutter sit.Widget, canvas sit.Canvas, width i32) void {
     const textView = editor
     const area = textView.GetVisibleRect()
-    const cursorLine = sit.TextIterLine(sourceCursor(textView.GetBuffer()))
+    const buffer = textView.GetBuffer()
+    const cursorLine = if buffer.GetHasSelection() { 0 - 1 } else { sit.TextIterLine(sourceCursor(buffer)) }
     const color = ForegroundColor(gutter)
     var line = sit.TextViewLineAtY(textView, area.Y).At
     while true {
@@ -346,18 +344,21 @@ fn sourceDrawGutter(editor sit.TextView, gutter sit.Widget, canvas sit.Canvas, w
         const place = textView.BufferToWindowCoords(.Left, 0, span.Y)
         const number = sit.TextIterLine(line)
         var layout = gutter.CreatePangoLayout(sourceLineLabel(number + 1))
+        if number == cursorLine {
+            var font = gutter.GetFontDescription()
+            font.SetWeight(.Bold)
+            layout.SetFontDescription(font)
+        }
         sit.UpdateLayout(canvas, &layout)
         const size = layout.PixelSize()
-        const alpha = if number == cursorLine { color.Alpha } else { color.Alpha * 0.45 }
-        canvas.SetSourceRgba(color.Red, color.Green, color.Blue, alpha)
+        canvas.SetSourceRgba(color.Red, color.Green, color.Blue, color.Alpha)
         canvas.MoveTo(
-            reals.Of(i64.From(width - 10 - size.Width)),
-            reals.Of(i64.From(place.WindowY + (span.Height - size.Height) / 2))
+            reals.Of(i64.From(width - sourceNumberRoom() - size.Width)),
+            reals.Of(i64.From(place.WindowY))
         )
         sit.ShowLayout(canvas, &layout)
-        const step = sit.TextIterForwardLine(line)
-        if !step.Done break
-        line = step.At
+        const below = sourceNextLine(line) else { break }
+        line = below
     }
 }
 
@@ -365,11 +366,8 @@ fn sourceRefreshGutter(editor sit.TextView) void {
     sourceRedrawColumns(editor)
     sourceRefreshOverlay(editor)
     const widget = widgetReference(editor, "source-gutter") else { return }
-    const lines = sourceBuffer(editor).GetLineCount()
-    if sourceDigits(lines) != sourceNumber(editor, "source-gutter-digits", 0) {
-        setWidgetNumber(editor, "source-gutter-digits", reals.Of(i64.From(sourceDigits(lines))))
-        widget.SetSizeRequest(sourceGutterWidth(widget, lines), -1)
-    }
+    const width = sourceGutterWidth(widget, sourceBuffer(editor).GetLineCount())
+    if widget.GetSizeRequest()[0] != width { widget.SetSizeRequest(width, -1) }
     widget.QueueDraw()
 }
 
@@ -378,7 +376,9 @@ struct sourceBinding {
     changed Option<sit.Subscription>
     cursor Option<sit.Subscription>
     scroll Option<sit.Subscription>
-    tag Option<sit.TextTag>
+    styled Option<sit.TextBuffer>
+    watch i32
+    sheet Option<sit.CssProvider>
 }
 
 @threadlocal
@@ -421,42 +421,78 @@ fn sourceEnsureGutter(editor sit.TextView) void {
     sourceRefreshGutter(editor)
 }
 
-fn sourceLineColor(editor sit.TextView) String {
+fn sourceLineColor(editor sit.TextView) Color {
+    const styled = sourceStyleColors(editor.GetBuffer(), "current-line")
+    match ParseColor(styled[1]) {
+        Some(color): { return color }
+        None: {}
+    }
     const color = ForegroundColor(editor)
-    ColorCss(Rgba(color.Red, color.Green, color.Blue, 0.06))
+    Rgba(color.Red, color.Green, color.Blue, 0.06)
+}
+
+/// Fills the line with the cursor from edge to edge, unless the selection goes over several lines.
+fn sourceDrawCurrentLine(editor sit.TextView, snapshot sit.Snapshot) void {
+    if !sourceFlag(editor, "source-current-line", false) return
+    const buffer = editor.GetBuffer()
+    const cursor = sourceCursor(buffer)
+    const other = sit.TextBufferIterAtMark(buffer, buffer.GetSelectionBound())
+    if sit.TextIterLine(other) != sit.TextIterLine(cursor) return
+    const span = sit.TextViewLineYrange(editor, cursor)
+    const seen = editor.GetVisibleRect()
+    Snapshot { Native = snapshot.Unowned() }.Fill(
+        sourceLineColor(editor),
+        f64.From(seen.X),
+        f64.From(span.Y),
+        f64.From(editor.GetWidth()),
+        f64.From(span.Height)
+    )
 }
 
 fn sourceRefreshCurrentLine(editor sit.TextView) void {
-    const textTag = sourceLineTag(editor) else { return }
-    const buffer = sourceBuffer(editor)
-    sit.TextBufferRemoveTag(
-        buffer,
-        textTag,
-        sit.TextBufferStartIter(buffer),
-        sit.TextBufferEndIter(buffer)
-    )
-    if !sourceFlag(editor, "source-current-line", false) return
-    const line = sit.TextIterLine(sourceCursor(buffer))
-    const start = sourceLineStart(buffer, line)
-    const end = match sit.TextBufferIterAtLine(buffer, line + 1) {
-        Some(next): next
-        None: sit.TextBufferEndIter(buffer)
+    if sourceFlag(editor, "source-current-line", false) { editor.QueueDraw() }
+}
+
+fn sourceEnsureLineLayer(editor sit.TextView) void {
+    if sourceFlag(editor, "source-line-layer", false) return
+    setSourceFlag(editor, "source-line-layer", true)
+    sit.TextViewOnSnapshotLayer(editor, fn(layer sit.TextViewLayer, snapshot sit.Snapshot) void capture(editor) {
+        if layer == .BelowText { sourceDrawCurrentLine(editor, snapshot) }
+    })
+}
+
+/// Gives the columns beside the text the background of the line numbers in the style scheme.
+fn sourceRestyle(editor sit.TextView) void {
+    sourceRefreshCurrentLine(editor)
+    const box = widgetReference(editor, "source-gutter-box") else { return }
+    const colors = sourceStyleColors(sourceBuffer(editor), "line-numbers")
+    var sheet Option<sit.CssProvider> = .None
+    editSourceBinding(editor, fn(&state sourceBinding) void capture(&sheet) { sheet = state.sheet })
+    if !isPresent(sheet) {
+        const made = sit.NewCssProvider()
+        box.AddStyleProvider(made, 600)
+        editSourceBinding(editor, fn(&state sourceBinding) void capture(made) { state.sheet = .Some(made) })
+        sheet = .Some(made)
     }
-    sit.TextBufferApplyTag(buffer, textTag, start, end)
+    const provider = sheet else { return }
+    provider.LoadFromString(if colors[1] == "" { "" } else { ".gutter { background-color: " + colors[1] + "; }" })
 }
 
-fn sourceLineTag(editor sit.TextView) Option<sit.TextTag> {
-    var tag Option<sit.TextTag> = .None
-    editSourceBinding(editor, fn(&state sourceBinding) void capture(&tag) { tag = state.tag })
-    tag
-}
-
-fn sourceEnsureLineTag(editor sit.TextView) void {
-    if isPresent(sourceLineTag(editor)) return
-    const tag = sit.NewAnonymousTextTag()
-    tag.SetParagraphBackground(sourceLineColor(editor))
-    discard sourceBuffer(editor).GetTagTable().Add(tag)
-    editSourceBinding(editor, fn(&state sourceBinding) void capture(tag) { state.tag = .Some(tag) })
+/// Follows the style scheme of the shown buffer.
+fn sourceWatchScheme(editor sit.TextView, buffer sit.TextBuffer) void {
+    const watch = OnSourceStyleScheme(buffer, fn() void capture(editor) { sourceRestyle(editor) })
+    var before Option<sit.TextBuffer> = .None
+    var former = 0
+    editSourceBinding(editor, fn(&state sourceBinding) void capture(buffer, watch, &before, &former) {
+        before = replace state.styled with .Some(buffer)
+        former = state.watch
+        state.watch = watch
+    })
+    match before {
+        Some(left): ForgetSourceStyleScheme(left, former)
+        None: {}
+    }
+    sourceRestyle(editor)
 }
 
 fn sourceBindBuffer(editor sit.TextView) void {
@@ -468,7 +504,6 @@ fn sourceBindBuffer(editor sit.TextView) void {
     editSourceBinding(editor, fn(&state sourceBinding) void capture(identity, &changed, &oldChanged, &oldCursor) {
         if state.bufferId == identity && isPresent(state.changed) return
         state.bufferId = identity
-        state.tag = .None
         changed = true
         oldChanged = replace state.changed with .None
         oldCursor = replace state.cursor with .None
@@ -494,10 +529,7 @@ fn sourceBindBuffer(editor sit.TextView) void {
         state.changed = .Some(textChanged)
         state.cursor = .Some(cursorChanged)
     })
-    if sourceFlag(editor, "source-current-line", false) {
-        sourceEnsureLineTag(editor)
-        sourceRefreshCurrentLine(editor)
-    }
+    sourceWatchScheme(editor, buffer)
     sourceRefreshGutter(editor)
 }
 
@@ -619,9 +651,9 @@ struct SourceView {
         const editor = self.View
         setSourceFlag(editor, "source-current-line", value)
         if value {
-            sourceEnsureLineTag(editor)
+            sourceEnsureLineLayer(editor)
         }
-        sourceRefreshCurrentLine(editor)
+        editor.QueueDraw()
     }
 
     // Highlights the text with a language by id, such as "c" or "python";
@@ -674,7 +706,7 @@ fn sourceSetUp(textView sit.TextView) SourceView {
     const key = widgetKey(editor)
     sourceBindings.Edit(fn(&records col.Map<sourceBinding>) void capture(key) {
         records.Set(key, sourceBinding {
-            bufferId = 0 changed = .None cursor = .None scroll = .None tag = .None
+            bufferId = 0 changed = .None cursor = .None scroll = .None styled = .None watch = 0 sheet = .None
         })
     })
     discard editor.OnDestroy(fn() void capture($key) {
@@ -684,6 +716,8 @@ fn sourceSetUp(textView sit.TextView) SourceView {
         cancelSourceSubscription(removed.changed)
         cancelSourceSubscription(removed.cursor)
         cancelSourceSubscription(removed.scroll)
+        const left = removed.styled else { return }
+        ForgetSourceStyleScheme(left, removed.watch)
     })
     textView.AddCssClass("singularity-sourceview")
     textView.SetHexpand(true)
