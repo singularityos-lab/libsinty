@@ -490,10 +490,9 @@ void sinty_web_call(uint64_t page, const char *body, const char *names, const ch
     web.g_strfreev(keys);
 }
 
-static void image_detail(web_detail *detail, void *image, void **bytes) {
+static void image_detail(web_detail *detail, void *image) {
     size_t size = 0;
-    *bytes = web.webkit_image_as_bytes(image);
-    detail->object[0] = (void *) web.g_bytes_get_data(*bytes, &size);
+    detail->object[0] = (void *) web.g_bytes_get_data(web.webkit_image_as_bytes(image), &size);
     detail->number[0] = web.webkit_image_get_width(image);
     detail->number[1] = web.webkit_image_get_height(image);
     detail->number[2] = web.webkit_image_get_stride(image);
@@ -503,11 +502,9 @@ static void image_detail(web_detail *detail, void *image, void **bytes) {
 static void snapshot_done(void *view, void *result, void *data) {
     web_detail detail = { .text = { NULL } };
     web_error *error = NULL;
-    void *bytes = NULL;
     void *image = web.webkit_web_view_get_snapshot_finish(view, result, &error);
-    if (image != NULL) image_detail(&detail, image, &bytes);
+    if (image != NULL) image_detail(&detail, image);
     finish(data, WEB_EVENT_SNAPSHOT, &detail, error);
-    if (bytes != NULL) web.g_bytes_unref(bytes);
     if (image != NULL) web.g_object_unref(image);
 }
 
@@ -527,12 +524,10 @@ static void *best_icon(void *list) {
 static void icons_done(void *database, void *result, void *data) {
     web_detail detail = { .text = { NULL } };
     web_error *error = NULL;
-    void *bytes = NULL;
     void *list = web.webkit_favicon_database_get_page_icons_finish(database, result, &error);
     void *image = best_icon(list);
-    if (image != NULL) image_detail(&detail, image, &bytes);
+    if (image != NULL) image_detail(&detail, image);
     finish(data, WEB_EVENT_ICONS, &detail, error);
-    if (bytes != NULL) web.g_bytes_unref(bytes);
     if (list != NULL) web.webkit_image_list_unref(list);
 }
 
@@ -547,11 +542,9 @@ void sinty_web_icons(uint64_t session, const char *uri, uint64_t token) {
 
 void sinty_web_page_icon(uint64_t page, uint64_t token) {
     web_detail detail = { .text = { NULL } };
-    void *bytes = NULL;
     void *image = best_icon(web.webkit_web_view_get_page_icons(PAGE(page)->view));
-    if (image != NULL) image_detail(&detail, image, &bytes);
+    if (image != NULL) image_detail(&detail, image);
     finish(wait_for(token, 0), WEB_EVENT_ICONS, &detail, NULL);
-    if (bytes != NULL) web.g_bytes_unref(bytes);
 }
 
 static void resource_done(void *resource, void *result, void *data) {
