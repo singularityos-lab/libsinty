@@ -22,6 +22,10 @@ struct Volume implements col.Cloner<Volume> {
     MountPoint String
     Encrypted bool
     CanEject bool
+    /// The drive, the image file or the device it is on, as a request for a passphrase names it.
+    Origin String
+    /// Its icon carries a padlock, so it is not one of the plain names of Icons.
+    Padlock bool
 
     fn CanMount(self) bool { self.MountPoint == "" }
 
@@ -36,6 +40,8 @@ struct Volume implements col.Cloner<Volume> {
             MountPoint = text.Copy(self.MountPoint)
             Encrypted = self.Encrypted
             CanEject = self.CanEject
+            Origin = text.Copy(self.Origin)
+            Padlock = self.Padlock
         }
     }
 }
@@ -92,7 +98,7 @@ fn ShouldShowMount(path String, options String) bool {
     if gio.UnixIsMountPathSystemInternal(path) return false
     if text.Contains(path, "/.") return false
     if text.StartsWith(path, gio.HomeDirectory() + "/") return true
-    text.StartsWith(path, "/run/media/") || text.StartsWith(path, "/media/")
+    text.StartsWith(path, "/run/media/" + gio.GetUserName() + "/") || text.StartsWith(path, "/media/")
 }
 
 /// Writes a size the way a volume without a label is named, such as 64 GB.
@@ -121,22 +127,18 @@ fn volumeName(objects UDisksObjects, path String, encrypted bool) String {
 }
 
 fn volumeIcons(objects UDisksObjects, path String, drive String) texts.List {
-    var icons = texts.NewList()
     const hint = objects.Text(path, UDisksBlock(), "HintIconName")
-    if hint != "" { icons.Append($hint) }
-    const removable = objects.Flag(drive, UDisksDrive(), "Removable") || objects.Flag(drive, UDisksDrive(), "MediaRemovable")
-    const media = objects.Text(drive, UDisksDrive(), "Media")
-    if text.StartsWith(media, "optical") || objects.Flag(drive, UDisksDrive(), "Optical") { icons.Append("media-optical") }
-    if text.StartsWith(media, "flash") && media != "flash" { icons.Append("media-flash") }
-    const connection = objects.Text(drive, UDisksDrive(), "ConnectionBus")
-    if removable {
-        if connection == "usb" { icons.Append("drive-removable-media-usb") }
-        icons.Append("drive-removable-media")
-        return icons
-    }
-    if connection == "usb" { icons.Append("drive-harddisk-usb") }
-    icons.Append("drive-harddisk")
-    icons
+    if hint != "" return iconWithFallbacks(hint)
+    if !objects.Has(drive, UDisksDrive()) return iconWithFallbacks("drive-removable-media")
+    iconWithFallbacks(driveIconName(driveFactsOf(objects, drive)))
+}
+
+/// What a request for a passphrase calls the volume: its drive, the file of a disk image or the device.
+fn volumeOrigin(objects UDisksObjects, path String, drive String) String {
+    const image = objects.Text(path, UDisksLoop(), "BackingFile")
+    if image != "" return image
+    if objects.Has(drive, UDisksDrive()) return driveTitle(driveFactsOf(objects, drive))
+    objects.Device(path)
 }
 
 fn volumeMountOptions(mounts col.Vec<gio.UnixMountEntry>, path String) String {
@@ -175,17 +177,37 @@ fn volumeInclude(objects UDisksObjects, table col.Vec<gio.UnixMountEntry>, path 
     if points.Len() > 0 && mounted == "" return .None
     if mounted == "" && volumeHiddenByTable(objects, path) return .None
     const drive = objects.Text(path, UDisksBlock(), "Drive")
+    const options = volumeTableOptions(objects, path)
+    const chosenName = mountOption(options, "x-gvfs-name=")
+    const chosenIcon = mountOption(options, "x-gvfs-icon=")
     .Some(Volume {
         Id = text.Copy(path)
-        Name = volumeName(objects, holder, encrypted && holder == path)
-        Icons = volumeIcons(objects, path, drive)
+        Name = if chosenName != "" { chosenName } else { volumeName(objects, holder, encrypted && holder == path) }
+        Icons = if chosenIcon != "" { iconWithFallbacks(chosenIcon) } else { volumeIcons(objects, path, drive) }
         Device = objects.Device(path)
         Uuid = objects.Text(path, UDisksBlock(), "IdUUID")
         Drive = text.Copy(drive)
         MountPoint = mounted
         Encrypted = encrypted
-        CanEject = objects.Flag(drive, UDisksDrive(), "Ejectable") || objects.Flag(drive, UDisksDrive(), "Removable")
+        CanEject = objects.Flag(drive, UDisksDrive(), "Ejectable")
+        Origin = volumeOrigin(objects, path, drive)
+        Padlock = encrypted && objects.Text(path, UDisksBlock(), "HintIconName") == "" && chosenIcon == ""
     })
+}
+
+/// The options of the fstab entry of a volume, or "".
+fn volumeTableOptions(objects UDisksObjects, path String) String {
+    const entries = objects.Property(path, UDisksBlock(), "Configuration") else { return "" }
+    var index = 0
+    const count = entries.Len()
+    while index < count {
+        const entry = entries.At(index)
+        index += 1
+        if entry.At(0).Text() != "fstab" continue
+        const value = entry.At(1).Lookup("opts") else { return "" }
+        return udisksByteString(value)
+    }
+    ""
 }
 
 /// Tells whether the fstab entry of a volume keeps it out of sight.
@@ -213,19 +235,48 @@ fn volumeHiddenByTable(objects UDisksObjects, path String) bool {
 }
 
 fn volumeMountIcons(entry gio.UnixMountEntry) texts.List {
-    var icons = texts.NewList()
-    if text.Equal(entry.MountPath, gio.HomeDirectory()) { icons.Append("user-home") }
+    const chosen = mountOption(entry.Options, "x-gvfs-icon=")
+    if chosen != "" return iconWithFallbacks(chosen)
     const kind = text.Copy(entry.FsType)
-    if text.StartsWith(kind, "nfs") || kind == "cifs" || kind == "smb3" || text.StartsWith(kind, "fuse.sshfs") {
-        icons.Append("folder-remote")
-        return icons
+    if kind == "nfs" || kind == "nfs4" || kind == "cifs" return iconWithFallbacks("folder-remote")
+    iconWithFallbacks("drive-removable-media")
+}
+
+/// The value an fstab option such as x-gvfs-name= gives, or "".
+fn mountOption(options String, name String) String {
+    const list = texts.Split(options, 44)
+    var index = 0
+    while index < list.Len() {
+        const option = list.At(index)
+        index += 1
+        if !text.StartsWith(option, name) continue
+        const value = gio.UriUnescape(texts.Slice(option, text.ByteLen(name), text.ByteLen(option)), "", false) else { return "" }
+        return value
     }
-    if text.StartsWith(entry.MountPath, "/media/") || text.StartsWith(entry.MountPath, "/run/media/") {
-        icons.Append("drive-removable-media")
-        return icons
+    ""
+}
+
+fn volumeMountName(entry gio.UnixMountEntry) String {
+    const chosen = mountOption(entry.Options, "x-gvfs-name=")
+    if chosen != "" return chosen
+    gio.PathBasename(entry.MountPath)
+}
+
+/// Keeps what was already there in its place and adds the rest after it, the last name first, as the monitor meets them.
+fn volumeOrder(before texts.List, now texts.List) texts.List {
+    var order = texts.NewList()
+    var index = 0
+    while index < before.Len() {
+        if now.Contains(before.At(index)) { order.Append(before.At(index)) }
+        index += 1
     }
-    icons.Append("drive-harddisk")
-    icons
+    const fresh = now.Sorted()
+    index = fresh.Len() - 1
+    while index >= 0 {
+        if !order.Contains(fresh.At(index)) { order.Append(fresh.At(index)) }
+        index -= 1
+    }
+    order
 }
 
 fn volumeRead() volumeScan {
@@ -262,7 +313,7 @@ fn volumeRead() volumeScan {
         if known return
         var made = Mount {
             Path = text.Copy(entry.MountPath)
-            Name = gio.PathBasename(entry.MountPath)
+            Name = volumeMountName(entry)
             Icons = volumeMountIcons(entry)
             Device = text.Copy(entry.DevicePath)
             Volume = ""
@@ -281,12 +332,59 @@ fn volumeRead() volumeScan {
     volumeScan { volumes = volumes mounts = mounts }
 }
 
+fn devicesOf(volumes col.Vec<Volume>) texts.List {
+    var names = texts.NewList()
+    volumes.Each(fn(index i32, volume Volume) void capture(&names) {
+        discard index
+        names.Append(text.Copy(volume.Device))
+    })
+    names
+}
+
+fn foldersOf(mounts col.Vec<Mount>) texts.List {
+    var names = texts.NewList()
+    mounts.Each(fn(index i32, mount Mount) void capture(&names) {
+        discard index
+        names.Append(text.Copy(mount.Path))
+    })
+    names
+}
+
+fn inOrder(devices texts.List, volumes col.Vec<Volume>) col.Vec<Volume> {
+    var sorted = col.NewVec<Volume>()
+    var index = 0
+    while index < devices.Len() {
+        const device = devices.At(index)
+        index += 1
+        volumes.Each(fn(at i32, volume Volume) void capture(device, &sorted) {
+            discard at
+            if volume.Device == device { sorted.Push(volume.Clone()) }
+        })
+    }
+    sorted
+}
+
+fn mountsInOrder(folders texts.List, mounts col.Vec<Mount>) col.Vec<Mount> {
+    var sorted = col.NewVec<Mount>()
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        index += 1
+        mounts.Each(fn(at i32, mount Mount) void capture(folder, &sorted) {
+            discard at
+            if mount.Path == folder { sorted.Push(mount.Clone()) }
+        })
+    }
+    sorted
+}
+
 fn volumeStore($scan volumeScan) void {
     var pending Option<volumeScan> = .Some($scan)
     volumeMonitor.Edit(fn(&state volumeState) void capture(&pending) {
         const taken = replace pending with .None
         const found = taken else { return }
-        const volumeScan { volumes mounts } = $found
+        const volumes = inOrder(volumeOrder(devicesOf(state.volumes), devicesOf(found.volumes)), found.volumes)
+        const mounts = mountsInOrder(volumeOrder(foldersOf(state.mounts), foldersOf(found.mounts)), found.mounts)
         state.volumes = $volumes
         state.mounts = $mounts
     })
