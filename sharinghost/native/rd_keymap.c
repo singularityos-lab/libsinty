@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "rd_keymap.h"
 
 #include <limits.h>

@@ -209,6 +209,10 @@ static void
 output_geometry (void *data, struct wl_output *output, int32_t x, int32_t y, int32_t pw, int32_t ph,
                  int32_t subpixel, const char *make, const char *model, int32_t transform)
 {
+    (void) output;
+    (void) pw;
+    (void) ph;
+    (void) subpixel;
     RdOutput *o = data;
     o->x = x;
     o->y = y;
@@ -222,6 +226,8 @@ output_geometry (void *data, struct wl_output *output, int32_t x, int32_t y, int
 static void
 output_mode (void *data, struct wl_output *output, uint32_t flags, int32_t width, int32_t height, int32_t refresh)
 {
+    (void) output;
+    (void) refresh;
     RdOutput *o = data;
     if (flags & WL_OUTPUT_MODE_CURRENT) {
         o->mode_width = width;
@@ -232,6 +238,7 @@ output_mode (void *data, struct wl_output *output, uint32_t flags, int32_t width
 static void
 output_done (void *data, struct wl_output *output)
 {
+    (void) output;
     RdOutput *o = data;
     RdDisplay *d = o->display;
     o->ready = true;
@@ -243,6 +250,7 @@ output_done (void *data, struct wl_output *output)
 static void
 output_scale (void *data, struct wl_output *output, int32_t factor)
 {
+    (void) output;
     RdOutput *o = data;
     o->scale = factor;
 }
@@ -250,6 +258,7 @@ output_scale (void *data, struct wl_output *output, int32_t factor)
 static void
 output_name (void *data, struct wl_output *output, const char *name)
 {
+    (void) output;
     RdOutput *o = data;
     free (o->name);
     o->name = rd_strdup (name);
@@ -258,6 +267,7 @@ output_name (void *data, struct wl_output *output, const char *name)
 static void
 output_description (void *data, struct wl_output *output, const char *description)
 {
+    (void) output;
     RdOutput *o = data;
     free (o->description);
     o->description = rd_strdup (description);
@@ -275,6 +285,7 @@ static const struct wl_output_listener output_listener = {
 static void
 xdg_logical_position (void *data, struct zxdg_output_v1 *xdg, int32_t x, int32_t y)
 {
+    (void) xdg;
     RdOutput *o = data;
     o->logical_x = x;
     o->logical_y = y;
@@ -284,6 +295,7 @@ xdg_logical_position (void *data, struct zxdg_output_v1 *xdg, int32_t x, int32_t
 static void
 xdg_logical_size (void *data, struct zxdg_output_v1 *xdg, int32_t width, int32_t height)
 {
+    (void) xdg;
     RdOutput *o = data;
     o->logical_width = width;
     o->logical_height = height;
@@ -293,11 +305,14 @@ xdg_logical_size (void *data, struct zxdg_output_v1 *xdg, int32_t width, int32_t
 static void
 xdg_done (void *data, struct zxdg_output_v1 *xdg)
 {
+    (void) data;
+    (void) xdg;
 }
 
 static void
 xdg_name (void *data, struct zxdg_output_v1 *xdg, const char *name)
 {
+    (void) xdg;
     RdOutput *o = data;
     if (o->name == NULL)
         o->name = rd_strdup (name);
@@ -306,6 +321,7 @@ xdg_name (void *data, struct zxdg_output_v1 *xdg, const char *name)
 static void
 xdg_description (void *data, struct zxdg_output_v1 *xdg, const char *description)
 {
+    (void) xdg;
     RdOutput *o = data;
     if (o->description == NULL)
         o->description = rd_strdup (description);
@@ -360,27 +376,53 @@ static void
 keyboard_enter (void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface,
                 struct wl_array *keys)
 {
+    (void) data;
+    (void) keyboard;
+    (void) serial;
+    (void) surface;
+    (void) keys;
 }
 
 static void
 keyboard_leave (void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface)
 {
+    (void) data;
+    (void) keyboard;
+    (void) serial;
+    (void) surface;
 }
 
 static void
 keyboard_key (void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
 {
+    (void) data;
+    (void) keyboard;
+    (void) serial;
+    (void) time;
+    (void) key;
+    (void) state;
 }
 
 static void
 keyboard_modifiers (void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t depressed, uint32_t latched,
                     uint32_t locked, uint32_t group)
 {
+    (void) data;
+    (void) keyboard;
+    (void) serial;
+    (void) depressed;
+    (void) latched;
+    (void) locked;
+    (void) group;
 }
 
 static void
 keyboard_repeat (void *data, struct wl_keyboard *keyboard, int32_t rate, int32_t delay)
 {
+    (void) data;
+    (void) keyboard;
+    (void) rate;
+    (void) delay;
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -408,6 +450,9 @@ seat_capabilities (void *data, struct wl_seat *seat, uint32_t caps)
 static void
 seat_name (void *data, struct wl_seat *seat, const char *name)
 {
+    (void) data;
+    (void) seat;
+    (void) name;
 }
 
 static const struct wl_seat_listener seat_listener = {
@@ -455,6 +500,7 @@ registry_global (void *data, struct wl_registry *registry, uint32_t name, const 
 static void
 registry_global_remove (void *data, struct wl_registry *registry, uint32_t name)
 {
+    (void) registry;
     RdDisplay *d = data;
     for (unsigned i = 0; i < d->outputs.len; i++) {
         RdOutput *o = d->outputs.items[i];
@@ -859,11 +905,15 @@ static void capture_next (RdCapture *c);
 static void
 frame_transform (void *data, struct ext_image_copy_capture_frame_v1 *frame, uint32_t transform)
 {
+    (void) data;
+    (void) frame;
+    (void) transform;
 }
 
 static void
 frame_damage (void *data, struct ext_image_copy_capture_frame_v1 *frame, int32_t x, int32_t y, int32_t w, int32_t h)
 {
+    (void) frame;
     RdCapture *c = data;
     int rect[4] = { x, y, w, h };
     rd_ints_add (&c->damage, rect, 4);
@@ -873,6 +923,11 @@ static void
 frame_presentation_time (void *data, struct ext_image_copy_capture_frame_v1 *frame, uint32_t hi, uint32_t lo,
                          uint32_t nsec)
 {
+    (void) data;
+    (void) frame;
+    (void) hi;
+    (void) lo;
+    (void) nsec;
 }
 
 static void
@@ -947,6 +1002,7 @@ capture_next (RdCapture *c)
 static void
 session_buffer_size (void *data, struct ext_image_copy_capture_session_v1 *session, uint32_t width, uint32_t height)
 {
+    (void) session;
     RdCapture *c = data;
     c->pending_width = (int) width;
     c->pending_height = (int) height;
@@ -955,6 +1011,7 @@ session_buffer_size (void *data, struct ext_image_copy_capture_session_v1 *sessi
 static void
 session_shm_format (void *data, struct ext_image_copy_capture_session_v1 *session, uint32_t format)
 {
+    (void) session;
     RdCapture *c = data;
     if (format == WL_SHM_FORMAT_XRGB8888 || (format == WL_SHM_FORMAT_ARGB8888 && !c->shm_format_ok)) {
         c->shm_format = format;
@@ -965,17 +1022,25 @@ session_shm_format (void *data, struct ext_image_copy_capture_session_v1 *sessio
 static void
 session_dmabuf_device (void *data, struct ext_image_copy_capture_session_v1 *session, struct wl_array *device)
 {
+    (void) data;
+    (void) session;
+    (void) device;
 }
 
 static void
 session_dmabuf_format (void *data, struct ext_image_copy_capture_session_v1 *session, uint32_t format,
                        struct wl_array *modifiers)
 {
+    (void) data;
+    (void) session;
+    (void) format;
+    (void) modifiers;
 }
 
 static void
 session_done (void *data, struct ext_image_copy_capture_session_v1 *session)
 {
+    (void) session;
     RdCapture *c = data;
 
     if (!c->shm_format_ok) {
@@ -1001,6 +1066,7 @@ session_done (void *data, struct ext_image_copy_capture_session_v1 *session)
 static void
 session_stopped (void *data, struct ext_image_copy_capture_session_v1 *session)
 {
+    (void) session;
     RdCapture *c = data;
     RdScreen *s = c->screen;
     if (s->output_name == NULL && s->captures.len > 1) {
@@ -1293,6 +1359,7 @@ adopt_keymap (RdDisplay *d, char *text)
 static void
 keyboard_keymap (void *data, struct wl_keyboard *keyboard, uint32_t format, int32_t fd, uint32_t size)
 {
+    (void) keyboard;
     RdDisplay *d = data;
     char *text = NULL;
 
@@ -1546,6 +1613,7 @@ offer_free (RdOffer *offer)
 static void
 offer_offer (void *data, struct ext_data_control_offer_v1 *offer, const char *mime_type)
 {
+    (void) offer;
     RdOffer *o = data;
     rd_list_add (&o->mime_types, rd_strdup (mime_type));
 }
@@ -1568,6 +1636,7 @@ destroy_offer (struct ext_data_control_offer_v1 *offer)
 static void
 device_data_offer (void *data, struct ext_data_control_device_v1 *device, struct ext_data_control_offer_v1 *offer)
 {
+    (void) device;
     RdOffer *o = rd_new (RdOffer, 1);
     o->display = data;
     ext_data_control_offer_v1_add_listener (offer, &offer_listener, o);
@@ -1597,6 +1666,7 @@ rd_free_texts (char **texts)
 static void
 device_selection (void *data, struct ext_data_control_device_v1 *device, struct ext_data_control_offer_v1 *offer)
 {
+    (void) device;
     RdDisplay *d = data;
 
     destroy_offer (d->selection);
@@ -1621,6 +1691,8 @@ static void
 device_primary_selection (void *data, struct ext_data_control_device_v1 *device,
                           struct ext_data_control_offer_v1 *offer)
 {
+    (void) data;
+    (void) device;
     destroy_offer (offer);
 }
 

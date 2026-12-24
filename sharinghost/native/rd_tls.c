@@ -1,6 +1,6 @@
+#define _GNU_SOURCE
 #include "rd_tls.h"
 
-#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>

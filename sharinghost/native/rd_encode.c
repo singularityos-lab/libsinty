@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "rd_encode.h"
 
 #include <stdlib.h>
@@ -231,7 +232,7 @@ zrle_tile (RdEncoder *e, const uint8_t *fb, int stride, int x, int y, int w, int
     RdBytes *b = e->stream;
     int n = w * h;
     uint32_t keys[RD_PALETTE_SLOTS];
-    gint16 slots[RD_PALETTE_SLOTS];
+    int16_t slots[RD_PALETTE_SLOTS];
     uint32_t palette[128];
     int colors = 0;
     bool many = false;
@@ -255,7 +256,7 @@ zrle_tile (RdEncoder *e, const uint8_t *fb, int stride, int x, int y, int w, int
                     continue;
                 }
                 keys[slot] = v;
-                slots[slot] = (gint16) colors;
+                slots[slot] = (int16_t) colors;
                 palette[colors++] = v;
             }
             e->index[i] = (uint8_t) slots[slot];
