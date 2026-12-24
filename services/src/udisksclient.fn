@@ -3,6 +3,7 @@ package sinty.services
 import linux
 import sinty
 import sinty.collections as col
+import sit
 import std.format
 import std.text
 import texts
@@ -38,7 +39,8 @@ struct udisksClientState {
     bus sinty.Bus
     objects UDisksObjects
     available bool
-    serial u64
+    reading bool
+    settle u32
     changed sinty.Handlers
 }
 
@@ -249,7 +251,7 @@ fn udisksSegment(block Option<UDisksObject>, offset u64, size u64) UDisksSegment
     UDisksSegment { Block = udisksCopy(block) Offset = offset Size = size Free = block.IsNone() Extended = false Logical = false }
 }
 
-/// A live view of UDisks2 that reads the objects again after they change.
+/// A live view of UDisks2 that follows every change of its objects.
 struct UDisksClient {
     id u64
 
@@ -524,14 +526,12 @@ fn udisksInsertLogical(&segments col.Vec<UDisksSegment>, inner col.Vec<UDisksSeg
     }
 }
 
-fn udisksStore(client u64, serial u64, $read Option<UDisksObjects>) bool {
+fn udisksStore(client u64, $read Option<UDisksObjects>) void {
     const key = format.U64(client)
     var pending = read
-    udisksClients.Edit(fn(&table col.Map<udisksClientState>) bool capture(key, serial, &pending) {
-        var current = false
-        discard table.Edit(key, fn(&state udisksClientState) void capture(&current, serial, &pending) {
-            if state.serial != serial { return }
-            current = true
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, &pending) {
+        discard table.Edit(key, fn(&state udisksClientState) void capture(&pending) {
+            state.reading = false
             const taken = replace pending with .None
             match taken {
                 Some(objects): {
@@ -544,7 +544,207 @@ fn udisksStore(client u64, serial u64, $read Option<UDisksObjects>) bool {
                 }
             }
         })
-        current
+    })
+}
+
+/// The interfaces of an object without the named ones.
+fn udisksInterfacesWithout(interfaces sinty.Variant, names texts.List) sinty.Variant {
+    var kept = sinty.NewVariantBuilder("a{sa{sv}}")
+    var index = 0
+    while index < interfaces.Len() {
+        const entry = interfaces.At(index)
+        index += 1
+        if !names.Contains(entry.At(0).Text()) { kept.Add(entry) }
+    }
+    kept.End()
+}
+
+/// The objects with other interfaces at path; an object with no interface left goes away.
+fn udisksWithObject(root sinty.Variant, path String, interfaces sinty.Variant) sinty.Variant {
+    var objects = sinty.NewVariantBuilder("a{oa{sa{sv}}}")
+    var entry = sinty.NewVariantBuilder("{oa{sa{sv}}}")
+    entry.Add(sinty.VariantObjectPath(path))
+    entry.Add(interfaces)
+    const updated = entry.End()
+    var placed = interfaces.Len() == 0
+    var index = 0
+    while index < root.Len() {
+        const known = root.At(index)
+        index += 1
+        if known.At(0).Text() != path {
+            objects.Add(known)
+            continue
+        }
+        if !placed { objects.Add(updated) }
+        placed = true
+    }
+    if !placed { objects.Add(updated) }
+    objects.End()
+}
+
+fn udisksInterfacesAt(root sinty.Variant, path String) sinty.Variant {
+    var index = 0
+    while index < root.Len() {
+        const known = root.At(index)
+        index += 1
+        if known.At(0).Text() == path return known.At(1)
+    }
+    var none = sinty.NewVariantBuilder("a{sa{sv}}")
+    none.End()
+}
+
+/// The objects after InterfacesAdded, whose parameters are (oa{sa{sv}}).
+fn udisksAfterAdded(root sinty.Variant, parameters sinty.Variant) sinty.Variant {
+    const path = parameters.At(0).Text()
+    const added = parameters.At(1)
+    var names = texts.NewList()
+    var index = 0
+    while index < added.Len() {
+        names.Append(added.At(index).At(0).Text())
+        index += 1
+    }
+    const kept = udisksInterfacesWithout(udisksInterfacesAt(root, path), names)
+    var all = sinty.NewVariantBuilder("a{sa{sv}}")
+    index = 0
+    while index < kept.Len() {
+        all.Add(kept.At(index))
+        index += 1
+    }
+    index = 0
+    while index < added.Len() {
+        all.Add(added.At(index))
+        index += 1
+    }
+    udisksWithObject(root, path, all.End())
+}
+
+/// The objects after InterfacesRemoved, whose parameters are (oas).
+fn udisksAfterRemoved(root sinty.Variant, parameters sinty.Variant) sinty.Variant {
+    const path = parameters.At(0).Text()
+    udisksWithObject(root, path, udisksInterfacesWithout(udisksInterfacesAt(root, path), parameters.At(1).Strings()))
+}
+
+/// The objects after PropertiesChanged at path, whose parameters are (sa{sv}as); an unknown interface changes nothing.
+fn udisksAfterProperties(root sinty.Variant, path String, parameters sinty.Variant) sinty.Variant {
+    const name = parameters.At(0).Text()
+    const changed = parameters.At(1)
+    const known = udisksInterfacesAt(root, path)
+    var gone = parameters.At(2).Strings()
+    var index = 0
+    while index < changed.Len() {
+        gone.Append(changed.At(index).At(0).Text())
+        index += 1
+    }
+    var all = sinty.NewVariantBuilder("a{sa{sv}}")
+    var found = false
+    index = 0
+    while index < known.Len() {
+        const entry = known.At(index)
+        index += 1
+        if entry.At(0).Text() != name {
+            all.Add(entry)
+            continue
+        }
+        found = true
+        var values = sinty.NewVariantBuilder("a{sv}")
+        const old = entry.At(1)
+        var place = 0
+        while place < old.Len() {
+            const property = old.At(place)
+            place += 1
+            if !gone.Contains(property.At(0).Text()) { values.Add(property) }
+        }
+        place = 0
+        while place < changed.Len() {
+            values.Add(changed.At(place))
+            place += 1
+        }
+        all.AddPlainEntry(name, values.End())
+    }
+    if !found return root.Copy()
+    udisksWithObject(root, path, all.End())
+}
+
+/// Applies one signal at once, so that a reply that comes after it finds the objects as they are.
+fn udisksApply(client u64, change fn(sinty.Variant) sinty.Variant) void {
+    var known Option<sinty.Variant> = .None
+    const key = format.U64(client)
+    udisksClients.With(fn(table col.Map<udisksClientState>) void capture(key, &known) {
+        discard table.Visit(key, fn(state udisksClientState) void capture(&known) {
+            if state.available { known = .Some(state.objects.root.Copy()) }
+        })
+    })
+    const root = known else { return }
+    var next Option<UDisksObjects> = .Some(udisksIndexed(change(root)))
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, &next) {
+        discard table.Edit(key, fn(&state udisksClientState) void capture(&next) {
+            const objects = replace next with .None else { return }
+            state.objects = $objects
+        })
+    })
+    udisksQueueEmit(client)
+}
+
+/// Tells the handlers once a burst of changes settles.
+fn udisksQueueEmit(client u64) void {
+    const key = format.U64(client)
+    const idle = udisksClients.With(fn(table col.Map<udisksClientState>) bool capture(key) {
+        var waiting = true
+        discard table.Visit(key, fn(state udisksClientState) void capture(&waiting) { waiting = state.settle != 0 })
+        !waiting
+    })
+    if !idle return
+    const settle = sit.AddTimeout(sit.PriorityDefault(), udisksSettleMilliseconds(), $fn() bool capture(client) {
+        udisksSetSettle(client, 0)
+        udisksEmit(client)
+        false
+    })
+    udisksSetSettle(client, settle)
+}
+
+fn udisksSetSettle(client u64, settle u32) void {
+    const key = format.U64(client)
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, settle) {
+        discard table.Edit(key, fn(&state udisksClientState) void capture(settle) { state.settle = settle })
+    })
+}
+
+fn udisksReading(client u64) bool {
+    const key = format.U64(client)
+    udisksClients.With(fn(table col.Map<udisksClientState>) bool capture(key) {
+        var reading = false
+        discard table.Visit(key, fn(state udisksClientState) void capture(&reading) { reading = state.reading })
+        reading
+    })
+}
+
+/// Follows the objects of the service, and the service itself when it stops and starts again.
+fn udisksFollow(client u64, bus sinty.Bus) void {
+    const manager = "org.freedesktop.DBus.ObjectManager"
+    discard bus.Subscribe(UDisksService(), manager, "InterfacesAdded", "", "", fn(sender String, parameters sinty.Variant) void capture(client) {
+        discard sender
+        if !parameters.Is("(oa{sa{sv}})") return
+        udisksApply(client, fn(root sinty.Variant) sinty.Variant capture(parameters) { udisksAfterAdded(root, parameters) })
+    })
+    discard bus.Subscribe(UDisksService(), manager, "InterfacesRemoved", "", "", fn(sender String, parameters sinty.Variant) void capture(client) {
+        discard sender
+        if !parameters.Is("(oas)") return
+        udisksApply(client, fn(root sinty.Variant) sinty.Variant capture(parameters) { udisksAfterRemoved(root, parameters) })
+    })
+    discard bus.SubscribeSignal(UDisksService(), "org.freedesktop.DBus.Properties", "PropertiesChanged", "", "", 0,
+        fn(origin sinty.BusSignal, parameters sinty.Variant) void capture(client) {
+            if !parameters.Is("(sa{sv}as)") return
+            const path = text.Copy(origin.Path)
+            udisksApply(client, fn(root sinty.Variant) sinty.Variant capture(path, parameters) { udisksAfterProperties(root, path, parameters) })
+        })
+    discard bus.WatchName(UDisksService(), fn(present bool) void capture(client) {
+        if udisksReading(client) return
+        if present {
+            udisksReread(client, fn() void capture(client) { udisksQueueEmit(client) })
+            return
+        }
+        udisksStore(client, .None)
+        udisksQueueEmit(client)
     })
 }
 
@@ -572,16 +772,12 @@ fn udisksEmit(client u64) void {
 fn udisksReread(client u64, $done fn() void) void {
     const key = format.U64(client)
     const bus = udisksBus(client) else { return }
-    const serial = udisksClients.Edit(fn(&table col.Map<udisksClientState>) u64 capture(key) {
-        var next u64 = 0
-        discard table.Edit(key, fn(&state udisksClientState) void capture(&next) {
-            state.serial += 1
-            next = state.serial
-        })
-        next
+    udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key) {
+        discard table.Edit(key, fn(&state udisksClientState) void { state.reading = true })
     })
-    ReadUDisks(bus, fn(read Option<UDisksObjects>) void capture(client, serial, $done) {
-        if udisksStore(client, serial, udisksObjectsCopy(read)) { done() }
+    ReadUDisks(bus, fn(read Option<UDisksObjects>) void capture(client, $done) {
+        udisksStore(client, udisksObjectsCopy(read))
+        done()
     })
 }
 
@@ -611,12 +807,12 @@ fn OpenUDisks($done fn(Option<UDisksClient>, String) void) void {
     const client = sinty.NewStateId()
     const key = format.U64(client)
     var pending Option<udisksClientState> = .Some(udisksClientState {
-        bus = bus objects = udisksNothing() available = false serial = 0 changed = sinty.NewHandlers()
+        bus = bus objects = udisksNothing() available = false reading = false settle = 0 changed = sinty.NewHandlers()
     })
     udisksClients.Edit(fn(&table col.Map<udisksClientState>) void capture(key, &pending) {
         const state = replace pending with .None else { return }
         table.Set(key, $state)
     })
-    discard WatchUDisks(bus, fn() void capture(client) { udisksReread(client, fn() void capture(client) { udisksEmit(client) }) })
+    udisksFollow(client, bus)
     udisksReread(client, fn() void capture(client, $done) { done(.Some(UDisksClient { id = client }), "") })
 }
