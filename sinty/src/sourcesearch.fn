@@ -23,6 +23,7 @@ struct sourceSearchState {
     starts num.Numbers
     ends num.Numbers
     dirty bool
+    counted bool
     shown bool
     pending u32
 }
@@ -88,7 +89,7 @@ fn sourceSearchTag(buffer sit.TextBuffer) sit.TextTag {
 fn sourceSearchStyle(buffer sit.TextBuffer, tag sit.TextTag) void {
     const colors = sourceStyleColors(buffer, "search-match")
     if colors[0] != "" { tag.SetForeground(colors[0]) }
-    tag.SetBackground(sourceTagBackground(colors, "yellow"))
+    if colors[0] != "" || colors[1] != "" { tag.SetBackground(sourceTagBackground(colors, "")) }
     tag.SetPriority(buffer.GetTagTable().GetSize() - 1)
 }
 
@@ -108,18 +109,27 @@ struct SourceSearch {
 
     /// Changes what the search looks for and highlights the new matches.
     fn SetSettings(self, settings SourceSearchSettings) void {
-        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(settings) {
-            state.settings = copySearchSettings(settings)
-            state.dirty = true
-        })
-        self.refresh()
+        if sameSearchSettings(self.Settings(), settings) return
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(settings) { state.settings = copySearchSettings(settings) })
+        sourceSearchLater(self.key, self.buffer)
     }
 
-    /// Returns how many times the text occurs.
+    /// Returns how many times the text occurs, or -1 while the text is still being searched.
     fn Count(self) i32 {
-        self.refresh()
+        var count = 0 - 1
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(&count) {
+            if state.counted { count = state.starts.Len() }
+        })
+        count
+    }
+
+    fn matches(self) i32 {
+        sourceSearchRefresh(self.key, self.buffer)
         var count = 0
-        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(&count) { count = state.starts.Len() })
+        editSourceSearch(self.key, fn(&state sourceSearchState) void capture(&count) {
+            count = state.starts.Len()
+            if count == 0 { state.counted = true }
+        })
         count
     }
 
@@ -139,7 +149,7 @@ struct SourceSearch {
 
     /// Finds the first match that starts at a place or after it.
     fn Forward(self, from sit.TextIter) Option<SourceMatch> {
-        const count = self.Count()
+        const count = self.matches()
         if count == 0 return .None
         const offset = f64.From(sit.TextIterOffset(from))
         var index = 0
@@ -157,7 +167,7 @@ struct SourceSearch {
 
     /// Finds the last match that ends at a place or before it.
     fn Backward(self, from sit.TextIter) Option<SourceMatch> {
-        const count = self.Count()
+        const count = self.matches()
         if count == 0 return .None
         const offset = f64.From(sit.TextIterOffset(from))
         var index = count - 1
@@ -175,7 +185,7 @@ struct SourceSearch {
 
     /// Replaces a match; a range that is not a match stays as it is.
     fn Replace(self, start sit.TextIter, end sit.TextIter, replacement String) Result<bool, gio.GioError> {
-        const count = self.Count()
+        const count = self.matches()
         const first = f64.From(sit.TextIterOffset(start))
         const last = f64.From(sit.TextIterOffset(end))
         var known = false
@@ -208,7 +218,7 @@ struct SourceSearch {
 
     /// Replaces every match in one undo step and returns how many there were.
     fn ReplaceAll(self, replacement String) Result<i32, gio.GioError> {
-        const count = self.Count()
+        const count = self.matches()
         if count == 0 return .Ok(0)
         self.buffer.BeginUserAction()
         var index = count - 1
@@ -231,12 +241,15 @@ struct SourceSearch {
         .Ok(count)
     }
 
-    fn refresh(self) void { sourceSearchRefresh(self.key, self.buffer) }
-
     /// Ends the search and removes its highlight.
     fn Close(self) void {
-        self.SetSettings(SourceSearchSettings { Text = "" CaseSensitive = false WholeWords = false Regex = false Wrap = false })
-        sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) void capture(self) { discard states.Remove(self.key) })
+        editSourceSearch(self.key, fn(&state sourceSearchState) void {
+            state.settings = SourceSearchSettings { Text = "" CaseSensitive = false WholeWords = false Regex = false Wrap = false }
+            state.dirty = true
+        })
+        sourceSearchRefresh(self.key, self.buffer)
+        const removed = sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) Option<sourceSearchState> capture(self) { states.Remove(self.key) }) else { return }
+        if removed.pending != 0 { discard sit.RemoveSource(removed.pending) }
     }
 }
 
@@ -248,6 +261,29 @@ fn copySearchSettings(from SourceSearchSettings) SourceSearchSettings {
         Regex = from.Regex
         Wrap = from.Wrap
     }
+}
+
+fn sameSearchSettings(one SourceSearchSettings, other SourceSearchSettings) bool {
+    one.Text == other.Text && one.CaseSensitive == other.CaseSensitive && one.WholeWords == other.WholeWords && one.Regex == other.Regex && one.Wrap == other.Wrap
+}
+
+/// Searches the text again when the program is idle.
+fn sourceSearchLater(key String, buffer sit.TextBuffer) void {
+    var waiting = true
+    editSourceSearch(key, fn(&state sourceSearchState) void capture(&waiting) {
+        state.dirty = true
+        state.counted = false
+        waiting = state.pending != 0
+    })
+    if waiting return
+    const later = text.Copy(key)
+    const source = sit.AddIdle(200, fn() bool capture($later, buffer) {
+        editSourceSearch(later, fn(&state sourceSearchState) void { state.pending = 0 })
+        sourceSearchRefresh(later, buffer)
+        editSourceSearch(later, fn(&state sourceSearchState) void { state.counted = true })
+        false
+    })
+    editSourceSearch(key, fn(&state sourceSearchState) void capture(source) { state.pending = source })
 }
 
 fn sourceSearchRefresh(key String, buffer sit.TextBuffer) void {
@@ -335,26 +371,13 @@ fn NewSourceSearch(buffer sit.TextBuffer, settings SourceSearchSettings) SourceS
             starts = num.NewNumbers()
             ends = num.NewNumbers()
             dirty = true
+            counted = false
             shown = false
             pending = 0
         })
     })
     const changed = text.Copy(key)
-    discard buffer.OnChanged(fn() void capture($changed, buffer) {
-        var schedule = false
-        editSourceSearch(changed, fn(&state sourceSearchState) void capture(&schedule) {
-            state.dirty = true
-            schedule = state.pending == 0 && state.settings.Text != ""
-        })
-        if !schedule return
-        const later = text.Copy(changed)
-        const source = sit.AddIdle(200, fn() bool capture($later, buffer) {
-            editSourceSearch(later, fn(&state sourceSearchState) void { state.pending = 0 })
-            sourceSearchRefresh(later, buffer)
-            false
-        })
-        editSourceSearch(changed, fn(&state sourceSearchState) void capture(source) { state.pending = source })
-    })
+    discard buffer.OnChanged(fn() void capture($changed, buffer) { sourceSearchLater(changed, buffer) })
     const gone = text.Copy(key)
     discard buffer.OnDestroy(fn() void capture($gone) {
         const removed = sourceSearches.Edit(fn(&states col.Map<sourceSearchState>) Option<sourceSearchState> capture(gone) {
@@ -362,7 +385,6 @@ fn NewSourceSearch(buffer sit.TextBuffer, settings SourceSearchSettings) SourceS
         }) else { return }
         if removed.pending != 0 { discard sit.RemoveSource(removed.pending) }
     })
-    const search = SourceSearch { key = key buffer = buffer }
-    search.refresh()
-    search
+    sourceSearchLater(key, buffer)
+    SourceSearch { key = key buffer = buffer }
 }
