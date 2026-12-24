@@ -2,31 +2,22 @@ package sinty.remote
 
 import linux
 import sinty
+import sinty.collections as col
 import std.bytes
-import std.format
+import texts
 
-fn appList(owner *void, count u64) Result<own bytes.Bytes, String> {
-    const fd = descriptor(owner, "app-fd")
-    const size = natural(owner, "app-size")
-    if size == 0 || size > 268435456 || count > 1024 {
-        return .Ok(bytes.FromText(""))
-    }
-    const available = linux.DescriptorSize(fd) else error {
-        return .Err(linux.Describe(error))
-    }
+fn appList(fd i32, size u64, count u64) Result<own bytes.Bytes, String> {
+    if size == 0 || size > 268435456 || count > 1024 return .Ok(bytes.FromText(""))
+    const available = linux.DescriptorSize(fd) else error { return .Err(linux.Describe(error)) }
     if available < size return .Err("the list of apps is truncated")
-    const data = linux.Map(fd, 0, size, .Read) else {
-        return .Err("the list of apps could not be mapped")
-    }
+    const data = linux.Map(fd, 0, size, .Read) else { return .Err("the list of apps could not be mapped") }
     const initial = bytes.NewBuilder(size) else { return .Err("no space") }
     var out = initial
     var offset u64 = 0
     while offset < size {
-        var length = size - offset
-        if length > linux.MaxRange() { length = linux.MaxRange() }
-        const block = data.Read(offset, length) else error {
-            return .Err(linux.Describe(error))
-        }
+        const left = size - offset
+        const length = if left > linux.MaxRange() { linux.MaxRange() } else { left }
+        const block = data.Read(offset, length) else error { return .Err(linux.Describe(error)) }
         out.Write(block) else { return .Err("no space") }
         offset += length
     }
@@ -34,23 +25,34 @@ fn appList(owner *void, count u64) Result<own bytes.Bytes, String> {
     .Ok($made)
 }
 
-fn receiveApps(owner *void, record packet) void {
-    const fd = takeDescriptor(owner)
-    if number(owner, "ready") == 0 {
-        setNumber(owner, "ready", 1)
-        sinty.EmitObjectEvent(owner, "ready-changed")
+fn receiveApps(guest u64, record packet) void {
+    const fd = takeDescriptor(guest)
+    var readied Option<sinty.HandlerBatch> = .None
+    editGuest(guest, fn(&state guestState) void capture(&readied) {
+        if state.ready return
+        state.ready = true
+        readied = .Some(state.readied.Take())
+    })
+    match readied {
+        Some(batch): batch.Call()
+        None: {}
     }
     if fd < 0 return
-    setNumber(owner, "app-fd", fd)
-    setNatural(owner, "app-count", record.word(2))
     var size = record.word(3)
     if record.word(4) != 0 { size = 0 }
-    setNatural(owner, "app-size", size)
-    sinty.EmitObjectEvent(owner, "apps")
-    closeFd(owner, "app-fd")
+    const listed = appList(fd, size, record.word(2))
+    linux.CloseDescriptor(fd)
+    const data = listed else reason {
+        warn(reason)
+        return
+    }
+    var handlers Option<sinty.HandlerBatchOf<GuestAppList>> = .None
+    editGuest(guest, fn(&state guestState) void capture(&handlers) { handlers = .Some(state.listed.Take()) })
+    const batch = handlers else { return }
+    batch.Call(GuestAppList { Apps = GuestApps(data, record.word(2)) })
 }
 
-fn readable(owner *void, socket i32) Result<void, String> {
+fn readable(guest u64, socket i32) Result<void, String> {
     const message = linux.ReadWithDescriptors(socket, 4096) else error {
         match error {
             Other(code): {
@@ -61,90 +63,78 @@ fn readable(owner *void, socket i32) Result<void, String> {
         return .Err(linux.Describe(error))
     }
     var received = message
-    appendDescriptors(owner, &received)
-    const size = received.Data.Len() else { return .Err("invalid data") }
+    keepDescriptors(guest, &received)
+    const linux.Carried { Data as came Descriptors as none } = received
+    discard none
+    const size = came.Len() else { return .Err("invalid data") }
     if size == 0 return .Err("")
-    const data = pending(owner, received.Data) else reason {
-        return .Err(reason)
-    }
-    consume(owner, data)
+    const data = joined(guest, $came) else reason { return .Err(reason) }
+    consume(guest, data)
 }
 
-fn consume(owner *void, data bytes.Bytes) Result<void, String> {
+fn consume(guest u64, data bytes.Bytes) Result<void, String> {
     const size = data.Len() else { return .Err("invalid guest message") }
     var offset u64 = 0
-    while offset + 32 <= size && descriptor(owner, "socket") >= 0 {
+    while offset + 32 <= size && guestConnected(guest) {
         const record = header(data, offset)
         const length = record.extent() else reason { return .Err(reason) }
         if length > size - offset break
-        receive(owner, record, data, offset + 32)
+        receive(guest, record, data, offset + 32)
         offset += length
     }
-    if offset == size {
-        sinty.ForgetObjectData(owner, "pending")
-        return .Ok
-    }
+    if offset == size return .Ok
     const tail = data.Slice(offset, size) else { return .Err("no space") }
-    if !sinty.SetObjectBytes(owner, "pending", tail) return .Err("no space")
+    var rest Option<own bytes.Bytes> = .Some($tail)
+    editGuest(guest, fn(&state guestState) void capture(&rest) { state.pending = replace rest with .None })
     .Ok
 }
 
-fn receive(owner *void, record packet, data bytes.Bytes, at u64) void {
+fn receive(guest u64, record packet, data bytes.Bytes, at u64) void {
     const kind = record.word(0)
     if kind == 8 {
-        receiveApps(owner, record)
+        receiveApps(guest, record)
         return
     }
     if kind == 11 {
-        const on = record.word(2) == 1
-        const wanted = 1.0 if on else 0.0
-        sinty.EmitObjectNumber(owner, "microphone", wanted)
+        var handlers Option<sinty.HandlerBatchOf<bool>> = .None
+        editGuest(guest, fn(&state guestState) void capture(&handlers) { handlers = .Some(state.microphone.Take()) })
+        const batch = handlers else { return }
+        batch.Call(record.word(2) == 1)
         return
     }
     if kind == 10 {
-        const ok = record.word(2) == 1
-        setNumber(owner, "success", 1 if ok else 0)
-        sinty.EmitObjectText(owner, "installed",
-            content(data, at, record.word(3)))
+        var handlers Option<sinty.HandlerBatchOf<InstallResult>> = .None
+        editGuest(guest, fn(&state guestState) void capture(&handlers) { handlers = .Some(state.installed.Take()) })
+        const batch = handlers else { return }
+        batch.Call(InstallResult { Done = record.word(2) == 1 Reason = content(data, at, record.word(3)) })
         return
     }
-    receiveHead(owner, record, data, at)
+    receiveHead(guest, record, data, at)
 }
 
-fn receiveHead(owner *void, record packet, data bytes.Bytes, at u64) void {
+fn receiveHead(guest u64, record packet, data bytes.Bytes, at u64) void {
     const kind = record.word(0)
-    const head = record.word(1)
+    const number = record.word(1)
     if kind == 1 {
-        openSession(owner, record)
+        openSession(guest, record)
         return
     }
     if kind == 3 {
-        closeSession(owner, head)
+        closeSession(guest, number)
         return
     }
-    const headState = sinty.ObjectPointer(owner, "head" + format.U64(head))
-    const id = record.word(2)
+    const id = openedHead(guest, number)
+    const buffer = record.word(2)
     if kind == 5 {
-        addBuffer(headState, id, takeDescriptor(owner))
+        addBuffer(id, buffer, takeDescriptor(guest))
         return
     }
-    if isNull(headState) {
-        if kind == 7 { send(owner, [unsigned(20), head, id], "") }
+    if id == 0 {
+        if kind == 7 { send(guest, [unsigned(20), number, buffer], "") }
         return
     }
-    receiveFrame(headState, record, data, at)
-}
-
-fn receiveFrame(
-    headState *void,
-    record packet,
-    data bytes.Bytes,
-    at u64
-) void {
-    const kind = record.word(0)
-    const id = record.word(2)
-    if kind == 2 { showFrame(headState, record) }
-    if kind == 4 { title(headState, content(data, at, id)) }
-    if kind == 6 { forgetBuffer(headState, id) }
-    if kind == 7 { showScene(headState, record, data, at) }
+    if kind == 2 { showFrame(id, record) }
+    if kind == 4 { renameHead(id, content(data, at, buffer)) }
+    if kind == 6 { forgetBuffer(id, buffer) }
+    if kind == 7 { showScene(id, record, data, at) }
 }

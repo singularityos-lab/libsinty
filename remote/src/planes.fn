@@ -1,0 +1,145 @@
+package sinty.remote
+
+import sinty
+import sit
+import std.bytes
+
+extern c fn newPlanes(token u64) u64 as sinty_planes_new
+extern c fn freePlanes(planes u64) void as sinty_planes_free
+extern c fn attachPlanes(planes u64, surface u64) void as sinty_planes_attach
+extern c fn placePlanes(planes u64, x i32, y i32, width i32, height i32, scale f64) void as sinty_planes_place
+extern c fn holdBuffer(planes u64, id u32, fd i32) void as sinty_planes_buffer
+extern c fn dropBuffer(planes u64, id u32) void as sinty_planes_forget
+extern c fn bufferDescriptor(planes u64, id u32) i32 as sinty_planes_descriptor
+extern c fn beginScene(planes u64, serial u32, owed i32) void as sinty_planes_begin
+extern c fn addPlane(
+    planes u64, id u32, format u32, x i32, y i32, width u32, height u32, stride u32, offset u32
+) void as sinty_planes_layer
+extern c fn presentScene(planes u64) void as sinty_planes_present
+extern c fn answerLate(planes u64, patience u32) i32 as sinty_planes_late
+
+extern c fn displayAddress() u64 as sinty_remote_display_address {
+    const screen = sit.DisplayGetDefault() else { return 0 }
+    proxyAddress(sit.WaylandDisplayGetWlDisplay(screen))
+}
+
+extern c fn planesDone(token u64, serial u32) void as sinty_remote_planes_done {
+    transmitTo(token, [unsigned(20), headNumber(token), u64.From(serial)])
+}
+
+fn proxyAddress(proxy *void) u64 {
+    // SAFETY: only the address of the borrowed proxy is read.
+    unsafe { return u64.From(pointerAddress(proxy)) }
+}
+
+/// The buffer a screen drawn by the machine itself is in: the two frames follow each other in one file.
+fn screenBuffer() u64 { 4294967295 }
+
+/// The layout of XRGB8888.
+fn plainFormat() u32 { 875713112 }
+
+/// Milliseconds after which a guest is told to go on although nobody sees its window. The compositor asks a hidden
+/// window for no frame, and a guest waiting for one would stop.
+fn hiddenPatience() u32 { 400 }
+
+/// Shows the frame the machine drew by itself. It has no buffers of its own to get back.
+fn showFrame(id u64, record packet) void {
+    const screen = screenOf(id) else { return }
+    const index = record.word(2)
+    if !screen.framed || index > 1 return
+    const height = unsigned(screen.height)
+    // SAFETY: the planes live until the head closes.
+    unsafe {
+        beginScene(screen.planes, 0, 0)
+        addPlane(screen.planes, word(screenBuffer()), plainFormat(), 0, 0, word(unsigned(screen.width)), word(height),
+            word(screen.stride), word(index * screen.stride * height))
+        presentScene(screen.planes)
+    }
+    drawnSize(id, screen.width, screen.height)
+}
+
+fn showScene(id u64, record packet, data bytes.Bytes, at u64) void {
+    const screen = screenOf(id) else { return }
+    var width = 0
+    var height = 0
+    var edge Option<edgeSpot> = .None
+    // SAFETY: the planes live until the head closes.
+    unsafe { beginScene(screen.planes, word(record.word(2)), 1) }
+    var n u64 = 0
+    while n < record.word(3) {
+        const layer = header(data, at + n * 32)
+        const x = signed(layer.word(2))
+        const y = signed(layer.word(3))
+        const right = x + integer(layer.word(4))
+        const bottom = y + integer(layer.word(5))
+        // SAFETY: the planes check the buffer and the numbers of the layer.
+        unsafe {
+            addPlane(screen.planes, word(layer.word(0)), word(layer.word(1)), x, y, word(layer.word(4)),
+                word(layer.word(5)), word(layer.word(6)), word(layer.word(7)))
+        }
+        if right > width { width = right }
+        if bottom > height { height = bottom }
+        if y <= 0 && x <= screen.width / 2 && right > screen.width / 2 { edge = edgeOf(layer) }
+        n += 1
+    }
+    // SAFETY: the planes live until the head closes.
+    unsafe { presentScene(screen.planes) }
+    drawnSize(id, width, height)
+    keepEdge(id, edge)
+    watchHidden(id)
+}
+
+fn watchHidden(id u64) void {
+    var idle = false
+    editHead(id, fn(&state head) void capture(&idle) { idle = state.late == 0 })
+    if !idle return
+    const source = sit.AddTimeout(sit.PriorityDefault(), hiddenPatience(), fn() bool capture(id) {
+        const screen = screenOf(id) else { return false }
+        var owed = false
+        // SAFETY: the planes live until the head closes.
+        unsafe { owed = answerLate(screen.planes, hiddenPatience()) != 0 }
+        if !owed { editHead(id, fn(&state head) void { state.late = 0 }) }
+        owed
+    })
+    editHead(id, fn(&state head) void capture(source) { state.late = source })
+}
+
+fn addBuffer(id u64, buffer u64, fd i32) void {
+    if fd < 0 return
+    const screen = screenOf(id) else {
+        closeDescriptor(fd)
+        return
+    }
+    // SAFETY: the planes take the descriptor and close it.
+    unsafe { holdBuffer(screen.planes, word(buffer), fd) }
+}
+
+fn forgetBuffer(id u64, buffer u64) void {
+    const screen = screenOf(id) else { return }
+    // SAFETY: the planes live until the head closes.
+    unsafe { dropBuffer(screen.planes, word(buffer)) }
+}
+
+/// Hangs the pictures of the head on the window that holds the widget, where the widget is now.
+fn followWidget(id u64, widget sit.Widget) void {
+    const screen = screenOf(id) else { return }
+    if !widget.IsAlive() || !widget.GetMapped() return
+    const native = widget.GetNative() else { return }
+    const surface = native.GetSurface() else { return }
+    const root = widget.GetRoot() else { return }
+    const area = widget.ComputeBounds(root) else { return }
+    const offset = native.GetSurfaceTransform()
+    const address = proxyAddress(sit.WaylandSurfaceGetWlSurface(surface))
+    // SAFETY: the surface is alive, and the widget lets it go before it is unmapped.
+    unsafe {
+        placePlanes(screen.planes, sinty.RoundToInt(area.X + offset[0]), sinty.RoundToInt(area.Y + offset[1]),
+            widget.GetWidth(), widget.GetHeight(), deviceScale(widget))
+        attachPlanes(screen.planes, address)
+    }
+}
+
+fn leaveWindow(id u64) void {
+    const screen = screenOf(id) else { return }
+    // SAFETY: the planes live until the head closes.
+    unsafe { attachPlanes(screen.planes, 0) }
+}

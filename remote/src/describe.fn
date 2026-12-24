@@ -1,57 +1,81 @@
 package sinty.remote
 
 import sinty
-import sit.glib
 import std.bytes
+import std.shared
 import texts
 
-extern c fn collectBytes(
-    process *void,
-    input *void,
-    cancel *void,
-    output **void,
-    errors **void,
-    problem **void
-) i32 as g_subprocess_communicate
-extern c fn success(process *void) i32 as g_subprocess_get_successful
-
-fn captureDescription(
-    child sinty.CommandProcess
-) Result<own bytes.Bytes, String> {
-    // SAFETY: communicate waits and transfers the two GBytes or an error.
-    unsafe {
-        var output = null<*void>()
-        var errors = null<*void>()
-        var problem = null<*void>()
-        const ok = collectBytes(child.Pointer(), null<*void>(), null<*void>(),
-            addressOf(output), addressOf(errors), addressOf(problem))
-        if ok == 0 return .Err(glib.ErrorFrom(problem).Message + "")
-        const response = glib.NativeBytesFromFull(output)
-        const diagnostic = glib.NativeBytesFromFull(errors)
-        if success(child.Pointer()) == 0 {
-            match sinty.CopyNativeBytes(diagnostic, 0) {
-                Some(data): {
-                    const reason = texts.Trim(texts.MadeValid(data))
-                    if reason != "" return .Err(reason)
-                }
-                None: {}
-            }
-            return .Err(unreadable())
-        }
-        match sinty.CopyNativeBytes(response, 0) {
-            Some(data): { return .Ok($data) }
-            None: { return .Err(unreadable()) }
-        }
-    }
+/// What the description tool says of a file.
+enum PackageAnswer {
+    Details(PackageDetails)
+    Refused(String)
 }
 
-// Reads an install prompt and icon from the APK description tool.
-fn ReadPackage(path String) Result<own PackageDetails, String> {
+fn describedAs(data bytes.Bytes, code i32) PackageAnswer {
+    if code == 0 {
+        const details = ParsePackage(data) else problem { return .Refused(problem) }
+        return .Details($details)
+    }
+    const reason = texts.Trim(texts.MadeValid(data))
+    if reason == "" return .Refused(unreadable())
+    .Refused(reason)
+}
+
+fn joinedBlocks(first bytes.Bytes, second bytes.Bytes) Result<own bytes.Bytes, String> {
+    const before = first.Len() else { return .Err(unreadable()) }
+    const after = second.Len() else { return .Err(unreadable()) }
+    const initial = bytes.NewBuilder(before + after) else { return .Err(unreadable()) }
+    var out = initial
+    out.Write(first) else { return .Err(unreadable()) }
+    out.Write(second) else { return .Err(unreadable()) }
+    const made = out.Finish() else { return .Err(unreadable()) }
+    .Ok($made)
+}
+
+fn tell(done shared.Shared<fn(PackageAnswer) void>, details PackageAnswer) void {
+    done.With(fn(run fn(PackageAnswer) void) void capture(details) { run(details) })
+}
+
+/// Reads the answer of the tool to its end, a block at a time.
+fn gather(
+    child sinty.CommandProcess,
+    $before own bytes.Bytes,
+    $done shared.Shared<fn(PackageAnswer) void>
+) void {
+    const reader = child.Clone()
+    child.ReadBytes(65536, fn(block Option<own bytes.Bytes>) void capture($reader, $before, $done) {
+        const next = done.Clone()
+        match block {
+            Some(data): {
+                const all = joinedBlocks(before, data) else reason {
+                    tell(next, .Refused(reason))
+                    return
+                }
+                const length = data.Len() else { return }
+                if length != 0 {
+                    gather(reader, $all, $next)
+                    return
+                }
+                reader.WaitStatus(fn(code i32, reason String) void capture($all, $next) {
+                    discard reason
+                    tell(next, describedAs(all, code))
+                })
+            }
+            None: tell(next, .Refused(unreadable()))
+        }
+    })
+}
+
+/// Reads an install prompt and icon from the APK description tool.
+fn ReadPackage(path String, $done fn(PackageAnswer) void) void {
     var args = texts.NewList()
     args.Append("sinty-apk")
     args.Append("describe")
     args.Append(path + "")
-    const child = startChild(args, 4 | 16) else reason { return .Err(reason) }
-    const data = captureDescription(child) else reason { return .Err(reason) }
-    ParsePackage(data)
+    const child = sinty.LaunchBoundCommand(args) else reason {
+        done(.Refused(reason))
+        return
+    }
+    const handler = shared.New<fn(PackageAnswer) void>($done)
+    gather(child, bytes.FromText(""), $handler)
 }

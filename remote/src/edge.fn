@@ -2,83 +2,104 @@ package sinty.remote
 
 import linux
 import sinty
-import sit.glib
+import sit
+import sit.gio
 import std.bytes
+import std.text
 import texts
 
-fn keepEdge(state *void, fd i32, layer packet) void {
-    closeFd(state, "edge-fd")
-    const copy = linux.Duplicate(fd) else { return }
-    setNumber(state, "edge-fd", copy)
-    setNatural(state, "edge-format", layer.word(1))
-    setNatural(state, "edge-width", layer.word(4))
-    setNatural(state, "edge-height", layer.word(5))
-    setNatural(state, "edge-stride", layer.word(6))
-    setNatural(state, "edge-offset", layer.word(7))
-    const top = i64.From(signed(layer.word(3)))
-    const row = u64.From(i64.From(2) - top) else { return }
-    setNatural(state, "edge-row", row)
+/// Where the row of pixels under the top edge of a screen is, in the buffer that shows it.
+struct edgeSpot {
+    buffer u64
+    format u64
+    width u64
+    height u64
+    stride u64
+    offset u64
+    row u64
 }
 
-fn requestEdge(state *void) void {
-    if descriptor(state, "edge-fd") < 0 return
-    if natural(state, "edge-source") != 0 return
-    const last = i64.From(natural(state, "sampled")) else { return }
-    const wait = last + 200000 - glib.GetMonotonicTime()
-    if wait <= 0 {
-        sampleEdge(state)
+fn edgeOf(layer packet) Option<edgeSpot> {
+    const top = i64.From(signed(layer.word(3)))
+    const row = u64.From(i64.From(2) - top) else { return .None }
+    .Some(edgeSpot {
+        buffer = layer.word(0) format = layer.word(1) width = layer.word(4) height = layer.word(5)
+        stride = layer.word(6) offset = layer.word(7) row = row
+    })
+}
+
+/// Microseconds between two looks at the colour of the top edge.
+fn edgePause() i64 { 200000 }
+
+fn keepEdge(id u64, spot Option<edgeSpot>) void {
+    var wait i64 = -1
+    editHead(id, fn(&state head) void capture(spot, &wait) {
+        state.edge = spot
+        if !spot.IsSome() || state.edgeSource != 0 return
+        const left = state.sampled + edgePause() - gio.GetMonotonicTime()
+        wait = if left > 0 { left } else { 0 }
+    })
+    if wait < 0 return
+    if wait == 0 {
+        sampleEdge(id)
         return
     }
     const delay = u32.From(wait / 1000 + 1) else { return }
-    const source = glib.TimeoutAddFull(0, delay,
-        fn() bool capture(state) {
-            setNumber(state, "edge-source", 0)
-            sampleEdge(state)
-            false
-        })
-    setNatural(state, "edge-source", u64.From(source))
+    const source = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(id) {
+        editHead(id, fn(&state head) void { state.edgeSource = 0 })
+        sampleEdge(id)
+        false
+    })
+    editHead(id, fn(&state head) void capture(source) { state.edgeSource = source })
 }
 
-fn sampleEdge(state *void) void {
-    const time = u64.From(glib.GetMonotonicTime()) else { return }
-    setNatural(state, "sampled", time)
-    const fd = descriptor(state, "edge-fd")
+fn sampleEdge(id u64) void {
+    const screen = screenOf(id) else { return }
+    var spot Option<edgeSpot> = .None
+    editHead(id, fn(&state head) void capture(&spot) {
+        state.sampled = gio.GetMonotonicTime()
+        spot = replace state.edge with .None
+    })
+    const found = spot else { return }
+    var fd = -1
+    // SAFETY: the planes keep the descriptor, which is only read here.
+    unsafe { fd = bufferDescriptor(screen.planes, word(found.buffer)) }
     if fd < 0 return
-    const color = sampleColor(state, fd)
-    closeFd(state, "edge-fd")
-    if color == sinty.ObjectText(state, "edge") return
-    sinty.SetObjectText(state, "edge", color)
-    sinty.EmitObjectText(state, "edge-changed", color)
+    const color = sampleColor(found, fd)
+    var handlers Option<sinty.HandlerBatchOf<String>> = .None
+    editHead(id, fn(&state head) void capture(color, &handlers) {
+        if text.Equal(state.edgeColor, color) return
+        state.edgeColor = text.Copy(color)
+        handlers = .Some(state.colored.Take())
+    })
+    const batch = handlers else { return }
+    batch.Call(color)
 }
+
+extern c fn syncDescriptor(fd i32, flags u64) void as sinty_planes_sync
 
 fn dmaSync(fd i32, flags u64) void {
-    var value = flags
-    // SAFETY: DMA_BUF_IOCTL_SYNC takes a pointer to a single u64.
-    unsafe { discard syscall("ioctl", fd, 1074291200, addressOf(value)) }
+    // SAFETY: the call only takes the numbers.
+    unsafe { syncDescriptor(fd, flags) }
 }
 
-fn sampleColor(state *void, fd i32) String {
-    const format = natural(state, "edge-format")
-    const rgb = format == 875708993 || format == 875709016
-    const bgr = format == 875713089 || format == 875713112
+fn sampleColor(spot edgeSpot, fd i32) String {
+    const rgb = spot.format == 875708993 || spot.format == 875709016
+    const bgr = spot.format == 875713089 || spot.format == 875713112
     if !rgb && !bgr return ""
-    const alpha = format == 875708993 || format == 875713089
-    const width = natural(state, "edge-width")
-    const height = natural(state, "edge-height")
-    const pitch = natural(state, "edge-stride")
-    if width < 9 || height == 0 || pitch < width * 4 return ""
-    var row = natural(state, "edge-row")
-    if row >= height { row = height - 1 }
-    const start = natural(state, "edge-offset") + row * pitch
-    const size = start + pitch
+    const alpha = spot.format == 875708993 || spot.format == 875713089
+    if spot.width < 9 || spot.height == 0 || spot.stride < spot.width * 4 return ""
+    const row = if spot.row >= spot.height { spot.height - 1 } else { spot.row }
+    const start = spot.offset + row * spot.stride
+    const size = start + spot.stride
     const available = linux.DescriptorSize(fd) else { return "" }
     if available < size return ""
     const data = linux.Map(fd, 0, size, .Read) else { return "" }
     dmaSync(fd, 1)
-    const result = data.Read(start, width * 4)
+    const result = data.Read(start, spot.width * 4)
     dmaSync(fd, 5)
     const pixels = result else { return "" }
-    edgeColor(pixels, width, rgb, alpha)
+    edgeColor(pixels, spot.width, rgb, alpha)
 }
 
 fn byte(data bytes.Bytes, at u64) u64 {
@@ -91,13 +112,11 @@ fn edgeColor(pixels bytes.Bytes, width u64, rgb bool, alpha bool) String {
     var i u64 = 0
     while i < 9 {
         const pos = (width * (2 * i + 1) / 18) * 4
-        const red = byte(pixels, pos + (0 if rgb else 2))
+        const red = byte(pixels, pos + (if rgb { 0 } else { 2 }))
         const green = byte(pixels, pos + 1)
-        const blue = byte(pixels, pos + (2 if rgb else 0))
-        var opacity u64 = 255
-        if alpha { opacity = byte(pixels, pos + 3) }
-        seen[usize.From(i)] = (red << 24) | (green << 16) |
-            (blue << 8) | opacity
+        const blue = byte(pixels, pos + (if rgb { 2 } else { 0 }))
+        const opacity = if alpha { byte(pixels, pos + 3) } else { 255 }
+        seen[usize.From(i)] = (red << 24) | (green << 16) | (blue << 8) | opacity
         i += 1
     }
     agreed(seen)
