@@ -202,10 +202,10 @@ static uint8_t *scale_gray(const uint8_t *gray, int32_t width, int32_t height, i
     return out;
 }
 
-static sinty_qr_result *decode_either(uint8_t *gray, int32_t width, int32_t height) {
+static sinty_qr_result *decode_either(uint8_t *gray, int32_t width, int32_t height, int all) {
     size_t size = (size_t)width * (size_t)height;
-    sinty_qr_result *result = decode_gray(gray, size, width, height, 1);
-    if (result == NULL || result->count > 0)
+    sinty_qr_result *result = decode_gray(gray, size, width, height, all);
+    if (!all || result == NULL || result->count > 0)
         return result;
     sinty_qr_result_free(result);
     for (size_t i = 0; i < size; i++)
@@ -213,8 +213,8 @@ static sinty_qr_result *decode_either(uint8_t *gray, int32_t width, int32_t heig
     return decode_gray(gray, size, width, height, 1);
 }
 
-void *sinty_qr_decode_pixels(const uint8_t *pixels, uint64_t length, int32_t width, int32_t height,
-                             uint64_t stride, int32_t alpha, int32_t resize) {
+static void *decode_pixels(const uint8_t *pixels, uint64_t length, int32_t width, int32_t height,
+                           uint64_t stride, int32_t alpha, int32_t resize, int all) {
     if (pixels == NULL || width <= 0 || height <= 0 || stride < (uint64_t)width * 4 ||
         length < stride * (uint64_t)(height - 1) + (uint64_t)width * 4)
         return NULL;
@@ -248,12 +248,22 @@ void *sinty_qr_decode_pixels(const uint8_t *pixels, uint64_t length, int32_t wid
         height = to_height;
     }
     uint8_t *larger = resize && longest < 400 ? scale_gray(gray, width, height, width * 3, height * 3) : NULL;
-    sinty_qr_result *result = decode_either(gray, width, height);
+    sinty_qr_result *result = decode_either(gray, width, height, all);
     if (larger != NULL && (result == NULL || result->count == 0)) {
         sinty_qr_result_free(result);
-        result = decode_either(larger, width * 3, height * 3);
+        result = decode_either(larger, width * 3, height * 3, all);
     }
     free(larger);
     free(gray);
     return result;
+}
+
+void *sinty_qr_decode_pixels(const uint8_t *pixels, uint64_t length, int32_t width, int32_t height,
+                             uint64_t stride, int32_t alpha, int32_t resize) {
+    return decode_pixels(pixels, length, width, height, stride, alpha, resize, 1);
+}
+
+void *sinty_qr_decode_qr_pixels(const uint8_t *pixels, uint64_t length, int32_t width, int32_t height,
+                                uint64_t stride, int32_t alpha, int32_t resize) {
+    return decode_pixels(pixels, length, width, height, stride, alpha, resize, 0);
 }
