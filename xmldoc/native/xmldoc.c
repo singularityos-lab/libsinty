@@ -170,7 +170,7 @@ int32_t sinty_xmldoc_dump(uint64_t node, int32_t level, int32_t format, fdn_stri
 }
 
 int32_t sinty_xmldoc_own_text(uint64_t node, fdn_string *result) {
-    if (node == 0 || (at(node)->type != 3 && at(node)->type != 4 && at(node)->type != 8)) return 0;
+    if (node == 0 || (at(node)->type != 3 && at(node)->type != 4 && at(node)->type != 7 && at(node)->type != 8)) return 0;
     return give(at(node)->content, result);
 }
 
