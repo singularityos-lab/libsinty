@@ -333,6 +333,7 @@ fn StatusReason(status i32) String {
     if status == 200 { return "OK" }
     if status == 201 { return "Created" }
     if status == 204 { return "No Content" }
+    if status == 206 { return "Partial Content" }
     if status == 207 { return "Multi-Status" }
     if status == 400 { return "Bad Request" }
     if status == 401 { return "Unauthorized" }
@@ -669,7 +670,7 @@ fn refuse(server u64, exchange Exchange) void {
     var realm = ""
     HttpServer { id = server }.change(fn(&state serverState) void capture(&realm) { realm = text.Copy(state.realm) })
     exchange.SetStatus(401, "")
-    exchange.SetHeader("WWW-Authenticate", "Basic realm=\"" + realm + "\", charset=\"UTF-8\"")
+    exchange.SetHeader("WWW-Authenticate", "Basic realm=\"" + realm + "\"")
     sendAnswer(exchange)
 }
 
@@ -723,11 +724,12 @@ fn sendAnswer(exchange Exchange) void {
     var head = ""
     var body Option<own bytes.Bytes> = .None
     var file = ""
+    var range = ""
     var keep = false
     var ready = false
     var bare = false
     var given = false
-    exchange.change(fn(&state exchangeState) void capture(&connection, &head, &body, &file, &keep, &ready, &bare, &given) {
+    exchange.change(fn(&state exchangeState) void capture(&connection, &head, &body, &file, &range, &keep, &ready, &bare, &given) {
         if state.sent { return }
         state.sent = true
         ready = true
@@ -740,6 +742,7 @@ fn sendAnswer(exchange Exchange) void {
             state.status = 500
             state.reason = StatusReason(500)
         }
+        if state.status == 200 && state.method == "GET" { range = headerValue(state.headers, "range") }
         head = "HTTP/1.1 " + format.I64(i64.From(state.status)) + " " + state.reason + "\r\n"
         state.reply.Each(fn(name String, value String) void capture(&head) { head += name + ": " + value + "\r\n" })
         if !keep { head += "Connection: close\r\n" }
@@ -750,7 +753,7 @@ fn sendAnswer(exchange Exchange) void {
     const written = httpDate()
     head += "Server: Singularity\r\nDate: " + written + "\r\n"
     if file != "" && !bare {
-        sendFile(exchange, stream, head, file, keep)
+        sendFile(exchange, stream, head, file, range, keep)
         return
     }
     var size u64 = 0
@@ -763,7 +766,34 @@ fn sendAnswer(exchange Exchange) void {
     finishExchange(exchange, stream, keep)
 }
 
-fn sendFile(exchange Exchange, stream Stream, head String, path String, keep bool) void {
+/// A part of a file: its first byte and the one after its last.
+struct filePart {
+    first u64
+    end u64
+}
+
+/// Reads the single part a client asks for; nothing when the whole file is the answer.
+fn partOf(range String, size u64) Option<filePart> {
+    if size == 0 || !text.StartsWith(range, "bytes=") { return .None }
+    const length = text.ByteLen(range)
+    const dash = firstOf(range, 45)
+    if dash >= length || firstOf(range, 44) < length { return .None }
+    const from = texts.TrimSpace(texts.Slice(range, 6, dash))
+    const to = texts.TrimSpace(texts.Slice(range, dash + 1, length))
+    if from == "" {
+        const count = texts.ParseUnsigned(to, 10, 64) else { return .None }
+        if count == 0 { return .None }
+        return .Some(filePart { first = if count < size { size - count } else { 0 } end = size })
+    }
+    const first = texts.ParseUnsigned(from, 10, 64) else { return .None }
+    if first >= size { return .None }
+    if to == "" { return .Some(filePart { first = first end = size }) }
+    const last = texts.ParseUnsigned(to, 10, 64) else { return .None }
+    if last < first { return .None }
+    .Some(filePart { first = first end = if last < size - 1 { last + 1 } else { size } })
+}
+
+fn sendFile(exchange Exchange, stream Stream, head String, path String, range String, keep bool) void {
     const name = texts.NewCText(path)
     var size u64 = 0
     var fd i32 = -1
@@ -774,8 +804,18 @@ fn sendFile(exchange Exchange, stream Stream, head String, path String, keep boo
         finishExchange(exchange, stream, false)
         return
     }
-    stream.Write(bytes.FromText(head + "Content-Length: " + format.U64(size) + "\r\n\r\n"))
-    sendPart(exchange, stream, fd, 0, size, keep)
+    match partOf(range, size) {
+        Some(part): {
+            const lines = texts.Slice(head, firstOf(head, 10) + 1, text.ByteLen(head))
+            const place = "Content-Range: bytes " + format.U64(part.first) + "-" + format.U64(part.end - 1) + "/" + format.U64(size) + "\r\n"
+            stream.Write(bytes.FromText("HTTP/1.1 206 " + StatusReason(206) + "\r\n" + lines + place + "Content-Length: " + format.U64(part.end - part.first) + "\r\n\r\n"))
+            sendPart(exchange, stream, fd, part.first, part.end, keep)
+        }
+        None: {
+            stream.Write(bytes.FromText(head + "Content-Length: " + format.U64(size) + "\r\n\r\n"))
+            sendPart(exchange, stream, fd, 0, size, keep)
+        }
+    }
 }
 
 fn sendPart(exchange Exchange, stream Stream, fd i32, offset u64, size u64, keep bool) void {
