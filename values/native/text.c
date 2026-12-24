@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <foundation/runtime.h>
 #include <locale.h>
 #include <stdint.h>
@@ -233,6 +234,20 @@ int32_t sinty_values_long(const fdn_string *value, int32_t base, int64_t *result
         *result = found;
     free(text);
     return used;
+}
+
+int32_t sinty_values_real_in_range(const fdn_string *value, double *result)
+{
+    errno = 0;
+    int32_t used = sinty_values_real(value, result);
+    return errno == ERANGE ? 0 : used;
+}
+
+int32_t sinty_values_long_in_range(const fdn_string *value, int32_t base, int64_t *result)
+{
+    errno = 0;
+    int32_t used = sinty_values_long(value, base, result);
+    return errno == ERANGE ? 0 : used;
 }
 
 void sinty_values_format_real(double value, const fdn_string *format, fdn_string *result)
