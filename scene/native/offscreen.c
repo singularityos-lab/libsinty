@@ -155,7 +155,12 @@ void sinty_scene_view_free(uint64_t handle)
 
 int32_t sinty_scene_mesh_new(uint64_t handle)
 {
-    return sg_render_mesh_new(of(handle)->render);
+    place before;
+    int32_t id = -1;
+    if (enter(&before))
+        id = sg_render_mesh_new(of(handle)->render);
+    leave(&before);
+    return id;
 }
 
 void sinty_scene_mesh_free(uint64_t handle, int32_t id)
