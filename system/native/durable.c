@@ -20,6 +20,29 @@ typedef struct {
 	int refs;
 } sinty_durable_file;
 
+static pthread_mutex_t sinty_durable_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sinty_durable_idle = PTHREAD_COND_INITIALIZER;
+static int sinty_durable_running;
+
+static void
+sinty_durable_count(int change)
+{
+	pthread_mutex_lock(&sinty_durable_lock);
+	sinty_durable_running += change;
+	if (sinty_durable_running == 0)
+		pthread_cond_broadcast(&sinty_durable_idle);
+	pthread_mutex_unlock(&sinty_durable_lock);
+}
+
+void
+sinty_durable_finish(void)
+{
+	pthread_mutex_lock(&sinty_durable_lock);
+	while (sinty_durable_running > 0)
+		pthread_cond_wait(&sinty_durable_idle, &sinty_durable_lock);
+	pthread_mutex_unlock(&sinty_durable_lock);
+}
+
 static void
 sinty_durable_file_unref(sinty_durable_file *file)
 {
@@ -219,6 +242,7 @@ sinty_durable_file_drain(void *data)
 			pthread_cond_broadcast(&file->settled);
 			pthread_mutex_unlock(&file->mutex);
 			sinty_durable_file_unref(file);
+			sinty_durable_count(-1);
 			return NULL;
 		}
 		pthread_mutex_unlock(&file->mutex);
@@ -258,6 +282,7 @@ sinty_durable_file_write(void *handle, const char *contents)
 	file->pending = copy;
 	if (!file->busy) {
 		file->busy = 1;
+		sinty_durable_count(1);
 		__atomic_add_fetch(&file->refs, 1, __ATOMIC_ACQ_REL);
 		if (pthread_create(&thread, NULL, sinty_durable_file_drain,
 				   file) != 0)
