@@ -1,0 +1,596 @@
+package sinty.webview
+
+import sinty.cells
+import sinty.collections as col
+import sinty.jsondoc
+import sinty.values
+import sit.gio as gio
+import std.format
+import std.json
+import std.text
+import texts
+
+/// Where an extension is attached: the scripts and filters of some pages and the channels opened there.
+struct extensionLink {
+    content u64
+    channel u64
+    pageChannel u64
+}
+
+/// A script or a style sheet of an extension, shared by every page.
+struct extensionEntry {
+    handle u64
+    style bool
+}
+
+/// An installed extension. Copies share everything that changes.
+struct webExtension {
+    id String
+    root String
+    words cells.Map<String, String>
+    views cells.Map<String, u64>
+    entries cells.List<extensionEntry>
+    links cells.List<extensionLink>
+    rules cells.List<String>
+    storage extensionStorage
+
+    fn Clone(self) webExtension {
+        webExtension {
+            id = text.Copy(self.id)
+            root = text.Copy(self.root)
+            words = self.words.Clone()
+            views = self.views.Clone()
+            entries = self.entries.Clone()
+            links = self.links.Clone()
+            rules = self.rules.Clone()
+            storage = self.storage.Clone()
+        }
+    }
+
+    fn word(self, name String) String {
+        const found = self.words.Get(name) else { return "" }
+        found
+    }
+
+    fn setWord(self, name String, value String) void {
+        self.words.Set(text.Copy(name), text.Copy(value))
+    }
+
+    fn viewOf(self, name String) u64 {
+        const found = self.views.Get(name) else { return 0 }
+        found
+    }
+
+    fn world(self) String { "fotone-ext-" + self.id }
+
+    fn channel(self) String { "fotoneExt_" + self.id }
+
+    fn pageChannel(self) String { "fotonePage_" + self.id }
+
+    fn address(self, path String) String { extensionScheme() + "://" + self.id + "/" + path }
+}
+
+/// Why an extension cannot be installed.
+enum installFailure {
+    BadPath
+    FileNotFound
+    NotManifest
+    UnexpectedEnd
+    DuplicateField
+    Handler
+    Syntax
+}
+
+@threadlocal
+var installedExtensions col.Vec<webExtension> = col.NewVec<webExtension>()
+
+fn extensionScheme() String { "fotone-extension" }
+
+fn installLabel(failure installFailure) String {
+    match failure {
+        BadPath: "BadPath"
+        FileNotFound: "FileNotFound"
+        NotManifest: "NotManifestV3"
+        UnexpectedEnd: "UnexpectedEndOfInput"
+        DuplicateField: "DuplicateField"
+        Handler: "Handler"
+        Syntax: "SyntaxError"
+    }
+}
+
+/// The identifier of the extension in a folder: thirty two letters from a to p.
+fn extensionId(root String) String {
+    const digest = gio.ComputeChecksumForString(.Sha256, root)
+    const out = cells.NewWriter()
+    var at i32 = 0
+    while at < 32 {
+        const letter = u32.From(cells.ByteAt(digest, at))
+        out.AppendChar(letter + 49 if letter <= 57 else letter + 10)
+        at += 1
+    }
+    out.Text()
+}
+
+/// Whether a path of an extension is relative and stays inside its folder.
+fn isInsidePath(path String) bool {
+    if path == "" || text.StartsWith(path, "/") return false
+    const parts = cells.Split(replaceBackslashes(path), "/", 0)
+    !parts.Contains("..")
+}
+
+fn replaceBackslashes(path String) String {
+    if !text.Contains(path, "\\") return text.Copy(path)
+    cells.Join("/", cells.Split(path, "\\", 0))
+}
+
+fn knownExtensions() cells.List<webExtension> {
+    const found = cells.NewList<webExtension>(
+        fn(known webExtension) webExtension { known.Clone() },
+        fn(left webExtension, right webExtension) bool { left.id == right.id }
+    )
+    installedExtensions.With(fn(known col.Vec<webExtension>) void capture(found) {
+        known.Each(fn(index i32, extension webExtension) void capture(found) {
+            discard index
+            found.Add(extension.Clone())
+        })
+    })
+    found
+}
+
+fn findExtension(id String) Option<webExtension> {
+    for extension in knownExtensions().Items() {
+        if extension.id == id return .Some(extension)
+    }
+    .None
+}
+
+fn readPart(root String, path String) Result<String, installFailure> {
+    if !isInsidePath(path) return .Err(.BadPath)
+    const data = values.ReadFile(root + "/" + path) else { return .Err(.FileNotFound) }
+    .Ok(values.RawText(data, 0, data.Size()))
+}
+
+/// The messages of an extension in the language of the user, or in its own.
+fn extensionMessages(root String, fields jsondoc.Object) String {
+    for language in values.LanguageNames().Items() {
+        if language == "C" || text.Contains(language, ".") || text.Contains(language, "@") continue
+        match readMessages(root, language) {
+            Some(messages): { return messages }
+            None: {}
+        }
+    }
+    const language = textMember(fields, "default_locale") else { return "{}" }
+    const messages = readMessages(root, language) else { return "{}" }
+    messages
+}
+
+fn holdsJson(source String) bool {
+    match jsondoc.Parse(source) {
+        Ok(node): !node.IsNull()
+        Err(message): {
+            discard message
+            false
+        }
+    }
+}
+
+fn readMessages(root String, language String) Option<String> {
+    if language != "" && !isInsidePath(language) return .None
+    const data = values.ReadFile(values.JoinPath([text.Copy(root), "_locales", text.Copy(language), "messages.json"])) else { return .None }
+    const source = values.RawText(data, 0, data.Size())
+    if !values.IsUtf8(source) return .Some("{}")
+    if !holdsJson(source) return .Some("{}")
+    .Some(source)
+}
+
+/// The scripts or the page an extension runs in the background, one to a line; empty when it has none.
+fn backgroundPaths(background jsondoc.Object) String {
+    match textMember(background, "service_worker") {
+        Some(name): { return text.Copy(name) if isBackgroundPath(name) else "" }
+        None: {}
+    }
+    match arrayMember(background, "scripts") {
+        Some(entries): {
+            const names = cells.Texts()
+            for entry in entries.GetElements().Items() {
+                const name = entry.GetString() else { continue }
+                if !isBackgroundPath(name) return pagePath(background)
+                names.Add(text.Copy(name))
+            }
+            if names.Size() > 0 return cells.Join("\n", names)
+        }
+        None: {}
+    }
+    pagePath(background)
+}
+
+fn pagePath(background jsondoc.Object) String {
+    const name = textMember(background, "page") else { return "" }
+    text.Copy(name) if isBackgroundPath(name) else ""
+}
+
+fn isBackgroundPath(name String) bool {
+    isInsidePath(name) && !text.Contains(name, "\n")
+}
+
+/// Tells how a text fails to be the manifest of an extension.
+fn manifestFailure(source String) Option<installFailure> {
+    if !values.IsUtf8(source) return .Some(.Syntax)
+    const options = json.ParseOptions { MaxDepth = text.ByteLen(source) }
+    const parsed = json.ParseWithOptions(source, options) else problem {
+        match problem.Kind {
+            UnexpectedEnd: { return .Some(.UnexpectedEnd) }
+            DuplicateKey: { return .Some(.DuplicateField) }
+            _: { return .Some(.Syntax) }
+        }
+    }
+    discard parsed
+    const fields = parseObject(source) else { return .Some(.NotManifest) }
+    const version = wholeMember(fields, "manifest_version", 0)
+    if version != 2 && version != 3 return .Some(.NotManifest)
+    .None
+}
+
+/// The start of every script of an extension: its browser interface with the manifest and the messages.
+fn extensionPrelude(extension webExtension, role String) String {
+    const channel = extension.pageChannel() if role == "page" else extension.channel()
+    const out = cells.NewWriter()
+    out.Append("(function () {\n")
+    out.Append("if (globalThis.chrome && globalThis.chrome.runtime && globalThis.chrome.runtime.id) return;\n")
+    out.Append("const ID = " + quotedText(extension.id) + ", ROLE = " + quotedText(role) + ", HANDLER = " + quotedText(channel))
+    out.Append(", MANIFEST = " + extension.word("manifest") + ", MESSAGES = " + extension.word("messages") + ";\n")
+    out.Append(extensionShim())
+    out.Append("})();\n")
+    out.Text()
+}
+
+/// The addresses a pattern of an extension stands for.
+fn matchPatterns(name String) cells.List<String> {
+    if name == "<all_urls>" return cells.TextsOf(["http://*/*", "https://*/*", "file:///*"])
+    cells.TextsOf([text.Copy(name)])
+}
+
+fn patternsOf(entry jsondoc.Object, name String) cells.List<String> {
+    const patterns = cells.Texts()
+    const entries = arrayMember(entry, name) else { return patterns }
+    for pattern in entries.GetElements().Items() {
+        const written = pattern.GetString() else { continue }
+        patterns.AddAll(matchPatterns(written))
+    }
+    patterns
+}
+
+fn joinedParts(root String, entry jsondoc.Object, name String, separator String) Result<Option<String>, installFailure> {
+    const files = arrayMember(entry, name) else { return .Ok(.None) }
+    if files.GetLength() == 0 return .Ok(.None)
+    const out = cells.NewWriter()
+    for file in files.GetElements().Items() {
+        const path = file.GetString() else { continue }
+        const part = readPart(root, path) else failure { return .Err(failure) }
+        out.Append(part)
+        out.Append(separator)
+    }
+    .Ok(.Some(out.Text()))
+}
+
+/// Makes a script or a style sheet no page has yet.
+fn newEntry(source String, style bool, allFrames bool, atEnd bool, world String, allowed cells.List<String>, blocked cells.List<String>) extensionEntry {
+    const native = texts.NewCText(source)
+    const place = texts.NewCTextOrNull(world)
+    const yes = texts.NewCTextOrNull(cells.Join("\n", allowed))
+    const no = texts.NewCTextOrNull(cells.Join("\n", blocked))
+    var handle u64 = 0
+    // SAFETY: the engine runs and copies the texts; the entry holds the one reference made here.
+    unsafe {
+        if style {
+            handle = webContentStyle(0, native.Pointer(), nativeFlag(!allFrames), 0, place.Pointer(), yes.Pointer(), no.Pointer())
+        } else {
+            handle = webContentScript(0, native.Pointer(), nativeFlag(!allFrames), nativeFlag(atEnd), place.Pointer(), yes.Pointer(), no.Pointer())
+        }
+    }
+    extensionEntry { handle = handle style = style }
+}
+
+/// Makes the content scripts and style sheets the manifest asks for.
+fn buildContents(extension webExtension, fields jsondoc.Object, prelude String) Option<installFailure> {
+    const items = arrayMember(fields, "content_scripts") else { return .None }
+    for item in items.GetElements().Items() {
+        if !holdsObject(item) continue
+        const entry = item.GetObject()
+        const allowed = patternsOf(entry, "matches")
+        if allowed.IsEmpty() continue
+        const blocked = patternsOf(entry, "exclude_matches")
+        const allFrames = entry.HasMember("all_frames") && holdsBool(entry.GetMember("all_frames"), true)
+        const atEnd = cells.OrEmpty(textMember(entry, "run_at")) != "document_start"
+        const code = joinedParts(extension.root, entry, "js", "\n;\n") else failure { return .Some(failure) }
+        const source = prelude + cells.OrEmpty(code)
+        const look = joinedParts(extension.root, entry, "css", "\n") else failure { return .Some(failure) }
+        extension.entries.Add(newEntry(source, false, allFrames, atEnd, extension.world(), allowed, blocked))
+        match look {
+            Some(rules): { extension.entries.Add(newEntry(rules, true, allFrames, false, extension.world(), allowed, blocked)) }
+            None: {}
+        }
+    }
+    .None
+}
+
+fn shareEntry(content u64, entry extensionEntry) void {
+    // SAFETY: both live on this thread; the content takes a reference of its own.
+    unsafe { webContentShare(content, entry.handle, nativeFlag(entry.style)) }
+}
+
+fn takeEntry(content u64, entry extensionEntry) void {
+    // SAFETY: gives back the reference taken when the content got the entry, or the first one when content is zero.
+    unsafe { webContentRemove(content, entry.handle, nativeFlag(entry.style)) }
+}
+
+/// Opens the channel the scripts of an extension speak through on some pages.
+fn openExtensionChannel(extension webExtension, content u64, name String, world String, background bool, checked bool) u64 {
+    const wanted = text.Copy(name)
+    const place = text.Copy(world)
+    const id = text.Copy(extension.id)
+    const listener = listen(content, eventMessageReply(), fn(event webEvent) i64 capture($wanted, $place, $id, content, background, checked) {
+        if event.third != wanted || event.fourth != place return 0
+        const reply = WebReply { handle = event.objects[0] }
+        if checked && !isOwnPage(reply, id) {
+            answerFailure(reply, "Bad request.")
+            return 1
+        }
+        receiveMessage(id, content, background, event.first, reply)
+        1
+    })
+    const target = WebContent { handle = content }
+    if target.open(name, world, true) return listener
+    unlisten(listener)
+    0
+}
+
+fn isOwnPage(reply WebReply, id String) bool {
+    var address = ""
+    // SAFETY: the reply is open and lends its page until it is answered.
+    unsafe { address = takeNative(webReplyLocation(reply.handle)) }
+    text.StartsWith(address, extensionScheme() + "://" + id + "/")
+}
+
+fn attachExtension(extension webExtension, content u64) void {
+    const channel = openExtensionChannel(extension, content, extension.channel(), extension.world(), false, false)
+    if channel != 0 {
+        extension.entries.Each(fn(index i32, entry extensionEntry) void capture(content) {
+            discard index
+            shareEntry(content, entry)
+        })
+    }
+    const pageChannel = openExtensionChannel(extension, content, extension.pageChannel(), "", false, true)
+    if pageChannel != 0 { shareEntry(content, pageEntry(extension)) }
+    extension.links.Add(extensionLink { content = content channel = channel pageChannel = pageChannel })
+}
+
+fn pageEntry(extension webExtension) extensionEntry {
+    extensionEntry { handle = extension.viewOf("script") style = false }
+}
+
+fn detachExtension(extension webExtension, content u64) void {
+    var at = 0
+    while at < extension.links.Size() {
+        const link = extension.links.At(at)
+        if link.content != content {
+            at += 1
+            continue
+        }
+        discard extension.links.RemoveAt(at)
+        const target = WebContent { handle = content }
+        if link.channel != 0 {
+            unlisten(link.channel)
+            target.CloseChannel(extension.channel(), extension.world())
+            extension.entries.Each(fn(index i32, entry extensionEntry) void capture(content) {
+                discard index
+                takeEntry(content, entry)
+            })
+        }
+        if link.pageChannel != 0 {
+            unlisten(link.pageChannel)
+            target.CloseChannel(extension.pageChannel(), "")
+            takeEntry(content, pageEntry(extension))
+        }
+    }
+}
+
+/// Puts the rules and the extensions on the scripts of a page just made.
+fn joinPage(page u64, content u64, private bool) void {
+    if content == 0 return
+    if shareContent(content, !private) {
+        putRules(content)
+        if !private {
+            for extension in knownExtensions().Items() {
+                attachExtension(extension, content)
+            }
+        }
+    }
+    if !private { trackTab(page, content) }
+}
+
+fn partPage(page u64, content u64) void {
+    if content == 0 return
+    forgetTab(page)
+    if !leaveContent(content) return
+    for extension in knownExtensions().Items() {
+        detachExtension(extension, content)
+    }
+}
+
+/// Starts the background page of an extension.
+fn startBackground(extension webExtension) bool {
+    const content = NewWebContent()
+    if content.handle == 0 return false
+    const scope = cells.TextsOf([extension.address("*")])
+    const prelude = newEntry(extensionPrelude(extension, "background"), false, false, false, "", scope, cells.Texts())
+    shareEntry(content.handle, prelude)
+    takeEntry(0, prelude)
+    const channel = openExtensionChannel(extension, content.handle, extension.channel(), "", true, false)
+    if channel == 0 return false
+    var page u64 = 0
+    // SAFETY: the engine runs; zero stands for its defaults.
+    unsafe { page = webPageNew(0, 0, content.handle, 0, 0, -1, 0) }
+    if page == 0 return false
+    extension.views.Set("worker", page)
+    extension.views.Set("workerContent", content.handle + 0)
+    extension.views.Set("workerChannel", channel)
+    const id = text.Copy(extension.id)
+    const waiting = listen(page, eventLoad(), fn(event webEvent) i64 capture($id, page) {
+        if event.integer(0) != 3 return 0
+        const loaded = findExtension(id) else { return 0 }
+        if loaded.viewOf("worker") != page || loaded.viewOf("started") != 0 return 0
+        loaded.views.Set("started", 1)
+        runScript(page, "__fotoneStarted(" + ("true" if loaded.storage.start() else "false") + ")", "")
+        0
+    })
+    discard waiting
+    loadPage(page, extension.address("_generated_background_page.html"))
+    true
+}
+
+fn stopBackground(extension webExtension) void {
+    const page = extension.viewOf("worker")
+    if page == 0 return
+    extension.views.Set("worker", 0)
+    unlisten(extension.viewOf("workerChannel"))
+    const content = WebContent { handle = extension.viewOf("workerContent") }
+    content.CloseChannel(extension.channel(), "")
+    closeHiddenPage(page)
+}
+
+fn closeHiddenPage(page u64) void {
+    unlistenAll(page)
+    // SAFETY: the page was made without a widget and nothing uses it after this.
+    unsafe { webPageClose(page) }
+    pumpEngine()
+}
+
+fn loadPage(page u64, address String) void {
+    const native = texts.NewCText(address)
+    // SAFETY: the page is open and the engine copies the address.
+    unsafe { webPageLoad(page, native.Pointer()) }
+    pumpEngine()
+}
+
+/// Runs a script nobody waits for in a world of a page.
+fn runScript(page u64, script String, world String) void {
+    const source = texts.NewCText(script)
+    const place = texts.NewCTextOrNull(world)
+    const token = awaitResult(eventEvaluated(), fn(event webEvent) void { discard event })
+    // SAFETY: the page is open and the engine copies the texts.
+    unsafe { webEvaluate(page, source.Pointer(), place.Pointer(), null<*const u8>(), token) }
+    pumpEngine()
+}
+
+fn releaseExtension(extension webExtension) void {
+    for rule in extension.rules.Items() {
+        RemoveWebRuleSet(rule)
+    }
+    extension.rules.Clear()
+    stopBackground(extension)
+    closeOffscreen(extension)
+    extension.entries.Each(fn(index i32, entry extensionEntry) void {
+        discard index
+        takeEntry(0, entry)
+    })
+    extension.entries.Clear()
+    if extension.viewOf("script") != 0 { takeEntry(0, pageEntry(extension)) }
+    extension.views.Set("script", 0)
+}
+
+/// Takes an extension away from every page.
+fn RemoveWebExtension(id String) void {
+    const extension = findExtension(id) else { return }
+    extensionContents().Each(fn(index i32, content u64) void capture(extension) {
+        discard index
+        detachExtension(extension, content + 0)
+    })
+    installedExtensions.Edit(fn(&known col.Vec<webExtension>) void capture(id) {
+        var index = known.Len() - 1
+        while index >= 0 {
+            var same = false
+            known.Visit(index, fn(entry webExtension) void capture(id, &same) { same = text.Equal(entry.id, id) })
+            if same { discard known.RemoveAt(index) }
+            index -= 1
+        }
+    })
+    releaseExtension(extension)
+}
+
+/// Installs the extension unpacked in a folder on every page; returns its identifier or the name of what is wrong with it.
+fn InstallWebExtension(path String) Result<String, String> {
+    if !startEngine() return .Err(EngineError())
+    serveExtensions(DefaultWebContext())
+    const root = gio.CanonicalizeFilename(path, .None)
+    const id = extensionId(root)
+    RemoveWebExtension(id)
+    const extension = webExtension {
+        id = text.Copy(id)
+        root = text.Copy(root)
+        words = cells.TextTable()
+        views = cells.TextMap<u64>(fn(handle u64) u64 { handle })
+        entries = cells.NewList<extensionEntry>(
+            fn(entry extensionEntry) extensionEntry { extensionEntry { handle = entry.handle style = entry.style } },
+            fn(left extensionEntry, right extensionEntry) bool { left.handle == right.handle }
+        )
+        links = cells.NewList<extensionLink>(
+            fn(link extensionLink) extensionLink { extensionLink { content = link.content channel = link.channel pageChannel = link.pageChannel } },
+            fn(left extensionLink, right extensionLink) bool { left.content == right.content }
+        )
+        rules = cells.Texts()
+        storage = openStorage(values.JoinPath([extensionFolder(id), "storage.json"]))
+    }
+    const failure = publishExtension(extension) else { return .Ok(id) }
+    if findExtension(id).IsSome() {
+        RemoveWebExtension(id)
+    } else {
+        releaseExtension(extension)
+    }
+    .Err(installLabel(failure))
+}
+
+/// Reads an extension and puts it on every page; none when all went well.
+fn publishExtension(extension webExtension) Option<installFailure> {
+    const manifest = readPart(extension.root, "manifest.json") else failure { return .Some(failure) }
+    const wrong = manifestFailure(manifest)
+    if wrong.IsSome() return wrong
+    const fields = parseObject(manifest) else { return .Some(.NotManifest) }
+    extension.setWord("manifest", manifest)
+    extension.setWord("messages", extensionMessages(extension.root, fields))
+    match objectMember(fields, "background") {
+        Some(background): {
+            extension.setWord("background", backgroundPaths(background))
+            if cells.OrEmpty(textMember(background, "type")) == "module" { extension.setWord("module", "module") }
+        }
+        None: {}
+    }
+    const scope = cells.TextsOf([extension.address("*")])
+    extension.views.Set("script", newEntry(extensionPrelude(extension, "page"), false, true, false, "", scope, cells.Texts()).handle + 0)
+    const broken = buildContents(extension, fields, extensionPrelude(extension, "content"))
+    if broken.IsSome() return broken
+    const kept = extension.Clone()
+    var pending Option<webExtension> = .Some(kept)
+    installedExtensions.Edit(fn(&known col.Vec<webExtension>) void capture(&pending) {
+        const moved = replace pending with .None else { return }
+        known.Push($moved)
+    })
+    extensionContents().Each(fn(index i32, content u64) void capture(extension) {
+        discard index
+        attachExtension(extension, content + 0)
+    })
+    readAction(extension, fields)
+    loadRules(extension, fields)
+    if extension.word("background") == "" return .None
+    if startBackground(extension) return .None
+    .Some(.Handler)
+}
+
+/// The identifiers of the installed extensions, in the order they came.
+fn WebExtensions() col.Vec<String> {
+    var found = col.NewVec<String>()
+    for extension in knownExtensions().Items() {
+        found.Push(text.Copy(extension.id))
+    }
+    found
+}

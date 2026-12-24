@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "engine.h"
 
 #include <stdlib.h>
@@ -275,6 +276,32 @@ static char *join(const char *const *parts) {
     return web.g_string_free(text, 0);
 }
 
+static char *join_fields(const web_array *fields) {
+    void *text = web.g_string_new(NULL);
+    for (unsigned i = 0; i < fields->length; i++) {
+        if (i > 0) web.g_string_append_len(text, "\x1f", 1);
+        if (fields->items[i] != NULL) web.g_string_append_len(text, fields->items[i], -1);
+    }
+    return web.g_string_free(text, 0);
+}
+
+static void on_submit(void *view, void *request, web_page *page) {
+    web_detail detail = { .text = { NULL } };
+    web_array *names = NULL;
+    web_array *values = NULL;
+    (void) view;
+    if (!web.webkit_form_submission_request_list_text_fields(request, &names, &values)) return;
+    if (names == NULL || values == NULL || names->length != values->length) return;
+    char *keys = join_fields(names);
+    char *contents = join_fields(values);
+    detail.text[0] = keys;
+    detail.text[1] = contents;
+    web_emit(page, WEB_EVENT_SUBMIT, &detail);
+    explicit_bzero(contents, strlen(contents));
+    web.g_free(keys);
+    web.g_free(contents);
+}
+
 static int on_files(void *view, void *request, web_page *page) {
     web_detail detail = { .text = { NULL } };
     (void) view;
@@ -450,6 +477,7 @@ static void connect_page(web_page *page) {
     web_connect(view, "authenticate", on_authenticate, page);
     web_connect(view, "run-file-chooser", on_files, page);
     web_connect(view, "show-option-menu", on_options, page);
+    web_connect(view, "submit-form", on_submit, page);
     web_connect(view, "show-notification", on_notification, page);
     web_connect(web.webkit_web_view_get_back_forward_list(view), "changed", on_history, page);
     web_connect(finder, "counted-matches", on_matches, page);

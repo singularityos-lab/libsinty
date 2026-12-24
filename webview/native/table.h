@@ -2,6 +2,14 @@
 #define SINTY_WEB_TABLE_H
 
 #define WEB_TABLE \
+    WEB_FN(void *, FcFontList, (void *, void *, void *)) \
+    WEB_FN(void, FcFontSetDestroy, (void *)) \
+    WEB_FN(int, FcObjectSetAdd, (void *, const char *)) \
+    WEB_FN(void *, FcObjectSetCreate, (void)) \
+    WEB_FN(void, FcObjectSetDestroy, (void *)) \
+    WEB_FN(void *, FcPatternCreate, (void)) \
+    WEB_FN(void, FcPatternDestroy, (void *)) \
+    WEB_FN(int, FcPatternGetString, (void *, const char *, int, unsigned char **)) \
     WEB_FN(void, fotone_display_add_format, (void *, uint32_t, uint64_t)) \
     WEB_FN(void *, fotone_display_new, (const char *)) \
     WEB_FN(void, fotone_display_set_input_method_func, (void *, web_callback, void *)) \
@@ -15,6 +23,7 @@
     WEB_FN(void, fotone_view_set_accessible_func, (void *, web_callback, void *, web_callback)) \
     WEB_FN(void, fotone_view_set_cursor_func, (void *, web_callback, void *)) \
     WEB_FN(void, fotone_view_set_frame_func, (void *, web_callback, void *, web_callback)) \
+    WEB_FN(void *, jsc_context_evaluate, (void *, const char *, ptrdiff_t)) \
     WEB_FN(void *, jsc_value_get_context, (void *)) \
     WEB_FN(int, jsc_value_is_array, (void *)) \
     WEB_FN(int, jsc_value_is_boolean, (void *)) \
@@ -167,6 +176,7 @@
     WEB_FN(int, webkit_response_policy_decision_is_mime_type_supported, (void *)) \
     WEB_FN(void, webkit_script_dialog_close, (void *)) \
     WEB_FN(void, webkit_script_dialog_confirm_set_confirmed, (void *, int)) \
+    WEB_FN(int, webkit_form_submission_request_list_text_fields, (void *, web_array **, web_array **)) \
     WEB_FN(int, webkit_script_dialog_get_dialog_type, (void *)) \
     WEB_FN(const char *, webkit_script_dialog_get_message, (void *)) \
     WEB_FN(const char *, webkit_script_dialog_prompt_get_default_text, (void *)) \
@@ -177,12 +187,15 @@
     WEB_FN(void, webkit_script_message_reply_return_error_message, (void *, const char *)) \
     WEB_FN(void, webkit_script_message_reply_return_value, (void *, void *)) \
     WEB_FN(void, webkit_script_message_reply_unref, (void *)) \
+    WEB_FN(void, webkit_security_manager_register_uri_scheme_as_cors_enabled, (void *, const char *)) \
+    WEB_FN(void, webkit_security_manager_register_uri_scheme_as_secure, (void *, const char *)) \
     WEB_FN(void *, webkit_security_origin_new_for_uri, (const char *)) \
     WEB_FN(void, webkit_security_origin_unref, (void *)) \
     WEB_FN(void *, webkit_settings_get_all_features, (void)) \
     WEB_FN(size_t, webkit_settings_get_type, (void)) \
     WEB_FN(void *, webkit_settings_new, (void)) \
     WEB_FN(void, webkit_settings_set_feature_enabled, (void *, void *, int)) \
+    WEB_FN(void, webkit_settings_set_user_agent, (void *, const char *)) \
     WEB_FN(void, webkit_settings_set_user_agent_with_application_details, (void *, const char *, const char *)) \
     WEB_FN(const char *, webkit_uri_request_get_http_method, (void *)) \
     WEB_FN(const char *, webkit_uri_request_get_uri, (void *)) \
@@ -221,6 +234,7 @@
     WEB_FN(void, webkit_user_content_manager_remove_all_scripts, (void *)) \
     WEB_FN(void, webkit_user_content_manager_remove_all_style_sheets, (void *)) \
     WEB_FN(void, webkit_user_content_manager_remove_filter, (void *, void *)) \
+    WEB_FN(void, webkit_user_content_manager_remove_filter_by_id, (void *, const char *)) \
     WEB_FN(void, webkit_user_content_manager_remove_script, (void *, void *)) \
     WEB_FN(void, webkit_user_content_manager_remove_style_sheet, (void *, void *)) \
     WEB_FN(void, webkit_user_content_manager_unregister_script_message_handler, (void *, const char *, const char *)) \
@@ -230,14 +244,18 @@
     WEB_FN(size_t, webkit_user_media_permission_request_get_type, (void)) \
     WEB_FN(void *, webkit_user_script_new, (const char *, int, int, const char *const *, const char *const *)) \
     WEB_FN(void *, webkit_user_script_new_for_world, (const char *, int, int, const char *, const char *const *, const char *const *)) \
+    WEB_FN(void *, webkit_user_script_ref, (void *)) \
     WEB_FN(void, webkit_user_script_unref, (void *)) \
     WEB_FN(void *, webkit_user_style_sheet_new, (const char *, int, int, const char *const *, const char *const *)) \
     WEB_FN(void *, webkit_user_style_sheet_new_for_world, (const char *, int, int, const char *, const char *const *, const char *const *)) \
+    WEB_FN(void *, webkit_user_style_sheet_ref, (void *)) \
     WEB_FN(void, webkit_user_style_sheet_unref, (void *)) \
     WEB_FN(void *, webkit_web_context_get_default, (void)) \
+    WEB_FN(void *, webkit_web_context_get_security_manager, (void *)) \
     WEB_FN(size_t, webkit_web_context_get_type, (void)) \
     WEB_FN(void, webkit_web_context_initialize_notification_permissions, (void *, void *, void *)) \
     WEB_FN(void, webkit_web_context_register_uri_scheme, (void *, const char *, web_callback, void *, web_callback)) \
+    WEB_FN(void *, webkit_web_context_get_network_session_for_automation, (void *)) \
     WEB_FN(void, webkit_web_context_set_automation_allowed, (void *, int)) \
     WEB_FN(void, webkit_web_context_set_cache_model, (void *, int)) \
     WEB_FN(void, webkit_web_context_set_preferred_languages, (void *, const char *const *)) \
@@ -294,6 +312,7 @@
     WEB_FN(void, webkit_web_view_load_alternate_html, (void *, const char *, const char *, const char *)) \
     WEB_FN(void, webkit_web_view_load_bytes, (void *, void *, const char *, const char *, const char *)) \
     WEB_FN(void, webkit_web_view_load_html, (void *, const char *, const char *)) \
+    WEB_FN(void, webkit_web_view_load_request, (void *, void *)) \
     WEB_FN(void, webkit_web_view_load_uri, (void *, const char *)) \
     WEB_FN(void, webkit_web_view_reload, (void *)) \
     WEB_FN(void, webkit_web_view_reload_bypass_cache, (void *)) \
@@ -309,6 +328,7 @@
     WEB_FN(void, webkit_web_view_set_editable, (void *, int)) \
     WEB_FN(void, webkit_web_view_set_is_muted, (void *, int)) \
     WEB_FN(void, webkit_web_view_set_microphone_capture_state, (void *, int)) \
+    WEB_FN(void, webkit_web_view_set_settings, (void *, void *)) \
     WEB_FN(void, webkit_web_view_set_zoom_level, (void *, double)) \
     WEB_FN(void, webkit_web_view_stop_loading, (void *)) \
     WEB_FN(void, webkit_web_view_terminate_web_process, (void *)) \
@@ -384,6 +404,11 @@
     WEB_FN(void, g_main_context_release, (void *)) \
     WEB_FN(void *, g_malloc, (size_t)) \
     WEB_FN(void *, g_memory_input_stream_new_from_bytes, (void *)) \
+    WEB_FN(uint64_t, g_ascii_strtoull, (const char *, char **, unsigned)) \
+    WEB_FN(void *, g_object_class_find_property, (void *, const char *)) \
+    WEB_FN(void *, g_object_class_list_properties, (void *, unsigned *)) \
+    WEB_FN(void, g_object_get_property, (void *, const char *, web_value *)) \
+    WEB_FN(void, g_object_set_property, (void *, const char *, const web_value *)) \
     WEB_FN(void, g_object_get, (void *, const char *, ...)) \
     WEB_FN(void *, g_object_get_data, (void *, const char *)) \
     WEB_FN(size_t, g_object_get_type, (void)) \
@@ -417,6 +442,8 @@
     WEB_FN(void, g_value_set_boolean, (web_value *, int)) \
     WEB_FN(void, g_value_set_enum, (web_value *, int)) \
     WEB_FN(void, g_value_set_object, (web_value *, void *)) \
+    WEB_FN(void, g_value_set_string, (web_value *, const char *)) \
+    WEB_FN(void, g_value_set_uint, (web_value *, unsigned)) \
     WEB_FN(void, g_value_unset, (web_value *)) \
     WEB_FN(void *, g_variant_dict_end, (void *)) \
     WEB_FN(void, g_variant_dict_insert_value, (void *, const char *, void *)) \

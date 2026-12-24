@@ -1,0 +1,247 @@
+package sinty.webview
+
+import sinty.cells
+import sinty.jsondoc
+import sinty.values
+import sit.gio as gio
+import std.format
+import std.text
+
+/// What an extension chose about its request rules, kept from one run to the next.
+struct ruleChoice {
+    chosen bool
+    enabled cells.List<String>
+    dynamic String
+}
+
+fn choicePath(id String) String {
+    values.JoinPath([extensionFolder(id), "rules.json"])
+}
+
+fn textsOfArray(entries jsondoc.Array) cells.List<String> {
+    const names = cells.Texts()
+    for entry in entries.GetElements().Items() {
+        const name = entry.GetString() else { continue }
+        names.Add(text.Copy(name))
+    }
+    names
+}
+
+fn textsNamed(fields jsondoc.Object, name String) cells.List<String> {
+    const entries = arrayMember(fields, name) else { return cells.Texts() }
+    textsOfArray(entries)
+}
+
+fn readChoice(id String) ruleChoice {
+    var choice = ruleChoice { chosen = false enabled = cells.Texts() dynamic = "" }
+    const data = values.ReadFile(choicePath(id)) else { return choice }
+    const fields = parseObject(data.Text()) else { return choice }
+    match arrayMember(fields, "enabled") {
+        Some(names): {
+            choice.chosen = true
+            choice.enabled = textsOfArray(names)
+        }
+        None: {}
+    }
+    if fields.HasMember("dynamic") { choice.dynamic = jsondoc.ToString(fields.GetMember("dynamic"), false) }
+    choice
+}
+
+fn nameArray(names cells.List<String>) String {
+    const written = cells.Texts()
+    for name in names.Items() {
+        written.Add(quotedText(name))
+    }
+    "[" + cells.Join(",", written) + "]"
+}
+
+fn saveChoice(id String, choice ruleChoice) void {
+    const enabled = "\"enabled\":" + nameArray(choice.enabled) + "," if choice.chosen else ""
+    savePrivately(choicePath(id), "{" + enabled + "\"dynamic\":" + writtenOr(choice.dynamic, "[]") + "}")
+}
+
+/// The rule sets a manifest names; defaults leaves out those it turns off.
+fn ruleCatalog(extension webExtension, defaults bool) cells.List<String> {
+    const names = cells.Texts()
+    for entry in ruleResources(extension).Items() {
+        const item = entry.GetObject()
+        const name = textMember(item, "id") else { continue }
+        if !defaults || isOnByDefault(item) { names.Add(text.Copy(name)) }
+    }
+    names
+}
+
+fn ruleResources(extension webExtension) cells.List<jsondoc.Node> {
+    const found = jsondoc.NewArray().GetElements()
+    const fields = parseObject(extension.word("manifest")) else { return found }
+    const requests = objectMember(fields, "declarative_net_request") else { return found }
+    const items = arrayMember(requests, "rule_resources") else { return found }
+    for item in items.GetElements().Items() {
+        if holdsObject(item) { found.Add(item.Clone()) }
+    }
+    found
+}
+
+fn isOnByDefault(resource jsondoc.Object) bool {
+    !resource.HasMember("enabled") || !holdsBool(resource.GetMember("enabled"), false)
+}
+
+/// Puts one rule set of an extension on every page.
+fn addRuleSet(extension webExtension, name String, source String) void {
+    const converted = convertRules(source) else {
+        gio.Warning("", "fotone extension " + extension.id + ": rule set " + name + ": InvalidData")
+        return
+    }
+    const id = "ext-" + extension.id + "-" + name
+    extension.rules.Add(text.Copy(id))
+    saveRules(id, converted.source, fn(problem Option<String>) void { discard problem })
+}
+
+fn addWrittenRules(extension webExtension, name String, source String) void {
+    if source == "" || source == "[]" return
+    addRuleSet(extension, name, source)
+}
+
+/// Loads the rule sets an extension has on, its own first.
+fn loadRules(extension webExtension, fields jsondoc.Object) void {
+    const choice = readChoice(extension.id)
+    addWrittenRules(extension, "#dynamic", choice.dynamic)
+    if !fields.HasMember("declarative_net_request") return
+    for entry in ruleResources(extension).Items() {
+        const resource = entry.GetObject()
+        const path = textMember(resource, "path") else { continue }
+        const name = textMember(resource, "id") else { continue }
+        const on = choice.enabled.Contains(name) if choice.chosen else isOnByDefault(resource)
+        if !on continue
+        const source = readPart(extension.root, path) else { continue }
+        addRuleSet(extension, name, source)
+    }
+}
+
+fn reloadRules(extension webExtension) void {
+    const fields = parseObject(extension.word("manifest")) else { return }
+    for rule in extension.rules.Items() {
+        RemoveWebRuleSet(rule)
+    }
+    extension.rules.Clear()
+    loadRules(extension, fields)
+    addWrittenRules(extension, "#session", extension.word("session"))
+}
+
+/// Takes rules away from a list and adds others; the error names the one that clashes.
+fn changedRules(source String, request jsondoc.Object) Result<String, String> {
+    const kept = jsondoc.NewArray()
+    const known = cells.LongSet()
+    const dropped = cells.LongSet()
+    match arrayMember(request, "remove") {
+        Some(numbers): {
+            for number in numbers.GetElements().Items() {
+                if holdsWhole(number) { discard dropped.Add(number.GetInt()) }
+            }
+        }
+        None: {}
+    }
+    match parseArray(source) {
+        Some(rules): {
+            for rule in rules.GetElements().Items() {
+                if !holdsObject(rule) continue
+                const fields = rule.GetObject()
+                const id = wholeMember(fields, "id", -1)
+                if dropped.Has(id) continue
+                fields.SetIntMember("id", id)
+                discard known.Add(id)
+                kept.AddObjectElement(fields)
+            }
+        }
+        None: {}
+    }
+    const added = arrayMember(request, "add") else { return .Ok(jsondoc.ToString(jsondoc.ArrayNode(kept), false)) }
+    for rule in added.GetElements().Items() {
+        if !holdsObject(rule) continue
+        const fields = rule.GetObject()
+        const id = wholeMember(fields, "id", -1)
+        if id < 1 || known.Has(id) return .Err("Rule with id " + format.I64(id) + " does not have a unique ID.")
+        fields.SetIntMember("id", id)
+        discard known.Add(id)
+        kept.AddObjectElement(fields)
+    }
+    .Ok(jsondoc.ToString(jsondoc.ArrayNode(kept), false))
+}
+
+fn answerRules(extension webExtension, reply WebReply) void {
+    const choice = readChoice(extension.id)
+    const enabled = choice.enabled.Clone() if choice.chosen else ruleCatalog(extension, true)
+    const session = extension.word("session")
+    answerText(
+        reply,
+        "{\"enabled\":" + nameArray(enabled) + ",\"dynamic\":" + writtenOr(choice.dynamic, "[]") + ",\"session\":" +
+            writtenOr(session, "[]") + "}"
+    )
+}
+
+fn switchRules(extension webExtension, request jsondoc.Object, reply WebReply) void {
+    var choice = readChoice(extension.id)
+    const all = ruleCatalog(extension, false)
+    const before = choice.enabled.Clone() if choice.chosen else ruleCatalog(extension, true)
+    const removed = textsNamed(request, "disable")
+    const kept = cells.Texts()
+    for name in before.Items() {
+        if name != "" && !removed.Contains(name) { kept.Add(text.Copy(name)) }
+    }
+    const added = textsNamed(request, "enable")
+    for name in added.Items() {
+        if name == "" continue
+        if !all.Contains(name) {
+            answerFailure(reply, "Invalid ruleset id: " + name + ".")
+            return
+        }
+        if !kept.Contains(name) { kept.Add(text.Copy(name)) }
+    }
+    choice.chosen = true
+    choice.enabled = kept
+    saveChoice(extension.id, choice)
+    reloadRules(extension)
+    answerText(reply, "{}")
+}
+
+fn changeDynamicRules(extension webExtension, request jsondoc.Object, reply WebReply) void {
+    var choice = readChoice(extension.id)
+    const changed = changedRules(choice.dynamic, request) else problem {
+        answerFailure(reply, problem)
+        return
+    }
+    choice.dynamic = text.Copy(changed)
+    saveChoice(extension.id, choice)
+    reloadRules(extension)
+    answerText(reply, "{}")
+}
+
+fn changeSessionRules(extension webExtension, request jsondoc.Object, reply WebReply) void {
+    const changed = changedRules(extension.word("session"), request) else problem {
+        answerFailure(reply, problem)
+        return
+    }
+    extension.setWord("session", changed)
+    reloadRules(extension)
+    answerText(reply, "{}")
+}
+
+fn answerRuleRequest(operation String, extension webExtension, request jsondoc.Object, reply WebReply) bool {
+    if operation == "rules.get" {
+        answerRules(extension, reply)
+        return true
+    }
+    if operation == "rules.update" {
+        switchRules(extension, request, reply)
+        return true
+    }
+    if operation == "rules.dynamic" {
+        changeDynamicRules(extension, request, reply)
+        return true
+    }
+    if operation == "rules.session" {
+        changeSessionRules(extension, request, reply)
+        return true
+    }
+    false
+}

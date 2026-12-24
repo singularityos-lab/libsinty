@@ -1,0 +1,562 @@
+package sinty.webview
+
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.jsondoc
+import sinty.values
+import sit
+import std.format
+import std.parse
+import std.text
+
+fn hostOpenTab() i32 { 100 }
+fn hostCloseTab() i32 { 101 }
+fn hostActivateTab() i32 { 102 }
+fn hostActionChanged() i32 { 103 }
+fn hostOpenPopup() i32 { 104 }
+
+/// The owner of what the application does for extensions.
+fn hostOwner() u64 { 1 }
+
+/// The application opens a tab with an address, in front when the flag is true, and returns the Page of its view or zero.
+fn OnWebExtensionOpenTab($handler fn(String, bool) u64) u64 {
+    listen(hostOwner(), hostOpenTab(), fn(event webEvent) i64 capture($handler) {
+        const page = i64.From(handler(event.first, event.flag(0))) else { return 0 }
+        page
+    })
+}
+
+/// The application closes the tab of a page.
+fn OnWebExtensionCloseTab($handler fn(u64) void) u64 {
+    listen(hostOwner(), hostCloseTab(), fn(event webEvent) i64 capture($handler) {
+        handler(event.objects[0])
+        0
+    })
+}
+
+/// The application brings the tab of a page to the front.
+fn OnWebExtensionActivateTab($handler fn(u64) void) u64 {
+    listen(hostOwner(), hostActivateTab(), fn(event webEvent) i64 capture($handler) {
+        handler(event.objects[0])
+        0
+    })
+}
+
+/// An extension changed the title, the popup or the badge of its button.
+fn OnWebExtensionActionChanged($handler fn(String) void) u64 {
+    listen(hostOwner(), hostActionChanged(), fn(event webEvent) i64 capture($handler) {
+        handler(event.first)
+        0
+    })
+}
+
+/// An extension wants its popup shown.
+fn OnWebExtensionOpenPopup($handler fn(String) void) u64 {
+    listen(hostOwner(), hostOpenPopup(), fn(event webEvent) i64 capture($handler) {
+        handler(event.first)
+        0
+    })
+}
+
+fn hasHost(kind i32) bool {
+    var found = false
+    webHandlers.With(fn(table webTable) void capture(kind, &found) {
+        table.entries.Each(fn(index i32, entry webHandler) void capture(kind, &found) {
+            discard index
+            if entry.live && entry.owner == hostOwner() && entry.kind == kind { found = true }
+        })
+    })
+    found
+}
+
+fn askHost(kind i32, first String, flag bool, page u64) i64 {
+    deliver(webEvent {
+        owner = hostOwner() kind = kind first = text.Copy(first) second = "" third = "" fourth = ""
+        numbers = [1.0 if flag else 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] objects = [page, 0, 0, 0]
+    })
+}
+
+/// Answers the script of an extension, which reads the text as JSON.
+fn answerText(reply WebReply, content String) void {
+    reply.Return(quotedText(content))
+}
+
+/// A written value, or another one when it is missing.
+fn writtenOr(value String, fallback String) String {
+    if value == "" return text.Copy(fallback)
+    text.Copy(value)
+}
+
+fn answerFailure(reply WebReply, message String) void {
+    answerText(reply, "{\"error\":" + quotedText(message) + "}")
+}
+
+fn answerMissingTab(reply WebReply, id i64) void {
+    answerFailure(reply, "There is no active tab." if id < 0 else "No tab with id: " + format.I64(id) + ".")
+}
+
+fn answerProblem(reply WebReply, problem Option<String>) bool {
+    match problem {
+        Some(message): {
+            answerFailure(reply, writtenOr(message, "The message port closed before a response was received."))
+            true
+        }
+        None: false
+    }
+}
+
+/// Gives a script what another page returned.
+fn answerResult(reply WebReply, result WebResult) void {
+    if answerProblem(reply, result.Error) return
+    answerText(reply, "{\"response\":" + writtenOr(result.Value.Json, "null") + "}")
+}
+
+fn answerNoReceiver(reply WebReply) void {
+    answerFailure(reply, "Could not establish connection. Receiving end does not exist.")
+}
+
+/// Answers a message of the scripts of an extension.
+fn receiveMessage(id String, content u64, background bool, source String, reply WebReply) void {
+    const extension = findExtension(id) else {
+        answerFailure(reply, "Bad request.")
+        return
+    }
+    const request = parseObject(source) else {
+        answerFailure(reply, "Bad request.")
+        return
+    }
+    const operation = cells.OrEmpty(textMember(request, "op"))
+    if operation == "send" {
+        forwardMessage(extension, content, background, source, reply)
+        return
+    }
+    match extension.storage.answer(request, operation, source) {
+        Some(response): {
+            answerText(reply, response)
+            return
+        }
+        None: {}
+    }
+    if answerTabRequest(operation, extension, content, request, reply) return
+    if answerActionRequest(operation, extension, request, reply) return
+    if answerServiceRequest(operation, extension, request, reply) return
+    if answerRuleRequest(operation, extension, request, reply) return
+    answerFailure(reply, "Bad request.")
+}
+
+fn messageSender(extension webExtension, content u64, source String) String {
+    var sender = "{\"id\":" + quotedText(extension.id)
+    match tabOfContent(content) {
+        Some(tab): { sender = sender + ",\"frameId\":0,\"tab\":" + tabJson(tab) }
+        None: {}
+    }
+    const address = writtenMember(source, "url")
+    if text.StartsWith(address, "\"") && address != "\"\"" { sender = sender + ",\"url\":" + address }
+    sender + "}"
+}
+
+fn forwardMessage(extension webExtension, content u64, background bool, source String, reply WebReply) void {
+    const worker = extension.viewOf("worker")
+    if background || worker == 0 {
+        answerNoReceiver(reply)
+        return
+    }
+    const written = writtenMember(source, "message")
+    var names = col.NewVec<String>()
+    names.Push("m")
+    names.Push("s")
+    var arguments = col.NewVec<String>()
+    arguments.Push("null" if written == "" else written)
+    arguments.Push(messageSender(extension, content, source))
+    const handle = reply.handle + 0
+    callPage(worker, "return await __fotoneDispatch(JSON.parse(m), JSON.parse(s));", names, arguments, .None, fn(result WebResult) void capture(handle) {
+        answerResult(WebReply { handle = handle }, result)
+    })
+}
+
+fn answerTabs(content u64, reply WebReply) void {
+    var current = -1
+    match tabOfContent(content) {
+        Some(tab): { current = tab.id }
+        None: {}
+    }
+    var active = -1
+    match activeTab() {
+        Some(tab): { active = tab.id }
+        None: {}
+    }
+    answerText(reply, "{\"tabs\":" + tabsJson() + ",\"current\":" + format.I32(current) + ",\"active\":" + format.I32(active) + "}")
+}
+
+fn closeTabs(request jsondoc.Object, reply WebReply) void {
+    const numbers = arrayMember(request, "tabIds") else {
+        answerText(reply, "{}")
+        return
+    }
+    for number in numbers.GetElements().Items() {
+        const id = number.GetInt() if holdsWhole(number) else -1
+        if id < 0 continue
+        const tab = tabFor(id) else {
+            answerMissingTab(reply, id)
+            return
+        }
+        if !hasHost(hostCloseTab()) {
+            answerFailure(reply, "Tabs cannot be closed here.")
+            return
+        }
+        discard askHost(hostCloseTab(), "", false, tab.page)
+    }
+    answerText(reply, "{}")
+}
+
+fn openTab(request jsondoc.Object, reply WebReply) void {
+    if !hasHost(hostOpenTab()) {
+        answerFailure(reply, "Tabs cannot be opened here.")
+        return
+    }
+    const active = request.HasMember("active") && holdsBool(request.GetMember("active"), true)
+    const answer = askHost(hostOpenTab(), cells.OrEmpty(textMember(request, "url")), active, 0)
+    const page = u64.From(answer) else { 0 }
+    var written = "null"
+    if page != 0 {
+        setTab(page, true)
+        match tabOfPage(page) {
+            Some(tab): { written = tabJson(tab) }
+            None: {}
+        }
+    }
+    answerText(reply, "{\"tab\":" + written + "}")
+}
+
+fn captureTab(reply WebReply) void {
+    const tab = activeTab() else {
+        answerMissingTab(reply, -1)
+        return
+    }
+    if pageWidget(tab.page).IsNone() {
+        answerFailure(reply, "The active tab is not shown.")
+        return
+    }
+    const frame = frameTexture(tab.page) else {
+        answerFailure(reply, "The active tab has no frame.")
+        return
+    }
+    const picture = frame.SaveToPngBytes() else {
+        answerFailure(reply, "The active tab has no frame.")
+        return
+    }
+    answerText(reply, "{\"data\":\"data:image/png;base64," + sinty.Base64EncodeBytes(picture) + "\"}")
+}
+
+/// The last frame the engine painted for a page.
+fn frameTexture(page u64) Option<sit.Texture> {
+    var width i32 = 0
+    var height i32 = 0
+    var pixels u64 = 0
+    // SAFETY: the pixels stay valid until the next frame of the page is read; they are copied at once.
+    unsafe { pixels = webFrame(page, addressOf(width), addressOf(height)) }
+    if pixels == 0 return .None
+    textureFrom(pixels, width, height, width * 4, f64.From(width) * f64.From(height) * 4.0)
+}
+
+fn evaluateInTab(extension webExtension, request jsondoc.Object, reply WebReply) void {
+    const id = wholeMember(request, "tabId", -1)
+    const tab = tabFor(id) else {
+        answerMissingTab(reply, id)
+        return
+    }
+    var world Option<String> = .None
+    if request.HasMember("content") && holdsBool(request.GetMember("content"), true) { world = .Some(extension.world()) }
+    var names = col.NewVec<String>()
+    names.Push("c")
+    var arguments = col.NewVec<String>()
+    arguments.Push(cells.OrEmpty(textMember(request, "code")))
+    const handle = reply.handle + 0
+    callPage(tab.page, "return await eval(c);", names, arguments, world, fn(result WebResult) void capture(handle) {
+        answerResult(WebReply { handle = handle }, result)
+    })
+}
+
+fn answerTabRequest(operation String, extension webExtension, content u64, request jsondoc.Object, reply WebReply) bool {
+    if operation == "tabs" {
+        answerTabs(content, reply)
+        return true
+    }
+    if operation == "tab.close" {
+        closeTabs(request, reply)
+        return true
+    }
+    if operation == "tab.open" {
+        openTab(request, reply)
+        return true
+    }
+    if operation == "tab.capture" {
+        captureTab(reply)
+        return true
+    }
+    if operation == "tab.eval" {
+        evaluateInTab(extension, request, reply)
+        return true
+    }
+    if operation != "tab.load" && operation != "tab.reload" && operation != "tab.activate" return false
+    const id = wholeMember(request, "tabId", -1)
+    const tab = tabFor(id) else {
+        answerMissingTab(reply, id)
+        return true
+    }
+    if operation == "tab.load" { loadPage(tab.page, cells.OrEmpty(textMember(request, "url"))) }
+    if operation == "tab.reload" { reloadPage(tab.page) }
+    if operation == "tab.activate" { discard askHost(hostActivateTab(), "", false, tab.page) }
+    answerText(reply, "{}")
+    true
+}
+
+fn reloadPage(page u64) void {
+    // SAFETY: the page is open while its tab is listed.
+    unsafe { webPageGo(page, 0) }
+    pumpEngine()
+}
+
+/// Writes the button of an extension.
+fn actionJson(extension webExtension) String {
+    var written = "{\"id\":" + quotedText(extension.id)
+    for name in ["name", "title", "popup", "badge", "icon"] {
+        written = written + ",\"" + name + "\":" + quotedText(extension.word(name))
+    }
+    written + "}"
+}
+
+fn changeAction(extension webExtension, request jsondoc.Object, reply WebReply) void {
+    for name in ["title", "popup", "badge"] {
+        match textMember(request, name) {
+            Some(value): { extension.setWord(name, value) }
+            None: {}
+        }
+    }
+    discard askHost(hostActionChanged(), extension.id, false, 0)
+    answerText(reply, "{}")
+}
+
+fn answerActionRequest(operation String, extension webExtension, request jsondoc.Object, reply WebReply) bool {
+    if operation == "action.get" {
+        answerText(reply, actionJson(extension))
+        return true
+    }
+    if operation == "action.set" {
+        changeAction(extension, request, reply)
+        return true
+    }
+    if operation != "action.open" return false
+    if !hasHost(hostOpenPopup()) {
+        answerFailure(reply, "Popups cannot be shown here.")
+        return true
+    }
+    discard askHost(hostOpenPopup(), extension.id, false, 0)
+    answerText(reply, "{}")
+    true
+}
+
+fn noticeName(extension webExtension, id String) String {
+    "fotone-extension-" + extension.id + "-" + id
+}
+
+fn showNotice(extension webExtension, request jsondoc.Object, reply WebReply) void {
+    var notice = sinty.NewAppNotification(cells.OrEmpty(textMember(request, "title")))
+    notice.Body = cells.OrEmpty(textMember(request, "message"))
+    if !sinty.SendAppNotification(noticeName(extension, cells.OrEmpty(textMember(request, "id"))), notice) {
+        answerFailure(reply, "Notifications are unavailable.")
+        return
+    }
+    answerText(reply, "{}")
+}
+
+/// Hands an event to every page and script of an extension.
+fn broadcastEvent(extension webExtension, kind String, payload String) void {
+    sendEvent(extension.viewOf("worker"), "", kind, payload)
+    sendEvent(extension.viewOf("offscreen"), "", kind, payload)
+    const scope = extension.address("")
+    trackedTabs().Each(fn(index i32, entry extensionTab) void capture(extension, kind, payload, scope) {
+        discard index
+        sendEvent(entry.page, extension.world(), kind, payload)
+        if text.StartsWith(entry.uri, scope) { sendEvent(entry.page, "", kind, payload) }
+    })
+}
+
+fn answerFonts(reply WebReply) void {
+    var listing = ""
+    // SAFETY: the engine runs and the list belongs to this call.
+    unsafe { listing = takeNative(webFonts()) }
+    const names = cells.Texts()
+    const seen = cells.TextSet()
+    for name in cells.Split(listing, "\n", 0).Items() {
+        if name != "" && seen.Add(text.Copy(name)) { names.Add(text.Copy(name)) }
+    }
+    answerText(reply, "{\"fonts\":" + nameArray(names) + "}")
+}
+
+/// Opens the page an extension works in without showing it.
+fn openOffscreen(extension webExtension, address String, reply WebReply) void {
+    if extension.viewOf("offscreen") != 0 {
+        answerFailure(reply, "Only a single offscreen document may be created.")
+        return
+    }
+    const content = NewWebContent()
+    var page u64 = 0
+    // SAFETY: the engine runs; zero stands for its defaults.
+    unsafe { page = webPageNew(0, 0, content.handle, 0, 0, -1, 0) }
+    if page != 0 {
+        discard shareContent(content.handle, true)
+        putRules(content.handle)
+        for known in knownExtensions().Items() {
+            attachExtension(known, content.handle)
+        }
+        extension.views.Set("offscreen", page)
+        loadPage(page, address)
+    }
+    answerText(reply, "{}")
+}
+
+fn closeOffscreen(extension webExtension) void {
+    const page = extension.viewOf("offscreen")
+    if page == 0 return
+    extension.views.Set("offscreen", 0)
+    const content = contentOf(page)
+    if leaveContent(content) {
+        for known in knownExtensions().Items() {
+            detachExtension(known, content)
+        }
+    }
+    closeHiddenPage(page)
+}
+
+fn answerServiceRequest(operation String, extension webExtension, request jsondoc.Object, reply WebReply) bool {
+    if operation == "notify" {
+        showNotice(extension, request, reply)
+        return true
+    }
+    if operation == "fonts" {
+        answerFonts(reply)
+        return true
+    }
+    if operation == "offscreen.open" {
+        openOffscreen(extension, cells.OrEmpty(textMember(request, "url")), reply)
+        return true
+    }
+    if operation == "offscreen.has" {
+        answerText(reply, "{\"open\":" + flagText(extension.viewOf("offscreen") != 0) + "}")
+        return true
+    }
+    if operation == "notify.clear" { sinty.WithdrawAppNotification(noticeName(extension, cells.OrEmpty(textMember(request, "id")))) }
+    if operation == "event" {
+        broadcastEvent(extension, cells.OrEmpty(textMember(request, "type")), cells.OrEmpty(textMember(request, "payload")))
+    }
+    if operation == "offscreen.close" { closeOffscreen(extension) }
+    if operation == "reload" { reloadLater(extension.root) }
+    if operation != "notify.clear" && operation != "event" && operation != "offscreen.close" && operation != "reload" return false
+    answerText(reply, "{}")
+    true
+}
+
+/// Installs an extension again once the message under way is answered.
+fn reloadLater(root String) void {
+    const folder = text.Copy(root)
+    discard sit.AddIdle(sit.PriorityDefault(), fn() bool capture($folder) {
+        discard InstallWebExtension(folder)
+        false
+    })
+}
+
+/// Describes the button of an extension in JSON: id, name, title, popup, badge and icon.
+fn WebExtensionAction(id String) Option<String> {
+    const extension = findExtension(id) else { return .None }
+    .Some(actionJson(extension))
+}
+
+/// Presses the button of an extension that has no popup.
+fn ClickWebExtension(id String) void {
+    const extension = findExtension(id) else { return }
+    var payload = "null"
+    match activeTab() {
+        Some(tab): { payload = tabJson(tab) }
+        None: {}
+    }
+    sendEvent(extension.viewOf("worker"), "", "action", payload)
+}
+
+/// Reads a text of the manifest that may stand for a message: __MSG_name__.
+fn localizedText(value String, messages String) String {
+    const length = cells.Length(value)
+    if !text.StartsWith(value, "__MSG_") || !text.EndsWith(value, "__") || length <= 8 return text.Copy(value)
+    const name = values.Down(cells.Substring(value, 6, length - 8))
+    const catalog = parseObject(messages) else { return text.Copy(value) }
+    for member in catalog.GetMembers().Items() {
+        if values.Down(member) != name continue
+        const message = objectMember(catalog, member) else { return text.Copy(value) }
+        const localized = textMember(message, "message") else { return text.Copy(value) }
+        return text.Copy(localized)
+    }
+    text.Copy(value)
+}
+
+/// The path of the largest picture in a table of sizes.
+fn largestIcon(icons jsondoc.Object) String {
+    var best = ""
+    var size i64 = -1
+    for member in icons.GetMembers().Items() {
+        const path = textMember(icons, member) else { continue }
+        const number = parse.I64(member) else { continue }
+        if number > size {
+            size = number
+            best = text.Copy(path)
+        }
+    }
+    best
+}
+
+fn actionIcon(details jsondoc.Object, fields jsondoc.Object) String {
+    match textMember(details, "default_icon") {
+        Some(path): { return text.Copy(path) }
+        None: {}
+    }
+    match objectMember(details, "default_icon") {
+        Some(icons): {
+            const path = largestIcon(icons)
+            if path != "" return path
+        }
+        None: {}
+    }
+    const icons = objectMember(fields, "icons") else { return "" }
+    largestIcon(icons)
+}
+
+fn withoutSlashes(value String) String {
+    var rest = text.Copy(value)
+    while text.StartsWith(rest, "/") {
+        rest = cells.Substring(rest, 1, -1)
+    }
+    rest
+}
+
+/// Reads the name and the button of an extension from its manifest.
+fn readAction(extension webExtension, fields jsondoc.Object) void {
+    const messages = extension.word("messages")
+    const name = localizedText(cells.OrEmpty(textMember(fields, "name")), messages)
+    var details = jsondoc.NewObject()
+    match objectMember(fields, "browser_action") {
+        Some(found): { details = found }
+        None: {}
+    }
+    match objectMember(fields, "action") {
+        Some(found): { details = found }
+        None: {}
+    }
+    const title = localizedText(cells.OrEmpty(textMember(details, "default_title")), messages)
+    const popup = cells.OrEmpty(textMember(details, "default_popup"))
+    const icon = actionIcon(details, fields)
+    extension.setWord("name", name)
+    extension.setWord("title", name if title == "" else title)
+    extension.setWord("badge", "")
+    extension.setWord("popup", "" if popup == "" else extension.address(withoutSlashes(popup)))
+    extension.setWord("icon", "" if icon == "" else extension.root + "/" + withoutSlashes(icon))
+}

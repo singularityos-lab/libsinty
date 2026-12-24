@@ -29,6 +29,11 @@ typedef struct {
 } web_type_query;
 
 typedef struct {
+    void **items;
+    unsigned length;
+} web_array;
+
+typedef struct {
     int fd;
     unsigned short events;
     unsigned short revents;
@@ -106,6 +111,12 @@ enum {
     WEB_EVENT_WINDOW_FULLSCREEN,
     WEB_EVENT_ACCESSIBLE,
     WEB_EVENT_SCHEME,
+    WEB_EVENT_SUBMIT,
+    WEB_EVENT_KEY_BEGIN,
+    WEB_EVENT_KEY_UPDATE,
+    WEB_EVENT_KEY_END,
+    WEB_EVENT_KEY_PIN,
+    WEB_EVENT_KEY_SELECT,
 };
 
 typedef struct {

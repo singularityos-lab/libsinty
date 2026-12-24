@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "engine.h"
 
 #include <stdlib.h>
@@ -166,6 +167,10 @@ void sinty_web_context_set(uint64_t context, int32_t kind, int32_t value) {
     if (kind == 2) web.webkit_web_context_set_automation_allowed(OBJ(context), value);
 }
 
+uint64_t sinty_web_context_automation(uint64_t context) {
+    return NUM(web.webkit_web_context_get_network_session_for_automation(OBJ(context)));
+}
+
 void sinty_web_context_languages(uint64_t context, int32_t spelling, const char *languages) {
     char **parts = web.g_strsplit(languages, "\n", -1);
     if (spelling) web.webkit_web_context_set_spell_checking_languages(OBJ(context), (const char *const *) parts);
@@ -205,6 +210,12 @@ void sinty_web_context_scheme(uint64_t context, const char *scheme) {
     web.webkit_web_context_register_uri_scheme(OBJ(context), scheme, (web_callback) on_scheme, web.g_strdup(scheme), (web_callback) web.g_free);
 }
 
+void sinty_web_context_trust(uint64_t context, const char *scheme) {
+    void *security = web.webkit_web_context_get_security_manager(OBJ(context));
+    web.webkit_security_manager_register_uri_scheme_as_secure(security, scheme);
+    web.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, scheme);
+}
+
 void sinty_web_scheme_finish(uint64_t request, const uint8_t *data, uint64_t size, const char *mime, const char *policy, int32_t status) {
     void *bytes = web.g_bytes_new(data, size);
     void *stream = web.g_memory_input_stream_new_from_bytes(bytes);
@@ -241,7 +252,7 @@ uint64_t sinty_web_content_script(uint64_t content, const char *source, int32_t 
     char **no = split(blocked);
     void *script = world != NULL ? web.webkit_user_script_new_for_world(source, frames, time, world, (const char *const *) yes, (const char *const *) no)
                                  : web.webkit_user_script_new(source, frames, time, (const char *const *) yes, (const char *const *) no);
-    web.webkit_user_content_manager_add_script(OBJ(content), script);
+    if (content != 0) web.webkit_user_content_manager_add_script(OBJ(content), script);
     web.g_strfreev(yes);
     web.g_strfreev(no);
     return NUM(script);
@@ -254,18 +265,23 @@ uint64_t sinty_web_content_style(uint64_t content, const char *source, int32_t f
     void *style = world != NULL
                       ? web.webkit_user_style_sheet_new_for_world(source, frames, level, world, (const char *const *) yes, (const char *const *) no)
                       : web.webkit_user_style_sheet_new(source, frames, level, (const char *const *) yes, (const char *const *) no);
-    web.webkit_user_content_manager_add_style_sheet(OBJ(content), style);
+    if (content != 0) web.webkit_user_content_manager_add_style_sheet(OBJ(content), style);
     web.g_strfreev(yes);
     web.g_strfreev(no);
     return NUM(style);
 }
 
+void sinty_web_content_share(uint64_t content, uint64_t entry, int32_t style) {
+    if (style) web.webkit_user_content_manager_add_style_sheet(OBJ(content), web.webkit_user_style_sheet_ref(OBJ(entry)));
+    else web.webkit_user_content_manager_add_script(OBJ(content), web.webkit_user_script_ref(OBJ(entry)));
+}
+
 void sinty_web_content_remove(uint64_t content, uint64_t entry, int32_t style) {
     if (style) {
-        web.webkit_user_content_manager_remove_style_sheet(OBJ(content), OBJ(entry));
+        if (content != 0) web.webkit_user_content_manager_remove_style_sheet(OBJ(content), OBJ(entry));
         web.webkit_user_style_sheet_unref(OBJ(entry));
     } else {
-        web.webkit_user_content_manager_remove_script(OBJ(content), OBJ(entry));
+        if (content != 0) web.webkit_user_content_manager_remove_script(OBJ(content), OBJ(entry));
         web.webkit_user_script_unref(OBJ(entry));
     }
 }
@@ -355,6 +371,14 @@ void sinty_web_reply(uint64_t handle, const char *json, const char *error) {
     free(pending);
 }
 
+char *sinty_web_reply_location(uint64_t handle) {
+    pending_reply *pending = OBJ(handle);
+    void *value = web.jsc_context_evaluate(pending->context, "location.href", -1);
+    char *address = web.jsc_value_to_string(value);
+    web.g_object_unref(value);
+    return address;
+}
+
 static void free_channel(channel *into, void *closure) {
     (void) closure;
     web.g_free(into->name);
@@ -384,6 +408,10 @@ void sinty_web_content_unlisten(uint64_t content, const char *name, const char *
         unsigned id = web.g_signal_lookup(i ? "script-message-with-reply-received" : "script-message-received", type);
         web.g_signal_handlers_disconnect_matched(OBJ(content), 1 | 2, id, web.g_quark_from_string(name), NULL, NULL, NULL);
     }
+}
+
+void sinty_web_content_drop_filter(uint64_t content, const char *name) {
+    web.webkit_user_content_manager_remove_filter_by_id(OBJ(content), name);
 }
 
 void sinty_web_content_filter(uint64_t content, uint64_t filter, int32_t add) {
@@ -772,4 +800,28 @@ void sinty_web_automation_info(uint64_t session, const char *name, uint32_t majo
     web.webkit_application_info_set_version(info, major, minor, micro);
     web.webkit_automation_session_set_application_info(OBJ(session), info);
     web.webkit_application_info_unref(info);
+}
+
+typedef struct {
+    int count;
+    int capacity;
+    void **fonts;
+} font_set;
+
+char *sinty_web_fonts(void) {
+    void *names = web.g_string_new(NULL);
+    void *pattern = web.FcPatternCreate();
+    void *wanted = web.FcObjectSetCreate();
+    web.FcObjectSetAdd(wanted, "family");
+    font_set *found = web.FcFontList(NULL, pattern, wanted);
+    for (int i = 0; found != NULL && i < found->count; i++) {
+        unsigned char *family = NULL;
+        if (web.FcPatternGetString(found->fonts[i], "family", 0, &family) != 0) continue;
+        web.g_string_append_len(names, (const char *) family, -1);
+        web.g_string_append_len(names, "\n", 1);
+    }
+    if (found != NULL) web.FcFontSetDestroy(found);
+    web.FcObjectSetDestroy(wanted);
+    web.FcPatternDestroy(pattern);
+    return web.g_string_free(names, 0);
 }

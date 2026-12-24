@@ -1,0 +1,460 @@
+package sinty.webview
+
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.i18n
+import sinty.jsondoc
+import sinty.values
+import sit
+import sit.gio as gio
+import std.text
+
+/// A file or folder the user has given to a page. It ends with the page.
+struct fileGrant implements col.Cloner<fileGrant> {
+    owner u64
+    path String
+    folder bool
+    write bool
+
+    fn Clone(self) fileGrant { fileGrant { owner = self.owner path = text.Copy(self.path) folder = self.folder write = self.write } }
+}
+
+/// Every grant of the process; the number of a grant is its place plus one and is never used again.
+@threadlocal
+var fileGrants col.Vec<fileGrant> = col.NewVec<fileGrant>()
+
+fn filesFailure(name String, message String) String {
+    const failure = jsondoc.NewObject()
+    failure.SetStringMember("error", name)
+    failure.SetStringMember("message", message)
+    jsondoc.ToString(jsondoc.ObjectNode(failure), false)
+}
+
+fn filesMismatch() String {
+    filesFailure("TypeMismatchError", "The path supplied exists, but was not an entry of requested type.")
+}
+
+fn filesDenied() String {
+    filesFailure("NotAllowedError", "The request is not allowed by the user agent or the platform in the current context.")
+}
+
+fn filesMissing() String {
+    filesFailure("NotFoundError", "A requested file or directory could not be found at the time an operation was processed.")
+}
+
+fn filesAborted() String { filesFailure("AbortError", "The user aborted a request.") }
+
+fn filesBadName() String { filesFailure("TypeError", "Name is not allowed.") }
+
+/// Remembers a path for a page and returns its number; a path given twice keeps the first number.
+fn grantFile(owner u64, path String, folder bool, write bool) i64 {
+    fileGrants.Edit(fn(&grants col.Vec<fileGrant>) i64 capture(owner, path, folder, write) {
+        var index = 0
+        while index < grants.Len() {
+            var same = false
+            grants.Edit(index, fn(&held fileGrant) void capture(owner, path, folder, write, &same) {
+                if held.owner != owner || !text.Equal(held.path, path) return
+                held.folder = folder
+                held.write = write || held.write
+                same = true
+            })
+            if same return grantNumber(index)
+            index += 1
+        }
+        grants.Push(fileGrant { owner = owner path = text.Copy(path) folder = folder write = write })
+        grantNumber(index)
+    })
+}
+
+fn grantNumber(index i32) i64 { i64.From(index) + 1 }
+
+fn findGrant(owner u64, id i64) Option<fileGrant> {
+    if owner == 0 || id <= 0 return .None
+    const index = i32.From(id - 1) else { return .None }
+    fileGrants.Edit(fn(&grants col.Vec<fileGrant>) Option<fileGrant> capture(owner, index) {
+        var found Option<fileGrant> = .None
+        grants.Visit(index, fn(held fileGrant) void capture(owner, &found) {
+            if held.owner == owner { found = .Some(held.Clone()) }
+        })
+        found
+    })
+}
+
+/// Takes every grant of a page away.
+fn revokeFiles(owner u64) void {
+    fileGrants.Edit(fn(&grants col.Vec<fileGrant>) void capture(owner) {
+        var index = 0
+        while index < grants.Len() {
+            grants.Edit(index, fn(&held fileGrant) void capture(owner) {
+                if held.owner == owner { held = fileGrant { owner = 0 path = "" folder = false write = false } }
+            })
+            index += 1
+        }
+    })
+}
+
+/// Whether a name is a single part of a path.
+fn isEntryName(name String) bool {
+    const size = text.ByteLen(name)
+    if size == 0 || size > 255 || name == "." || name == ".." return false
+    !text.Contains(name, "/") && !text.Contains(name, "\\") && !text.Contains(name, "\0")
+}
+
+/// Zero for nothing, one for a file, two for a folder and three for anything else; links are not followed.
+fn entryKind(path String) i32 {
+    const stat = gio.Lstat(path) else { return 0 }
+    const kind = stat.Mode & 61440
+    if kind == 32768 return 1
+    if kind == 16384 return 2
+    3
+}
+
+fn entryPath(parent String, name String) String {
+    if text.EndsWith(parent, "/") return parent + name
+    parent + "/" + name
+}
+
+fn entryObject(owner u64, path String, name String, folder bool, write bool) jsondoc.Object {
+    const entry = jsondoc.NewObject()
+    entry.SetIntMember("id", grantFile(owner, path, folder, write))
+    entry.SetStringMember("kind", "directory" if folder else "file")
+    entry.SetStringMember("name", name)
+    entry
+}
+
+fn written(value jsondoc.Object) String { jsondoc.ToString(jsondoc.ObjectNode(value), false) }
+
+fn readGranted(grant fileGrant) String {
+    if grant.folder return filesMismatch()
+    const stat = gio.Stat(grant.path) else { return filesMissing() }
+    if stat.Size > 268435456 return filesFailure("NotReadableError", "The file is too large to read.")
+    const data = values.ReadFile(grant.path) else { return filesFailure("NotReadableError", "The requested file could not be read.") }
+    const guess = gio.ContentTypeGuess(.Some(values.BaseName(grant.path)), .None, 0)
+    const mime = gio.ContentTypeGetMimeType(guess.Mime)
+    const answer = jsondoc.NewObject()
+    answer.SetIntMember("modified", stat.Mtime * 1000 + i64.From(stat.MtimeNsec / 1000000))
+    answer.SetStringMember("type", "" if mime == "application/octet-stream" else text.Copy(mime))
+    answer.SetStringMember("data", values.EncodeBase64(data))
+    written(answer)
+}
+
+fn saveGranted(grant fileGrant, encoded String) String {
+    if grant.folder return filesMismatch()
+    if !grant.write return filesDenied()
+    const saved = values.WriteFile(grant.path, values.DecodeBase64(encoded)) else {
+        return filesFailure("NoModificationAllowedError", "The file could not be written.")
+    }
+    discard saved
+    "{}"
+}
+
+fn listGranted(grant fileGrant) String {
+    if !grant.folder return filesMismatch()
+    const names = values.ListDirectory(grant.path) else { return filesMissing() }
+    const entries = jsondoc.NewArray()
+    for name in names.Items() {
+        const path = entryPath(grant.path, name)
+        const kind = entryKind(path)
+        if kind == 1 || kind == 2 { entries.AddObjectElement(entryObject(grant.owner, path, name, kind == 2, grant.write)) }
+    }
+    const answer = jsondoc.NewObject()
+    answer.SetArrayMember("entries", entries)
+    written(answer)
+}
+
+/// Creates a missing entry, or says why the entry cannot be used.
+fn prepareChild(grant fileGrant, path String, folder bool, create bool) Option<String> {
+    const kind = entryKind(path)
+    if kind != 0 {
+        if (folder && kind == 2) || (!folder && kind == 1) return .None
+        return .Some(filesMismatch())
+    }
+    if !create return .Some(filesMissing())
+    if !grant.write return .Some(filesDenied())
+    const created = makeEntry(path, folder)
+    if created return .None
+    .Some(filesFailure("NoModificationAllowedError", "The entry could not be created."))
+}
+
+fn makeEntry(path String, folder bool) bool {
+    if folder return values.MakeDirectories(path) == 0
+    match values.WriteFile(path, values.NewOctets(0)) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+fn openChild(grant fileGrant, name String, folder bool, create bool) String {
+    if !grant.folder return filesMismatch()
+    if !isEntryName(name) return filesBadName()
+    const path = entryPath(grant.path, name)
+    const problem = prepareChild(grant, path, folder, create) else {
+        return written(entryObject(grant.owner, path, name, folder, grant.write))
+    }
+    problem
+}
+
+/// Deletes an entry and, for a folder, what it holds; links are deleted, not followed.
+fn wipeEntry(path String) bool {
+    if entryKind(path) != 2 return gio.Unlink(path) == 0
+    const names = values.ListDirectory(path) else { return false }
+    for name in names.Items() {
+        if !wipeEntry(entryPath(path, name)) { return false }
+    }
+    gio.Rmdir(path) == 0
+}
+
+fn removeChild(grant fileGrant, name String, recursive bool) String {
+    if !grant.folder return filesMismatch()
+    if !grant.write return filesDenied()
+    if !isEntryName(name) return filesBadName()
+    const path = entryPath(grant.path, name)
+    const kind = entryKind(path)
+    if kind == 0 return filesMissing()
+    if kind == 2 && !recursive {
+        if gio.Rmdir(path) == 0 return "{}"
+        return filesFailure("InvalidModificationError", "The directory is not empty.")
+    }
+    if wipeEntry(path) return "{}"
+    filesFailure("NoModificationAllowedError", "The entry could not be removed.")
+}
+
+/// The names that lead from one path to another below it, or nothing.
+fn namesBetween(base String, target String) Option<cells.List<String>> {
+    if text.Equal(base, target) return .Some(cells.Texts())
+    const start = entryPath(base, "")
+    if !text.StartsWith(target, start) return .None
+    .Some(cells.Split(withoutPrefix(target, start), "/", 0))
+}
+
+fn resolveGranted(grant fileGrant, target i64) String {
+    const other = findGrant(grant.owner, target) else { return "{\"path\":null}" }
+    const names = namesBetween(grant.path, other.path) else { return "{\"path\":null}" }
+    const list = jsondoc.NewArray()
+    for name in names.Items() { list.AddStringElement(name) }
+    const answer = jsondoc.NewObject()
+    answer.SetArrayMember("path", list)
+    written(answer)
+}
+
+fn compareGranted(owner u64, left i64, right i64) String {
+    const first = findGrant(owner, left) else { return filesMissing() }
+    const second = findGrant(owner, right) else { return filesMissing() }
+    if first.folder == second.folder && text.Equal(first.path, second.path) return "{\"same\":true}"
+    "{\"same\":false}"
+}
+
+fn permissionOfGrant(grant fileGrant, write bool, needed bool) String {
+    if !write || grant.write return "{\"state\":\"granted\"}"
+    if needed return filesFailure("NotAllowedError", "Write permission was not granted.")
+    "{\"state\":\"prompt\"}"
+}
+
+/// Answers a request about something the page already holds.
+fn answerFileRequest(owner u64, request jsondoc.Object) String {
+    const operation = request.GetStringMemberWithDefault("op", "")
+    if operation == "same" return compareGranted(owner, request.GetIntMemberWithDefault("a", 0), request.GetIntMemberWithDefault("b", 0))
+    const grant = findGrant(owner, request.GetIntMemberWithDefault("id", 0)) else { return filesMissing() }
+    const name = request.GetStringMemberWithDefault("name", "")
+    if operation == "query" || operation == "permit" {
+        return permissionOfGrant(grant, request.GetBooleanMemberWithDefault("write", false), request.GetBooleanMemberWithDefault("need", false))
+    }
+    if operation == "read" return readGranted(grant)
+    if operation == "write" return saveGranted(grant, request.GetStringMemberWithDefault("data", ""))
+    if operation == "list" return listGranted(grant)
+    if operation == "child" {
+        const folder = request.GetStringMemberWithDefault("kind", "") == "directory"
+        return openChild(grant, name, folder, request.GetBooleanMemberWithDefault("create", false))
+    }
+    if operation == "remove" return removeChild(grant, name, request.GetBooleanMemberWithDefault("recursive", false))
+    if operation == "resolve" return resolveGranted(grant, request.GetIntMemberWithDefault("target", 0))
+    filesFailure("TypeError", "Unknown operation.")
+}
+
+/// Gives a page the file pickers and the channel their handles speak through.
+fn connectFiles(page u64) void {
+    const content = WebContent { handle = contentOf(page) }
+    const opened = content.OnRequest("fotoneFiles", "", fn(message WebMessage, reply WebReply) void capture(page) {
+        receiveFileRequest(page, message.Value.Text, reply)
+    })
+    if !opened return
+    var target = NewWebContentTarget()
+    target.AllFrames = false
+    discard content.AddScript(filesBridge(), .DocumentStart, target)
+}
+
+fn receiveFileRequest(page u64, source String, reply WebReply) void {
+    const root = jsondoc.Parse(source) else {
+        answerText(reply, filesFailure("TypeError", "Bad request."))
+        return
+    }
+    const request = root.GetObject()
+    if request.IsNull() {
+        answerText(reply, filesFailure("TypeError", "Bad request."))
+        return
+    }
+    const operation = request.GetStringMemberWithDefault("op", "")
+    if operation == "open" || operation == "save" || operation == "dir" {
+        showPicker(page, operation, request, reply)
+        return
+    }
+    if operation == "permit" && request.GetBooleanMemberWithDefault("write", false) && askToWrite(page, request, reply) return
+    answerText(reply, answerFileRequest(page, request))
+}
+
+/// Asks whether a page may change a file it can only read; false when there is nothing to ask.
+fn askToWrite(page u64, request jsondoc.Object, reply WebReply) bool {
+    const id = request.GetIntMemberWithDefault("id", 0)
+    const grant = findGrant(page, id) else { return false }
+    if grant.write return false
+    const parent = pageWindow(page) else { return false }
+    const title = i18n.Fill2(i18n.Tr("Let %s save changes to %s?"), pageHost(page), values.BaseName(grant.path))
+    const detail = i18n.Tr("The site will be able to change this file until you close the page.")
+    const dialog = sinty.NewConfirmDialog(parent, "", title, detail, i18n.Tr("Allow"), .Suggested)
+    const waiting = request.Clone()
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(page, $grant, $waiting, reply) {
+        if isAccepted(response) && !findGrant(page, waiting.GetIntMemberWithDefault("id", 0)).IsNone() {
+            discard grantFile(page, grant.path, grant.folder, true)
+        }
+        answerText(reply, answerFileRequest(page, waiting))
+    })
+    dialog.Present()
+    true
+}
+
+/// The host of a page for a question to the user.
+fn pageHost(page u64) String {
+    const address = pageAddress(page)
+    if address == "" return i18n.Tr("This page")
+    const parts = gio.ParseUriEncoded(address) else { return address }
+    cells.Or(parts.Host, address)
+}
+
+/// The kinds of files a page offers to choose from.
+fn pickerFilters(request jsondoc.Object) col.Vec<sit.FileFilter> {
+    var filters = col.NewVec<sit.FileFilter>()
+    const kinds = request.GetArrayMember("types")
+    if kinds.IsNull() || kinds.GetLength() == 0 return filters
+    for node in kinds.GetElements().Items() {
+        const kind = node.GetObject()
+        if kind.IsNull() { continue }
+        filters.Push(pickerFilter(kind))
+    }
+    if filters.Len() > 0 && request.GetBooleanMemberWithDefault("all", false) {
+        const every = sit.NewFileFilter()
+        every.SetName(i18n.Tr("All Files"))
+        every.AddPattern("*")
+        filters.Push(every)
+    }
+    filters
+}
+
+fn pickerFilter(kind jsondoc.Object) sit.FileFilter {
+    const filter = sit.NewFileFilter()
+    const name = kind.GetStringMemberWithDefault("description", "")
+    if name != "" { filter.SetName(name) }
+    const accepted = kind.GetArrayMember("accept")
+    if accepted.IsNull() return filter
+    for node in accepted.GetElements().Items() {
+        const pair = node.GetArray()
+        if pair.IsNull() || pair.GetLength() != 2 { continue }
+        const mime = pair.GetStringElement(0)
+        if mime != "" { filter.AddMimeType(mime) }
+        const endings = pair.GetArrayElement(1)
+        if endings.IsNull() { continue }
+        for ending in endings.GetElements().Items() {
+            const suffix = withoutDots(ending.Text())
+            if suffix != "" { filter.AddSuffix(suffix) }
+        }
+    }
+    filter
+}
+
+fn withoutDots(value String) String {
+    var rest = text.Copy(value)
+    while text.StartsWith(rest, ".") { rest = withoutPrefix(rest, ".") }
+    rest
+}
+
+fn setPickerFilters(dialog sit.FileDialog, request jsondoc.Object) void {
+    pickerFilters(request).Each(fn(index i32, filter sit.FileFilter) void capture(dialog) {
+        discard index
+        dialog.AddFilter(filter)
+    })
+}
+
+fn showPicker(page u64, operation String, request jsondoc.Object, reply WebReply) void {
+    const parent = pageWindow(page)
+    const dialog = sit.NewFileDialog()
+    dialog.SetModal(true)
+    if operation == "dir" {
+        const write = request.GetBooleanMemberWithDefault("write", false)
+        dialog.SelectFolderAsync(parent, .None, fn(chooser sit.FileDialog, $result sit.FileDialogResult) void capture(page, write, reply) {
+            answerPicked(page, chooser.SelectFolderFinish($result), true, write, reply)
+        })
+        return
+    }
+    setPickerFilters(dialog, request)
+    if operation == "save" {
+        const name = request.GetStringMemberWithDefault("name", "")
+        if isEntryName(name) { dialog.SetInitialName(name) }
+        dialog.SaveAsync(parent, .None, fn(chooser sit.FileDialog, $result sit.FileDialogResult) void capture(page, reply) {
+            const chosen = chooser.SaveFinish($result) else {
+                answerText(reply, filesAborted())
+                return
+            }
+            if entryKind(chosen) == 0 { discard makeEntry(chosen, false) }
+            answerText(reply, written(entryObject(page, chosen, values.BaseName(chosen), false, true)))
+        })
+        return
+    }
+    openPicker(page, dialog, parent, request.GetBooleanMemberWithDefault("multiple", false), reply)
+}
+
+fn openPicker(page u64, dialog sit.FileDialog, parent Option<sit.Window>, multiple bool, reply WebReply) void {
+    if !multiple {
+        dialog.OpenAsync(parent, .None, fn(chooser sit.FileDialog, $result sit.FileDialogResult) void capture(page, reply) {
+            const chosen = chooser.OpenFinish($result) else {
+                answerText(reply, filesAborted())
+                return
+            }
+            answerHandles(page, cells.TextsOf([chosen]), reply)
+        })
+        return
+    }
+    dialog.OpenMultipleAsync(parent, .None, fn(chooser sit.FileDialog, $result sit.FileDialogResult) void capture(page, reply) {
+        const chosen = chooser.OpenMultipleFinish($result) else {
+            answerText(reply, filesAborted())
+            return
+        }
+        var files = chosen
+        const paths = cells.Texts()
+        while true {
+            const file = files.PopFront() else { break }
+            paths.Add($file)
+        }
+        answerHandles(page, paths, reply)
+    })
+}
+
+fn answerPicked(page u64, $chosen Result<String, sit.DialogError>, folder bool, write bool, reply WebReply) void {
+    const path = chosen else {
+        answerText(reply, filesAborted())
+        return
+    }
+    answerText(reply, written(entryObject(page, path, values.BaseName(path), folder, write)))
+}
+
+fn answerHandles(page u64, paths cells.List<String>, reply WebReply) void {
+    const handles = jsondoc.NewArray()
+    for path in paths.Items() { handles.AddObjectElement(entryObject(page, path, values.BaseName(path), false, false)) }
+    const answer = jsondoc.NewObject()
+    answer.SetArrayMember("handles", handles)
+    answerText(reply, written(answer))
+}
+
+fn withoutPrefix(value String, prefix String) String {
+    if !text.StartsWith(value, prefix) return text.Copy(value)
+    cells.Substring(value, cells.Length(prefix), -1)
+}

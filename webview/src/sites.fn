@@ -1,0 +1,275 @@
+package sinty.webview
+
+import sinty.cells
+import sinty.collections as col
+import sinty.jsondoc
+import sinty.values
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+extern c fn webArchitecture() *const u8 as sinty_web_architecture
+extern c fn webSettingsCopy(settings u64) u64 as sinty_web_settings_copy
+extern c fn webPageSettings(page u64, base u64, agent *const u8, changes *const u8) void as sinty_web_page_settings
+extern c fn webPolicyReload(page u64, decision u64) void as sinty_web_policy_reload
+
+/// What a site gets instead of the usual settings.
+struct siteRule {
+    id u64
+    autoplay i32
+    agent String
+    domains cells.List<String>
+    changes String
+}
+
+struct siteTable {
+    loaded bool
+    rules col.Vec<siteRule>
+    bases col.Map<u64>
+    current col.Map<u64>
+}
+
+@threadlocal
+var sites siteTable = siteTable { loaded = false rules = col.NewVec<siteRule>() bases = col.NewMap<u64>() current = col.NewMap<u64>() }
+
+fn engineArchitecture() String {
+    // SAFETY: the name is a constant of the native part.
+    unsafe { return copyNative(webArchitecture()) }
+}
+
+fn agentNamed(name String, architecture String) String {
+    const tail = " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+    if name == "chrome" return "Mozilla/5.0 (X11; Linux " + architecture + ")" + tail
+    if name == "chromeos" return "Mozilla/5.0 (X11; CrOS " + architecture + " 16181.61.0)" + tail
+    if name == "firefox" return "Mozilla/5.0 (X11; Linux " + architecture + "; rv:144.0) Gecko/20100101 Firefox/144.0"
+    if name == "safari" {
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    }
+    text.Copy(name)
+}
+
+fn autoplayNamed(name String) i32 {
+    if name == "allow" return 1
+    if name == "muted" return 2
+    if name == "deny" return 3
+    0
+}
+
+/// Whether a host is the domain or one of its subdomains.
+fn isInDomain(domain String, host String) bool {
+    const wanted = values.AsciiDown(domain)
+    const given = values.AsciiDown(host)
+    if given == wanted return true
+    const start = cells.Length(given) - cells.Length(wanted) - 1
+    start > 0 && text.EndsWith(given, "." + wanted)
+}
+
+/// Writes one setting for the native part: its kind, its name and its value.
+fn settingLine(name String, value jsondoc.Node) String {
+    match value.GetValueKind() {
+        Bool: "b\t" + name + "\t" + ("1" if value.GetBoolean() else "0")
+        Int: {
+            const number = value.GetInt()
+            const positive i64 = 0 if number < 0 else number
+            if positive > 4294967295 return ""
+            "u\t" + name + "\t" + format.I64(positive)
+        }
+        Text: "s\t" + name + "\t" + value.Text()
+        _: ""
+    }
+}
+
+fn settingLines(fields jsondoc.Object) String {
+    const settings = objectMember(fields, "settings") else { return "" }
+    const lines = cells.Texts()
+    for name in settings.GetMembers().Items() {
+        const line = settingLine(name, settings.GetMember(name))
+        if line != "" { lines.Add(text.Copy(line)) }
+    }
+    cells.Join("\n", lines)
+}
+
+fn siteRuleOf(fields jsondoc.Object, id u64, architecture String) Option<siteRule> {
+    if !fields.HasMember("domains") || !holdsArray(fields.GetMember("domains")) return .None
+    const agent = cells.OrEmpty(textMember(fields, "user-agent"))
+    .Some(siteRule {
+        id = id
+        autoplay = autoplayNamed(cells.OrEmpty(textMember(fields, "autoplay")))
+        agent = agentNamed(agent, architecture) if agent != "" else ""
+        domains = textsNamed(fields, "domains")
+        changes = settingLines(fields)
+    })
+}
+
+/// Reads the rules of one table, none when it is not JSON.
+fn siteRulesOf(source String, table u64, architecture String) Option<col.Vec<siteRule>> {
+    var rules = col.NewVec<siteRule>()
+    const parsed = jsondoc.Parse(source) else { return .None }
+    if !holdsObject(parsed) return .Some(rules)
+    const items = arrayMember(parsed.GetObject(), "sites") else { return .Some(rules) }
+    var id = table * 1048576
+    for item in items.GetElements().Items() {
+        id += 1
+        if !holdsObject(item) { continue }
+        match siteRuleOf(item.GetObject(), id, architecture) {
+            Some(rule): { rules.Push($rule) }
+            None: {}
+        }
+    }
+    .Some(rules)
+}
+
+fn siteTables() cells.List<String> {
+    const paths = cells.Texts()
+    match values.EnvironmentText("FOTONE_SITE_EXCEPTIONS") {
+        Some(path): {
+            paths.Add(text.Copy(path))
+            return paths
+        }
+        None: {}
+    }
+    paths.Add(values.UserConfigDirectory() + "/fotone/site-exceptions.json")
+    for folder in values.SystemDataDirectories().Items() {
+        paths.Add(folder + "/fotone/site-exceptions.json")
+    }
+    paths
+}
+
+/// Reads the tables once: the one of the user, then the ones of the system.
+fn loadSites() void {
+    const first = sites.Edit(fn(&state siteTable) bool {
+        const loaded = state.loaded
+        state.loaded = true
+        !loaded
+    })
+    if !first return
+    const architecture = engineArchitecture()
+    var table u64 = 0
+    for path in siteTables().Items() {
+        if table == 8 return
+        const data = values.ReadFile(path) else { continue }
+        const found = siteRulesOf(data.Text(), table, architecture) else { continue }
+        var rules = found
+        table += 1
+        while rules.Len() > 0 {
+            const rule = rules.RemoveAt(0)
+            var pending Option<siteRule> = .Some($rule)
+            sites.Edit(fn(&state siteTable) void capture(&pending) {
+                const taken = replace pending with .None
+                match taken {
+                    Some(value): { state.rules.Push($value) }
+                    None: {}
+                }
+            })
+        }
+    }
+}
+
+/// The rule of a host by its place in the table, or -1.
+fn siteIndex(host String) i32 {
+    sites.Edit(fn(&state siteTable) i32 capture(host) {
+        var index = 0
+        while index < state.rules.Len() {
+            var found = false
+            state.rules.Visit(index, fn(rule siteRule) void capture(host, &found) {
+                for domain in rule.domains.Items() {
+                    if isInDomain(domain, host) { found = true }
+                }
+            })
+            if found return index
+            index += 1
+        }
+        -1
+    })
+}
+
+struct siteChoice {
+    id u64
+    autoplay i32
+    agent String
+    changes String
+}
+
+fn siteChoiceAt(index i32) siteChoice {
+    var choice = siteChoice { id = 0 autoplay = 0 agent = "" changes = "" }
+    sites.Edit(fn(&state siteTable) void capture(index, &choice) {
+        state.rules.Visit(index, fn(rule siteRule) void capture(&choice) {
+            choice = siteChoice { id = rule.id autoplay = rule.autoplay agent = text.Copy(rule.agent) changes = text.Copy(rule.changes) }
+        })
+    })
+    choice
+}
+
+fn currentSite(page u64) u64 {
+    const key = pageKey(page)
+    var id u64 = 0
+    sites.Edit(fn(&state siteTable) void capture(key, &id) {
+        discard state.current.Visit(key, fn(known u64) void capture(&id) { id = known + 0 })
+    })
+    id
+}
+
+/// The settings the page had before the first exception.
+fn baseSettings(page u64) u64 {
+    const key = pageKey(page)
+    var base u64 = 0
+    sites.Edit(fn(&state siteTable) void capture(key, &base) {
+        discard state.bases.Visit(key, fn(known u64) void capture(&base) { base = known + 0 })
+    })
+    if base != 0 return base
+    // SAFETY: the page is open and has settings.
+    unsafe { base = webSettingsCopy(webPagePart(page, 0)) }
+    const kept = base
+    sites.Edit(fn(&state siteTable) void capture(key, kept) { state.bases.Set(key, kept) })
+    base
+}
+
+fn useSite(page u64, choice siteChoice) void {
+    const base = baseSettings(page)
+    const agent = texts.NewCTextOrNull(choice.agent)
+    const changes = texts.NewCText(choice.changes)
+    // SAFETY: the page and its settings are alive and the engine copies the texts.
+    unsafe { webPageSettings(page, base, agent.Pointer(), changes.Pointer()) }
+    const key = pageKey(page)
+    const id = choice.id
+    sites.Edit(fn(&state siteTable) void capture(key, id) { state.current.Set(key, id) })
+}
+
+fn proceedWith(event webEvent, choice siteChoice) i64 {
+    if choice.autoplay == 0 return 0
+    // SAFETY: the decision is alive while its event is handled.
+    unsafe { webPolicy(event.objects[0], 9 + choice.autoplay) }
+    1
+}
+
+/// Puts the settings of the site on the page before a navigation goes on.
+fn decideSite(event webEvent) i64 {
+    if event.integer(0) != 0 return 0
+    const uri = gio.ParseUriEncoded(event.first) else { return 0 }
+    const host = cells.OrEmpty(uri.Host)
+    if host == "" || cells.Length(host) > 256 return 0
+    loadSites()
+    const choice = siteChoiceAt(siteIndex(host))
+    if choice.id == currentSite(event.owner) return proceedWith(event, choice)
+    useSite(event.owner, choice)
+    if event.flag(4) return proceedWith(event, choice)
+    // SAFETY: the decision is alive while its event is handled.
+    unsafe { webPolicyReload(event.owner, event.objects[0]) }
+    1
+}
+
+fn connectSites(page u64) void {
+    discard listen(page, eventPolicy(), decideSite)
+}
+
+fn forgetSites(page u64) void {
+    const key = pageKey(page)
+    const base = sites.Edit(fn(&state siteTable) Option<u64> capture(key) {
+        discard state.current.Remove(key)
+        state.bases.Remove(key)
+    })
+    const settings = base else { return }
+    // SAFETY: the copy was kept for this page only.
+    unsafe { webUnref(settings) }
+}

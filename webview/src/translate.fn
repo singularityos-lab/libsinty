@@ -1,0 +1,150 @@
+package sinty.webview
+
+import sinty
+import sinty.cells
+import sinty.jsondoc
+import sinty.values
+import std.text
+
+/// Where the translation of the texts of a page has got to.
+struct translation {
+    page u64
+    texts cells.List<String>
+    next i32
+    singleUntil i32
+}
+
+fn translateWorld() String { "fotone-translate" }
+
+fn translationCollector() String {
+    "(() => {const skip = /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|CODE|PRE|SVG|MATH)$/;\n" +
+        "const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode(n) {\n" +
+        "  const p = n.parentElement;\n" +
+        "  if (!p || skip.test(p.tagName.toUpperCase()) || p.isContentEditable || p.closest('[translate=\"no\"], .notranslate')) return NodeFilter.FILTER_REJECT;\n" +
+        "  return /\\p{L}/u.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;\n" +
+        "} });\nconst nodes = [];\n" +
+        "for (let n = walker.nextNode(); n && nodes.length < 4000; n = walker.nextNode()) nodes.push(n);\n" +
+        "const text = n => n.nodeValue.replace(/\\s+/g, ' ').trim();"
+}
+
+fn textsOfPage(source String) Option<cells.List<String>> {
+    const root = jsondoc.Parse(source) else { return .None }
+    const entries = root.GetArray()
+    if entries.IsNull() return .None
+    const found = cells.Texts()
+    for entry in entries.GetElements().Items() {
+        const value = entry.GetString() else { return .None }
+        found.Add($value)
+    }
+    .Some(found)
+}
+
+/// The end of the texts that fit in one request; a single text always fits.
+fn batchEnd(entries cells.List<String>, from i32, limit u64) i32 {
+    var end = from
+    var size u64 = 0
+    while end < entries.Size() {
+        var more = text.ByteLen(entries.At(end))
+        if end > from { more += 1 }
+        if end > from && size + more > limit break
+        size += more
+        end += 1
+    }
+    end
+}
+
+/// The script argument that swaps the texts from..end for their translation, unless the lines do not match.
+fn translatedPairs(entries cells.List<String>, from i32, end i32, answer String) Option<String> {
+    const pairs = jsondoc.NewArray()
+    if end - from == 1 {
+        pairs.AddArrayElement(translatedPair(from, entries.At(from), answer))
+        return .Some(jsondoc.ToString(jsondoc.ArrayNode(pairs), false))
+    }
+    const lines = cells.Split(answer, "\n", 0)
+    if lines.Size() != end - from return .None
+    var index = from
+    for line in lines.Items() {
+        pairs.AddArrayElement(translatedPair(index, entries.At(index), cells.Strip(line)))
+        index += 1
+    }
+    .Some(jsondoc.ToString(jsondoc.ArrayNode(pairs), false))
+}
+
+fn translatedPair(index i32, source String, translated String) jsondoc.Array {
+    const pair = jsondoc.NewArray()
+    pair.AddIntElement(i64.From(index))
+    pair.AddStringElement(source)
+    pair.AddStringElement(translated)
+    pair
+}
+
+fn requestOf(entries cells.List<String>, from i32, end i32) String {
+    var request = ""
+    for index in range(from, end, 1) {
+        if index > from { request = request + "\n" }
+        request = request + entries.At(index)
+    }
+    request
+}
+
+fn translateNext(job translation) void {
+    if job.next >= job.texts.Size() return
+    const end = job.next + 1 if job.next < job.singleUntil else batchEnd(job.texts, job.next, 1500)
+    const page = job.page
+    const entries = job.texts.Clone()
+    const from = job.next
+    const single = job.singleUntil
+    const request = requestOf(entries, from, end)
+    sinty.CallCapability("dev.sinty.TranslateService", "Translate",
+        sinty.VariantTuple3(sinty.VariantText(request), sinty.VariantText(""), sinty.VariantText("")),
+        fn(reply Option<sinty.Variant>, problem String) void capture(page, $entries, from, end, single) {
+            const answer = translationAnswer(reply, problem)
+            const pairs = appliedPairs(entries, from, end, answer)
+            if pairs != "" {
+                evaluatePage(page, translationCollector() + "for (const [i, from, to] of " + pairs +
+                    ") if (nodes[i] && text(nodes[i]) === from) nodes[i].nodeValue = to; })()", translateWorld(),
+                    fn(result WebResult) void { discard result })
+            }
+            var next = translation { page = page texts = entries.Clone() next = end singleUntil = single }
+            if pairs == "" && end - from > 1 {
+                next.next = from
+                next.singleUntil = end
+            }
+            translateNext(next)
+        })
+}
+
+fn translationAnswer(reply Option<sinty.Variant>, problem String) Option<String> {
+    match reply {
+        Some(value): .Some(value.At(0).Text())
+        None: {
+            values.Warn("fotone translate: " + problem)
+            .None
+        }
+    }
+}
+
+fn appliedPairs(entries cells.List<String>, from i32, end i32, answer Option<String>) String {
+    match answer {
+        Some(value): cells.OrEmpty(translatedPairs(entries, from, end, value))
+        None: ""
+    }
+}
+
+/// Replaces the texts of a page with their translation, keeping its structure.
+fn translatePage(page u64) void {
+    evaluatePage(page, translationCollector() + "return JSON.stringify(nodes.map(text)); })()", translateWorld(),
+        fn(result WebResult) void capture(page) {
+            const found = textsOfPage(result.Value.Text) else { return }
+            if !sinty.CapabilityAvailable("dev.sinty.TranslateService") return
+            translateNext(translation { page = page texts = found next = 0 singleUntil = 0 })
+        })
+}
+
+/// Hands the selected text to the translator of the desktop.
+fn translateSelection(page u64) void {
+    evaluatePage(page, "window.getSelection().toString()", translateWorld(), fn(result WebResult) void {
+        if result.Value.Text == "" return
+        sinty.CallCapabilityAndForget(sinty.ContractTranslate(), "Translate", sinty.VariantTuple1(sinty.VariantText(result.Value.Text)))
+    })
+}

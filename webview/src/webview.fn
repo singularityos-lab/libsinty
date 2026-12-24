@@ -664,12 +664,7 @@ struct WebView implements sit.Widget {
     /// Runs a script in the world of the page, or in a world of its own, and hands over what it returns.
     fn Evaluate(self, script String, world Option<String>, $done fn(WebResult) void) void {
         if !self.IsLive() return
-        const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture($done) { done(resultOf(event)) })
-        const source = texts.NewCText(script)
-        const name = optionalText(world)
-        // SAFETY: the page is open and the engine copies the texts.
-        unsafe { webEvaluate(self.page, source.Pointer(), name.Pointer(), null<*const u8>(), token) }
-        pumpEngine()
+        startScript(self.page, script, world, $done)
     }
 
     /// Runs a script whose result nobody waits for.
@@ -680,14 +675,7 @@ struct WebView implements sit.Widget {
     /// Runs the body of an asynchronous function; names and values are its text arguments.
     fn Call(self, body String, names col.Vec<String>, values col.Vec<String>, world Option<String>, $done fn(WebResult) void) void {
         if !self.IsLive() return
-        const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture($done) { done(resultOf(event)) })
-        const source = texts.NewCText(body)
-        const keys = texts.NewCText(joinTexts(names, "\n"))
-        const arguments = texts.NewCText(joinTexts(values, texts.FromCode(31)))
-        const name = optionalText(world)
-        // SAFETY: the page is open and the engine copies the texts.
-        unsafe { webCall(self.page, source.Pointer(), keys.Pointer(), arguments.Pointer(), name.Pointer(), token) }
-        pumpEngine()
+        callPage(self.page, body, names, values, world, $done)
     }
 
     /// Draws the visible part of the page, or the whole document, into a texture.
@@ -853,6 +841,39 @@ fn joinTexts(values col.Vec<String>, separator String) String {
     joined
 }
 
+/// Runs the body of an asynchronous function in a page that is open.
+/// Runs a script in a world of its own, if the page is still open.
+fn evaluatePage(page u64, script String, world String, $done fn(WebResult) void) void {
+    if pageWidget(page).IsNone() return
+    startScript(page, script, .Some(text.Copy(world)), $done)
+}
+
+fn startScript(page u64, script String, world Option<String>, $done fn(WebResult) void) void {
+    const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture($done) { done(resultOf(event)) })
+    const source = texts.NewCText(script)
+    const name = optionalText(world)
+    // SAFETY: the page is open and the engine copies the texts.
+    unsafe { webEvaluate(page, source.Pointer(), name.Pointer(), null<*const u8>(), token) }
+    pumpEngine()
+}
+
+/// The address of an open page.
+fn pageAddress(page u64) String {
+    const widget = pageWidget(page) else { return "" }
+    WebView { widget = widget page = page }.Uri()
+}
+
+fn callPage(page u64, body String, names col.Vec<String>, values col.Vec<String>, world Option<String>, $done fn(WebResult) void) void {
+    const token = awaitResult(eventEvaluated(), fn(event webEvent) void capture($done) { done(resultOf(event)) })
+    const source = texts.NewCText(body)
+    const keys = texts.NewCText(joinTexts(names, "\n"))
+    const arguments = texts.NewCText(joinTexts(values, texts.FromCode(31)))
+    const name = optionalText(world)
+    // SAFETY: the page is open and the engine copies the texts.
+    unsafe { webCall(page, source.Pointer(), keys.Pointer(), arguments.Pointer(), name.Pointer(), token) }
+    pumpEngine()
+}
+
 /// Creates a page with the default session.
 fn NewWebView() WebView {
     NewWebViewWith(NewWebViewOptions())
@@ -917,9 +938,20 @@ fn NewWebViewWith(options WebViewOptions) WebView {
     discard widget.OnUnmap(fn() void capture(page) { unmapPage(page) })
     discard widget.OnMonitorChanged(fn(monitor sit.Monitor) void capture(page) { followMonitor(page, monitor) })
     discard widget.OnDestroy(fn() void capture(page) { closePage(page) })
+    connectSites(page)
     connectInput(widget, page)
     connectDialogs(page)
+    connectPasswords(page)
+    connectFiles(page)
+    connectProtectedMedia(page)
+    connectSecurityKeys(page)
     trackPages()
+    const shown = WebView { widget = widget page = page }
+    const settings = shown.Settings()
+    settings.SetFlag("enable-encrypted-media", true)
+    discard settings.SetFeature("WebGPU", true)
+    if inspectorServer() != "" { settings.SetFlag("enable-developer-extras", true) }
+    joinPage(page, shown.part(1), shown.Session().IsEphemeral())
     WebView { widget = widget page = page }
 }
 
@@ -931,10 +963,21 @@ fn closePage(page u64) void {
         discard sit.RemoveSource(state.timer)
     }
     sit.ReleasePaintable(state.live)
+    partPage(page, contentOf(page))
+    setKeepsPasswords(page, true)
+    revokeFiles(page)
+    endKeyPrompt(page)
+    sit.SetAccessiblePlug(state.widget, "", "")
     unlistenAll(page)
+    forgetSites(page)
     // SAFETY: the state is gone, so nothing uses the page after this.
     unsafe { webPageClose(page) }
     pumpEngine()
+}
+
+fn contentOf(page u64) u64 {
+    // SAFETY: the page is open.
+    unsafe { return webPagePart(page, 1) }
 }
 
 fn surfaceScale(widget sit.Widget) f64 {
@@ -965,6 +1008,7 @@ fn followMonitor(page u64, monitor sit.Monitor) void {
 fn mapPage(page u64) void {
     const widget = pageWidget(page) else { return }
     editPage(page, fn(&state pageState) void { state.mapped = true })
+    showTab(page)
     match widget.GetNative() {
         None: {}
         Some(native): {

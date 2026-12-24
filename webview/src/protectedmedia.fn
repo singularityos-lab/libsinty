@@ -1,0 +1,261 @@
+package sinty.webview
+
+import sinty
+import sinty.cells
+import sinty.i18n
+import sinty.jsondoc
+import sinty.platform
+import sinty.values
+import sinty.zip
+import sit.gio as gio
+import std.bytes as bytes
+import std.text
+
+/// The module that plays protected content, as the update service offers it.
+struct mediaOffer {
+    address String
+    digest String
+    size i64
+    version String
+}
+
+/// Whether a question or a download is under way, and whether the user has said no since the program started.
+struct mediaState {
+    busy bool
+    declined bool
+}
+
+@threadlocal
+var mediaModule mediaState = mediaState { busy = false declined = false }
+
+fn setMediaBusy(busy bool) void { mediaModule.Edit(fn(&state mediaState) void capture(busy) { state.busy = busy }) }
+
+extern c fn webIsArm64() i32 as sinty_web_is_arm64
+
+fn mediaChannel() String { "fotoneWidevine" }
+
+fn mediaFolder() String { values.UserDataDirectory() + "/fotone/widevine" }
+
+/// Whether the module is installed for this user.
+fn hasMediaModule() bool { values.IsRegularFile(mediaFolder() + "/libwidevinecdm.so") }
+
+fn isArm64() bool {
+    // SAFETY: the function only tells for which processor it was compiled.
+    unsafe { return webIsArm64() != 0 }
+}
+
+/// Tells when a page asks for the module that plays protected content.
+fn mediaProbe() String {
+    "(function () {\n" +
+        "  const ask = navigator.requestMediaKeySystemAccess;\n" +
+        "  if (!ask) return;\n" +
+        "  navigator.requestMediaKeySystemAccess = function (system, configs) {\n" +
+        "    if (system === \"com.widevine.alpha\") window.webkit.messageHandlers.fotoneWidevine.postMessage(location.hostname);\n" +
+        "    return ask.call(navigator, system, configs);\n  };\n})();"
+}
+
+/// Offers the module when a page needs it, unless it is installed.
+fn connectProtectedMedia(page u64) void {
+    if hasMediaModule() return
+    const content = WebContent { handle = contentOf(page) }
+    const opened = content.OnMessage(mediaChannel(), "", fn(message WebMessage) void capture(page) {
+        offerMediaModule(page, message.Value.Text)
+    })
+    if !opened return
+    discard content.AddScript(mediaProbe(), .DocumentStart, NewWebContentTarget())
+}
+
+fn offerMediaModule(page u64, host String) void {
+    if mediaModule.With(fn(state mediaState) bool { state.busy || state.declined }) || hasMediaModule() return
+    const parent = pageWindow(page) else { return }
+    setMediaBusy(true)
+    const title = i18n.Fill1(i18n.Tr("%s wants to play protected content"), host)
+    const detail = i18n.Tr("Fotone can download the Widevine module from Google to play it. The module is closed source and is covered by Google's terms.")
+    const dialog = sinty.NewConfirmDialog(parent, title, "", detail, i18n.Tr("Download"), .Suggested)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(page) {
+        if isAccepted(response) {
+            requestMediaOffer(page)
+            return
+        }
+        mediaModule.Edit(fn(&state mediaState) void { state.declined = true })
+        setMediaBusy(false)
+    })
+    dialog.Present()
+}
+
+fn mediaRequest(arm bool) String {
+    const processor = "aarch64" if arm else "x86_64"
+    const kind = "arm64" if arm else "x64"
+    "{\"request\":{\"@os\":\"linux\",\"@updater\":\"chrome\",\"protocol\":\"3.1\",\"acceptformat\":\"crx3\"," +
+        "\"prodchannel\":\"stable\",\"prodversion\":\"141.0.7390.0\",\"updaterversion\":\"141.0.7390.0\"," +
+        "\"os\":{\"platform\":\"Linux\",\"arch\":\"" + processor + "\",\"version\":\"6.0\"},\"arch\":\"" + kind +
+        "\",\"app\":[{\"appid\":\"oimompecagnajdejgnnjijobebaeigek\",\"version\":\"0.0.0.0\",\"updatecheck\":{}}]}}"
+}
+
+/// Ends the download; without a problem the page starts again with the module.
+fn finishMediaModule(page u64, problem String) void {
+    setMediaBusy(false)
+    if problem != "" {
+        const parent = pageWindow(page) else { return }
+        const dialog = sinty.NewMessageDialog(parent, i18n.Tr("Could not install Widevine"), "", i18n.Tr(problem), "")
+        dialog.Present()
+        return
+    }
+    const widget = pageWidget(page) else { return }
+    const shown = WebView { widget = widget page = page }
+    shown.TerminateProcess()
+    shown.Reload()
+}
+
+fn requestMediaOffer(page u64) void {
+    var call = sinty.NewHttpCall("POST", "https://update.googleapis.com/service/update2/json")
+    call.SetHeader("Content-Type", "application/json")
+    call.Body = mediaRequest(isArm64())
+    sinty.SendHttp($call, fn(result Result<sinty.HttpAnswer, String>) void capture(page) {
+        var said = ""
+        match result {
+            Ok(answer): { said = answer.Text() }
+            Err(_): {
+                finishMediaModule(page, "The update service did not answer.")
+                return
+            }
+        }
+        const offer = parseMediaOffer(said) else {
+            finishMediaModule(page, "The update service offered no module.")
+            return
+        }
+        downloadMediaModule(page, offer)
+    })
+}
+
+fn downloadMediaModule(page u64, offer mediaOffer) void {
+    var call = sinty.NewHttpCall("GET", offer.address)
+    call.Limit = 67108864
+    const wanted = mediaOffer {
+        address = text.Copy(offer.address) digest = text.Copy(offer.digest) size = offer.size version = text.Copy(offer.version)
+    }
+    sinty.SendHttp($call, fn(result Result<sinty.HttpAnswer, String>) void capture(page, $wanted) {
+        match result {
+            Ok(answer): { finishMediaModule(page, installMediaModule(wanted, answer.Data) if answer.Ok() else "The download failed.") }
+            Err(_): { finishMediaModule(page, "The download failed.") }
+        }
+    })
+}
+
+/// Reads the package the service offers from its answer.
+fn parseMediaOffer(source String) Option<mediaOffer> {
+    const start = cells.IndexOf(source, "{", 0)
+    if start < 0 return .None
+    const root = jsondoc.Parse(cells.Substring(source, start, cells.Length(source) - start)) else { return .None }
+    const app = firstObject(root.GetObject().GetObjectMember("response"), "app")
+    const update = app.GetObjectMember("updatecheck")
+    if update.IsNull() || update.GetStringMemberWithDefault("status", "") != "ok" return .None
+    const entry = firstObject(update.GetObjectMember("manifest").GetObjectMember("packages"), "package")
+    if entry.IsNull() return .None
+    const name = entry.GetStringMemberWithDefault("name", "")
+    const digest = values.Down(entry.GetStringMemberWithDefault("hash_sha256", ""))
+    const size = entry.GetIntMemberWithDefault("size", -1)
+    if name == "" || size < 0 || !isSha256(digest) return .None
+    const base = secureBase(update.GetObjectMember("urls")) else { return .None }
+    const address = base + name
+    if text.ByteLen(address) > 1024 return .None
+    const release = moduleVersion(address)
+    .Some(mediaOffer { address = address digest = digest size = size version = release })
+}
+
+fn firstObject(parent jsondoc.Object, name String) jsondoc.Object {
+    if parent.IsNull() || !parent.HasMember(name) return jsondoc.NoObject()
+    const list = parent.GetArrayMember(name)
+    if list.IsNull() || list.GetLength() == 0 return jsondoc.NoObject()
+    list.GetObjectElement(0)
+}
+
+fn secureBase(urls jsondoc.Object) Option<String> {
+    if urls.IsNull() || !urls.HasMember("url") return .None
+    const list = urls.GetArrayMember("url")
+    if list.IsNull() return .None
+    for node in list.GetElements().Items() {
+        const entry = node.GetObject()
+        if entry.IsNull() { continue }
+        const base = entry.GetStringMemberWithDefault("codebase", "")
+        if text.StartsWith(base, "https://") { return .Some(base) }
+    }
+    .None
+}
+
+fn isSha256(value String) bool {
+    if text.ByteLen(value) != 64 return false
+    var index u64 = 0
+    while index < 64 {
+        const digit = text.ByteAt(value, index) else { return false }
+        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) { return false }
+        index += 1
+    }
+    true
+}
+
+/// The version in a package name such as id_4.10.2891.0_linux.crx3.
+fn moduleVersion(address String) String {
+    const parts = cells.Split(values.BaseName(address), "_", 0)
+    if parts.Size() < 2 return ""
+    const version = text.Copy(parts.At(1))
+    if cells.Length(version) > 32 return cells.Substring(version, 0, 32)
+    version
+}
+
+fn littleWord(data values.Octets, at i32) i64 {
+    var value i64 = 0
+    var index i32 = 3
+    while index >= 0 {
+        value = value * 256 + i64.From(data.At(at + index))
+        index -= 1
+    }
+    value
+}
+
+/// Where the archive starts behind the header of a component package, or -1.
+fn archiveStart(data values.Octets) i32 {
+    if data.Size() < 12 || littleWord(data, 0) != 875721283 || littleWord(data, 4) != 3 return -1
+    const start = i32.From(littleWord(data, 8) + 12) else { return -1 }
+    if start < 12 || start > data.Size() return -1
+    start
+}
+
+/// Checks a downloaded package and keeps its module; returns the problem or an empty text.
+fn installMediaModule(offer mediaOffer, content bytes.Bytes) String {
+    const data = values.OctetsOfBytes(content)
+    if i64.From(data.Size()) != offer.size return "The download has the wrong size."
+    if platform.ComputeForOctets(.Sha256, data) != offer.digest return "The download does not match its checksum."
+    const start = archiveStart(data)
+    if start < 0 return "The download is not a component package."
+    const moduleName = "_platform_specific/linux_arm64/libwidevinecdm.so" if isArm64() else "_platform_specific/linux_x64/libwidevinecdm.so"
+    const library = libraryOf(data, start, moduleName) else { return "The package has no Linux module." }
+    if !saveMediaModule(library, offer.version) return "The module could not be saved."
+    ""
+}
+
+fn libraryOf(data values.Octets, start i32, name String) Option<values.Octets> {
+    const archive = data.Slice(start, data.Size())
+    const reader = zip.ReaderOf(archive.ToBytes()) else { return .None }
+    const found = reader.Read(name) else { return .None }
+    const library = found else { return .None }
+    const content = library.ToBytes() else { return .None }
+    .Some(values.OctetsOfBytes(content))
+}
+
+fn saveMediaModule(library values.Octets, version String) bool {
+    const folder = mediaFolder()
+    if values.MakeDirectories(folder) != 0 return false
+    discard gio.Chmod(folder, 448)
+    const path = folder + "/libwidevinecdm.so"
+    match values.WriteFile(path, library) {
+        Ok(_): {}
+        Err(_): { return false }
+    }
+    if gio.Chmod(path, 493) != 0 return false
+    match values.WriteFile(folder + "/version", values.OctetsOfText(version)) {
+        Ok(_): {}
+        Err(fault): { values.Warn(fault.Message) }
+    }
+    true
+}

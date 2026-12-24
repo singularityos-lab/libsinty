@@ -1,0 +1,231 @@
+package sinty.webview
+
+import sinty.collections as col
+import std.format
+import std.text
+
+/// A page extensions can see once the application shows it as a tab.
+struct extensionTab {
+    id i32
+    page u64
+    content u64
+    tab bool
+    loading bool
+    title String
+    uri String
+}
+
+struct tabTable {
+    entries col.Vec<extensionTab>
+    active u64
+    next i32
+}
+
+@threadlocal
+var extensionTabs tabTable = tabTable { entries = col.NewVec<extensionTab>() active = 0 next = 1 }
+
+fn copyTab(entry extensionTab) extensionTab {
+    extensionTab {
+        id = entry.id
+        page = entry.page
+        content = entry.content
+        tab = entry.tab
+        loading = entry.loading
+        title = text.Copy(entry.title)
+        uri = text.Copy(entry.uri)
+    }
+}
+
+/// Every page known, with the address and the title it has now.
+fn trackedTabs() col.Vec<extensionTab> {
+    var found = col.NewVec<extensionTab>()
+    extensionTabs.With(fn(table tabTable) void capture(&found) {
+        table.entries.Each(fn(index i32, entry extensionTab) void capture(&found) {
+            discard index
+            found.Push(copyTab(entry))
+        })
+    })
+    var index = 0
+    while index < found.Len() {
+        found.Edit(index, fn(&entry extensionTab) void {
+            entry.uri = pageText(entry.page + 0, 0)
+            entry.title = pageText(entry.page + 0, 1)
+        })
+        index += 1
+    }
+    found
+}
+
+fn pageText(page u64, kind i32) String {
+    // SAFETY: the page is open while its tab is listed.
+    unsafe { return copyNative(webPageText(page, kind)) }
+}
+
+fn findTab(matches fn(extensionTab) bool) Option<extensionTab> {
+    var found Option<extensionTab> = .None
+    trackedTabs().Each(fn(index i32, entry extensionTab) void capture(matches, &found) {
+        discard index
+        if found.IsNone() && matches(entry) { found = .Some(copyTab(entry)) }
+    })
+    found
+}
+
+fn activeTabPage() u64 {
+    extensionTabs.Edit(fn(&table tabTable) u64 { table.active + 0 })
+}
+
+fn tabOfPage(page u64) Option<extensionTab> {
+    findTab(fn(entry extensionTab) bool capture(page) { entry.page == page })
+}
+
+fn activeTab() Option<extensionTab> {
+    const page = activeTabPage()
+    if page == 0 return .None
+    tabOfPage(page)
+}
+
+/// The tab with a number, or the one shown when the number is below zero.
+fn tabFor(id i64) Option<extensionTab> {
+    if id < 0 return activeTab()
+    findTab(fn(entry extensionTab) bool capture(id) { entry.tab && i64.From(entry.id) == id })
+}
+
+fn tabOfContent(content u64) Option<extensionTab> {
+    findTab(fn(entry extensionTab) bool capture(content) { entry.tab && entry.content == content })
+}
+
+fn flagText(value bool) String {
+    if value return "true"
+    "false"
+}
+
+/// Writes one tab the way chrome.tabs gives it.
+fn tabJson(entry extensionTab) String {
+    var place = 0
+    var passed = false
+    const page = entry.page + 0
+    extensionTabs.With(fn(table tabTable) void capture(page, &place, &passed) {
+        table.entries.Each(fn(index i32, other extensionTab) void capture(page, &place, &passed) {
+            discard index
+            if other.page == page { passed = true }
+            if !passed && other.tab { place += 1 }
+        })
+    })
+    const active = flagText(activeTabPage() == entry.page)
+    const status = "loading" if entry.loading else "complete"
+    "{\"id\":" + format.I32(entry.id) + ",\"index\":" + format.I32(place) + ",\"windowId\":1,\"active\":" + active + ",\"highlighted\":" + active +
+        ",\"selected\":" + active + ",\"incognito\":false,\"pinned\":false,\"audible\":false,\"discarded\":false,\"autoDiscardable\":true" +
+        ",\"mutedInfo\":{\"muted\":false},\"status\":\"" + status + "\",\"url\":" + quotedText(entry.uri) + ",\"title\":" + quotedText(entry.title) + "}"
+}
+
+fn tabsJson() String {
+    var written = ""
+    trackedTabs().Each(fn(index i32, entry extensionTab) void capture(&written) {
+        discard index
+        if !entry.tab return
+        written = tabJson(entry) if text.IsEmpty(written) else written + "," + tabJson(entry)
+    })
+    "[" + written + "]"
+}
+
+/// Hands an event to the scripts of an extension in one world of a page.
+fn sendEvent(page u64, world String, kind String, payload String) void {
+    if page == 0 return
+    runScript(page, "globalThis.__fotoneEvent && __fotoneEvent(" + quotedText(kind) + "," + quotedText(payload) + ")", world)
+}
+
+/// Tells the background page of every extension about a tab.
+fn announceTab(kind String, payload String) void {
+    for extension in knownExtensions().Items() {
+        sendEvent(extension.viewOf("worker"), "", kind, payload)
+    }
+}
+
+fn announceNumber(kind String, id i32) void {
+    announceTab(kind, "{\"tabId\":" + format.I32(id) + ",\"windowId\":1}")
+}
+
+fn announceUpdate(entry extensionTab) void {
+    const status = "loading" if entry.loading else "complete"
+    announceTab(
+        "tabUpdated",
+        "{\"tabId\":" + format.I32(entry.id) + ",\"changes\":{\"status\":\"" + status + "\",\"url\":" + quotedText(entry.uri) + "},\"tab\":" +
+            tabJson(entry) + "}"
+    )
+}
+
+/// Follows a page that may become a tab.
+fn trackTab(page u64, content u64) void {
+    if tabOfPage(page).IsSome() return
+    serveExtensions(WebContext { handle = contextOf(page) })
+    extensionTabs.Edit(fn(&table tabTable) void capture(page, content) {
+        const id = table.next + 0
+        table.next = id + 1
+        table.entries.Push(extensionTab { id = id page = page content = content tab = false loading = false title = "" uri = "" })
+    })
+    discard listen(page, eventLoad(), fn(event webEvent) i64 capture(page) {
+        const step = event.integer(0)
+        if step != 0 && step != 3 return 0
+        editTab(page, fn(&entry extensionTab) void capture(step) { entry.loading = step == 0 })
+        const entry = tabOfPage(page) else { return 0 }
+        if entry.tab { announceUpdate(entry) }
+        0
+    })
+}
+
+fn contextOf(page u64) u64 {
+    // SAFETY: the page is open.
+    unsafe { return webPagePart(page, 3) }
+}
+
+fn editTab(page u64, change fn(&extensionTab) void) void {
+    extensionTabs.Edit(fn(&table tabTable) void capture(page, change) {
+        var index = 0
+        while index < table.entries.Len() {
+            table.entries.Edit(index, fn(&entry extensionTab) void capture(page, change) {
+                if entry.page == page { change(&entry) }
+            })
+            index += 1
+        }
+    })
+}
+
+fn forgetTab(page u64) void {
+    const known = tabOfPage(page) else { return }
+    extensionTabs.Edit(fn(&table tabTable) void capture(page) {
+        if table.active == page { table.active = 0 }
+        var index = table.entries.Len() - 1
+        while index >= 0 {
+            var same = false
+            table.entries.Visit(index, fn(entry extensionTab) void capture(page, &same) { same = entry.page == page })
+            if same { discard table.entries.RemoveAt(index) }
+            index -= 1
+        }
+    })
+    if known.tab { announceNumber("tabRemoved", known.id) }
+}
+
+/// Marks the tab of a page as the one on screen.
+fn showTab(page u64) void {
+    const entry = tabOfPage(page) else { return }
+    if !entry.tab || activeTabPage() == page return
+    extensionTabs.Edit(fn(&table tabTable) void capture(page) { table.active = page })
+    announceNumber("tabActivated", entry.id)
+}
+
+fn setTab(page u64, tab bool) void {
+    const entry = tabOfPage(page) else { return }
+    if entry.tab == tab return
+    if !tab {
+        announceNumber("tabRemoved", entry.id)
+        editTab(page, fn(&known extensionTab) void { known.tab = false })
+        extensionTabs.Edit(fn(&table tabTable) void capture(page) {
+            if table.active == page { table.active = 0 }
+        })
+        return
+    }
+    editTab(page, fn(&known extensionTab) void { known.tab = true })
+    const shown = tabOfPage(page) else { return }
+    announceTab("tabCreated", tabJson(shown))
+    if readPage<bool>(page, false, fn(state pageState) bool { state.mapped }) { showTab(page) }
+}

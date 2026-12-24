@@ -1,0 +1,238 @@
+package sinty.webview
+
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.i18n
+import sinty.jsondoc
+import sinty.platform
+import sinty.values
+import std.format
+import std.text
+import sit
+
+extern c fn webFreePort() i32 as sinty_web_free_port
+
+struct inspectorState {
+    address String
+    context u64
+}
+
+@threadlocal
+var inspector inspectorState = inspectorState { address = "" context = 0 }
+
+/// Whether an address is a host and a port the inspector of the engine accepts.
+fn isInspectorAddress(address String) bool {
+    const colon = cells.LastIndexOf(address, ":")
+    if colon <= 0 return false
+    var port = cells.Substring(address, colon + 1, -1)
+    if text.StartsWith(port, "+") { port = cells.Substring(port, 1, -1) }
+    if port == "" || text.StartsWith(port, "_") || text.EndsWith(port, "_") return false
+    var number = 0
+    for byte in values.OctetsOfText(port).Items() {
+        if byte == 95 { continue }
+        if byte < 48 || byte > 57 return false
+        number = number * 10 + i32.From(byte) - 48
+        if number > 65535 return false
+    }
+    number != 0
+}
+
+/// Reads FOTONE_DEVTOOLS and opens the inspector of the engine; it has to run before the first context.
+fn prepareInspector() void {
+    const wanted = values.EnvironmentText("FOTONE_DEVTOOLS") else { return }
+    var address = text.Copy(wanted)
+    if wanted == "1" {
+        // SAFETY: the native part binds a socket of its own and closes it.
+        unsafe {
+            const port = webFreePort()
+            address = "127.0.0.1:" + format.I32(port) if port > 0 else ""
+        }
+    }
+    if wanted != "1" && !isInspectorAddress(wanted) {
+        values.Warn("fotone devtools: FOTONE_DEVTOOLS must be 1 or host:port")
+        return
+    }
+    if address == "" return
+    discard platform.SetEnvironment("WEBKIT_INSPECTOR_HTTP_SERVER", address, true)
+    inspector.Edit(fn(&state inspectorState) void capture(address) { state.address = text.Copy(address) })
+}
+
+fn frontendIn(folder String) Option<String> {
+    if !values.FileExists(values.JoinPath([text.Copy(folder), "devtools_app.html"])) return .None
+    .Some(text.Copy(folder))
+}
+
+/// The folder of the installed developer tools; FOTONE_DEVTOOLS_FRONTEND takes the place of the usual ones.
+fn inspectorFrontend() Option<String> {
+    match values.EnvironmentText("FOTONE_DEVTOOLS_FRONTEND") {
+        Some(chosen): { return frontendIn(chosen) }
+        None: {}
+    }
+    const personal = frontendIn(values.JoinPath([values.UserDataDirectory(), "fotone", "devtools"]))
+    if personal.IsSome() return personal
+    for base in values.SystemDataDirectories().Items() {
+        const shared = frontendIn(values.JoinPath([text.Copy(base), "fotone", "devtools"]))
+        if shared.IsSome() return shared
+        const older = frontendIn(values.JoinPath([text.Copy(base), "singularity-browser", "devtools"]))
+        if older.IsSome() return older
+    }
+    .None
+}
+
+/// Whether the developer tools can open: the inspector was asked for and its window is installed.
+fn inspectorServer() String { inspector.With(fn(state inspectorState) String { text.Copy(state.address) }) }
+
+fn InspectorAvailable() bool { inspectorServer() != "" && inspectorFrontend().IsSome() }
+
+fn inspectorMime(path String) String {
+    if text.EndsWith(path, ".js") || text.EndsWith(path, ".mjs") return "text/javascript"
+    if text.EndsWith(path, ".html") return "text/html"
+    if text.EndsWith(path, ".css") return "text/css"
+    if text.EndsWith(path, ".json") || text.EndsWith(path, ".map") return "application/json"
+    if text.EndsWith(path, ".svg") return "image/svg+xml"
+    if text.EndsWith(path, ".png") return "image/png"
+    if text.EndsWith(path, ".avif") return "image/avif"
+    if text.EndsWith(path, ".woff2") return "font/woff2"
+    if text.EndsWith(path, ".wasm") return "application/wasm"
+    "application/octet-stream"
+}
+
+fn serveInspector(request WebSchemeRequest) bool {
+    const root = inspectorFrontend() else { "" }
+    if root == "" || request.Path == "" || text.Contains(request.Path, "..") {
+        request.Fail("Not found")
+        return true
+    }
+    match values.ReadFile(root + "/" + withoutPrefix(request.Path, "/")) {
+        Ok(content): { request.Finish(content.ToBytes(), inspectorMime(request.Path), "", 200) }
+        Err(fault): { request.Fail(fault.Message) }
+    }
+    true
+}
+
+fn inspectorContext() WebContext {
+    const kept = inspector.With(fn(state inspectorState) u64 { state.context })
+    if kept != 0 return WebContext { handle = kept }
+    const made = NewWebContext(.None, "")
+    made.RegisterScheme("fotone-devtools", serveInspector)
+    trustScheme(made, "fotone-devtools")
+    const handle = made.handle
+    inspector.Edit(fn(&state inspectorState) void capture(handle) { state.context = handle })
+    made
+}
+
+fn inspectorContent(root String) WebContent {
+    const content = NewWebContent()
+    var target = NewWebContentTarget()
+    target.Allowed.Push("fotone-devtools://*/*")
+    discard content.AddScript(devtoolsHost(), .DocumentStart, target)
+    match values.ReadFile(root + "/devtools_compatibility.js") {
+        Ok(script): { discard content.AddScript(script.Text(), .DocumentStart, target) }
+        Err(_): {}
+    }
+    discard content.AddScript(devtoolsTranslator(), .DocumentStart, target)
+    content
+}
+
+/// The socket paths of the pages in the index of the inspector: those at an address, or all of them.
+fn inspectorTargets(index String, address String) cells.List<String> {
+    const every = cells.Texts()
+    const same = cells.Texts()
+    var at = 0
+    while true {
+        const marker = cells.IndexOf(index, "targeturl\">", at)
+        if marker < 0 break
+        const start = marker + 11
+        const end = cells.IndexOf(index, "<", start)
+        const socket = cells.IndexOf(index, "/socket/", start)
+        if end < 0 || socket < 0 break
+        const tail = cells.IndexOf(index, "/WebPage", socket)
+        if tail < 0 break
+        at = tail + 8
+        const path = cells.Substring(index, socket, at - socket)
+        if every.Size() < 16 { every.Add(text.Copy(path)) }
+        if cells.Substring(index, start, end - start) == address && same.Size() < 16 { same.Add(text.Copy(path)) }
+    }
+    same if same.Size() > 0 else every
+}
+
+fn inspectorAddress(server String, targets cells.List<String>, marker String) String {
+    const list = jsondoc.NewArray()
+    for target in targets.Items() { list.AddStringElement(target) }
+    "fotone-devtools://frontend/devtools_app.html?can_dock=false&server=" + platform.UriEscape(server, "", false) +
+        "&targets=" + platform.UriEscape(jsondoc.ToString(jsondoc.ArrayNode(list), false), "", false) + "&marker=" + marker
+}
+
+/// Looks for the page in the index of the inspector, again every quarter of a second for five seconds.
+fn findTarget(frontend u64, inspected u64, marker String, attempts i32) void {
+    const server = inspectorServer()
+    const held = text.Copy(marker)
+    sinty.SendHttp(sinty.NewHttpCall("GET", "http://" + server + "/"),
+        fn(result Result<sinty.HttpAnswer, String>) void capture(frontend, inspected, $held, $server, attempts) {
+            const window = pageWidget(frontend) else { return }
+            const targets = answeredTargets(result, pageAddress(inspected))
+            if targets.Size() > 0 || attempts >= 20 {
+                WebView { widget = window page = frontend }.Load(inspectorAddress(server, targets, held))
+                return
+            }
+            const again = text.Copy(held)
+            discard sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool capture(frontend, inspected, $again, attempts) {
+                findTarget(frontend, inspected, again, attempts + 1)
+                false
+            })
+        })
+}
+
+fn answeredTargets(result Result<sinty.HttpAnswer, String>, address String) cells.List<String> {
+    match result {
+        Ok(answer): inspectorTargets(answer.Text(), address)
+        Err(_): cells.Texts()
+    }
+}
+
+fn answerInspector(window sit.Window, message String) void {
+    const parsed = jsondoc.Parse(message) else { return }
+    const request = parsed.GetObject()
+    if request.IsNull() return
+    const method = request.GetStringMemberWithDefault("method", "")
+    if method == "closeWindow" { window.Close() }
+    if method == "bringToFront" { window.Present() }
+    const arguments = request.GetArrayMember("args")
+    if arguments.IsNull() || arguments.GetLength() == 0 return
+    if method == "copyText" { sinty.CopyText(window, arguments.GetStringElement(0)) }
+    if method == "log" { values.PrintError("devtools: " + arguments.GetStringElement(0) + "\n") }
+}
+
+/// Opens the developer tools of a page in a window of their own.
+fn openInspector(page u64) bool {
+    if inspectorServer() == "" return false
+    const root = inspectorFrontend() else { return false }
+    var options = NewWebViewOptions()
+    options.Context = inspectorContext()
+    options.Content = inspectorContent(root)
+    const content = options.Content
+    const inspectorView = NewWebViewWith(options)
+    if !inspectorView.IsLive() return false
+    const window = sit.NewWindow()
+    window.SetDefaultSize(1100, 720)
+    window.SetTitle(i18n.Tr("Developer Tools") + ": " + inspectedTitle(page))
+    match pageWindow(page) {
+        Some(parent): { window.SetTransientFor(parent) }
+        None: {}
+    }
+    window.SetChild(inspectorView)
+    discard content.OnMessage("singularityDevtools", "", fn(message WebMessage) void capture(window) { answerInspector(window, message.Value.Text) })
+    const marker = values.NewUuid()
+    startScript(page, "window.__singularityDevtools = '" + marker + "'", .None, fn(result WebResult) void { discard result })
+    findTarget(inspectorView.Page(), page, marker, 0)
+    window.Present()
+    true
+}
+
+fn inspectedTitle(page u64) String {
+    const widget = pageWidget(page) else { return "" }
+    const inspected = WebView { widget = widget page = page }
+    const title = inspected.Title()
+    title if title != "" else inspected.Uri()
+}

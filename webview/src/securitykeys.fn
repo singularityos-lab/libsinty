@@ -1,0 +1,199 @@
+package sinty.webview
+
+import sinty
+import sinty.cells
+import sinty.collections as col
+import sinty.i18n
+import sit
+import std.format
+import std.text
+import texts
+
+/// The open question of a page that waits for a security key to be touched.
+struct keyPrompt {
+    dialog sinty.ConfirmDialog
+    status sit.Label
+    answer u64
+}
+
+@threadlocal
+var keyPrompts col.Map<keyPrompt> = col.NewMap<keyPrompt>()
+
+extern c fn webKeyCancel(answer u64, cancelled i32) void as sinty_web_key_cancel
+extern c fn webKeyPin(answer u64, pin *const u8) void as sinty_web_key_pin
+extern c fn webKeySelect(answer u64, index i32) void as sinty_web_key_select
+
+fn connectSecurityKeys(page u64) void {
+    discard listen(page, eventKeyBegin(), fn(event webEvent) i64 { answerOf(askForKey(event)) })
+    discard listen(page, eventKeyUpdate(), fn(event webEvent) i64 {
+        updateKeyPrompt(event.owner, event.integer(0))
+        0
+    })
+    discard listen(page, eventKeyEnd(), fn(event webEvent) i64 {
+        endKeyPrompt(event.owner)
+        0
+    })
+    discard listen(page, eventKeyPin(), fn(event webEvent) i64 { answerOf(askForPin(event)) })
+    discard listen(page, eventKeySelect(), fn(event webEvent) i64 { answerOf(askForAccount(event)) })
+}
+
+/// What a status of a security key means, or an empty text when there is nothing to say.
+fn keyStatusText(status i32) String {
+    if status == 0 return i18n.Tr("More than one security key is near the reader. Keep only one.")
+    if status == 1 return i18n.Tr("This security key has no passkey for this site.")
+    if status == 2 return i18n.Tr("The PIN of this security key is blocked. Reset the key to use it again.")
+    if status == 3 return i18n.Tr("Too many wrong PINs. Remove the security key and insert it again.")
+    if status == 4 return i18n.Tr("Wrong PIN.")
+    if status == 6 return i18n.Tr("This security key already has a passkey for this site.")
+    if status == 8 return i18n.Tr("This security key has no room for another passkey.")
+    if status == 9 return i18n.Tr("The PIN is too short.")
+    if status == 10 return i18n.Tr("The PIN is too long.")
+    ""
+}
+
+fn takeKeyPrompt(page u64) Option<keyPrompt> {
+    const key = pageKey(page)
+    keyPrompts.Edit(fn(&table col.Map<keyPrompt>) Option<keyPrompt> capture(key) { table.Remove(key) })
+}
+
+fn askForKey(event webEvent) bool {
+    const page = event.owner
+    const parent = pageWindow(page) else { return false }
+    const creating = event.flag(0)
+    const title = i18n.Tr("Create a passkey") if creating else i18n.Tr("Sign in with a passkey")
+    const template = i18n.Tr("Create a passkey for %s on your security key.") if creating else i18n.Tr("Use your security key to sign in to %s.")
+    endKeyPrompt(page)
+    const dialog = sinty.NewMessageDialog(parent, title, "", i18n.Fill1(template, event.first), i18n.Tr("Cancel"))
+    const status = sit.NewLabel(i18n.Tr("Insert your security key and touch it."))
+    status.SetWrap(true)
+    status.SetXalign(0.0)
+    status.AddCssClass("dim-label")
+    dialog.CustomArea().Append(status)
+    const key = pageKey(page)
+    const prompt = keyPrompt { dialog = dialog status = status answer = event.objects[0] }
+    keyPrompts.Edit(fn(&table col.Map<keyPrompt>) void capture(key, prompt) { table.Set(key, prompt) })
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(page) {
+        discard response
+        const open = takeKeyPrompt(page) else { return }
+        // SAFETY: the answer is kept until this single call.
+        unsafe { webKeyCancel(open.answer, 1) }
+        pumpEngine()
+    })
+    dialog.Present()
+    true
+}
+
+fn updateKeyPrompt(page u64, status i32) void {
+    const message = keyStatusText(status)
+    if message == "" return
+    const key = pageKey(page)
+    keyPrompts.Edit(fn(&table col.Map<keyPrompt>) void capture(key, message) {
+        discard table.Visit(key, fn(open keyPrompt) void capture(message) { open.status.SetText(message) })
+    })
+}
+
+/// Closes the question because the engine has finished with the key.
+fn endKeyPrompt(page u64) void {
+    const open = takeKeyPrompt(page) else { return }
+    // SAFETY: the answer is kept until this single call.
+    unsafe { webKeyCancel(open.answer, 0) }
+    open.dialog.CloseDialog()
+}
+
+/// Whether a new PIN is long enough, fits a security key and was typed twice the same.
+fn isValidPin(pin String, again String, minimum i32) bool {
+    if !text.Equal(pin, again) || text.ByteLen(pin) > 63 return false
+    const count = cells.CharCount(pin)
+    count >= 4 && count >= minimum
+}
+
+fn pinQuestion(retries i32, fresh bool, minimum i32) String {
+    if fresh {
+        const least = 4 if minimum < 4 else minimum
+        return i18n.Fill1(i18n.Tr("Choose a PIN for your security key, at least %u characters long."), format.I32(least))
+    }
+    if retries > 0 && retries < 8 {
+        return i18n.Fill1(i18n.Tr("Enter the PIN of your security key. %u attempts left."), format.I32(retries))
+    }
+    i18n.Tr("Enter the PIN of your security key.")
+}
+
+fn answerPin(answer u64, pin Option<String>) void {
+    const native = optionalText(pin)
+    // SAFETY: the answer is kept until this single call and the engine copies the PIN.
+    unsafe { webKeyPin(answer, native.Pointer()) }
+    pumpEngine()
+}
+
+fn hiddenEntry() sit.Entry {
+    const entry = sit.NewEntry()
+    entry.SetVisibility(false)
+    entry.SetActivatesDefault(true)
+    entry
+}
+
+fn askForPin(event webEvent) bool {
+    const parent = pageWindow(event.owner) else { return false }
+    const fresh = event.flag(1)
+    const minimum = event.integer(2)
+    const answer = event.objects[0]
+    const dialog = sinty.NewConfirmDialog(
+        parent, i18n.Tr("Security key PIN"), "", pinQuestion(event.integer(0), fresh, minimum), i18n.Tr("OK"), .Suggested
+    )
+    const first = hiddenEntry()
+    const second = hiddenEntry()
+    dialog.CustomArea().Append(first)
+    if fresh { dialog.CustomArea().Append(second) }
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(answer, first, second, fresh, minimum) {
+        const pin = first.GetText()
+        if !isAccepted(response) || (fresh && !isValidPin(pin, second.GetText(), minimum)) {
+            answerPin(answer, .None)
+            return
+        }
+        answerPin(answer, .Some(pin))
+    })
+    dialog.Present()
+    discard first.GrabFocus()
+    true
+}
+
+fn askForAccount(event webEvent) bool {
+    const parent = pageWindow(event.owner) else { return false }
+    const answer = event.objects[0]
+    const dialog = sinty.NewConfirmDialog(
+        parent, i18n.Tr("Choose an account"), "", i18n.Tr("This security key has more than one passkey for this site."),
+        i18n.Tr("Sign In"), .Suggested
+    )
+    const list = sit.NewListBox()
+    list.AddCssClass("boxed-list")
+    for name in cells.Split(event.first, texts.FromCode(31), 0).Items() {
+        const label = sit.NewLabel(name)
+        label.SetXalign(0.0)
+        label.SetMarginTop(8)
+        label.SetMarginBottom(8)
+        label.SetMarginStart(12)
+        label.SetMarginEnd(12)
+        list.Append(label)
+    }
+    match list.GetRowAtIndex(0) {
+        Some(row): list.SelectRow(row)
+        None: {}
+    }
+    dialog.CustomArea().Append(list)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(answer, list) {
+        answerAccount(answer, selectedAccount(list) if isAccepted(response) else -1)
+    })
+    dialog.Present()
+    true
+}
+
+fn selectedAccount(list sit.ListBox) i32 {
+    const row = list.GetSelectedRow() else { return -1 }
+    row.GetIndex()
+}
+
+fn answerAccount(answer u64, index i32) void {
+    // SAFETY: the answer is kept until this single call.
+    unsafe { webKeySelect(answer, index) }
+    pumpEngine()
+}

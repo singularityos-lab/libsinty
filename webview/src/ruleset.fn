@@ -1,0 +1,174 @@
+package sinty.webview
+
+import sinty.collections as col
+import sinty.values
+import std.text
+
+/// Scripts and filters of the pages that are open, with how many pages share them.
+struct sharedContent {
+    content u64
+    pages i32
+    extensions bool
+}
+
+@threadlocal
+var sharedContents col.Vec<sharedContent> = col.NewVec<sharedContent>()
+
+@threadlocal
+var ruleFilters col.Map<u64> = col.NewMap<u64>()
+
+/// How often each rule set was removed, so that a compilation under way is dropped.
+@threadlocal
+var ruleRemovals col.Map<i32> = col.NewMap<i32>()
+
+@threadlocal
+var ruleStoreHandle u64 = 0
+
+fn ruleStore() WebFilterStore {
+    const known = ruleStoreHandle.Edit(fn(&handle u64) u64 { handle + 0 })
+    if known != 0 return WebFilterStore { handle = known }
+    const store = NewWebFilterStore(values.JoinPath([values.UserCacheDirectory(), "fotone", "content-rules"]))
+    const made = store.handle
+    ruleStoreHandle.Edit(fn(&handle u64) void capture(made) { handle = made })
+    store
+}
+
+fn openContents() col.Vec<u64> {
+    var found = col.NewVec<u64>()
+    sharedContents.With(fn(contents col.Vec<sharedContent>) void capture(&found) {
+        contents.Each(fn(index i32, entry sharedContent) void capture(&found) {
+            discard index
+            found.Push(entry.content + 0)
+        })
+    })
+    found
+}
+
+fn extensionContents() col.Vec<u64> {
+    var found = col.NewVec<u64>()
+    sharedContents.With(fn(contents col.Vec<sharedContent>) void capture(&found) {
+        contents.Each(fn(index i32, entry sharedContent) void capture(&found) {
+            discard index
+            if entry.extensions { found.Push(entry.content + 0) }
+        })
+    })
+    found
+}
+
+/// Counts one more page on some content; true when nothing used it before.
+fn shareContent(content u64, extensions bool) bool {
+    sharedContents.Edit(fn(&contents col.Vec<sharedContent>) bool capture(content, extensions) {
+        var index = 0
+        while index < contents.Len() {
+            var known = false
+            contents.Edit(index, fn(&entry sharedContent) void capture(content, &known) {
+                if entry.content == content {
+                    entry.pages += 1
+                    known = true
+                }
+            })
+            if known return false
+            index += 1
+        }
+        contents.Push(sharedContent { content = content pages = 1 extensions = extensions })
+        true
+    })
+}
+
+/// Counts one page less on some content; true when it was the last one.
+fn leaveContent(content u64) bool {
+    sharedContents.Edit(fn(&contents col.Vec<sharedContent>) bool capture(content) {
+        var index = 0
+        while index < contents.Len() {
+            var left = -1
+            contents.Edit(index, fn(&entry sharedContent) void capture(content, &left) {
+                if entry.content == content {
+                    entry.pages -= 1
+                    left = entry.pages + 0
+                }
+            })
+            if left == 0 {
+                discard contents.RemoveAt(index)
+                return true
+            }
+            if left > 0 return false
+            index += 1
+        }
+        false
+    })
+}
+
+fn putRules(content u64) void {
+    const target = WebContent { handle = content }
+    ruleFilters.With(fn(filters col.Map<u64>) void capture(target) {
+        filters.Each(fn(id String, filter u64) void capture(target) {
+            discard id
+            target.AddFilter(WebFilter { handle = filter + 0 })
+        })
+    })
+}
+
+fn removalsOf(id String) i32 {
+    var count = 0
+    ruleRemovals.With(fn(removals col.Map<i32>) void capture(id, &count) {
+        discard removals.Visit(id, fn(known i32) void capture(&count) { count = known + 0 })
+    })
+    count
+}
+
+fn detachRules(id String) void {
+    const known = ruleFilters.Edit(fn(&filters col.Map<u64>) Option<u64> capture(id) { filters.Remove(id) })
+    const handle = known else { return }
+    const filter = WebFilter { handle = handle }
+    openContents().Each(fn(index i32, content u64) void capture(filter) {
+        discard index
+        const target = WebContent { handle = content + 0 }
+        target.RemoveFilter(filter)
+    })
+    filter.Release()
+}
+
+/// Compiles rules of the engine and puts them on every page, in place of those kept under the same name.
+fn saveRules(id String, rules String, $done fn(Option<String>) void) void {
+    const before = removalsOf(id)
+    const name = text.Copy(id)
+    ruleStore().Save(id, rules, fn(result Result<WebFilter, String>) void capture($name, before, $done) {
+        match result {
+            Ok(filter): {
+                if removalsOf(name) != before {
+                    filter.Release()
+                } else {
+                    detachRules(name)
+                    const handle = filter.handle + 0
+                    ruleFilters.Edit(fn(&filters col.Map<u64>) void capture(name, handle) { filters.Set(name, handle) })
+                    openContents().Each(fn(index i32, content u64) void capture(handle) {
+                        discard index
+                        const target = WebContent { handle = content + 0 }
+                        target.AddFilter(WebFilter { handle = handle })
+                    })
+                }
+                done(.None)
+            }
+            Err(problem): { done(.Some(text.Copy(problem))) }
+        }
+    })
+}
+
+/// Puts request rules on every page, written like those of an extension: a JSON array of block, allow, redirect and header
+/// rules. They take the place of the set with the same id. False when the text is no such array; done tells why the engine
+/// refused them.
+fn InstallWebRuleSet(id String, rules String, $done fn(Option<String>) void) bool {
+    if !startEngine() return false
+    const converted = convertRules(rules) else { return false }
+    saveRules(id, converted.source, $done)
+    true
+}
+
+/// Takes a set of request rules away from every page and from the disk.
+fn RemoveWebRuleSet(id String) void {
+    if !startEngine() return
+    const count = removalsOf(id) + 1
+    ruleRemovals.Edit(fn(&removals col.Map<i32>) void capture(id, count) { removals.Set(id, count) })
+    detachRules(id)
+    ruleStore().Remove(id, fn(problem Option<String>) void { discard problem })
+}

@@ -1,0 +1,540 @@
+package sinty.webview
+
+import sinty.cells
+import sinty.jsondoc
+import std.format
+import std.text
+
+/// One request rule written for the engine, with what orders it.
+struct expandedRule {
+    priority i64
+    rank i32
+    id i64
+    place i32
+    body String
+}
+
+/// The rules written for the engine and how many of the source could not be.
+struct convertedRules {
+    source String
+    count i32
+    skipped i32
+}
+
+fn copyExpandedRule(rule expandedRule) expandedRule {
+    expandedRule { priority = rule.priority rank = rule.rank id = rule.id place = rule.place body = text.Copy(rule.body) }
+}
+
+fn quotedText(value String) String {
+    jsondoc.ToString(jsondoc.TextNode(value), false)
+}
+
+fn holdsObject(node jsondoc.Node) bool {
+    match node.GetNodeType() {
+        Object: true
+        _: false
+    }
+}
+
+fn holdsArray(node jsondoc.Node) bool {
+    match node.GetNodeType() {
+        Array: true
+        _: false
+    }
+}
+
+fn holdsWhole(node jsondoc.Node) bool {
+    match node.GetNodeType() {
+        Value: {}
+        _: { return false }
+    }
+    match node.GetValueKind() {
+        Int: true
+        _: false
+    }
+}
+
+fn holdsBool(node jsondoc.Node, wanted bool) bool {
+    match node.GetNodeType() {
+        Value: {}
+        _: { return false }
+    }
+    match node.GetValueKind() {
+        Bool: node.GetBoolean() == wanted
+        _: false
+    }
+}
+
+fn textMember(fields jsondoc.Object, name String) Option<String> {
+    if !fields.HasMember(name) return .None
+    fields.GetMember(name).GetString()
+}
+
+fn objectMember(fields jsondoc.Object, name String) Option<jsondoc.Object> {
+    if !fields.HasMember(name) return .None
+    const member = fields.GetMember(name)
+    if !holdsObject(member) return .None
+    .Some(member.GetObject())
+}
+
+fn arrayMember(fields jsondoc.Object, name String) Option<jsondoc.Array> {
+    if !fields.HasMember(name) return .None
+    const member = fields.GetMember(name)
+    if !holdsArray(member) return .None
+    .Some(member.GetArray())
+}
+
+fn wholeMember(fields jsondoc.Object, name String, fallback i64) i64 {
+    if !fields.HasMember(name) return fallback
+    const member = fields.GetMember(name)
+    if !holdsWhole(member) return fallback
+    member.GetInt()
+}
+
+fn parseObject(source String) Option<jsondoc.Object> {
+    const root = jsondoc.Parse(source) else { return .None }
+    if !holdsObject(root) return .None
+    .Some(root.GetObject())
+}
+
+fn parseArray(source String) Option<jsondoc.Array> {
+    const root = jsondoc.Parse(source) else { return .None }
+    if !holdsArray(root) return .None
+    .Some(root.GetArray())
+}
+
+/// The order of the kinds at one priority, below zero for an unknown one.
+fn ruleRank(kind String) i32 {
+    if kind == "modifyHeaders" return 0
+    if kind == "redirect" return 1
+    if kind == "upgradeScheme" return 2
+    if kind == "block" return 3
+    if kind == "allowAllRequests" return 4
+    if kind == "allow" return 5
+    -1
+}
+
+fn ruleHeaders(name String, entries jsondoc.Array) Option<String> {
+    const out = cells.NewWriter()
+    out.Append(",\"" + name + "\":[")
+    var first = true
+    for entry in entries.GetElements().Items() {
+        if !holdsObject(entry) return .None
+        const details = entry.GetObject()
+        const operation = textMember(details, "operation") else { return .None }
+        const header = textMember(details, "header") else { return .None }
+        if !first { out.Append(",") }
+        first = false
+        out.Append("{\"operation\":" + quotedText(operation) + ",\"header\":" + quotedText(header))
+        match textMember(details, "value") {
+            Some(value): { out.Append(",\"value\":" + quotedText(value)) }
+            None: {}
+        }
+        out.Append("}")
+    }
+    out.Append("]")
+    .Some(out.Text())
+}
+
+fn headerAction(details jsondoc.Object, priority i64) Option<String> {
+    var written = "\"modify-headers\",\"priority\":" + format.I64(0 if priority < 0 else priority)
+    match arrayMember(details, "requestHeaders") {
+        Some(entries): {
+            const headers = ruleHeaders("request-headers", entries) else { return .None }
+            written = written + headers
+        }
+        None: {}
+    }
+    match arrayMember(details, "responseHeaders") {
+        Some(entries): {
+            const headers = ruleHeaders("response-headers", entries) else { return .None }
+            written = written + headers
+        }
+        None: {}
+    }
+    .Some(written)
+}
+
+fn queryParameters(entries jsondoc.Array) String {
+    const out = cells.NewWriter()
+    out.Append("\"add-or-replace-parameters\":[")
+    var first = true
+    for entry in entries.GetElements().Items() {
+        if !holdsObject(entry) continue
+        const parameter = entry.GetObject()
+        const name = textMember(parameter, "key") else { continue }
+        const value = textMember(parameter, "value") else { continue }
+        if !first { out.Append(",") }
+        first = false
+        out.Append("{\"key\":" + quotedText(name) + ",\"value\":" + quotedText(value))
+        if parameter.HasMember("replaceOnly") && holdsBool(parameter.GetMember("replaceOnly"), true) { out.Append(",\"replace-only\":true") }
+        out.Append("}")
+    }
+    out.Append("]")
+    out.Text()
+}
+
+fn removedParameters(entries jsondoc.Array) String {
+    const names = cells.Texts()
+    for entry in entries.GetElements().Items() {
+        const name = entry.GetString() else { continue }
+        names.Add(quotedText(name))
+    }
+    "\"remove-parameters\":[" + cells.Join(",", names) + "]"
+}
+
+fn queryTransform(node jsondoc.Node) String {
+    const parts = cells.Texts()
+    if holdsObject(node) {
+        const fields = node.GetObject()
+        match arrayMember(fields, "removeParams") {
+            Some(entries): { parts.Add(removedParameters(entries)) }
+            None: {}
+        }
+        match arrayMember(fields, "addOrReplaceParams") {
+            Some(entries): { parts.Add(queryParameters(entries)) }
+            None: {}
+        }
+    }
+    "\"query-transform\":{" + cells.Join(",", parts) + "}"
+}
+
+fn addressTransform(node jsondoc.Node) String {
+    const parts = cells.Texts()
+    if holdsObject(node) {
+        const fields = node.GetObject()
+        const names [8]String = ["scheme", "host", "port", "path", "query", "fragment", "username", "password"]
+        for name in names {
+            match textMember(fields, name) {
+                Some(value): { parts.Add(quotedText(name) + ":" + quotedText(value)) }
+                None: {}
+            }
+        }
+        if fields.HasMember("queryTransform") { parts.Add(queryTransform(fields.GetMember("queryTransform"))) }
+    }
+    "\"transform\":{" + cells.Join(",", parts) + "}"
+}
+
+fn redirectTarget(fields jsondoc.Object) Option<String> {
+    const keys [3]String = ["url", "regexSubstitution", "extensionPath"]
+    const names [3]String = ["url", "regex-substitution", "extension-path"]
+    var index usize = 0
+    while index < 3 {
+        if fields.HasMember(keys[index]) {
+            const value = textMember(fields, keys[index]) else { return .None }
+            return .Some(quotedText(names[index]) + ":" + quotedText(value))
+        }
+        index += 1
+    }
+    if !fields.HasMember("transform") return .None
+    .Some(addressTransform(fields.GetMember("transform")))
+}
+
+fn redirectAction(details jsondoc.Object) Option<String> {
+    const fields = objectMember(details, "redirect") else { return .None }
+    const target = redirectTarget(fields) else { return .None }
+    .Some("\"redirect\",\"redirect\":{" + target + "}")
+}
+
+fn ruleAction(details jsondoc.Object, rank i32, priority i64) Option<String> {
+    var kind = "\"ignore-previous-rules\""
+    if rank == 0 {
+        const headers = headerAction(details, priority) else { return .None }
+        kind = headers
+    }
+    if rank == 1 {
+        const target = redirectAction(details) else { return .None }
+        kind = target
+    }
+    if rank == 2 { kind = "\"make-https\"" }
+    if rank == 3 { kind = "\"block\"" }
+    .Some("\"action\":{\"type\":" + kind + "}")
+}
+
+fn isRegexSign(letter u8) bool {
+    const signs [12]u8 = [46, 43, 63, 40, 41, 91, 93, 123, 125, 36, 124, 92]
+    for sign in signs {
+        if letter == sign return true
+    }
+    false
+}
+
+/// One character of an address filter as part of a pattern, escaped for JSON.
+fn patternPart(letter u8, last bool) Option<String> {
+    if letter < 32 || letter >= 128 return .None
+    if letter == 42 return .Some(".*")
+    if letter == 94 return .Some("([^a-zA-Z0-9_.%-].*)?$" if last else "[^a-zA-Z0-9_.%-]")
+    if letter == 34 return .Some("\\\"")
+    if letter == 92 return .Some("\\\\\\\\")
+    const plain = cells.CharText(u32.From(letter))
+    if isRegexSign(letter) return .Some("\\\\" + plain)
+    .Some(plain)
+}
+
+/// Turns the address filter of a request rule into a pattern of the engine, escaped for JSON.
+fn addressPattern(filter String) Option<String> {
+    const length = cells.Length(filter)
+    if length == 0 return .Some(".*")
+    const out = cells.NewWriter()
+    var at i32 = 0
+    if cells.ByteAt(filter, 0) == 124 {
+        at = 1
+        if length >= 2 && cells.ByteAt(filter, 1) == 124 { at = 2 }
+        out.Append("^[a-z][a-z0-9+.-]*://([^/?#]*\\\\.)?" if at == 2 else "^")
+    }
+    if at == length return .Some(out.Text())
+    while at < length - 1 {
+        const part = patternPart(cells.ByteAt(filter, at), false) else { return .None }
+        out.Append(part)
+        at += 1
+    }
+    const last = cells.ByteAt(filter, length - 1)
+    if last == 124 {
+        out.Append("$")
+        return .Some(out.Text())
+    }
+    const part = patternPart(last, true) else { return .None }
+    out.Append(part)
+    .Some(out.Text())
+}
+
+fn regexPattern(regex String) Option<String> {
+    if text.Contains(regex, "|") || text.Contains(regex, "{") return .None
+    const quoted = quotedText(regex)
+    .Some(cells.Substring(quoted, 1, cells.Length(quoted) - 2))
+}
+
+fn conditionPattern(condition jsondoc.Object, domain Option<String>) Option<String> {
+    const addressed = condition.HasMember("urlFilter")
+    const matched = condition.HasMember("regexFilter")
+    if addressed && matched return .None
+    if addressed {
+        const filter = textMember(condition, "urlFilter") else { return .None }
+        if domain.IsSome() return .None
+        return addressPattern(filter)
+    }
+    if matched {
+        const regex = textMember(condition, "regexFilter") else { return .None }
+        if domain.IsSome() return .None
+        return regexPattern(regex)
+    }
+    match domain {
+        Some(host): {
+            if cells.Length(host) > 257 return .None
+            return addressPattern("||" + host + "^")
+        }
+        None: .Some(".*")
+    }
+}
+
+fn addressTrigger(condition jsondoc.Object, domain Option<String>, everything bool) Option<String> {
+    const pattern = conditionPattern(condition, domain) else { return .None }
+    if everything return .Some("\"url-filter\":\".*\",\"if-top-url\":[\"" + pattern + "\"]")
+    .Some("\"url-filter\":\"" + pattern + "\"")
+}
+
+fn domainList(name String, entries jsondoc.Array) Option<String> {
+    const hosts = cells.Texts()
+    for entry in entries.GetElements().Items() {
+        const host = entry.GetString() else { return .None }
+        if cells.Length(host) > 255 return .None
+        hosts.Add(quotedText("*" + host))
+    }
+    .Some(",\"" + name + "\":[" + cells.Join(",", hosts) + "]")
+}
+
+fn domainMember(condition jsondoc.Object, name String, older String) Option<jsondoc.Array> {
+    const found = arrayMember(condition, name) else { return arrayMember(condition, older) }
+    .Some(found)
+}
+
+fn domainCondition(condition jsondoc.Object) Option<String> {
+    const included = domainMember(condition, "initiatorDomains", "domains")
+    const excluded = domainMember(condition, "excludedInitiatorDomains", "excludedDomains")
+    if included.IsSome() && excluded.IsSome() return .None
+    match included {
+        Some(entries): { return domainList("if-domain", entries) }
+        None: {}
+    }
+    match excluded {
+        Some(entries): domainList("unless-domain", entries)
+        None: .Some("")
+    }
+}
+
+fn resourceBits(name String) u32 {
+    const names [15]String = [
+        "main_frame", "sub_frame", "stylesheet", "script", "image", "font", "xmlhttprequest", "websocket", "object", "media", "ping",
+        "csp_report", "webtransport", "webbundle", "other"
+    ]
+    const masks [15]u32 = [1, 2, 4, 8, 16, 32, 192, 256, 512, 512, 512, 512, 512, 512, 512]
+    var index usize = 0
+    while index < 15 {
+        if name == names[index] return masks[index]
+        index += 1
+    }
+    0
+}
+
+fn resourceMask(entries jsondoc.Array) Option<u32> {
+    var mask u32 = 0
+    for entry in entries.GetElements().Items() {
+        const name = entry.GetString() else { return .None }
+        const bits = resourceBits(name)
+        if bits == 0 return .None
+        mask = mask | bits
+    }
+    .Some(mask)
+}
+
+fn resourceList(mask u32) String {
+    const names [11]String = [
+        "top-document", "child-document", "style-sheet", "script", "image", "font", "fetch", "raw", "websocket", "other", "svg-document"
+    ]
+    const chosen = cells.Texts()
+    var bit u32 = 1
+    for name in names {
+        if (mask & bit) != 0 { chosen.Add(quotedText(name)) }
+        bit = bit << 1
+    }
+    ",\"resource-type\":[" + cells.Join(",", chosen) + "]"
+}
+
+fn resourceCondition(condition jsondoc.Object) Option<String> {
+    match arrayMember(condition, "resourceTypes") {
+        Some(entries): {
+            const mask = resourceMask(entries) else { return .None }
+            if mask == 0 return .None
+            return .Some(resourceList(mask))
+        }
+        None: {}
+    }
+    const entries = arrayMember(condition, "excludedResourceTypes") else { return .Some("") }
+    const mask = resourceMask(entries) else { return .None }
+    .Some(resourceList(2047 ^ mask))
+}
+
+fn partyCondition(condition jsondoc.Object) Option<String> {
+    if !condition.HasMember("domainType") return .Some("")
+    const name = textMember(condition, "domainType") else { return .None }
+    .Some(",\"load-type\":[" + ("\"first-party\"" if name == "firstParty" else "\"third-party\"") + "]")
+}
+
+fn ruleConditions(condition jsondoc.Object, everything bool) Option<String> {
+    var written = ""
+    if condition.HasMember("isUrlFilterCaseSensitive") && holdsBool(condition.GetMember("isUrlFilterCaseSensitive"), true) {
+        written = ",\"url-filter-is-case-sensitive\":true"
+    }
+    const domains = domainCondition(condition) else { return .None }
+    written = written + domains
+    if !everything {
+        const resources = resourceCondition(condition) else { return .None }
+        written = written + resources
+    }
+    const party = partyCondition(condition) else { return .None }
+    .Some(written + party)
+}
+
+fn isUnsupported(condition jsondoc.Object) bool {
+    condition.HasMember("excludedRequestDomains") || condition.HasMember("excludedRequestMethods") || condition.HasMember("excludedTabIds") ||
+        condition.HasMember("tabIds")
+}
+
+/// The triggers of a rule for each domain and method it names; none when it cannot be written.
+fn ruleTriggers(condition jsondoc.Object, everything bool) Option<cells.List<String>> {
+    const triggers = cells.Texts()
+    const domains = arrayMember(condition, "requestDomains")
+    const verbs = arrayMember(condition, "requestMethods")
+    if namesNothing(domains) || namesNothing(verbs) return .Some(triggers)
+    if isUnsupported(condition) return .None
+    const addresses = cells.Texts()
+    match domains {
+        Some(entries): {
+            for entry in entries.GetElements().Items() {
+                const domain = entry.GetString() else { return .None }
+                const trigger = addressTrigger(condition, .Some(text.Copy(domain)), everything) else { return .None }
+                addresses.Add(text.Copy(trigger))
+            }
+        }
+        None: {
+            const trigger = addressTrigger(condition, .None, everything) else { return .None }
+            addresses.Add(text.Copy(trigger))
+        }
+    }
+    const endings = cells.Texts()
+    match verbs {
+        Some(entries): {
+            for entry in entries.GetElements().Items() {
+                const verb = entry.GetString() else { return .None }
+                endings.Add(",\"request-method\":" + quotedText(verb))
+            }
+        }
+        None: { endings.Add("") }
+    }
+    const conditions = ruleConditions(condition, everything) else { return .None }
+    for address in addresses.Items() {
+        for ending in endings.Items() {
+            triggers.Add(address + conditions + ending)
+        }
+    }
+    .Some(triggers)
+}
+
+fn namesNothing(entries Option<jsondoc.Array>) bool {
+    match entries {
+        Some(found): found.GetLength() == 0
+        None: false
+    }
+}
+
+fn expandRule(rules cells.List<expandedRule>, entry jsondoc.Node) bool {
+    if !holdsObject(entry) return false
+    const fields = entry.GetObject()
+    const details = objectMember(fields, "action") else { return false }
+    const kind = textMember(details, "type") else { return false }
+    const rank = ruleRank(kind)
+    if rank < 0 return false
+    const priority = wholeMember(fields, "priority", 1)
+    const id = wholeMember(fields, "id", 0)
+    const condition = objectMember(fields, "condition") else { jsondoc.NewObject() }
+    const effect = ruleAction(details, rank, priority) else {
+        return namesNothing(arrayMember(condition, "requestDomains")) || namesNothing(arrayMember(condition, "requestMethods"))
+    }
+    const triggers = ruleTriggers(condition, rank == 4) else { return false }
+    for trigger in triggers.Items() {
+        rules.Add(expandedRule {
+            priority = priority
+            rank = rank
+            id = id
+            place = rules.Size()
+            body = "{\"trigger\":{" + trigger + "}," + effect + "}"
+        })
+    }
+    true
+}
+
+fn orderRules(left expandedRule, right expandedRule) i32 {
+    if left.priority != right.priority return -1 if left.priority < right.priority else 1
+    if left.rank != right.rank return -1 if left.rank < right.rank else 1
+    if left.id != right.id return -1 if left.id < right.id else 1
+    left.place - right.place
+}
+
+/// Writes the request rules of an extension, a JSON array, for the engine; none when the source is no such array.
+fn convertRules(source String) Option<convertedRules> {
+    const entries = parseArray(source) else { return .None }
+    const rules = cells.NewList<expandedRule>(copyExpandedRule, fn(left expandedRule, right expandedRule) bool { left.place == right.place })
+    var skipped i32 = 0
+    for entry in entries.GetElements().Items() {
+        if !expandRule(rules, entry) { skipped += 1 }
+    }
+    rules.Sort(orderRules)
+    const out = cells.NewWriter()
+    out.Append("[")
+    rules.Each(fn(index i32, rule expandedRule) void capture(out) {
+        if index > 0 { out.Append(",") }
+        out.Append(rule.body)
+    })
+    out.Append("]")
+    .Some(convertedRules { source = out.Text() count = rules.Size() skipped = skipped })
+}

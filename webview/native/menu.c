@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "engine.h"
 
 #define OBJ(value) ((void *) (uintptr_t) (value))
