@@ -31,6 +31,30 @@ test "weak references do not keep the record" {
     if !weak.Get().IsNull() { panic("kept alive") }
 }
 
+struct notice {
+    seen Cell<i32>
+
+    fn drop(&self) void { self.seen.Edit(fn(&count i32) void { count += 1 }) }
+}
+
+test "the record goes with its last owner and only once" {
+    const seen = NewCell<i32>(0)
+    const weak = watch(seen)
+    if Read<i32, i32>(seen, fn(count i32) i32 { count }) != 1 { panic("dropped too often or never") }
+    if !weak.Get().IsNull() || !weak.Clone().Get().IsNull() { panic("kept alive") }
+    if !NullWeak<point>().Get().IsNull() || !NullCell<point>().Clone().IsNull() { panic("null") }
+}
+
+fn watch(seen Cell<i32>) Weak<notice> {
+    const first = NewCell<notice>(notice { seen = seen.Clone() })
+    const second = first.Clone()
+    const weak = second.Weak()
+    const third = weak.Get()
+    if third.IsNull() || !third.Same(first) || third.Id() != first.Id() { panic("another record") }
+    if Read<i32, i32>(seen, fn(count i32) i32 { count }) != 0 { panic("dropped early") }
+    weak
+}
+
 @concurrent.Transferable()
 struct visitor {
     shared Cell<point>
@@ -51,4 +75,143 @@ test "threads take turns on a record" {
     $first.wait()
     $second.wait()
     if Read<point, i32>(total, fn(p point) i32 { p.x }) != 40000 { panic("lost changes") }
+}
+
+struct layer {
+    digit i32
+    order Cell<i32>
+    below Cell<layer>
+
+    fn drop(&self) void {
+        const digit = self.digit
+        self.order.Edit(fn(&order i32) void capture(digit) { order = order * 10 + digit })
+    }
+}
+
+fn valueOf(cell Cell<i32>) i32 { Read<i32, i32>(cell, fn(value i32) i32 { value }) }
+
+fn stack(order Cell<i32>) Cell<layer> {
+    const bottom = NewCell<layer>(layer { digit = 3 order = order.Clone() below = NullCell<layer>() })
+    const middle = NewCell<layer>(layer { digit = 2 order = order.Clone() below = bottom.Clone() })
+    const top = NewCell<layer>(layer { digit = 1 order = order.Clone() below = middle.Clone() })
+    if valueOf(order) != 0 { panic("dropped before the end") }
+    top
+}
+
+fn dropStack(order Cell<i32>) void {
+    const top = stack(order)
+    if valueOf(order) != 0 { panic("dropped with an owner left") }
+    var second = top.Clone()
+    second = NullCell<layer>()
+    if !second.IsNull() || valueOf(order) != 0 { panic("dropped with the first owner left") }
+}
+
+test "records go from the outer to the inner one" {
+    const order = NewCell<i32>(0)
+    dropStack(order)
+    if valueOf(order) != 123 { panic("order") }
+}
+
+fn releaseInside(order Cell<i32>) void {
+    const kept = NewCell<layer>(layer { digit = 4 order = order.Clone() below = NullCell<layer>() })
+    kept.With(fn(value layer) void capture(kept, order) {
+        const passing = kept.Clone()
+        const weak = passing.Weak()
+        if weak.Get().IsNull() || value.digit != 4 { panic("gone while read") }
+    })
+    kept.Edit(fn(&value layer) void capture(kept, order) {
+        const passing = kept.Clone()
+        const weak = passing.Weak()
+        if weak.Get().IsNull() { panic("gone while changed") }
+        value.digit = 5
+    })
+    if valueOf(order) != 0 { panic("dropped by an owner that left inside") }
+}
+
+test "owners leave while the record is read or changed" {
+    const order = NewCell<i32>(0)
+    releaseInside(order)
+    if valueOf(order) != 5 { panic("not dropped once") }
+}
+
+test "a record that keeps a weak reference to itself goes" {
+    const seen = NewCell<i32>(0)
+    if true {
+        const parent = NewCell<relative>(relative { seen = seen.Clone() parent = NullWeak<relative>() })
+        const same = parent.Weak()
+        parent.Edit(fn(&value relative) void capture(same) { value.parent = same.Clone() })
+        if Read<relative, bool>(parent, fn(value relative) bool { value.parent.Clone().Get().IsNull() }) { panic("no parent") }
+    }
+    if valueOf(seen) != 1 { panic("not dropped once") }
+}
+
+struct relative {
+    seen Cell<i32>
+    parent Weak<relative>
+
+    fn drop(&self) void { self.seen.Edit(fn(&count i32) void { count += 1 }) }
+}
+
+@concurrent.Transferable()
+struct holding {
+    owner Cell<notice>
+    weak Weak<notice>
+}
+
+task passAround($held holding) void {
+    for round in range(0, 20000, 1) {
+        const copy = held.owner.Clone()
+        const again = held.weak.Get()
+        if copy.IsNull() || again.IsNull() || !copy.Same(again) { panic("lost while owned") }
+    }
+}
+
+test "threads clone and release one record" {
+    UseThreads()
+    const seen = NewCell<i32>(0)
+    const weak = shareAround(seen)
+    if valueOf(seen) != 1 { panic("not dropped once") }
+    if !weak.Get().IsNull() { panic("kept alive") }
+}
+
+fn shareAround(seen Cell<i32>) Weak<notice> {
+    const owner = NewCell<notice>(notice { seen = seen.Clone() })
+    const weak = owner.Weak()
+    const first = spawn passAround(holding { owner = owner.Clone() weak = weak.Clone() })
+    const second = spawn passAround(holding { owner = owner.Clone() weak = weak.Clone() })
+    const third = spawn passAround(holding { owner = owner.Clone() weak = weak.Clone() })
+    $first.wait()
+    $second.wait()
+    $third.wait()
+    if valueOf(seen) != 0 { panic("dropped while owned") }
+    weak
+}
+
+@concurrent.Transferable()
+struct lastOwner {
+    owner Cell<notice>
+}
+
+task letGo($last lastOwner) void { discard last.owner.IsNull() }
+
+test "the last owner goes in another thread" {
+    UseThreads()
+    const seen = NewCell<i32>(0)
+    for round in range(0, 500, 1) {
+        const weak = handOver(seen)
+        if !weak.Get().IsNull() { panic("kept alive") }
+    }
+    if valueOf(seen) != 500 { panic("not dropped once each") }
+}
+
+fn handOver(seen Cell<i32>) Weak<notice> {
+    const owner = NewCell<notice>(notice { seen = seen.Clone() })
+    const weak = owner.Weak()
+    const first = spawn letGo(lastOwner { owner = owner.Clone() })
+    const second = spawn letGo(lastOwner { owner = owner.Clone() })
+    const joined = weak.Get()
+    if joined.IsNull() { panic("gone with an owner") }
+    $first.wait()
+    $second.wait()
+    weak
 }
