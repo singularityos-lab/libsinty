@@ -1,0 +1,245 @@
+package sinty.keychain
+
+import sinty
+import sinty.collections as col
+import sit
+import std.bytes
+import std.text
+
+extern c fn transferBuffer(size u64) *u8 as sinty_transfer_buffer
+extern c fn transferBufferAt(data *u8, offset u64) *u8 as sinty_transfer_buffer_at
+extern c fn transferBufferFree(data *u8, size u64) void as sinty_transfer_buffer_free
+extern c fn transferNew() u64 as sinty_transfer_new
+extern c fn transferCopy(handle u64) u64 as sinty_transfer_copy
+extern c fn transferFree(handle u64) void as sinty_transfer_free
+extern c fn transferPublic(handle u64) u64 as sinty_transfer_public
+extern c fn transferAgree(handle u64, peer *const u8, size u64) i32 as sinty_transfer_agree
+extern c fn transferSeal(handle u64, data *const u8, size u64) u64 as sinty_transfer_seal
+extern c fn transferOpen(handle u64, data *const u8, size u64) u64 as sinty_transfer_open
+extern c fn transferResultData(handle u64) *const u8 as sinty_transfer_result_data
+extern c fn transferResultSize(handle u64) u64 as sinty_transfer_result_size
+extern c fn transferResultFree(handle u64) void as sinty_transfer_result_free
+
+/// The algorithm that encrypts secrets on the bus.
+fn TransferAlgorithm() String { "dh-ietf1024-sha256-aes128-cbc-pkcs7" }
+
+/// Two parts laid one after the other in memory that is wiped before it is freed.
+struct transferInput {
+    data *u8
+    size u64
+
+    fn drop(&self) void {
+        // SAFETY: the buffer is freed once, here.
+        unsafe { transferBufferFree(self.data, self.size) }
+    }
+}
+
+fn sizeOfBytes(data bytes.Bytes) u64 {
+    const size = data.Len() else { 0 }
+    size
+}
+
+fn newTransferInput(first bytes.Bytes, second bytes.Bytes) own transferInput {
+    const a = sizeOfBytes(first)
+    const b = sizeOfBytes(second)
+    // SAFETY: the buffer has room for both parts.
+    unsafe {
+        const data = transferBuffer(a + b)
+        match first.CopyToRaw(data, a) {
+            Ok: {}
+            Err(_): {}
+        }
+        match second.CopyToRaw(transferBufferAt(data, a), b) {
+            Ok: {}
+            Err(_): {}
+        }
+        return own transferInput { data = data size = a + b }
+    }
+}
+
+fn takeTransfer(handle u64) Option<own bytes.Bytes> {
+    if handle == 0 return .None
+    // SAFETY: the result lives until the free below, which wipes it.
+    unsafe {
+        const copied = bytes.CopyFromRaw(transferResultData(handle), transferResultSize(handle))
+        transferResultFree(handle)
+        match copied {
+            Ok(data): { return .Some(data) }
+            Err(_): { return .None }
+        }
+    }
+    .None
+}
+
+/// A secret as it travels: its parameters, empty in a plain session, and its value.
+struct SealedSecret {
+    Parameters own bytes.Bytes
+    Value own bytes.Bytes
+}
+
+/// One side of the exchange that makes the key of an encrypted session; clones are the same side.
+struct SecretTransfer {
+    handle u64
+
+    fn Clone(self) SecretTransfer {
+        // SAFETY: the handle is alive while this value holds a reference.
+        unsafe { return SecretTransfer { handle = transferCopy(self.handle) } }
+    }
+
+    /// The public key to send to the keyring.
+    fn PublicKey(self) Option<own bytes.Bytes> {
+        var made u64 = 0
+        // SAFETY: the handle is alive while this value holds a reference.
+        unsafe { made = transferPublic(self.handle) }
+        takeTransfer(made)
+    }
+
+    /// Derives the key from the public key of the keyring; false when that key is not valid.
+    fn Agree(self, peer bytes.Bytes) bool {
+        const input = newTransferInput(peer, bytes.FromText(""))
+        var done = false
+        // SAFETY: the handle and the input live across the call.
+        unsafe { done = transferAgree(self.handle, input.data, input.size) != 0 }
+        done
+    }
+
+    /// Encrypts a secret; None before a key is agreed.
+    fn Seal(self, plain bytes.Bytes) Option<SealedSecret> {
+        const input = newTransferInput(plain, bytes.FromText(""))
+        var made u64 = 0
+        // SAFETY: the handle and the input live across the call.
+        unsafe { made = transferSeal(self.handle, input.data, input.size) }
+        const whole = takeTransfer(made) else { return .None }
+        const parameters = whole.Slice(0, 16) else { return .None }
+        const value = whole.Slice(16, sizeOfBytes(whole)) else { return .None }
+        .Some(SealedSecret { Parameters = parameters Value = value })
+    }
+
+    /// Decrypts a secret; None when it was not made with the key of this session.
+    fn Open(self, parameters bytes.Bytes, value bytes.Bytes) Option<own bytes.Bytes> {
+        if sizeOfBytes(parameters) != 16 return .None
+        const input = newTransferInput(parameters, value)
+        var made u64 = 0
+        // SAFETY: the handle and the input live across the call.
+        unsafe { made = transferOpen(self.handle, input.data, input.size) }
+        takeTransfer(made)
+    }
+
+    fn drop(&self) void {
+        // SAFETY: the reference held by this value is released once; the last one wipes the keys.
+        unsafe { transferFree(self.handle) }
+    }
+}
+
+/// Starts an exchange with a fresh private key.
+fn NewSecretTransfer() Option<SecretTransfer> {
+    var handle u64 = 0
+    // SAFETY: the native side returns a fresh exchange or 0.
+    unsafe { handle = transferNew() }
+    if handle == 0 return .None
+    .Some(SecretTransfer { handle = handle })
+}
+
+@threadlocal
+var transfers col.Map<SecretTransfer> = col.NewMap<SecretTransfer>()
+
+@threadlocal
+var transfersEnd bool = false
+
+/// Has the keys of all sessions wiped before the program ends, since its end leaves the memory as it is.
+fn wipeBeforeEnd() void {
+    if transfersEnd.With(fn(asked bool) bool { asked }) return
+    transfersEnd.Edit(fn(&asked bool) void { asked = true })
+    sit.BeforeEnd(fn() void { ForgetSessions() })
+}
+
+/// The arguments of OpenSession that ask for an encrypted session, or for a plain one without an exchange.
+fn SessionRequest(transfer Option<SecretTransfer>) sinty.Variant {
+    match transfer {
+        Some(ours): {
+            match ours.PublicKey() {
+                Some(key): {
+                    return sinty.VariantTuple2(sinty.VariantText(TransferAlgorithm()), sinty.VariantBoxed(sinty.VariantByteString(key)))
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    sinty.VariantTuple2(sinty.VariantText("plain"), sinty.VariantBoxed(sinty.VariantText("")))
+}
+
+/// Tells whether the keyring refused an encrypted session because it knows only plain ones.
+fn RefusedTransfer(problem String) bool { text.Contains(problem, "org.freedesktop.DBus.Error.NotSupported") }
+
+/// Keeps the key of the session an answer to OpenSession opened and returns its path; None when the key is not valid.
+fn KeepSession(transfer Option<SecretTransfer>, answer sinty.Variant) Option<String> {
+    const path = answer.At(1).Text()
+    match transfer {
+        Some(ours): {
+            if !ours.Agree(sinty.VariantBytes(answer.At(0).Unboxed())) return .None
+            wipeBeforeEnd()
+            var kept Option<SecretTransfer> = .Some(ours.Clone())
+            transfers.Edit(fn(&table col.Map<SecretTransfer>) void capture(path, &kept) {
+                const moved = replace kept with .None
+                const transfer = moved else { return }
+                table.Set(path, $transfer)
+            })
+        }
+        None: {}
+    }
+    .Some(path)
+}
+
+/// Forgets the key of a session that ended.
+fn ForgetSession(path String) void {
+    transfers.Edit(fn(&table col.Map<SecretTransfer>) void capture(path) { discard table.Remove(path) })
+}
+
+/// Forgets the keys of all sessions; the last reference to a key wipes it.
+fn ForgetSessions() void {
+    transfers.Edit(fn(&table col.Map<SecretTransfer>) void { table = col.NewMap<SecretTransfer>() })
+}
+
+/// Packs a secret for the session at a path; None when it cannot be encrypted.
+fn SealSecret(session String, content bytes.Bytes, contentType String) Option<sinty.Variant> {
+    var secret = sinty.NewVariantBuilder("(oayays)")
+    secret.Add(sinty.VariantObjectPath(session))
+    var encrypted = false
+    var sealed Option<SealedSecret> = .None
+    transfers.With(fn(table col.Map<SecretTransfer>) void capture(session, content, &encrypted, &sealed) {
+        discard table.Visit(session, fn(transfer SecretTransfer) void capture(content, &encrypted, &sealed) {
+            encrypted = true
+            sealed = transfer.Seal(content)
+        })
+    })
+    match sealed {
+        Some(parts): {
+            secret.Add(sinty.VariantByteString(parts.Parameters))
+            secret.Add(sinty.VariantByteString(parts.Value))
+        }
+        None: {
+            if encrypted return .None
+            secret.Add(sinty.VariantByteString(bytes.FromText("")))
+            secret.Add(sinty.VariantByteString(content))
+        }
+    }
+    secret.Add(sinty.VariantText(contentType))
+    .Some(secret.End())
+}
+
+/// Reads a secret that came on the session at a path; None when it cannot be decrypted.
+fn OpenSecret(session String, secret sinty.Variant) Option<own bytes.Bytes> {
+    const value = sinty.VariantBytes(secret.At(2))
+    const parameters = sinty.VariantBytes(secret.At(1))
+    var encrypted = false
+    var plain Option<own bytes.Bytes> = .None
+    transfers.With(fn(table col.Map<SecretTransfer>) void capture(session, parameters, value, &encrypted, &plain) {
+        discard table.Visit(session, fn(transfer SecretTransfer) void capture(parameters, value, &encrypted, &plain) {
+            encrypted = true
+            plain = transfer.Open(parameters, value)
+        })
+    })
+    if encrypted return plain
+    .Some(value)
+}

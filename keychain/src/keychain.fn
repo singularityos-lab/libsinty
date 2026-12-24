@@ -91,10 +91,15 @@ fn call(
     $done fn(Option<sinty.Variant>, String) void
 ) void {
     const bus = sinty.SessionBus() else {
+        noteFailure("")
         done(.None, "No session bus")
         return
     }
-    bus.CallWith(serviceName(), path, iface, method, parameters, 0, 25000, $done)
+    bus.CallWith(serviceName(), path, iface, method, parameters, 0, 25000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            noteFailure(problem)
+            done(reply, problem)
+        })
 }
 
 fn attributesOf(key SecretKey) sinty.Variant {
@@ -206,25 +211,46 @@ fn takenPath(result Result<String, String>) Result<String, String> {
     }
 }
 
-/// Opens a session, runs work with its path and closes it when the work calls its closer.
-fn withSession($work fn(String) void, $failed fn(String) void) void {
-    call(servicePath(), serviceInterface(), "OpenSession",
-        sinty.VariantTuple2(sinty.VariantText("plain"), sinty.VariantBoxed(sinty.VariantText(""))),
-        fn(reply Option<sinty.Variant>, problem String) void capture($work, $failed) {
+/// Opens a session, encrypted when the keyring can, and runs work with its path; the work closes it.
+fn withSession($work fn(String) void, $failed fn(String) void) void { openSession(NewSecretTransfer(), $work, $failed) }
+
+fn openSession($transfer Option<SecretTransfer>, $work fn(String) void, $failed fn(String) void) void {
+    const encrypted = !transfer.IsNone()
+    var pendingWork Option<fn(String) void> = .Some($work)
+    var pendingFailed Option<fn(String) void> = .Some($failed)
+    call(servicePath(), serviceInterface(), "OpenSession", SessionRequest(transfer),
+        fn(reply Option<sinty.Variant>, problem String) void capture($transfer, encrypted, var $pendingWork, var $pendingFailed) {
+            const work = replace pendingWork with .None else { return }
+            const failed = replace pendingFailed with .None else { return }
             const answer = taken(reply) else {
+                if encrypted && RefusedTransfer(problem) {
+                    openSession(.None, $work, $failed)
+                    return
+                }
                 failed(sinty.StripRemoteError(problem))
                 return
             }
-            work(answer.At(1).Text())
+            const path = KeepSession(transfer, answer) else {
+                failed("Couldn't communicate with the secret storage")
+                return
+            }
+            work(path)
         })
 }
 
 fn closeSession(session String) void {
+    ForgetSession(session)
     call(session, "org.freedesktop.Secret.Session", "Close", sinty.VariantTuple0(),
         fn(reply Option<sinty.Variant>, problem String) void {
             discard reply
             discard problem
         })
+}
+
+/// Reads the text of a secret up to its first zero byte.
+fn secretText(session String, secret sinty.Variant) Result<String, String> {
+    const plain = OpenSecret(session, secret) else { return .Err("Received invalid secret from the secret storage") }
+    .Ok(sinty.VariantByteString(plain).ByteText())
 }
 
 /// Unlocks the objects, asking the user when needed.
@@ -275,12 +301,17 @@ fn readSecret(item String, $done fn(Result<Option<String>, String>) void) void {
         const opened = text.Copy(session)
         call(path, itemInterface(), "GetSecret", sinty.VariantTuple1(sinty.VariantObjectPath(session)),
             fn(reply Option<sinty.Variant>, problem String) void capture($opened, slot) {
-                closeSession(opened)
                 const answer = taken(reply) else {
+                    closeSession(opened)
                     answerReply(slot, .Err(sinty.StripRemoteError(problem)))
                     return
                 }
-                answerReply(slot, .Ok(.Some(answer.At(0).At(2).ByteText())))
+                const read = secretText(opened, answer.At(0))
+                closeSession(opened)
+                match read {
+                    Ok(secret): answerReply(slot, .Ok(.Some(text.Copy(secret))))
+                    Err(failure): answerReply(slot, .Err(text.Copy(failure)))
+                }
             })
     }, fn(problem String) void capture(slot) { answerReply(slot, .Err(text.Copy(problem))) })
 }
@@ -465,15 +496,6 @@ fn SaveSecret(key SecretKey, label String, secret String, $done fn(Result<void, 
     })
 }
 
-fn packedSecret(session String, content String) sinty.Variant {
-    var packed = sinty.NewVariantBuilder("(oayays)")
-    packed.Add(sinty.VariantObjectPath(session))
-    packed.Add(sinty.VariantByteString(bytes.FromText("")))
-    packed.Add(sinty.VariantByteString(bytes.FromText(content)))
-    packed.Add(sinty.VariantText("text/plain"))
-    packed.End()
-}
-
 fn createItem(collection String, attributes sinty.Variant, label String, secret String, slot u64) void {
     const target = text.Copy(collection)
     const saved = attributes.Copy()
@@ -484,8 +506,13 @@ fn createItem(collection String, attributes sinty.Variant, label String, secret 
         properties.AddEntry("org.freedesktop.Secret.Item.Label", sinty.VariantText(name))
         properties.AddEntry("org.freedesktop.Secret.Item.Attributes", saved)
         const opened = text.Copy(session)
+        const packed = SealSecret(session, bytes.FromText(content), "text/plain") else {
+            closeSession(opened)
+            answerReply(slot, .Err("Couldn't communicate with the secret storage"))
+            return
+        }
         call(target, collectionInterface(), "CreateItem",
-            sinty.VariantTuple3(properties.End(), packedSecret(session, content), sinty.VariantBool(true)),
+            sinty.VariantTuple3(properties.End(), packed, sinty.VariantBool(true)),
             fn(reply Option<sinty.Variant>, problem String) void capture($opened, slot) {
                 closeSession(opened)
                 const answer = taken(reply) else {
