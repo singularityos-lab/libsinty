@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,4 +67,18 @@ int32_t sinty_module_close(uint64_t handle, char **error) {
         return -1;
     }
     return 0;
+}
+
+typedef struct {
+    const char *data;
+    size_t length;
+    uint8_t owned;
+} sinty_module_text;
+
+sinty_module_text sinty_module_make(uint64_t entry) {
+    return ((sinty_module_text (*)(void))(uintptr_t)entry)();
+}
+
+sinty_module_text sinty_module_answer(uint64_t entry, const char *first, const char *second, const char *third) {
+    return ((sinty_module_text (*)(const char *, const char *, const char *))(uintptr_t)entry)(first, second, third);
 }
