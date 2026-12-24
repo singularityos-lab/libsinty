@@ -849,7 +849,7 @@ uint64_t sinty_streams_open_file(const fdn_string *path, int32_t how, int32_t *c
         fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     } else if (how == 2) {
         fd = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-    } else if (how == 3) {
+    } else if (how == 3 || how == 5) {
         char *real = realpath(name, NULL);
         if (real != NULL) {
             free(name);
@@ -867,7 +867,7 @@ uint64_t sinty_streams_open_file(const fdn_string *path, int32_t how, int32_t *c
             if (fd >= 0) {
                 mode_t mask = umask(0);
                 umask(mask);
-                fchmod(fd, known ? about.st_mode & 07777 : 0666 & ~mask);
+                fchmod(fd, known ? about.st_mode & 07777 : (how == 5 ? 0600 : 0666) & ~mask);
             } else {
                 int saved = errno;
                 free(temporary);
