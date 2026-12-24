@@ -9,6 +9,9 @@ import texts
 
 fn remoteMenuSectionLimit() i32 { 1000 }
 
+/// The groups one application can have: a menu that contains itself opens new ones without end.
+fn remoteMenuGroupLimit() i32 { 256 }
+
 struct remoteMenuState {
     groups col.Map<bool>
     models col.Map<sit.Menu>
@@ -42,8 +45,73 @@ fn remoteMenuModel(key String, group u32, id u32) sit.Menu {
             result = .Some(model)
         })
     })
-    const model = result else { panic("remote menu record missing") }
+    const model = result else { return sit.NewMenu() }
     model
+}
+
+struct remotePeer {
+    subscriptions col.Vec<u32>
+}
+
+@threadlocal
+var remotePeers col.Map<remotePeer> = col.NewMap<remotePeer>()
+
+fn remotePeerKey(bus Bus, name String) String { texts.FormatUnsigned(bus.Connection.id, 10) + "\n" + name + "\n" }
+
+/// Ties a subscription to the application it listens to: its menus, its
+/// actions and the subscriptions go away with it.
+fn followRemotePeer(bus Bus, name String, subscription u32) void {
+    if !text.StartsWith(name, ":") return
+    const key = remotePeerKey(bus, name)
+    const known = remotePeers.Edit(fn(&peers col.Map<remotePeer>) bool capture(key, subscription) {
+        peers.Edit(key, fn(&held remotePeer) void capture(subscription) { held.subscriptions.Push(subscription) })
+    })
+    if known return
+    const peer = text.Copy(key)
+    const watch = bus.WatchName(name, fn(present bool) void capture(bus, $peer) {
+        if !present { forgetRemotePeer(bus, peer) }
+    })
+    remotePeers.Edit(fn(&peers col.Map<remotePeer>) void capture(key, subscription, watch) {
+        var held = col.NewVec<u32>()
+        held.Push(subscription)
+        held.Push(watch)
+        peers.Set(key, remotePeer { subscriptions = $held })
+    })
+}
+
+fn keysStarting<V>(entries col.Map<V>, prefix String) texts.List {
+    var found = texts.NewList()
+    entries.Each(fn(key String, value V) void capture(prefix, &found) {
+        discard value
+        if text.StartsWith(key, prefix) { found.Append(text.Copy(key)) }
+    })
+    found
+}
+
+fn forgetRemotePeer(bus Bus, peer String) void {
+    const dropped = remotePeers.Edit(fn(&peers col.Map<remotePeer>) Option<remotePeer> capture(peer) {
+        peers.Remove(peer)
+    }) else { return }
+    dropped.subscriptions.Each(fn(index i32, subscription u32) void capture(bus) {
+        discard index
+        bus.Unsubscribe(subscription)
+    })
+    remoteMenus.Edit(fn(&menus col.Map<remoteMenuState>) void capture(peer) {
+        const keys = keysStarting<remoteMenuState>(menus, peer)
+        var index = 0
+        while index < keys.Len() {
+            discard menus.Remove(keys.At(index))
+            index += 1
+        }
+    })
+    remoteActions.Edit(fn(&groups col.Map<sit.ActionGroup>) void capture(peer) {
+        const keys = keysStarting<sit.ActionGroup>(groups, peer)
+        var index = 0
+        while index < keys.Len() {
+            discard groups.Remove(keys.At(index))
+            index += 1
+        }
+    })
 }
 
 fn finishRemoteMenuStart(key String, groupKey String, online bool) void {
@@ -63,7 +131,7 @@ fn remoteMenuStart(bus Bus, name String, path String, key String, group u32) voi
     var needed = false
     remoteMenus.Edit(fn(&menus col.Map<remoteMenuState>) void capture(key, groupKey, &needed) {
         discard menus.Edit(key, fn(&state remoteMenuState) void capture(groupKey, &needed) {
-            if state.groups.Has(groupKey) return
+            if state.groups.Has(groupKey) || state.groups.Len() >= remoteMenuGroupLimit() return
             state.groups.Set(groupKey, false)
             needed = true
         })
@@ -172,11 +240,11 @@ fn attachRemoteMenu(bus Bus, name String, path String) Option<sit.MenuModel> {
         const target = text.Copy(name)
         const object = text.Copy(path)
         const cache = text.Copy(key)
-        discard bus.Subscribe(name, "org.gtk.Menus", "Changed", path, "",
+        followRemotePeer(bus, name, bus.Subscribe(name, "org.gtk.Menus", "Changed", path, "",
             fn(origin String, arguments Variant) void capture(bus, $target, $object, $cache) {
                 discard origin
                 remoteMenuChanges(bus, target, object, cache, arguments)
-            })
+            }))
     }
     remoteMenuStart(bus, name, path, key, 0)
     .Some(root.AsModel())
@@ -284,11 +352,11 @@ fn attachRemoteActions(bus Bus, name String, path String) Option<sit.ActionGroup
     if created {
         const target = text.Copy(name)
         const object = text.Copy(path)
-        discard bus.Subscribe(name, "org.gtk.Actions", "Changed", path, "",
+        followRemotePeer(bus, name, bus.Subscribe(name, "org.gtk.Actions", "Changed", path, "",
             fn(origin String, arguments Variant) void capture(bus, $target, $object, group) {
                 discard origin
                 remoteActionChanges(bus, target, object, group, arguments)
-            })
+            }))
         const catalogTarget = text.Copy(name)
         const catalogPath = text.Copy(path)
         bus.Call(name, path, "org.gtk.Actions", "DescribeAll", VariantTuple0(), -1,
