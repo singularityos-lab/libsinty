@@ -155,6 +155,22 @@ uint64_t sinty_values_read_file(const fdn_string *path, fdn_string *fault)
     return handle;
 }
 
+static _Bool write_data(int file, uint64_t handle)
+{
+    const uint8_t *data = sinty_values_buffer_data(handle);
+    uint64_t left = sinty_values_buffer_length(handle);
+    while (left > 0) {
+        ssize_t put = write(file, data, left);
+        if (put < 0 && errno == EINTR)
+            continue;
+        if (put <= 0)
+            return 0;
+        data += put;
+        left -= (uint64_t)put;
+    }
+    return 1;
+}
+
 static _Bool write_whole(const fdn_string *path, uint64_t handle, _Bool secret, fdn_string *fault)
 {
     char *name = path_of(path), *draft = NULL, *target = name ? realpath(name, NULL) : NULL;
@@ -162,20 +178,7 @@ static _Bool write_whole(const fdn_string *path, uint64_t handle, _Bool secret, 
     struct stat info;
     int known = goal && stat(goal, &info) == 0;
     int file = goal && asprintf(&draft, "%s.XXXXXX", goal) >= 0 ? mkostemp(draft, O_CLOEXEC) : -1;
-    _Bool good = file >= 0;
-    const uint8_t *data = sinty_values_buffer_data(handle);
-    uint64_t left = sinty_values_buffer_length(handle);
-    while (good && left > 0) {
-        ssize_t put = write(file, data, left);
-        if (put < 0 && errno == EINTR)
-            continue;
-        if (put <= 0)
-            good = 0;
-        else {
-            data += put;
-            left -= (uint64_t)put;
-        }
-    }
+    _Bool good = file >= 0 && write_data(file, handle);
     if (good) {
         mode_t mask = umask(0);
         umask(mask);
@@ -203,6 +206,70 @@ static _Bool write_whole(const fdn_string *path, uint64_t handle, _Bool secret, 
 _Bool sinty_values_write_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
 {
     return write_whole(path, handle, 0, fault);
+}
+
+static _Bool only_the_place_refuses(int error)
+{
+    return error == EACCES || error == EPERM || error == EROFS || error == EBUSY || error == EXDEV || error == ENAMETOOLONG;
+}
+
+static int replace_beside(const char *goal, const struct stat *info, uint64_t handle)
+{
+    char *draft = NULL;
+    int file = asprintf(&draft, "%s.XXXXXX", goal) >= 0 ? mkostemp(draft, O_CLOEXEC) : -1;
+    if (file < 0) {
+        int error = errno;
+        free(draft);
+        return error;
+    }
+    struct stat made;
+    int error = fstat(file, &made) == 0 ? 0 : errno;
+    if (!error && (made.st_uid != info->st_uid || made.st_gid != info->st_gid) && fchown(file, info->st_uid, info->st_gid) != 0)
+        error = errno;
+    if (!error && (fchmod(file, info->st_mode & 07777) != 0 || !write_data(file, handle) || fsync(file) != 0))
+        error = errno ? errno : EIO;
+    close(file);
+    if (!error && rename(draft, goal) != 0)
+        error = errno;
+    if (error)
+        unlink(draft);
+    free(draft);
+    return error;
+}
+
+static int replace_in_place(int file, uint64_t handle)
+{
+    if (ftruncate(file, 0) == 0 && write_data(file, handle) && fsync(file) == 0)
+        return 0;
+    return errno ? errno : EIO;
+}
+
+_Bool sinty_values_replace_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
+{
+    char *name = path_of(path), *target = name ? realpath(name, NULL) : NULL;
+    if (!target) {
+        free(name);
+        return write_whole(path, handle, 0, fault);
+    }
+    struct stat info;
+    int file = open(target, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    int error = file >= 0 && fstat(file, &info) == 0 ? 0 : errno;
+    if (!error && !S_ISREG(info.st_mode))
+        error = EINVAL;
+    if (!error) {
+        error = info.st_nlink > 1 ? EPERM : replace_beside(target, &info, handle);
+        if (only_the_place_refuses(error))
+            error = replace_in_place(file, handle);
+    }
+    if (file >= 0)
+        close(file);
+    if (error) {
+        const char *text = strerror(error);
+        sinty_values_give(fault, text, strlen(text));
+    }
+    free(target);
+    free(name);
+    return !error;
 }
 
 _Bool sinty_values_write_private_file(const fdn_string *path, uint64_t handle, fdn_string *fault)
