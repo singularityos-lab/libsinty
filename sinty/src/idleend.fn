@@ -1,0 +1,127 @@
+package sinty
+
+import sit
+
+fn usualIdleMs() u32 { 10000 }
+
+@threadlocal
+var serviceIdleTime u32 = 10000
+
+fn serviceIdleMs() u32 { serviceIdleTime.With(fn(value u32) u32 { value }) }
+
+/// Changes how long a process started for a service call waits without a window or a hold before it ends. Call it
+/// before the application runs; without it the wait is 10000 milliseconds, and zero keeps the process until it quits.
+fn SetServiceIdle(milliseconds u32) void { serviceIdleTime.Edit(fn(&value u32) void capture(milliseconds) { value = milliseconds }) }
+
+struct idleEnd {
+    application Option<sit.Application>
+    emitter Option<Emitter>
+    served bool
+    chosen bool
+    period u32
+    timer u32
+    expired bool
+}
+
+@threadlocal
+var idleEnds idleEnd = idleEnd {
+    application = .None
+    emitter = .None
+    served = false
+    chosen = false
+    period = 0
+    timer = 0
+    expired = false
+}
+
+/// Starts to watch for the time an application has neither windows nor holds. RunApplication keeps one hold itself.
+fn beginIdleEnd(native sit.Application, emitter Emitter, served bool) void {
+    stopIdleTimer()
+    idleEnds.Edit(fn(&state idleEnd) void capture(native, emitter, served) {
+        state.application = .Some(native)
+        state.emitter = .Some(emitter)
+        state.served = served
+        state.expired = false
+        if served && !state.chosen { state.period = serviceIdleMs() }
+    })
+}
+
+/// Forgets the application once it ended.
+fn finishIdleEnd() void {
+    stopIdleTimer()
+    idleEnds.Edit(fn(&state idleEnd) void {
+        state.application = .None
+        state.emitter = .None
+        state.served = false
+        state.chosen = false
+        state.period = 0
+        state.expired = false
+    })
+}
+
+/// Sets how long the application stays without windows and holds, in milliseconds.
+fn setIdleTimeout(milliseconds u32) void {
+    idleEnds.Edit(fn(&state idleEnd) void capture(milliseconds) {
+        state.chosen = true
+        state.period = milliseconds
+    })
+    restartIdleEnd()
+}
+
+/// Makes the application stay at least this long after a call, unless it is a service that never ends.
+fn raiseIdleTimeout(milliseconds u32) void {
+    const short = idleEnds.With(fn(state idleEnd) bool capture(milliseconds) {
+        state.period < milliseconds && !(state.served && state.chosen && state.period == 0)
+    })
+    if short { setIdleTimeout(milliseconds) }
+}
+
+/// Tells whether the timer, not the last window, ends the application.
+fn endsByTimer() bool {
+    idleEnds.With(fn(state idleEnd) bool { state.served || state.period > 0 })
+}
+
+fn stopIdleTimer() void {
+    const timer = idleEnds.Edit(fn(&state idleEnd) u32 {
+        const running = state.timer
+        state.timer = 0
+        running
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
+}
+
+/// Gives the application its whole time again, as a new activation does.
+fn restartIdleEnd() void {
+    stopIdleTimer()
+    settleIdleEnd()
+}
+
+/// Starts the timer when the last window or hold went and stops it when one came; the main loops call it before they wait.
+fn settleIdleEnd() void {
+    const native = idleEnds.With(fn(state idleEnd) Option<sit.Application> { state.application }) else { return }
+    if native.UseCount() > 1 {
+        stopIdleTimer()
+        return
+    }
+    const wait = idleEnds.With(fn(state idleEnd) u32 {
+        if state.timer != 0 || state.expired return 0
+        state.period
+    })
+    if wait == 0 return
+    const timer = sit.AddTimeout(0, wait, fn() bool capture(native) { idleTimePassed(native) })
+    idleEnds.Edit(fn(&state idleEnd) void capture(timer) { state.timer = timer })
+}
+
+/// Ends the application unless it is in use again or still starts; true waits once more.
+fn idleTimePassed(native sit.Application) bool {
+    if bootState(native) == "running" return true
+    const used = native.UseCount() > 1
+    const waiting = idleEnds.Edit(fn(&state idleEnd) Option<Emitter> capture(used) {
+        state.timer = 0
+        if used return .None
+        state.expired = true
+        state.emitter
+    }) else { return false }
+    discard editEventQueue(waiting.queue, fn(&state eventQueueState) void { state.stopped = true })
+    false
+}
