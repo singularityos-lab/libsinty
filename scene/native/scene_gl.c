@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "scene_gl.h"
 
 #include <epoxy/gl.h>
@@ -635,6 +636,7 @@ void sg_render_mesh_visible (SgRender *r, int id, int visible) {
 }
 
 int sg_render_texture (SgRender *r, const unsigned char *rgba, int w, int h) {
+    (void) r;
     GLuint t;
     glGenTextures (1, &t);
     glBindTexture (GL_TEXTURE_2D, t);
@@ -648,6 +650,7 @@ int sg_render_texture (SgRender *r, const unsigned char *rgba, int w, int h) {
 }
 
 void sg_render_texture_free (SgRender *r, int tex) {
+    (void) r;
     GLuint t = (GLuint) tex;
     if (t) glDeleteTextures (1, &t);
 }
