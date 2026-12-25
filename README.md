@@ -45,24 +45,50 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.print` | `print` | Printing over IPP: printers, options, media sizes and jobs |
 | `sinty.markup` | `markup` | Image markup editor: shapes, text, redaction and crop |
 | `sinty.media` | `media` | Audio and video playback through GStreamer, with a player view |
+| `sinty.accountweb` | `accountweb` | Web requests signed with an online account, WebDAV and uploads |
+| `sinty.assets` | `assets` | The shared library of brand colors, styles and pictures used by the creative apps |
+| `sinty.cells` | `cells` | Shared mutable values, lists, maps, signals and texts |
+| `sinty.chartdoc` | `chartdoc` | Charts as document elements, with their files and painter |
+| `sinty.iride.native` | `iride` | Layered Iride icons read through the Iride library |
+| `sinty.jsondoc` | `jsondoc` | JSON documents, objects and arrays as shared handles |
+| `sinty.keyframes` | `keyframes` | Values animated by keyframes |
+| `sinty.led` | `led` | LED matrices: devices, fonts and scenes |
+| `sinty.mathobjects` | `mathobjects` | Equations as document objects, with autocorrection and a gallery |
+| `sinty.mediasources` | `mediasources` | Media sources, linked accounts and lyrics |
+| `sinty.messaging` | `messaging` | Conversations, channels and the providers behind them |
+| `sinty.network` | `network` | Network connections, their profiles and Wi-Fi credentials |
+| `sinty.parental` | `parental` | Screen time limits, usage and their storage |
+| `sinty.platform` | `platform` | Files, folders, dates, checksums and environment |
+| `sinty.rasters` | `rasters` | Raster pictures: buffers, blending, filters and color profiles |
+| `sinty.remote` | `remote` | Windows of guest machines: display, input and packages |
+| `sinty.remotedesktop` | `remotedesktop` | Remote desktop sessions over RFB |
+| `sinty.samples` | `samples` | Native-backed vectors of samples |
+| `sinty.scene` | `scene` | 3D scenes and the view that draws them |
+| `sinty.shapes` | `shapes` | Vector paths, boolean operations and offsets |
+| `sinty.sharinghost` | `sharinghost` | Screen and media sharing over HTTP |
+| `sinty.shellplugins` | `shellplugins` | Plugins of the shell: dock, quick settings and settings pages |
+| `sinty.sounds` | `sounds` | Audio signal processing and loudness |
+| `sinty.terminal` | `terminal` | A terminal view with its session |
+| `sinty.typeset` | `typeset` | Text layout in lines and paragraphs |
+| `sinty.values` | `values` | Byte buffers, value lists and conversions |
+| `sinty.wayland` | `wayland` | Wayland protocols of the desktop: layers, blur, clipboard, input methods and outputs |
+| `sinty.webview` | `webview` | A web page view with its extensions, dialogs and developer tools |
+| `sinty.xmldoc` | `xmldoc` | XML documents as shared handles, with editing and XPath |
+| `sinty.zip` | `zip` | ZIP archives, read and written |
 
-The style sheets come from [libsingularity](https://github.com/singularityos-lab/libsingularity), where they also build the GTK theme: the `sinty.style` package lives next to them in `src/`.
+The style sheets come from [libsingularity](https://github.com/singularityos-lab/libsingularity), where the `sinty.style` package lives in `src/`.
 
-## Layout
+## Using a package
 
-Packages resolve their siblings by path. Check out the repositories side by side:
+The packages are published in the [Foundation registry](https://lang.foundation/packages.html):
 
-```plain
-libsinty/
-libsingularity/
-sit/            (branch foundation)
+```text
+dependency sinty ^0.2.0 registry foundation
 ```
 
-## Building
-
 ```bash
-foundation check .
-foundation test sinty
+foundation package update .
+foundation build .
 ```
 
 ## License
