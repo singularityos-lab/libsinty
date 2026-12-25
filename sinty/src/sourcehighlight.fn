@@ -11,6 +11,14 @@ import texts
 @threadlocal
 var highlightEngines col.Map<hlEngine> = col.NewMap<hlEngine>()
 
+/// The buffers that wait for highlighting. One of them works in each turn of the
+/// main loop, so many open documents cost no more than one.
+@threadlocal
+var highlightQueue texts.List = texts.NewList()
+
+@threadlocal
+var highlightRunning bool = false
+
 fn highlightKey(buffer sit.TextBuffer) String {
     format.U64(buffer.Identity())
 }
@@ -22,12 +30,56 @@ fn editHighlight(buffer sit.TextBuffer, change fn(&hlEngine) void) void {
     })
 }
 
+fn highlightTurn() bool {
+    const key = highlightQueue.With(fn(queue texts.List) String {
+        if queue.Len() == 0 return ""
+        queue.At(0)
+    })
+    if key == "" {
+        highlightRunning.Edit(fn(&running bool) void { running = false })
+        return false
+    }
+    var more = false
+    highlightEngines.Edit(fn(&engines col.Map<hlEngine>) void capture(key, &more) {
+        discard engines.Edit(key, fn(&engine hlEngine) void capture(&more) { more = engine.turn() })
+    })
+    if !more { highlightDrop(key) }
+    true
+}
+
+fn highlightDrop(key String) void {
+    highlightQueue.Edit(fn(&queue texts.List) void capture(key) { queue = queue.Without(key) })
+}
+
+fn highlightWait(key String) void {
+    highlightQueue.Edit(fn(&queue texts.List) void capture(key) {
+        if !queue.Contains(key) { queue.Append(text.Copy(key)) }
+    })
+    const running = highlightRunning.Edit(fn(&running bool) bool { replace running with true })
+    if running return
+    discard sit.AddIdle(hlIdlePriority(), fn() bool { highlightTurn() })
+}
+
+/// Highlights a buffer before the others that wait.
+fn highlightFirst(buffer sit.TextBuffer) void {
+    const key = highlightKey(buffer)
+    highlightQueue.Edit(fn(&queue texts.List) void capture(key) {
+        if !queue.Contains(key) return
+        queue = queue.Without(key).WithAt(0, text.Copy(key))
+    })
+}
+
 fn hlTagPrefix() String {
     "sinty-hl:"
 }
 
-fn hlLinesPerTick() i32 {
-    400
+fn hlLinesPerStep() i32 {
+    16
+}
+
+/// How long one turn of the main loop may highlight, in microseconds.
+fn hlTurnMicros() i64 {
+    4000
 }
 
 fn hlIdlePriority() i32 {
@@ -104,7 +156,7 @@ struct hlEngine {
     hasScheme bool
     language String
     schemeName String
-    source u32
+    unloaded bool
     buffer sit.TextBuffer
     states num.Numbers
     dirtyFrom i32
@@ -140,7 +192,7 @@ struct hlEngine {
     off bool
 
     fn active(self) bool {
-        !self.off && self.model.Main >= 0 && self.hasScheme
+        !self.off && self.hasScheme && (self.unloaded || self.model.Main >= 0)
     }
 
     fn lineCount(self) i32 {
@@ -582,24 +634,24 @@ struct hlEngine {
         }
         self.clearTags(buffer, first, last)
         var index = 0
+        var placed = -1
+        var base = 0
         while index < self.runLine.Len() {
             const line = num.Int(self.runLine.At(index))
-            const start = sit.TextBufferIterAtLineOffset(buffer, line, num.Int(self.runFrom.At(index)))
-            const stop = sit.TextBufferIterAtLineOffset(buffer, line, num.Int(self.runTo.At(index)))
+            if line != placed {
+                placed = line
+                match sit.TextBufferIterAtLine(buffer, line) {
+                    Some(at): { base = sit.TextIterOffset(at) }
+                    None: { base = -1 }
+                }
+            }
+            const start = sit.TextBufferIterAtOffset(buffer, base + num.Int(self.runFrom.At(index)))
+            const stop = sit.TextBufferIterAtOffset(buffer, base + num.Int(self.runTo.At(index)))
             const tag = self.tagFor(table, num.Int(self.runStyle.At(index)))
             index += 1
+            if base < 0 continue
             match tag {
-                Some(found): {
-                    match start {
-                        Some(a): {
-                            match stop {
-                                Some(b): { sit.TextBufferApplyTag(buffer, found, a, b) }
-                                None: {}
-                            }
-                        }
-                        None: {}
-                    }
-                }
+                Some(found): { sit.TextBufferApplyTag(buffer, found, start, stop) }
                 None: {}
             }
         }
@@ -667,6 +719,19 @@ struct hlEngine {
         true
     }
 
+    /// Works for one turn of the main loop and returns whether stale lines remain.
+    fn turn(&self) bool {
+        if self.unloaded {
+            self.load()
+            return self.active()
+        }
+        const until = monotonicMicros() + hlTurnMicros()
+        while self.work(hlLinesPerStep()) {
+            if monotonicMicros() >= until return true
+        }
+        false
+    }
+
     fn edited(&self) void {
         const count = self.lineCount()
         const known = self.states.Len()
@@ -706,27 +771,20 @@ struct hlEngine {
         self.pendingLine = -1
     }
 
-    fn schedule(&self) void {
-        if !self.active() || self.source != 0 return
-        const buffer = self.buffer
-        self.source = sit.AddIdle(hlIdlePriority(), fn() bool capture(buffer) {
-            var more = false
-            editHighlight(buffer, fn(&engine hlEngine) void capture(&more) {
-                more = engine.work(hlLinesPerTick())
-                if !more { engine.source = 0 }
-            })
-            more
-        })
+    fn schedule(self) void {
+        if self.active() { highlightWait(highlightKey(self.buffer)) }
     }
 
     fn setLanguage(&self, id String) void {
         self.clearAll()
         self.language = text.Copy(id)
-        if id == "" {
-            self.model = hlNewModel()
-            return
-        }
-        self.model = hlLoadModel(SourceLanguages(), id)
+        self.model = hlNewModel()
+        self.unloaded = id != ""
+    }
+
+    fn load(&self) void {
+        self.unloaded = false
+        self.model = hlLoadModel(SourceLanguages(), self.language)
         self.dollar = self.model.compile("$")
         self.resetEngineState()
     }
@@ -767,7 +825,7 @@ fn hlNewEngine(buffer sit.TextBuffer) hlEngine {
         hasScheme = false
         language = ""
         schemeName = ""
-        source = 0
+        unloaded = false
         buffer = buffer
         states = num.NewNumbers()
         dirtyFrom = 0
@@ -943,7 +1001,8 @@ fn hlEnsureEngine(buffer sit.TextBuffer) void {
         const removed = highlightEngines.Edit(fn(&engines col.Map<hlEngine>) Option<hlEngine> capture(key) {
             engines.Remove(key)
         }) else { return }
-        if removed.source != 0 { discard sit.RemoveSource(removed.source) }
+        discard removed
+        highlightDrop(key)
     })
 }
 
