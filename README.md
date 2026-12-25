@@ -64,6 +64,7 @@ One workspace, one library package per area. An app depends only on the packages
 | `sinty.remotedesktop` | `remotedesktop` | Remote desktop sessions over RFB |
 | `sinty.samples` | `samples` | Native-backed vectors of samples |
 | `sinty.scene` | `scene` | 3D scenes and the view that draws them |
+| `sinty.scan` | `scan` | Text read by position, for parsers |
 | `sinty.shapes` | `shapes` | Vector paths, boolean operations and offsets |
 | `sinty.sharinghost` | `sharinghost` | Screen and media sharing over HTTP |
 | `sinty.shellplugins` | `shellplugins` | Plugins of the shell: dock, quick settings and settings pages |
