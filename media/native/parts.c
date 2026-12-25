@@ -12,14 +12,14 @@ typedef struct list_node {
     struct list_node *prev;
 } list_node;
 
-static void *core_symbol(const char *name) {
+static uintptr_t core_symbol(const char *name) {
     static void *library;
     void *open = __atomic_load_n(&library, __ATOMIC_ACQUIRE);
     if (open == NULL) {
         open = dlopen("libgstreamer-1.0.so.0", RTLD_NOW | RTLD_GLOBAL);
         __atomic_store_n(&library, open, __ATOMIC_RELEASE);
     }
-    return open == NULL ? NULL : dlsym(open, name);
+    return open == NULL ? 0 : (uintptr_t)dlsym(open, name);
 }
 
 /* The elements directly inside a bin, each with a reference; -1 when the element is no bin. */

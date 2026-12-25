@@ -9,7 +9,7 @@ typedef void (*web_pin_done)(void *, const char *);
 typedef void (*web_choice_done)(void *, int);
 
 typedef struct {
-    void *done;
+    uintptr_t done;
     void *data;
 } web_answer;
 
@@ -19,7 +19,7 @@ WEB_EXPORT void fotone_authenticator_end(void *view, int status);
 WEB_EXPORT void fotone_authenticator_pin(void *view, uint64_t retries, int fresh, uint64_t minimum, web_pin_done done, void *data);
 WEB_EXPORT void fotone_authenticator_select(void *view, char **names, size_t count, web_choice_done done, void *data);
 
-static web_answer *keep(void *done, void *data) {
+static web_answer *keep(uintptr_t done, void *data) {
     web_answer *answer = web.g_malloc(sizeof *answer);
     answer->done = done;
     answer->data = data;
@@ -30,7 +30,7 @@ void fotone_authenticator_begin(void *view, const char *site, int registration, 
     web_detail detail = { .text = { NULL } };
     web_page *page = web_page_of(view);
     if (page == NULL) return;
-    web_answer *answer = keep((void *) cancel, data);
+    web_answer *answer = keep((uintptr_t) cancel, data);
     detail.text[0] = site;
     detail.number[0] = registration;
     detail.object[0] = answer;
@@ -55,7 +55,7 @@ void fotone_authenticator_pin(void *view, uint64_t retries, int fresh, uint64_t 
     web_detail detail = { .text = { NULL } };
     web_page *page = web_page_of(view);
     if (page != NULL) {
-        web_answer *answer = keep((void *) done, data);
+        web_answer *answer = keep((uintptr_t) done, data);
         detail.number[0] = (double) retries;
         detail.number[1] = fresh;
         detail.number[2] = (double) minimum;
@@ -70,7 +70,7 @@ void fotone_authenticator_select(void *view, char **names, size_t count, web_cho
     web_detail detail = { .text = { NULL } };
     web_page *page = web_page_of(view);
     if (page != NULL) {
-        web_answer *answer = keep((void *) done, data);
+        web_answer *answer = keep((uintptr_t) done, data);
         void *joined = web.g_string_new(NULL);
         for (size_t i = 0; i < count; i++) {
             if (i > 0) web.g_string_append_len(joined, "\x1f", 1);

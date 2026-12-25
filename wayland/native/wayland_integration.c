@@ -1747,8 +1747,12 @@ void singularity_wayland_finish_output_config(void) {
 int singularity_wayland_get_window_geometry(void* toplevel_handle,
         int* x, int* y, int* w, int* h, int* maximized, int* fullscreen,
         char** connector) {
-    if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0;
-    if (maximized) *maximized = 0; if (fullscreen) *fullscreen = 0;
+    if (x) *x = 0;
+    if (y) *y = 0;
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (maximized) *maximized = 0;
+    if (fullscreen) *fullscreen = 0;
     if (connector) *connector = NULL;
     if (!ctx.tiling_manager || !ctx.display) return 0;
     if (!ctx.valid_handles || !sinty_ptrmap_has(ctx.valid_handles, toplevel_handle)) return 0;
@@ -1762,7 +1766,10 @@ int singularity_wayland_get_window_geometry(void* toplevel_handle,
 
     e = sinty_ptrmap_get(geometry_map, toplevel);
     if (!e || !e->got) return 0;
-    if (x) *x = e->x; if (y) *y = e->y; if (w) *w = e->w; if (h) *h = e->h;
+    if (x) *x = e->x;
+    if (y) *y = e->y;
+    if (w) *w = e->w;
+    if (h) *h = e->h;
     if (maximized) *maximized = e->maximized;
     if (fullscreen) *fullscreen = e->fullscreen;
     if (connector) *connector = sinty_wayland_strdup(e->connector);

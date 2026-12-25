@@ -119,7 +119,7 @@ static void enter(fiber *target) {
     }
 }
 
-int32_t sinty_fiber_start(void *call, void *data, void *destroy) {
+int32_t sinty_fiber_start(void (*call)(void *), void *data, void (*destroy)(void *)) {
     fiber *made = calloc(1, sizeof *made);
     if (made == NULL) {
         return -1;
@@ -133,9 +133,9 @@ int32_t sinty_fiber_start(void *call, void *data, void *destroy) {
         return -1;
     }
     atomic_init(&made->holders, 1);
-    made->call = (void (*)(void *))call;
+    made->call = call;
     made->data = data;
-    made->destroy = (void (*)(void *))destroy;
+    made->destroy = destroy;
     made->context.uc_stack.ss_sp = made->stack;
     made->context.uc_stack.ss_size = STACK_SIZE;
     made->context.uc_link = NULL;

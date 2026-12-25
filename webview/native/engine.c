@@ -34,7 +34,7 @@ int web_load(void) {
         return 0;
     }
 #define WEB_FN(ret, name, args)                              \
-    web.name = (ret (*) args) dlsym(library, #name);         \
+    web.name = (ret (*) args) (uintptr_t) dlsym(library, #name);         \
     if (web.name == NULL) {                                  \
         fail(#name);                                         \
         return 0;                                            \
