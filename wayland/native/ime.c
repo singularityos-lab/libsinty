@@ -212,9 +212,9 @@ static void update_grab(void) {
         keyboard_grab = zwp_input_method_v2_grab_keyboard(input_method);
         zwp_input_method_keyboard_grab_v2_add_listener(keyboard_grab, &grab_listener, NULL);
     } else if (!grab && keyboard_grab != NULL) {
-        release_forwarded_keys();
         zwp_input_method_keyboard_grab_v2_release(keyboard_grab);
         keyboard_grab = NULL;
+        release_forwarded_keys();
     }
     wl_display_flush(display);
 }
