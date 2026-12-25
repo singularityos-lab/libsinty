@@ -1,0 +1,391 @@
+package sinty.live
+
+import sinty
+import sinty.cells
+import sinty.collab
+import sinty.fibers
+import sinty.i18n
+import sinty.jsondoc
+import sinty.platform
+import sinty.values
+import sit
+import std.text as strings
+
+/// What an app does for a document it shares.
+///
+/// The functions live as long as the sharing, so they capture weak references to
+/// the window.
+struct SharedDocumentHooks {
+    /// Returns the document as JSON.
+    Read fn() String
+    /// Shows a document that other people changed.
+    Write fn(String) Result<bool, values.Fault>
+    /// Returns the title of the document.
+    Title fn() String
+    /// Tells whether an edit is going on, such as a drag.
+    Busy fn() bool
+    /// Raises the number that new ids start from.
+    Claim fn(i32) void
+    /// Tells the person something.
+    Tell fn(String) void
+}
+
+fn askText(call fn() String) String { call() }
+
+fn askBusy(call fn() bool) bool { call() }
+
+fn tellText(call fn(String) void, message String) void { call(message) }
+
+fn writeText(call fn(String) Result<bool, values.Fault>, source String) Result<bool, values.Fault> { call(source) }
+
+fn claimFrom(call fn(i32) void, floor i32) void { call(floor) }
+
+struct remoteChange {
+    at i32
+    value Option<String>
+}
+
+fn copyRemoteChange(change remoteChange) remoteChange { remoteChange { at = change.at value = cells.CopyOption(change.value) } }
+
+struct sharedDocumentData {
+    hooks SharedDocumentHooks
+    kind String
+    alone cells.List<String>
+    session LiveSession
+    units collab.Document
+    binding collab.UnitsBinding
+    waiting cells.List<jsondoc.Object>
+    remote cells.Map<String, remoteChange>
+    known cells.Map<String, i32>
+}
+
+struct sharedDocumentState {
+    started bool
+    stopped bool
+    applying bool
+    flushTimer u32
+    waitTimer u32
+    floor i32
+    clock i32
+}
+
+struct weakSharedDocument {
+    cell cells.Weak<sharedDocumentData>
+    state cells.Weak<sharedDocumentState>
+
+    fn Get(self) SharedDocument { SharedDocument { cell = self.cell.Get() state = self.state.Get() } }
+}
+
+/// A JSON document that several people edit at the same time.
+struct SharedDocument implements cells.Handle<SharedDocument> {
+    cell cells.Cell<sharedDocumentData>
+    state cells.Cell<sharedDocumentState>
+
+    /// Returns another owner of the same document.
+    fn Clone(self) SharedDocument { SharedDocument { cell = self.cell.Clone() state = self.state.Clone() } }
+
+    fn weak(self) weakSharedDocument { weakSharedDocument { cell = self.cell.Weak() state = self.state.Weak() } }
+
+    /// Tells whether both are the same document.
+    fn Same(self, other SharedDocument) bool { self.cell.Same(other.cell) }
+
+    /// Tells whether there is no document.
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    /// Returns a number of its own for every document.
+    fn Id(self) u64 { self.cell.Id() }
+
+    /// Returns the session that carries the changes.
+    fn Session(self) LiveSession { cells.Read(self.cell, fn(data sharedDocumentData) LiveSession { data.session.Clone() }) }
+
+    /// Tells whether this person started the session.
+    fn Hosting(self) bool { self.Session().CollabHosting() }
+
+    fn units(self) collab.Document { cells.Read(self.cell, fn(data sharedDocumentData) collab.Document { data.units.Clone() }) }
+
+    fn binding(self) collab.UnitsBinding { cells.Read(self.cell, fn(data sharedDocumentData) collab.UnitsBinding { data.binding.Clone() }) }
+
+    fn alone(self) cells.List<String> { cells.Read(self.cell, fn(data sharedDocumentData) cells.List<String> { data.alone.Clone() }) }
+
+    fn waiting(self) cells.List<jsondoc.Object> { cells.Read(self.cell, fn(data sharedDocumentData) cells.List<jsondoc.Object> { data.waiting.Clone() }) }
+
+    fn remote(self) cells.Map<String, remoteChange> { cells.Read(self.cell, fn(data sharedDocumentData) cells.Map<String, remoteChange> { data.remote.Clone() }) }
+
+    fn known(self) cells.Map<String, i32> { cells.Read(self.cell, fn(data sharedDocumentData) cells.Map<String, i32> { data.known.Clone() }) }
+
+    fn kind(self) String { cells.Read(self.cell, fn(data sharedDocumentData) String { strings.Copy(data.kind) }) }
+
+    fn read(self) String { cells.Read(self.cell, fn(data sharedDocumentData) String { askText(data.hooks.Read) }) }
+
+    fn title(self) String { cells.Read(self.cell, fn(data sharedDocumentData) String { askText(data.hooks.Title) }) }
+
+    fn busy(self) bool { cells.Read(self.cell, fn(data sharedDocumentData) bool { askBusy(data.hooks.Busy) }) }
+
+    fn tell(self, message String) void { self.cell.With(fn(data sharedDocumentData) void capture(message) { tellText(data.hooks.Tell, message) }) }
+
+    fn write(self, source String) Result<bool, values.Fault> {
+        cells.Read(self.cell, fn(data sharedDocumentData) Result<bool, values.Fault> capture(source) { writeText(data.hooks.Write, source) })
+    }
+
+    fn look(self) sharedDocumentState { cells.Read(self.state, fn(state sharedDocumentState) sharedDocumentState { state }) }
+
+    fn claim(self) void {
+        if self.look().floor == 0 {
+            const drawn = values.MulI32(values.RandomBetween(1, 20000), 100000)
+            self.state.Edit(fn(&state sharedDocumentState) void capture(drawn) { state.floor = drawn })
+        }
+        const floor = self.look().floor
+        self.cell.With(fn(data sharedDocumentData) void capture(floor) { claimFrom(data.hooks.Claim, floor) })
+    }
+
+    fn snapshot(self) jsondoc.Object {
+        const made = jsondoc.NewObject()
+        made.SetStringMember("units", self.units().Snapshot())
+        made
+    }
+
+    fn start(self) void {
+        self.state.Edit(fn(&state sharedDocumentState) void { state.started = true })
+        self.claim()
+    }
+
+    /// Tells that this person changed the document; the others get it in a moment.
+    fn Changed(self) void {
+        const now = self.look()
+        if !now.started || now.stopped || now.applying || now.flushTimer != 0 return
+        const owner = self.Clone()
+        const timer = sit.AddTimeout(0, 300, fn() bool capture($owner) {
+            if !owner.look().stopped && owner.busy() return true
+            owner.state.Edit(fn(&state sharedDocumentState) void { state.flushTimer = 0 })
+            owner.flush()
+            false
+        })
+        self.state.Edit(fn(&state sharedDocumentState) void capture(timer) { state.flushTimer = timer })
+    }
+
+    fn flush(self) void {
+        const now = self.look()
+        if !now.started || now.stopped return
+        if now.flushTimer != 0 {
+            discard sit.RemoveSource(now.flushTimer)
+            self.state.Edit(fn(&state sharedDocumentState) void { state.flushTimer = 0 })
+        }
+        self.binding().LocalChanged()
+        const ops = self.units().TakeOutgoing() else { return }
+        const message = jsondoc.NewObject()
+        message.SetStringMember("t", "units")
+        message.SetStringMember("ops", ops)
+        self.Session().Send(message)
+    }
+
+    fn receive(self, message jsondoc.Object) void {
+        if !message.HasMember("t") || message.GetStringMember("t") != "units" return
+        self.waiting().Add(message.Clone())
+        self.takeWaiting()
+    }
+
+    fn takeWaiting(self) void {
+        const now = self.look()
+        if now.stopped || now.waitTimer != 0 return
+        if self.busy() {
+            const owner = self.Clone()
+            const timer = sit.AddTimeout(0, 150, fn() bool capture($owner) {
+                if !owner.look().stopped && owner.busy() return true
+                owner.state.Edit(fn(&state sharedDocumentState) void { state.waitTimer = 0 })
+                owner.takeWaiting()
+                false
+            })
+            self.state.Edit(fn(&state sharedDocumentState) void capture(timer) { state.waitTimer = timer })
+            return
+        }
+        self.flush()
+        while self.waiting().Size() > 0 {
+            const message = self.waiting().RemoveAt(0)
+            const who = message.GetStringMember("who") if message.HasMember("who") else ""
+            self.units().Merge(who, message.GetStringMember("ops"))
+        }
+    }
+
+    fn apply(self, changes cells.Map<String, Option<String>>) void {
+        self.state.Edit(fn(&state sharedDocumentState) void {
+            state.clock += 1
+            state.applying = true
+        })
+        const at = self.look().clock
+        for key in changes.Keys().Items() {
+            self.remote().Set(strings.Copy(key), remoteChange { at = at value = cells.CopyOption(changes.At(key)) })
+        }
+        match self.write(JoinTree(self.units().Values(), self.read(), self.alone())) {
+            Ok(_done): { self.claim() }
+            Err(fault): { values.Warn("shared document: a change was skipped: " + fault.Message) }
+        }
+        self.state.Edit(fn(&state sharedDocumentState) void { state.applying = false })
+    }
+
+    /// Notes when a state for the undo list was taken.
+    fn Remember(self, older String) void {
+        self.known().Set(platform.ComputeForText(platform.ChecksumType.Sha1, older), self.look().clock)
+    }
+
+    fn since(self, older String) i32 {
+        const found = self.known().Get(platform.ComputeForText(platform.ChecksumType.Sha1, older)) else { return 0 }
+        found
+    }
+
+    /// Returns a state of the undo list with what other people changed since.
+    fn Rebase(self, older String) String {
+        const since = self.since(older)
+        const changes = cells.TextMap<Option<String>>(fn(value Option<String>) Option<String> { cells.CopyOption(value) })
+        const all = self.remote()
+        for key in all.Keys().Items() {
+            const change = all.At(key)
+            if change.at > since { changes.Set(strings.Copy(key), cells.CopyOption(change.value)) }
+        }
+        if changes.Size() == 0 return strings.Copy(older)
+        RebaseTree(older, changes, self.alone())
+    }
+
+    /// Asks who should work on the document and invites them, or makes a link.
+    fn Share(self, anchor sit.WidgetRef) void {
+        const one = self.Clone()
+        const other = self.Clone()
+        collab.ClientPick(anchor, true, collab.NewPersonPicked(fn(person collab.Person) void capture($one, anchor) { one.host(anchor, person) }), collab.NewLinkWanted(fn() void capture($other, anchor) { other.host(anchor, collab.NoPerson()) }))
+    }
+
+    fn host(self, anchor sit.WidgetRef, person collab.Person) void {
+        const fresh = !self.look().started
+        if fresh { self.units().LoadValues(SplitTree(self.read(), self.alone())) }
+        const owner = self.Clone()
+        const invited = person.Clone()
+        fibers.Start(fn() void capture($owner, $invited, anchor, fresh) {
+            const done = owner.invite(anchor, invited) else fault {
+                owner.tell(fault.Message)
+                if fresh { owner.Stop() }
+                return
+            }
+            discard done
+            if fresh { owner.start() }
+        })
+    }
+
+    fn invite(self, anchor sit.WidgetRef, person collab.Person) Result<bool, values.Fault> {
+        if person.IsNull() {
+            const link = self.Session().CollabLink(self.snapshot(), self.kind(), self.title()) else fault { return .Err(fault) }
+            collab.ClientShowLink(anchor, link)
+            return .Ok(true)
+        }
+        const done = self.Session().HostCollab(self.snapshot(), person, self.kind(), self.title()) else fault { return .Err(fault) }
+        self.tell(i18n.Fill1(i18n.Tr("Invitation sent to %s"), person.Name()))
+        .Ok(done)
+    }
+
+    /// Joins the document of another person.
+    fn Join(self, session String, snapshot String, from String) void {
+        const owner = self.Clone()
+        const sender = strings.Copy(from)
+        discard self.Session().OnWelcome(fn(state jsondoc.Object) void capture($owner, $sender) { owner.welcome(state, sender) })
+        self.Session().JoinCollab(session, snapshot)
+    }
+
+    fn welcome(self, state jsondoc.Object, sender String) void {
+        if self.look().started return
+        self.units().Load(state.GetStringMember("units"))
+        const shown = self.write(JoinTree(self.units().Values(), self.read(), self.alone())) else fault {
+            self.tell(fault.Message)
+            self.Stop()
+            return
+        }
+        discard shown
+        self.binding().AdoptLocal(cells.NullList<String>())
+        self.start()
+        self.tell(i18n.Fill1(i18n.Tr("You are working with %s"), sender))
+    }
+
+    /// Leaves the session; the document stays as it is.
+    fn Stop(self) void {
+        const now = self.look()
+        if now.stopped return
+        self.flush()
+        self.state.Edit(fn(&state sharedDocumentState) void {
+            state.stopped = true
+            state.waitTimer = 0
+        })
+        if now.waitTimer != 0 { discard sit.RemoveSource(now.waitTimer) }
+        self.Session().Leave()
+    }
+
+    /// Tells whether the session is over.
+    fn Ended(self) bool { self.look().stopped }
+
+    /// Tells whether the document is shared now.
+    fn Active(self) bool {
+        const now = self.look()
+        now.started && !now.stopped
+    }
+}
+
+/// Returns the missing document.
+fn NoSharedDocument() SharedDocument { SharedDocument { cell = cells.NullCell<sharedDocumentData>() state = cells.NullCell<sharedDocumentState>() } }
+
+/// Makes a document ready to be shared or joined.
+///
+/// The kind names what is shared, such as "Artwork", and the scheme the links of
+/// a session. The root members named in alone belong to each person: the active
+/// page, the next id.
+fn NewSharedDocument(kind String, scheme String, alone cells.List<String>, $hooks SharedDocumentHooks) SharedDocument {
+    const units = collab.NewDocument()
+    const made = SharedDocument {
+        cell = cells.NewCell<sharedDocumentData>(sharedDocumentData {
+            hooks = hooks
+            kind = strings.Copy(kind)
+            alone = alone.Clone()
+            session = NewLiveSession(values.RealName(), scheme, "/" + scheme)
+            units = units.Clone()
+            binding = collab.NoUnitsBinding()
+            waiting = cells.NewList<jsondoc.Object>(fn(value jsondoc.Object) jsondoc.Object { value.Clone() }, fn(left jsondoc.Object, right jsondoc.Object) bool { left.Same(right) })
+            remote = cells.TextMap<remoteChange>(copyRemoteChange)
+            known = cells.TextMap<i32>(fn(value i32) i32 { value })
+        })
+        state = cells.NewCell<sharedDocumentState>(sharedDocumentState { started = false stopped = false applying = false flushTimer = 0 waitTimer = 0 floor = 0 clock = 0 })
+    }
+    const reader = made.weak()
+    const writer = made.weak()
+    const binding = collab.NewUnitsBinding(units, collab.NewUnitsGetter(fn() cells.Map<String, String> capture($reader) {
+        const shared = reader.Get()
+        if shared.IsNull() return cells.TextTable()
+        SplitTree(shared.read(), shared.alone())
+    }), collab.NewUnitsSetter(fn(changed cells.Map<String, Option<String>>, _who String) void capture($writer) {
+        const shared = writer.Get()
+        if !shared.IsNull() { shared.apply(changed) }
+    }))
+    made.cell.Edit(fn(&data sharedDocumentData) void capture(binding) { data.binding = binding.Clone() })
+    const session = made.Session()
+    const messages = made.weak()
+    discard session.OnMessage(fn(message jsondoc.Object) void capture($messages) {
+        const shared = messages.Get()
+        if !shared.IsNull() { shared.receive(message) }
+    })
+    const states = made.weak()
+    discard session.OnStateRequested(fn() void capture($states) {
+        const shared = states.Get()
+        if !shared.IsNull() { shared.Session().PublishState(shared.snapshot()) }
+    })
+    const joined = made.weak()
+    discard session.OnPeerJoined(fn(peer LivePeer) void capture($joined) {
+        const shared = joined.Get()
+        if !shared.IsNull() { shared.tell(i18n.Fill1(i18n.Tr("%s joined"), peer.Name())) }
+    })
+    const left = made.weak()
+    discard session.OnPeerLeft(fn(peer LivePeer) void capture($left) {
+        const shared = left.Get()
+        if !shared.IsNull() { shared.tell(i18n.Fill1(i18n.Tr("%s left"), peer.Name())) }
+    })
+    const ended = made.weak()
+    discard session.OnEnded(fn(reason String) void capture($ended) {
+        const shared = ended.Get()
+        if shared.IsNull() return
+        shared.tell(reason)
+        shared.Stop()
+    })
+    made
+}

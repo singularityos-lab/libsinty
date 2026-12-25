@@ -1,0 +1,255 @@
+package sinty.live
+
+import sinty.cells
+import sinty.jsondoc
+import sinty.values
+import std.format
+import std.text as strings
+
+fn treePart(id String) String { cells.Replace(cells.Replace(id, "%", "%25"), "/", "%2F") }
+
+fn treePath(path String, name String) String {
+    if path == "" return treePart(name)
+    path + "/" + treePart(name)
+}
+
+fn treeParent(path String) String {
+    const at = cells.LastIndexOf(path, "/")
+    if at < 0 return ""
+    cells.Substring(path, 0, at)
+}
+
+fn treeName(path String) String {
+    const last = cells.Substring(path, cells.LastIndexOf(path, "/") + 1, -1)
+    cells.Replace(cells.Replace(last, "%2F", "/"), "%25", "%")
+}
+
+fn treeId(node jsondoc.Node) String {
+    if node.GetNodeType() != jsondoc.NodeType.Object return ""
+    const held = node.GetObject().GetMember("id")
+    if held.IsNull() || held.GetNodeType() != jsondoc.NodeType.Value return ""
+    if held.GetValueKind() == jsondoc.ValueKind.Int return format.I64(held.GetInt())
+    held.Text()
+}
+
+/// The ids of a list whose entries all have one of their own, or nothing.
+fn treeIds(node jsondoc.Node) cells.List<String> {
+    const ids = cells.Texts()
+    if node.GetNodeType() != jsondoc.NodeType.Array return ids
+    const seen = cells.TextSet()
+    for entry in node.GetArray().GetElements().Items() {
+        const id = treeId(entry)
+        if id == "" || !seen.Add(strings.Copy(id)) return cells.Texts()
+        ids.Add(treePart(id))
+    }
+    ids
+}
+
+fn holdsEntries(node jsondoc.Node) bool {
+    if treeIds(node).Size() > 0 return true
+    if node.GetNodeType() != jsondoc.NodeType.Object return false
+    for held in node.GetObject().GetValues().Items() { if holdsEntries(held) return true }
+    false
+}
+
+struct treeSplit {
+    units cells.Map<String, String>
+    alone cells.List<String>
+
+    fn object(self, from jsondoc.Object, path String, shape String) void {
+        for name in from.GetMembers().Items() { self.member(from.GetMember(name), treePath(path, name), treePath(shape, name)) }
+    }
+
+    fn member(self, node jsondoc.Node, path String, shape String) void {
+        if self.alone.Contains(shape) return
+        const ids = treeIds(node)
+        if ids.Size() > 0 {
+            self.list(node, ids, path, shape)
+            return
+        }
+        if node.GetNodeType() == jsondoc.NodeType.Object && node.GetObject().GetSize() > 0 {
+            self.object(node.GetObject(), path, shape)
+            return
+        }
+        self.units.Set("m/" + path, jsondoc.ToString(node, false))
+    }
+
+    fn list(self, node jsondoc.Node, ids cells.List<String>, path String, shape String) void {
+        self.units.Set("o/" + path, cells.Join("\n", ids))
+        var index = 0
+        for entry in node.GetArray().GetElements().Items() {
+            const place = path + "/" + ids.At(index)
+            const kind = shape + "/*"
+            index += 1
+            const from = entry.GetObject()
+            const rest = jsondoc.NewObject()
+            for name in from.GetMembers().Items() {
+                const held = from.GetMember(name)
+                if holdsEntries(held) {
+                    self.member(held, treePath(place, name), treePath(kind, name))
+                    continue
+                }
+                if self.alone.Contains(treePath(kind, name)) continue
+                const kept = held.Clone()
+                rest.SetMember(name, $kept)
+            }
+            self.units.Set("i/" + place, jsondoc.ToString(jsondoc.ObjectNode(rest), false))
+        }
+    }
+}
+
+/// Splits a JSON document in the values that people can change at the same time.
+///
+/// The members of the document and of the objects in it are values of their own.
+/// A list whose entries all have an id gives one value for its order and one for
+/// each entry, at any depth. The paths in alone belong to each person and are left
+/// out: "view/zoom", or "sheets/*/next" for a member of every entry of a list.
+fn SplitTree(source String, alone cells.List<String>) cells.Map<String, String> {
+    const units = cells.TextTable()
+    const root = jsondoc.FromText(source) else fault {
+        values.Warn("shared document: " + fault.Message)
+        return units
+    }
+    if root.GetNodeType() != jsondoc.NodeType.Object return units
+    treeSplit { units = units.Clone() alone = alone.Clone() }.object(root.GetObject(), "", "")
+    units
+}
+
+fn listTable() cells.Map<String, cells.List<String>> { cells.TextMap<cells.List<String>>(fn(value cells.List<String>) cells.List<String> { value.Clone() }) }
+
+fn addTreePath(table cells.Map<String, cells.List<String>>, parent String, path String) bool {
+    if !table.Has(parent) { table.Set(strings.Copy(parent), cells.Texts()) }
+    const held = table.At(parent)
+    if held.Contains(path) return false
+    held.Add(strings.Copy(path))
+    true
+}
+
+struct treeJoin {
+    units cells.Map<String, String>
+    mine cells.Map<String, String>
+    alone cells.List<String>
+    entries cells.Map<String, cells.List<String>>
+    members cells.Map<String, cells.List<String>>
+
+    fn note(self, path String) void {
+        var child = strings.Copy(path)
+        while child != "" {
+            const parent = treeParent(child)
+            if !addTreePath(self.members, parent, child) || self.units.Has("i/" + parent) return
+            child = strings.Copy(parent)
+        }
+    }
+
+    fn read(self) void {
+        const names = self.units.Keys()
+        names.Sort(strings.Compare)
+        for key in names.Items() {
+            const path = cells.Substring(key, 2, -1)
+            if !strings.StartsWith(key, "i/") {
+                self.note(path)
+                continue
+            }
+            const list = treeParent(path)
+            discard addTreePath(self.entries, list, path)
+            self.note(list)
+        }
+    }
+
+    fn list(self, path String, shape String) jsondoc.Array {
+        const made = jsondoc.NewArray()
+        const placed = cells.TextSet()
+        for id in cells.Split(cells.Or(self.units.Get("o/" + path), ""), "\n", 0).Items() {
+            if id != "" { self.entry(path + "/" + id, shape + "/*", placed, made) }
+        }
+        if !self.entries.Has(path) return made
+        const rest = self.entries.At(path).Copy()
+        rest.Sort(strings.Compare)
+        for place in rest.Items() { self.entry(place, shape + "/*", placed, made) }
+        made
+    }
+
+    fn entry(self, place String, shape String, placed cells.Set<String>, made jsondoc.Array) void {
+        const source = self.units.Get("i/" + place) else { return }
+        if !placed.Add(strings.Copy(place)) return
+        const node = jsondoc.FromText(source) else { return }
+        if node.GetNodeType() != jsondoc.NodeType.Object return
+        const entry = node.GetObject()
+        self.keepMine(entry, place, shape)
+        self.fill(entry, place, shape)
+        made.AddObjectElement(entry)
+    }
+
+    fn keepMine(self, into jsondoc.Object, place String, shape String) void {
+        const source = self.mine.Get("i/" + place) else { return }
+        const node = jsondoc.FromText(source) else { return }
+        const from = node.GetObject()
+        for name in from.GetMembers().Items() {
+            if !self.alone.Contains(treePath(shape, name)) continue
+            const kept = from.GetMember(name)
+            into.SetMember(name, $kept)
+        }
+    }
+
+    fn fill(self, into jsondoc.Object, place String, shape String) void {
+        if !self.members.Has(place) return
+        for path in self.members.At(place).Items() {
+            const name = treeName(path)
+            const kind = treePath(shape, name)
+            if self.units.Has("o/" + path) || self.entries.Has(path) {
+                into.SetMember(name, jsondoc.ArrayNode(self.list(path, kind)))
+                continue
+            }
+            if !self.members.Has(path) {
+                const leaf = jsondoc.FromText(cells.Or(self.units.Get("m/" + path), "null")) else { continue }
+                into.SetMember(name, $leaf)
+                continue
+            }
+            const held = into.GetMember(name)
+            const inner = held.GetObject() if !held.IsNull() && held.GetNodeType() == jsondoc.NodeType.Object else jsondoc.NewObject()
+            self.fill(inner, path, kind)
+            into.SetMember(name, jsondoc.ObjectNode(inner))
+        }
+    }
+}
+
+fn treeShape(path String, units cells.Map<String, String>) String {
+    var made = ""
+    var place = ""
+    for part in cells.Split(path, "/", 0).Items() {
+        place = strings.Copy(part) if place == "" else place + "/" + part
+        const step = "*" if units.Has("i/" + place) else strings.Copy(part)
+        made = strings.Copy(step) if made == "" else made + "/" + step
+    }
+    made
+}
+
+/// Joins the values of a shared document in one JSON document.
+///
+/// The paths in alone come from current, the document of this person. Entries that
+/// no order names go after the others.
+fn JoinTree(units cells.Map<String, String>, current String, alone cells.List<String>) String {
+    const mine = SplitTree(current, cells.Texts())
+    const all = cells.TextTable()
+    for key in units.Keys().Items() { all.Set(strings.Copy(key), units.At(key)) }
+    for key in mine.Keys().Items() {
+        if strings.StartsWith(key, "m/") && alone.Contains(treeShape(cells.Substring(key, 2, -1), mine)) { all.Set(strings.Copy(key), mine.At(key)) }
+    }
+    const joined = treeJoin { units = all mine = mine alone = alone.Clone() entries = listTable() members = listTable() }
+    joined.read()
+    const root = jsondoc.NewObject()
+    joined.fill(root, "", "")
+    jsondoc.ToString(jsondoc.ObjectNode(root), false)
+}
+
+/// Puts the changes other people made in an older state of a document.
+fn RebaseTree(older String, changes cells.Map<String, Option<String>>, alone cells.List<String>) String {
+    const units = SplitTree(older, alone)
+    for key in changes.Keys().Items() {
+        match changes.At(key) {
+            Some(value): { units.Set(strings.Copy(key), strings.Copy(value)) }
+            None: { discard units.Unset(key) }
+        }
+    }
+    JoinTree(units, older, alone)
+}
