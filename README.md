@@ -2,9 +2,9 @@
 
 > [!IMPORTANT]
 > Report bugs and request features in the
-> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+> [Sinty Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-The application and system framework for [Foundation](https://github.com/mirkobrombin/foundation) apps on the Singularity Desktop and Sinty OS.
+The application and system framework for [Foundation](https://github.com/mirkobrombin/foundation) apps on the Sinty Desktop and Sinty OS.
 
 One workspace, one library package per area. An app depends only on the packages it uses.
 
