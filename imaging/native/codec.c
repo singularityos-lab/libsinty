@@ -377,8 +377,16 @@ static uint64_t codec_blob_new(uint8_t *data, uint64_t size) {
 
 uint64_t sinty_codec_encode_jpeg(uint64_t handle, int32_t quality) {
     codec_raster *raster = codec_of(handle);
-    if (raster->channels != 3 && raster->channels != 1) {
+    if (raster->channels != 4 && raster->channels != 3 &&
+        raster->channels != 1) {
         return 0;
+    }
+    unsigned char *volatile line = NULL;
+    if (raster->channels == 4) {
+        line = malloc((size_t)raster->width * 3);
+        if (line == NULL) {
+            return 0;
+        }
     }
     struct jpeg_compress_struct info;
     codec_jpeg_error error;
@@ -390,6 +398,7 @@ uint64_t sinty_codec_encode_jpeg(uint64_t handle, int32_t quality) {
     if (setjmp(error.escape)) {
         jpeg_destroy_compress(&info);
         free(output);
+        free(line);
         return 0;
     }
     jpeg_create_compress(&info);
@@ -397,20 +406,28 @@ uint64_t sinty_codec_encode_jpeg(uint64_t handle, int32_t quality) {
     jpeg_mem_dest(&info, &target, &size);
     info.image_width = (JDIMENSION)raster->width;
     info.image_height = (JDIMENSION)raster->height;
-    info.input_components = raster->channels;
-    info.in_color_space = raster->channels == 3 ? JCS_RGB : JCS_GRAYSCALE;
+    info.input_components = raster->channels == 1 ? 1 : 3;
+    info.in_color_space = raster->channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
     jpeg_set_defaults(&info);
     jpeg_set_quality(&info, quality, TRUE);
     jpeg_start_compress(&info, TRUE);
     while (info.next_scanline < info.image_height) {
-        JSAMPROW rows[1] = {raster->pixels + (uint64_t)info.next_scanline *
-                                                 raster->width *
-                                                 raster->channels};
+        unsigned char *from = raster->pixels + (uint64_t)info.next_scanline *
+                                                   raster->width *
+                                                   raster->channels;
+        if (line != NULL) {
+            for (JDIMENSION x = 0; x < info.image_width; x++) {
+                memcpy(line + (size_t)x * 3, from + (size_t)x * 4, 3);
+            }
+            from = line;
+        }
+        JSAMPROW rows[1] = {from};
         jpeg_write_scanlines(&info, rows, 1);
     }
     jpeg_finish_compress(&info);
     output = target;
     jpeg_destroy_compress(&info);
+    free(line);
     uint8_t *copy = malloc(size);
     if (copy == NULL) {
         free(output);
