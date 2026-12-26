@@ -8,6 +8,7 @@ import std.text
 import std.collections
 import std.concurrent
 import std.format
+import std.shared
 
 @concurrent.Transferable()
 struct commandDescriptor {
@@ -33,9 +34,6 @@ struct commandExit {
 }
 
 @threadlocal
-var commandChildren col.Map<commandChild> = col.NewMap<commandChild>()
-
-@threadlocal
 var nextCommandChild u64 = 0
 
 fn copyCommandStatus(status Option<commandExit>) Option<commandExit> {
@@ -45,30 +43,17 @@ fn copyCommandStatus(status Option<commandExit>) Option<commandExit> {
     }
 }
 
-fn editCommandChild(id u64, change fn(&commandChild) void) void {
-    const key = format.U64(id)
-    commandChildren.Edit(fn(&children col.Map<commandChild>) void capture(key, change) {
-        discard children.Edit(key, change)
-    })
+fn editCommandChild(state shared.Shared<fn(fn(&commandChild) void) void>, change fn(&commandChild) void) void {
+    state.With(fn(open fn(fn(&commandChild) void) void) void capture(change) { open(change) })
 }
 
-fn discardCommandChild(id u64) void {
-    const key = format.U64(id)
-    commandChildren.Edit(fn(&children col.Map<commandChild>) void capture(key) {
-        discard children.Remove(key)
-    })
-}
-
-fn commandExited(id u64, status commandExit) void {
+fn commandExited(state shared.Shared<fn(fn(&commandChild) void) void>, status commandExit) void {
     var waiters = col.NewVec<fn(i32, String) void>()
-    var released = false
-    editCommandChild(id, fn(&child commandChild) void capture(status, &waiters, &released) {
+    editCommandChild(state, fn(&child commandChild) void capture(status, &waiters) {
         child.pid = 0
         child.status = .Some(commandExit { code = status.code reason = status.reason + "" })
         waiters = replace child.waiters with col.NewVec<fn(i32, String) void>()
-        released = child.readers == 0
     })
-    if released { discardCommandChild(id) }
     while waiters.Len() > 0 {
         const done = waiters.RemoveAt(0)
         done(status.code, status.reason)
@@ -81,63 +66,64 @@ fn commandExitCode(status i32) i32 {
     sit.ProcessExitStatus(status)
 }
 
-fn storeCommandProcess(pid i32, reader i32, writer i32) u64 {
+fn storeCommandProcess(pid i32, reader i32, writer i32) shared.Shared<fn(fn(&commandChild) void) void> {
+    var child = commandChild {
+        pid = pid readers = 1 status = .None
+        input = commandDescriptor { fd = writer }
+        output = commandDescriptor { fd = reader }
+        waiters = col.NewVec<fn(i32, String) void>()
+    }
+    const open = fn(change fn(&commandChild) void) void capture(var $child) { change(&child) }
+    shared.New<fn(fn(&commandChild) void) void>($open)
+}
+
+fn newCommandProcess($state shared.Shared<fn(fn(&commandChild) void) void>) CommandProcess {
     const id = nextCommandChild.Edit(fn(&next u64) u64 {
-        const incremented = next + 1
-        next = incremented
-        incremented
+        const following = next + 1
+        next = following
+        following
     })
-    const key = format.U64(id)
-    commandChildren.Edit(fn(&children col.Map<commandChild>) void capture(key, pid, reader, writer) {
-        children.Set(key, commandChild {
-            pid = pid readers = 1 status = .None
-            input = commandDescriptor { fd = writer }
-            output = commandDescriptor { fd = reader }
-            waiters = col.NewVec<fn(i32, String) void>()
-        })
-    })
-    id
+    CommandProcess { id = id state = state }
 }
 
 fn keepCommandProcess(pid i32, reader i32, writer i32) CommandProcess {
-    const id = storeCommandProcess(pid, reader, writer)
-    discard sit.AddChildWatch(0, pid, fn(childPid i32, status i32) void capture(id) {
+    const state = storeCommandProcess(pid, reader, writer)
+    const watched = state.Clone()
+    discard sit.AddChildWatch(0, pid, fn(childPid i32, status i32) void capture($watched) {
         discard childPid
-        commandExited(id, commandExit { code = commandExitCode(status) reason = "" })
+        commandExited(watched, commandExit { code = commandExitCode(status) reason = "" })
     })
-    CommandProcess { id = id }
+    newCommandProcess($state)
 }
 
 /// A child process with optional standard input and output pipes.
 struct CommandProcess {
     id u64
+    state shared.Shared<fn(fn(&commandChild) void) void>
 
     fn Clone(self) CommandProcess {
-        editCommandChild(self.id, fn(&child commandChild) void { child.readers += 1 })
-        CommandProcess { id = self.id }
+        editCommandChild(self.state, fn(&child commandChild) void { child.readers += 1 })
+        CommandProcess { id = self.id state = self.state.Clone() }
     }
 
     fn drop(&self) void {
-        var complete = false
-        editCommandChild(self.id, fn(&child commandChild) void capture(&complete) {
+        editCommandChild(self.state, fn(&child commandChild) void {
             child.readers -= 1
             if child.readers != 0 return
             child.input = commandDescriptor { fd = -1 }
             child.output = commandDescriptor { fd = -1 }
-            complete = child.pid == 0
         })
-        if complete { discardCommandChild(self.id) }
     }
 
     fn Identifier(self) String {
         var pid = 0
-        editCommandChild(self.id, fn(&child commandChild) void capture(&pid) { pid = child.pid })
+        editCommandChild(self.state, fn(&child commandChild) void capture(&pid) { pid = child.pid })
         if pid == 0 return ""
         format.I32(pid)
     }
 
     fn signal(self, signalNumber i32) void {
-        editCommandChild(self.id, fn(&child commandChild) void capture(signalNumber) {
+        editCommandChild(self.state, fn(&child commandChild) void capture(signalNumber) {
             if child.pid > 0 { discard linux.Signal(child.pid, signalNumber) }
         })
     }
@@ -151,7 +137,7 @@ struct CommandProcess {
     fn WaitStatus(self, $done fn(i32, String) void) void {
         var pending Option<fn(i32, String) void> = .Some($done)
         var finished Option<commandExit> = .None
-        editCommandChild(self.id, fn(&child commandChild) void capture(&pending, &finished) {
+        editCommandChild(self.state, fn(&child commandChild) void capture(&pending, &finished) {
             match copyCommandStatus(child.status) {
                 Some(status): { finished = .Some($status) }
                 None: {
@@ -179,7 +165,7 @@ struct CommandProcess {
 
     fn duplicatePipe(self, output bool) Option<commandDescriptor> {
         var descriptor = -1
-        editCommandChild(self.id, fn(&child commandChild) void capture(output, &descriptor) {
+        editCommandChild(self.state, fn(&child commandChild) void capture(output, &descriptor) {
             const fd = if output { child.output.fd } else { child.input.fd }
             if fd < 0 return
             const copy = linux.Duplicate(fd) else { return }
@@ -289,8 +275,7 @@ struct CommandProcess {
 
 /// Treats connected descriptors as the output and input of a command that has no process here; they are closed with it.
 fn AdoptCommandStreams(output i32, input i32) CommandProcess {
-    const id = storeCommandProcess(0, output, input)
-    CommandProcess { id = id }
+    newCommandProcess($storeCommandProcess(0, output, input))
 }
 
 fn StartPipeCommand(
