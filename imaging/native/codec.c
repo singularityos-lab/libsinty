@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     uint8_t *data;
     uint64_t size;
+    int32_t width;
 } codec_blob;
 
 typedef struct {
@@ -583,4 +584,126 @@ int32_t sinty_codec_orientation(const uint8_t *data, uint64_t size) {
         return 1;
     }
     return codec_exif_orientation(data, size);
+}
+
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    size_t at;
+    png_structp png;
+    png_infop info;
+    unsigned char *pixels;
+    unsigned char **rows;
+    float *floats;
+    int32_t width;
+    int32_t height;
+} codec_deep;
+
+static void codec_deep_read(png_structp png, png_bytep target, size_t length) {
+    codec_deep *deep = png_get_io_ptr(png);
+    if (length > deep->size - deep->at) {
+        png_error(png, "truncated");
+    }
+    memcpy(target, deep->data + deep->at, length);
+    deep->at += length;
+}
+
+static void codec_deep_quiet(png_structp png, png_const_charp message) {
+    (void)png;
+    (void)message;
+}
+
+static PNG_NORETURN void codec_deep_fail(png_structp png,
+                                         png_const_charp message) {
+    (void)message;
+    png_longjmp(png, 1);
+}
+
+static void codec_deep_rows(codec_deep *deep) {
+    png_structp png = deep->png;
+    if (setjmp(png_jmpbuf(png))) {
+        free(deep->floats);
+        deep->floats = NULL;
+        return;
+    }
+    png_set_read_fn(png, deep, codec_deep_read);
+    png_read_info(png, deep->info);
+    if (png_get_bit_depth(png, deep->info) != 16) {
+        return;
+    }
+    png_set_gray_to_rgb(png);
+    png_set_tRNS_to_alpha(png);
+    png_set_add_alpha(png, 0xffff, PNG_FILLER_AFTER);
+    png_set_interlace_handling(png);
+    png_read_update_info(png, deep->info);
+    size_t width = png_get_image_width(png, deep->info);
+    size_t height = png_get_image_height(png, deep->info);
+    if (width > 65535 || height > 65535 || width * height > 268435456 ||
+        png_get_rowbytes(png, deep->info) != width * 8) {
+        return;
+    }
+    deep->pixels = malloc(width * height * 8);
+    deep->rows = malloc(height * sizeof *deep->rows);
+    deep->floats = malloc(width * height * 4 * sizeof(float));
+    if (deep->pixels == NULL || deep->rows == NULL || deep->floats == NULL) {
+        png_error(png, "memory");
+    }
+    for (size_t y = 0; y < height; y++) {
+        deep->rows[y] = deep->pixels + y * width * 8;
+    }
+    png_read_image(png, deep->rows);
+    for (size_t i = 0; i < width * height * 4; i++) {
+        unsigned sample = (unsigned)deep->pixels[i * 2] << 8 |
+                          (unsigned)deep->pixels[i * 2 + 1];
+        deep->floats[i] = (float)sample / 65535.0f;
+    }
+    deep->width = (int32_t)width;
+    deep->height = (int32_t)height;
+}
+
+/* Reads a PNG of 16 bits a channel as RGBA floats, or returns 0 for any other file. */
+uint64_t sinty_codec_decode_deep_png(const uint8_t *data, uint64_t size) {
+    if (size < 8 || png_sig_cmp(data, 0, 8) != 0) {
+        return 0;
+    }
+    codec_deep deep = {.data = data, .size = (size_t)size};
+    deep.png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
+                                      codec_deep_quiet);
+    if (deep.png == NULL) {
+        return 0;
+    }
+    png_set_error_fn(deep.png, NULL, codec_deep_fail, codec_deep_quiet);
+    deep.info = png_create_info_struct(deep.png);
+    if (deep.info != NULL) {
+        codec_deep_rows(&deep);
+    }
+    png_destroy_read_struct(&deep.png, &deep.info, NULL);
+    free(deep.pixels);
+    free(deep.rows);
+    if (deep.floats == NULL) {
+        return 0;
+    }
+    uint64_t handle = codec_blob_new((uint8_t *)deep.floats,
+                                     (uint64_t)deep.width *
+                                         (uint64_t)deep.height * 4 *
+                                         sizeof(float));
+    if (handle != 0) {
+        ((codec_blob *)(uintptr_t)handle)->width = deep.width;
+    }
+    return handle;
+}
+
+int32_t sinty_codec_blob_height(uint64_t handle) {
+    codec_blob *blob = (codec_blob *)(uintptr_t)handle;
+    return (int32_t)(blob->size / 16 / (uint64_t)blob->width);
+}
+
+int32_t sinty_codec_blob_width(uint64_t handle) {
+    return ((codec_blob *)(uintptr_t)handle)->width;
+}
+
+/* Copies the bytes of a blob to a buffer that holds as many. */
+void sinty_codec_blob_copy(uint64_t handle, uint8_t *target) {
+    memcpy(target, sinty_codec_blob_data(handle),
+           (size_t)sinty_codec_blob_size(handle));
 }
