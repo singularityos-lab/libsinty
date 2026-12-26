@@ -55,8 +55,22 @@ static int sinty_module_compare(struct dl_phdr_info *info, size_t size, void *da
     return 0;
 }
 
+static const char sinty_module_runtime[] = "libfoundation-runtime.so.";
+
+/* Another compiler gives the same runtime another digest. The names a module uses resolve to the one
+   already loaded; the copy next to the module only has to be there for the loader. */
+static void sinty_module_runtime_beside(const char *path, const char *name) {
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL)
+        return;
+    char beside[4096];
+    const int length = snprintf(beside, sizeof beside, "%.*s/%s", (int)(slash - path), path, name);
+    if (length > 0 && (size_t)length < sizeof beside)
+        dlopen(beside, RTLD_NOW | RTLD_LOCAL);
+}
+
 /* Copies the first toolkit library that a module needs and this process has loaded in another build. */
-static int sinty_module_foreign(const char *data, size_t size, char *found, size_t room) {
+static int sinty_module_foreign(const char *path, const char *data, size_t size, char *found, size_t room) {
     ElfW(Ehdr) head;
     if (size < sizeof head)
         return 0;
@@ -84,6 +98,10 @@ static int sinty_module_foreign(const char *data, size_t size, char *found, size
                 continue;
             sinty_module_search search = {name, 0, 0};
             dl_iterate_phdr(sinty_module_compare, &search);
+            if (search.other && !search.same && strncmp(name, sinty_module_runtime, sizeof sinty_module_runtime - 1) == 0) {
+                sinty_module_runtime_beside(path, name);
+                continue;
+            }
             if (search.other && !search.same) {
                 snprintf(found, room, "it was built for another toolkit: %s", name);
                 return 1;
@@ -103,7 +121,7 @@ static int sinty_module_refused(const char *path, char *found, size_t room) {
         const size_t size = (size_t)about.st_size;
         void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, file, 0);
         if (data != MAP_FAILED) {
-            refused = sinty_module_foreign(data, size, found, room);
+            refused = sinty_module_foreign(path, data, size, found, room);
             munmap(data, size);
         }
     }
