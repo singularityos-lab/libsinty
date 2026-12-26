@@ -17,7 +17,7 @@ import re
 import sys
 from pathlib import Path
 
-SHARED = ("sit", "sit.gio", "sinty", "sinty.i18n")
+SHARED = ("sit", "sit.gio", "sinty", "sinty.i18n", "sinty.mediasources", "sinty.messaging")
 FIELD = r"^{} (\S+)$"
 
 
