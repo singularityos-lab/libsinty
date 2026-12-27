@@ -1,11 +1,14 @@
 package sinty.services
 
+import reals
 import sinty
 import sinty.i18n
 import sinty.system as system
 import sit
+import sit.gio as gio
 import std.format
 import std.text
+import texts
 
 fn resourceCheckIntervalSec() u32 { 5 }
 
@@ -15,9 +18,12 @@ fn resourceMemWarningPct() f64 { 0.85 }
 
 fn resourceMemCriticalPct() f64 { 0.95 }
 
-fn resourceCpuSpikePct() f64 { 90.0 }
+fn resourceCpuSpikePct() f64 { 95.0 }
 
-fn resourceCpuSpikeSamples() i32 { 12 }
+// Five minutes of checks: installing, building or exporting something fills the processor for less.
+fn resourceCpuSpikeSamples() i32 { 60 }
+
+fn resourceCpuCooldownSec() u32 { 1800 }
 
 struct resourceAlert {
     summary String
@@ -34,13 +40,15 @@ struct resourceState {
     timer u32
     cooldown u32
     cpuCooldown u32
+    busySince i64
+    busyTimes Option<system.TextMap>
     alerts sinty.HandlersOf<resourceAlert>
 }
 
 @threadlocal
 var resources resourceState = resourceState {
     prevIdle = 0.0 prevTotal = 0.0 streak = 0 memAlertActive = false cpuAlertActive = false
-    timer = 0 cooldown = 0 cpuCooldown = 0 alerts = sinty.NewHandlersOf<resourceAlert>()
+    timer = 0 cooldown = 0 cpuCooldown = 0 busySince = 0 busyTimes = .None alerts = sinty.NewHandlersOf<resourceAlert>()
 }
 
 fn resourceRead<T>(read fn(&resourceState) T) T {
@@ -49,6 +57,40 @@ fn resourceRead<T>(read fn(&resourceState) T) T {
 
 fn resourceChange(change fn(&resourceState) void) void {
     resources.Edit(fn(&state resourceState) void capture(change) { change(&state) })
+}
+
+// Keeps the processor time of every process, to tell later which one used the most since now.
+fn resourceRemember() void {
+    var times Option<system.TextMap> = .Some(system.ProcessTimes("/proc"))
+    const now = gio.GetMonotonicTime()
+    resourceChange(fn(&state resourceState) void capture(now, &times) {
+        state.busySince = now
+        state.busyTimes = replace times with .None
+    })
+}
+
+// Counts the processors listed in /proc/stat.
+fn resourceProcessors(stat String) i64 {
+    const lines = texts.Lines(stat)
+    var count i64 = 0
+    var index = 1
+    while index < lines.Len() && text.StartsWith(lines.At(index), "cpu") {
+        count += 1
+        index += 1
+    }
+    if count == 0 { 1 } else { count }
+}
+
+// Returns the process that used the most since resourceRemember, with its share of the whole processor in percent.
+fn resourceBusiest() system.BusyProcess {
+    const since = resourceRead<i64>(fn(&state resourceState) i64 { state.busySince })
+    const kept = resourceRead<Option<system.TextMap>>(fn(&state resourceState) Option<system.TextMap> { replace state.busyTimes with .None })
+    const before = kept else { return system.BusyProcess { Name = "" Share = 0.0 } }
+    const seconds = reals.Of(gio.GetMonotonicTime() - since) / 1000000.0
+    if seconds <= 0.0 return system.BusyProcess { Name = "" Share = 0.0 }
+    var top = system.TopProcess(before, system.ProcessTimes("/proc"), seconds)
+    top.Share = top.Share / reals.Of(resourceProcessors(system.WholeFile("/proc/stat")))
+    top
 }
 
 // Watches memory and processor use and raises an alert when either stays
@@ -118,15 +160,15 @@ struct ResourceMonitor {
         const percent = format.I32(sinty.RoundToInt(usedPct * 100.0))
         if usedPct >= resourceMemCriticalPct() {
             resourceChange(fn(&state resourceState) void { state.memAlertActive = true })
-            self.sendAlert("Critical Memory Usage",
-                i18n.Fill1("Memory at %.0f%% used. Applications may become unstable.", percent), "dialog-warning")
+            self.sendAlert(i18n.Tr("Critical Memory Usage"),
+                i18n.Fill1(i18n.Tr("Memory at %.0f%% used. Applications may become unstable."), percent), "dialog-warning")
             self.startMemCooldown()
             return
         }
         if usedPct >= resourceMemWarningPct() {
             resourceChange(fn(&state resourceState) void { state.memAlertActive = true })
-            self.sendAlert("High Memory Usage",
-                i18n.Fill1("Memory at %.0f%% used. Consider closing unused applications.", percent), "dialog-information")
+            self.sendAlert(i18n.Tr("High Memory Usage"),
+                i18n.Fill1(i18n.Tr("Memory at %.0f%% used. Consider closing unused applications."), percent), "dialog-information")
             self.startMemCooldown()
         }
     }
@@ -151,6 +193,7 @@ struct ResourceMonitor {
         }
         const cpuPct = deltaBusy / (deltaBusy + deltaIdle) * 100.0
         if cpuPct >= resourceCpuSpikePct() {
+            if self.streak() == 0 { resourceRemember() }
             self.setStreak(self.streak() + 1)
         } else {
             self.setStreak(0)
@@ -159,25 +202,16 @@ struct ResourceMonitor {
         if self.streak() < resourceCpuSpikeSamples() || alerting return
         resourceChange(fn(&state resourceState) void { state.cpuAlertActive = true })
         self.startCpuCooldown()
-        const before = system.ProcessTimes("/proc")
-        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 2, $fn() bool capture($before) {
-            const monitor = ResourceMonitor {}
-            if monitor.streak() < resourceCpuSpikeSamples() {
-                resourceChange(fn(&state resourceState) void { state.cpuAlertActive = false })
-                return false
-            }
-            const top = system.TopProcess(before, system.ProcessTimes("/proc"), 2.0)
-            if top.Name != "" {
-                monitor.sendAlert(i18n.Tr("High CPU Usage"),
-                    i18n.Fill2(i18n.Tr("%s has been using %.0f%% of a processor core for over a minute."), top.Name,
-                        format.I32(sinty.RoundToInt(top.Share))),
-                    "dialog-information")
-                return false
-            }
-            monitor.sendAlert(i18n.Tr("High CPU Usage"), i18n.Tr("The processor has been busy for over a minute."),
+        const top = resourceBusiest()
+        resourceRemember()
+        if top.Name != "" && top.Share >= 1.0 {
+            self.sendAlert(i18n.Tr("High CPU Usage"),
+                i18n.Fill2(i18n.Tr("The processor has been full for five minutes. %s alone takes %.0f%% of it."), top.Name,
+                    format.I32(sinty.RoundToInt(top.Share))),
                 "dialog-information")
-            false
-        })
+            return
+        }
+        self.sendAlert(i18n.Tr("High CPU Usage"), i18n.Tr("The processor has been full for five minutes."), "dialog-information")
     }
 
     fn sendAlert(self, summary String, body String, icon String) void {
@@ -208,7 +242,7 @@ struct ResourceMonitor {
     fn startCpuCooldown(self) void {
         const previous = resourceRead<u32>(fn(&state resourceState) u32 { state.cpuCooldown })
         if previous != 0 { discard sit.RemoveSource(previous) }
-        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), resourceCooldownSec(), $fn() bool {
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), resourceCpuCooldownSec(), $fn() bool {
             resourceChange(fn(&state resourceState) void {
                 state.cpuCooldown = 0
                 state.cpuAlertActive = false

@@ -25,9 +25,17 @@ static int64_t monotonic_ms(void)
     return time.tv_sec * INT64_C(1000) + time.tv_nsec / 1000000;
 }
 
+/* A cancellation gives no event: look for it often at first, then rarely, so
+ * that a request that waits for minutes does not keep the processor awake. */
+static int cancellation_pause(int64_t started)
+{
+    return monotonic_ms() - started < 1000 ? 25 : 500;
+}
+
 static int wait_socket(int fd, short events, int64_t deadline, uint64_t token)
 {
     struct pollfd poller = { .fd = fd, .events = events };
+    int64_t started = monotonic_ms();
     for (;;) {
         if (cancelled(token))
             return ECANCELED;
@@ -39,8 +47,11 @@ static int wait_socket(int fd, short events, int64_t deadline, uint64_t token)
                 return ETIMEDOUT;
             timeout = left < INT_MAX ? (int)left : INT_MAX;
         }
-        if (token && (timeout < 0 || timeout > 25))
-            timeout = 25;
+        if (token) {
+            int pause = cancellation_pause(started);
+            if (timeout < 0 || timeout > pause)
+                timeout = pause;
+        }
 
         int ready = poll(&poller, 1, timeout);
         if (ready > 0)
