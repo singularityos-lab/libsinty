@@ -9,7 +9,10 @@
  * X11 window by WM_CLASS / _NET_WM_NAME and turn _NET_WM_ICON into a texture,
  * used as a last-resort fallback before the generic placeholder (#93).
  */
+#include <ctype.h>
+#include <dirent.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -30,10 +33,40 @@ static xcb_atom_t intern(const char *name) {
     return a;
 }
 
+/* The compositor starts XWayland at the first X11 connection: asking for the
+ * icon of a Wayland window must not be the one that starts it. */
+int singularity_xwayland_running(void) {
+    const char *display = getenv("DISPLAY");
+    if (!display || !*display) return 0;
+    DIR *processes = opendir("/proc");
+    if (!processes) return 0;
+    int found = 0;
+    struct dirent *entry;
+    while (!found && (entry = readdir(processes))) {
+        if (!isdigit((unsigned char)entry->d_name[0])) continue;
+        char path[300];
+        char name[32] = "";
+        snprintf(path, sizeof(path), "/proc/%s/comm", entry->d_name);
+        FILE *file = fopen(path, "re");
+        if (!file) continue;
+        if (fgets(name, sizeof(name), file)) found = strcmp(name, "Xwayland\n") == 0;
+        fclose(file);
+    }
+    closedir(processes);
+    return found;
+}
+
 static int ensure_conn(void) {
-    if (conn) return !xcb_connection_has_error(conn);
+    if (conn && !xcb_connection_has_error(conn)) return 1;
+    if (conn) xcb_disconnect(conn);
+    conn = NULL;
+    if (!singularity_xwayland_running()) return 0;
     conn = xcb_connect(NULL, NULL);
-    if (!conn || xcb_connection_has_error(conn)) { conn = NULL; return 0; }
+    if (xcb_connection_has_error(conn)) {
+        xcb_disconnect(conn);
+        conn = NULL;
+        return 0;
+    }
     const xcb_setup_t *setup = xcb_get_setup(conn);
     xcb_screen_t *screen = xcb_setup_roots_iterator(setup).data;
     root = screen->root;

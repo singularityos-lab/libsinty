@@ -9,6 +9,9 @@
 uint8_t *singularity_xwayland_icon(const char *app_id, const char *title,
                                    int *width, int *height);
 
+/* Whether an X11 application has made the compositor start XWayland. */
+int singularity_xwayland_running(void);
+
 /* XID of the active X11 (XWayland) window, or 0 if none. */
 uint32_t singularity_xwayland_active_window(void);
 
