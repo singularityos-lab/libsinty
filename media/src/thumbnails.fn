@@ -6,18 +6,12 @@ import sinty.system
 import sit
 import sit.gio as gio
 import std.bytes
-import std.concurrent
 import std.format
 import std.text
 
 struct madeThumbnail {
     image Option<sinty.ScaledImage>
-    source Option<sinty.ScaledImage>
     problem String
-    uri String
-    mtime i64
-    mime Option<String>
-    size system.ThumbnailSize
 }
 
 struct keptThumbnail {
@@ -31,13 +25,18 @@ struct thumbnailRequest {
 }
 
 struct thumbnailJob {
-    stop concurrent.CancellationSource
+    path String
+    pixels i32
+    running bool
     requests col.Vec<thumbnailRequest>
 }
 
 struct thumbnailStore {
     kept col.Map<keptThumbnail>
     jobs col.Map<thumbnailJob>
+    owners col.Map<String>
+    waiting col.Vec<String>
+    running i32
     clock u64
     requests u64
     most i32
@@ -45,7 +44,8 @@ struct thumbnailStore {
 
 @threadlocal
 var thumbnailStates thumbnailStore = thumbnailStore {
-    kept = col.NewMap<keptThumbnail>() jobs = col.NewMap<thumbnailJob>() clock = 0 requests = 0 most = 512
+    kept = col.NewMap<keptThumbnail>() jobs = col.NewMap<thumbnailJob>() owners = col.NewMap<String>()
+    waiting = col.NewVec<String>() running = 0 clock = 0 requests = 0 most = 512
 }
 
 fn failureApp() String { "singularity" }
@@ -65,9 +65,9 @@ fn PeekThumbnail(path String, pixels i32) Option<sit.Texture> {
         const now = s.clock
         var found Option<sit.Texture> = .None
         discard s.kept.Edit(key, fn(&entry keptThumbnail) void capture(now, &found) {
-            entry.used = now
-            found = entry.texture
-        })
+                entry.used = now
+                found = entry.texture
+            })
         found
     })
 }
@@ -82,8 +82,11 @@ fn ForgetThumbnail(path String) void {
     }
 }
 
+/// How many thumbnails are made at the same time.
+fn mostThumbnailWorkers() i32 { 3 }
+
 /// Finds or makes the thumbnail of a file off the main thread. The picture is none for files without one; it belongs to the store,
-/// so show it or draw it at once and ask again later rather than keep it.
+/// so show it or draw it at once and ask again later rather than keep it. A few files are read at a time, in the order they were asked.
 /// Returns a number for CancelThumbnail, or 0 when done was called at once.
 fn LoadThumbnail(path String, pixels i32, $done fn(Option<sit.Texture>) void) u64 {
     const key = thumbnailKey(path, pixels)
@@ -93,79 +96,107 @@ fn LoadThumbnail(path String, pixels i32, $done fn(Option<sit.Texture>) void) u6
         return 0
     }
     var pending Option<fn(Option<sit.Texture>) void> = .Some($done)
-    var fresh Option<concurrent.Cancellation> = .None
-    const id = thumbnailStates.Edit(fn(&s thumbnailStore) u64 capture(key, &pending, &fresh) {
+    const id = thumbnailStates.Edit(fn(&s thumbnailStore) u64 capture(key, path, pixels, &pending) {
         s.requests += 1
         const id = s.requests
         if !s.jobs.Has(key) {
-            const source = concurrent.NewCancellationSource()
-            fresh = .Some(source.Token())
-            s.jobs.Set(key, thumbnailJob { stop = source requests = col.NewVec<thumbnailRequest>() })
+            s.jobs.Set(key, thumbnailJob { path = text.Copy(path) pixels = pixels running = false requests = col.NewVec<thumbnailRequest>() })
+            s.waiting.Push(text.Copy(key))
         }
+        s.owners.Set(format.U64(id), text.Copy(key))
         const held = replace pending with .None
         const callback = held else { return id }
         var request Option<thumbnailRequest> = .Some(thumbnailRequest { id = id done = callback })
         discard s.jobs.Edit(key, fn(&job thumbnailJob) void capture(&request) {
-            const taken = replace request with .None
-            match taken {
-                Some(found): job.requests.Push($found)
-                None: {}
-            }
-        })
+                const taken = replace request with .None
+                match taken {
+                    Some(found): job.requests.Push($found)
+                    None: {}
+                }
+            })
         id
     })
-    match fresh {
-        Some(stop): startThumbnail(key, path, pixels, stop)
-        None: {}
-    }
+    startThumbnails()
     id
 }
 
-/// Gives up a request; the work stops when nobody else waits for it.
+/// Gives up a request. A file that is not being read yet is left alone when nobody else waits for it; one already being read is finished,
+/// so that asking for it again does not start over.
 fn CancelThumbnail(id u64) void {
     if id == 0 return
     thumbnailStates.Edit(fn(&s thumbnailStore) void capture(id) {
-        var empty Option<String> = .None
-        var at = 0
-        while at < s.jobs.Len() {
-            const key = s.jobs.KeyAt(at)
-            at += 1
-            discard s.jobs.Edit(key, fn(&job thumbnailJob) void capture(id, key, &empty) { dropRequest(&job, id, key, &empty) })
-        }
-        match empty {
-            Some(key): { discard s.jobs.Remove(key) }
-            None: {}
-        }
+        const key = s.owners.Remove(format.U64(id)) else { return }
+        var idle = false
+        discard s.jobs.Edit(key, fn(&job thumbnailJob) void capture(id, &idle) {
+                dropRequest(&job, id)
+                idle = job.requests.IsEmpty() && !job.running
+            })
+        if idle { discard s.jobs.Remove(key) }
     })
 }
 
-fn dropRequest(&job thumbnailJob, id u64, key String, &empty Option<String>) void {
+fn dropRequest(&job thumbnailJob, id u64) void {
     var index = 0
     while index < job.requests.Len() {
         var same = false
         job.requests.Visit(index, fn(request thumbnailRequest) void capture(id, &same) { same = request.id == id })
         if same {
             discard job.requests.RemoveAt(index)
-            if job.requests.IsEmpty() {
-                job.stop.Cancel()
-                empty = .Some(text.Copy(key))
-            }
             return
         }
         index += 1
     }
 }
 
-fn startThumbnail(key String, path String, pixels i32, stop concurrent.Cancellation) void {
+struct thumbnailTurn {
+    key String
+    path String
+    pixels i32
+}
+
+/// Takes the next file to read, passing over the ones nobody waits for any more.
+fn nextThumbnail(&s thumbnailStore) Option<thumbnailTurn> {
+    while !s.waiting.IsEmpty() && s.running < mostThumbnailWorkers() {
+        const key = s.waiting.RemoveAt(0)
+        var turn Option<thumbnailTurn> = .None
+        discard s.jobs.Edit(key, fn(&job thumbnailJob) void capture(key, &turn) {
+            if job.running return
+            job.running = true
+            turn = .Some(thumbnailTurn { key = text.Copy(key) path = text.Copy(job.path) pixels = job.pixels })
+        })
+        if turn.IsSome() {
+            s.running += 1
+            return turn
+        }
+    }
+    .None
+}
+
+fn startThumbnails() void {
+    while true {
+        const next = thumbnailStates.Edit(fn(&s thumbnailStore) Option<thumbnailTurn> { nextThumbnail(&s) })
+        const turn = next else { return }
+        startThumbnail(turn.key, turn.path, turn.pixels)
+    }
+}
+
+fn startThumbnail(key String, path String, pixels i32) void {
     const file = text.Copy(path)
     const name = text.Copy(key)
-    const started = sinty.RunCancellable<madeThumbnail>(
-        stop,
-        fn(request concurrent.Cancellation) madeThumbnail capture($file, pixels) { produceThumbnail(file, pixels, request) },
-        fn(made madeThumbnail) void capture($name) { finishThumbnail(name, made) }
+    const started = sinty.RunWithResult<madeThumbnail>(
+        fn() madeThumbnail capture($file, pixels) { produceThumbnail(file, pixels) },
+        fn(made madeThumbnail) void capture($name) {
+            endThumbnail()
+            finishThumbnail(name, made)
+            startThumbnails()
+        }
     )
-    if !started { answerThumbnail(key, .None) }
+    if started return
+    endThumbnail()
+    answerThumbnail(key, .None)
 }
+
+fn endThumbnail() void { thumbnailStates.Edit(fn(&s thumbnailStore) void { s.running -= 1 }) }
 
 fn finishThumbnail(key String, made madeThumbnail) void {
     if made.problem != "" {
@@ -175,7 +206,6 @@ fn finishThumbnail(key String, made madeThumbnail) void {
     const texture = textureOf(made.image)
     rememberThumbnail(key, texture)
     answerThumbnail(key, texture)
-    storeThumbnail(made)
 }
 
 fn textureOf(image Option<sinty.ScaledImage>) Option<sit.Texture> {
@@ -191,11 +221,21 @@ fn textureOf(image Option<sinty.ScaledImage>) Option<sit.Texture> {
 fn answerThumbnail(key String, texture Option<sit.Texture>) void {
     const removed = thumbnailStates.Edit(fn(&s thumbnailStore) Option<thumbnailJob> capture(key) { s.jobs.Remove(key) })
     const job = removed else { return }
+    forgetOwners(job)
     var index = 0
     while index < job.requests.Len() {
         job.requests.Visit(index, fn(request thumbnailRequest) void capture(texture) { answerRequest(request.done, texture) })
         index += 1
     }
+}
+
+fn forgetOwners(job thumbnailJob) void {
+    thumbnailStates.Edit(fn(&s thumbnailStore) void capture(job) {
+        job.requests.Each(fn(index i32, request thumbnailRequest) void capture(&s) {
+                discard index
+                discard s.owners.Remove(format.U64(request.id))
+            })
+    })
 }
 
 fn answerRequest(done fn(Option<sit.Texture>) void, texture Option<sit.Texture>) void { done(texture) }
@@ -209,11 +249,11 @@ fn rememberThumbnail(key String, texture Option<sit.Texture>) void {
         var oldest = ""
         var least = s.clock
         s.kept.Each(fn(name String, entry keptThumbnail) void capture(&oldest, &least) {
-            if entry.used < least {
-                least = entry.used
-                oldest = text.Copy(name)
-            }
-        })
+                if entry.used < least {
+                    least = entry.used
+                    oldest = text.Copy(name)
+                }
+            })
         if oldest == "" return .None
         s.kept.Remove(oldest)
     })
@@ -227,59 +267,26 @@ fn giveBack(dropped Option<keptThumbnail>) void {
     sit.ReleasePaintable(texture)
 }
 
-fn storeThumbnail(made madeThumbnail) void { storeSource(made.source, made) }
-
-fn storeSource(source Option<sinty.ScaledImage>, made madeThumbnail) void {
-    match source {
-        Some(image): {
-            const packed = sinty.PackScaledImage(image)
-            const uri = text.Copy(made.uri)
-            const mtime = made.mtime
-            const kind = copyKind(made.mime)
-            const size = made.size
-            discard sinty.RunInThread(
-                fn() void capture($packed, $uri, mtime, $kind, size) {
-                    const work = sinty.EnterBackgroundWork()
-                    match sinty.UnpackScaledImage(packed) {
-                        Some(found): { discard SaveThumbnail(found, uri, mtime, kind, size) }
-                        None: {}
-                    }
-                    work.Finish()
-                },
-                fn() void {}
-            )
-        }
-        None: {}
-    }
+fn storeThumbnail(image sinty.ScaledImage, uri String, mtime i64, mime Option<String>, size system.ThumbnailSize) void {
+    const work = sinty.EnterBackgroundWork()
+    discard SaveThumbnail(image, uri, mtime, mime, size)
+    work.Finish()
 }
 
-fn copyKind(mime Option<String>) Option<String> {
-    match mime {
-        Some(kind): .Some(text.Copy(kind))
-        None: .None
-    }
-}
-
-fn produceThumbnail(path String, pixels i32, stop concurrent.Cancellation) madeThumbnail {
+fn produceThumbnail(path String, pixels i32) madeThumbnail {
     const uri = match gio.FilePathUri(path) {
         Some(found): found
         None: ""
     }
     const size = system.ThumbnailSizeFor(pixels)
-    var made = madeThumbnail { image = .None source = .None problem = "" uri = text.Copy(uri) mtime = 0 mime = .None size = size }
-    if stop.IsRequested() {
-        made.problem = "Operation was cancelled"
-        return made
-    }
+    var made = madeThumbnail { image = .None problem = "" }
     const info = gio.Stat(path) else {
         made.problem = "Error when getting information for file “" + path + "”"
         return made
     }
-    made.mtime = info.Mtime
     const head = gio.FileReadPrefix(path, 4096) else { bytes.FromText("") }
     const amount = head.Len() else { 0 }
     const kind = gio.ContentTypeGetMimeType(gio.ContentTypeGuessData(.Some(text.Copy(path)), head, amount).Mime)
-    made.mime = .Some(text.Copy(kind))
     match LoadCachedThumbnail(uri, info.Mtime, pixels) {
         Some(image): {
             made.image = ScaleThumbnail(image, size.Pixels())
@@ -301,13 +308,9 @@ fn produceThumbnail(path String, pixels i32, stop concurrent.Cancellation) madeT
         made.problem = text.Copy(problem.Message)
         return made
     }
-    if stop.IsRequested() {
-        made.problem = "Operation was cancelled"
-        return made
-    }
     match DecodeThumbnail(data, size.Pixels()) {
         Some(image): {
-            made.source = ScaleThumbnail(image, 0)
+            storeThumbnail(image, uri, info.Mtime, .Some(text.Copy(kind)), size)
             made.image = .Some(image)
         }
         None: { discard SaveThumbnailFailure(failureApp(), uri, info.Mtime) }
