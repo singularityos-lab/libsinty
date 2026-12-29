@@ -12,5 +12,7 @@ typedef void (*SingularityProcessInfoResumeFunc)(void *toplevel, void *user_data
 
 int singularity_process_info_watch_resume(SingularityProcessInfoResumeFunc func,
 	void *user_data);
+int singularity_process_info_watch_close(SingularityProcessInfoResumeFunc func,
+	void *user_data);
 
 #endif

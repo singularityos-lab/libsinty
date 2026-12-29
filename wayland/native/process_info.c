@@ -70,10 +70,13 @@ handle_resume_requested(void *data, struct zsingularity_process_manager_v1 *mgr,
 static const struct zsingularity_process_manager_v1_listener manager_listener = {
 	.pid = handle_pid,
 	.resume_requested = handle_resume_requested,
+	.close_requested = handle_resume_requested,
 };
 
 static SingularityProcessInfoResumeFunc resume_func;
 static void *resume_data;
+static SingularityProcessInfoResumeFunc close_func;
+static void *close_data;
 static struct zsingularity_process_manager_v1 *resume_manager;
 
 static void
@@ -98,9 +101,20 @@ handle_resume_event(void *data, struct zsingularity_process_manager_v1 *mgr,
 		resume_func(toplevel, resume_data);
 }
 
+static void
+handle_close_event(void *data, struct zsingularity_process_manager_v1 *mgr,
+		struct zwlr_foreign_toplevel_handle_v1 *toplevel)
+{
+	if (close_func && toplevel)
+		close_func(toplevel, close_data);
+	else
+		handle_resume_event(data, mgr, toplevel);
+}
+
 static const struct zsingularity_process_manager_v1_listener resume_listener = {
 	.pid = handle_resume_pid,
 	.resume_requested = handle_resume_event,
+	.close_requested = handle_close_event,
 };
 
 static void
@@ -112,7 +126,7 @@ resume_registry_global(void *data, struct wl_registry *registry, uint32_t name,
 			|| strcmp(interface, zsingularity_process_manager_v1_interface.name) != 0)
 		return;
 	resume_manager = wl_registry_bind(registry, name,
-		&zsingularity_process_manager_v1_interface, 2);
+		&zsingularity_process_manager_v1_interface, version < 3 ? version : 3);
 	zsingularity_process_manager_v1_add_listener(resume_manager,
 		&resume_listener, NULL);
 }
@@ -122,15 +136,12 @@ static const struct wl_registry_listener resume_registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-int
-singularity_process_info_watch_resume(SingularityProcessInfoResumeFunc func,
-		void *user_data)
+static int
+bind_resume_manager(void)
 {
 	struct wl_display *display = singularity_wayland_display();
 	if (!display)
 		return 0;
-	resume_func = func;
-	resume_data = user_data;
 	if (resume_manager)
 		return 1;
 	struct wl_registry *registry = wl_display_get_registry(display);
@@ -138,6 +149,24 @@ singularity_process_info_watch_resume(SingularityProcessInfoResumeFunc func,
 	wl_display_roundtrip(display);
 	wl_registry_destroy(registry);
 	return resume_manager != NULL;
+}
+
+int
+singularity_process_info_watch_resume(SingularityProcessInfoResumeFunc func,
+		void *user_data)
+{
+	resume_func = func;
+	resume_data = user_data;
+	return bind_resume_manager();
+}
+
+int
+singularity_process_info_watch_close(SingularityProcessInfoResumeFunc func,
+		void *user_data)
+{
+	close_func = func;
+	close_data = user_data;
+	return bind_resume_manager();
 }
 
 static struct zsingularity_process_manager_v1 *

@@ -27,6 +27,7 @@ static const struct wl_interface *singularity_process_unstable_v1_types[] = {
 	NULL,
 	NULL,
 	&zwlr_foreign_toplevel_handle_v1_interface,
+	&zwlr_foreign_toplevel_handle_v1_interface,
 };
 
 static const struct wl_message zsingularity_process_manager_v1_requests[] = {
@@ -37,11 +38,12 @@ static const struct wl_message zsingularity_process_manager_v1_requests[] = {
 static const struct wl_message zsingularity_process_manager_v1_events[] = {
 	{ "pid", "oiu", singularity_process_unstable_v1_types + 1 },
 	{ "resume_requested", "2o", singularity_process_unstable_v1_types + 4 },
+	{ "close_requested", "3o", singularity_process_unstable_v1_types + 5 },
 };
 
 WL_PRIVATE const struct wl_interface zsingularity_process_manager_v1_interface = {
-	"zsingularity_process_manager_v1", 2,
+	"zsingularity_process_manager_v1", 3,
 	2, zsingularity_process_manager_v1_requests,
-	2, zsingularity_process_manager_v1_events,
+	3, zsingularity_process_manager_v1_events,
 };
 
