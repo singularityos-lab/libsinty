@@ -221,10 +221,9 @@ static void head_handle_serial_number(void *data, struct zwlr_output_head_v1 *he
     hd->serial_number = strdup(serial_number);
 }
 static void head_handle_adaptive_sync(void *data, struct zwlr_output_head_v1 *head, uint32_t state) {
-    (void)head;
     struct HeadData *hd = data;
     hd->adaptive_sync_state = (int)state;
-    singularity_display_manager_update_adaptive_sync(hd, state);
+    singularity_display_manager_update_adaptive_sync(head, state);
 }
 static const struct zwlr_output_head_v1_listener head_listener = {
     .name = head_handle_name,

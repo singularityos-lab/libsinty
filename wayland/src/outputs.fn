@@ -59,11 +59,14 @@ struct outputsState {
     heads col.Map<OutputHead>
     order col.Vec<String>
     serial u32
+    queue col.Vec<OutputEvent>
+    delivering bool
 }
 
 @threadlocal
 var outputs outputsState = outputsState {
     owner = 0 changed = .None heads = col.NewMap<OutputHead>() order = col.NewVec<String>() serial = 0
+    queue = col.NewVec<OutputEvent>() delivering = false
 }
 
 fn newOutputHead(key String) OutputHead {
@@ -77,7 +80,6 @@ fn newOutputHead(key String) OutputHead {
 fn editOutputHead(head *void, change fn(&OutputHead) void) void {
     const key = windowKey(head)
     outputs.Edit(fn(&state outputsState) void capture(key, change) {
-        if state.owner == 0 return
         discard state.heads.Edit(key, change)
     })
 }
@@ -87,21 +89,46 @@ fn headText(value *const u8) String {
     unsafe { return texts.TextFromPointer(value) }
 }
 
+// Hands an event to the attached session. One that arrives while the handler
+// still runs waits its turn: the compositor announces a monitor only once.
 fn outputsChanged($event OutputEvent) void {
-    const taken = outputs.Edit(fn(&state outputsState) Option<fn($OutputEvent) void> {
-        replace state.changed with .None
+    var arrived = col.NewVec<OutputEvent>()
+    arrived.Push($event)
+    const deliver = outputs.Edit(fn(&state outputsState) bool capture(&arrived) {
+        if state.owner == 0 return false
+        state.queue.Push(arrived.RemoveAt(0))
+        if state.delivering return false
+        state.delivering = true
+        true
     })
-    match taken {
-        Some(handler): {
-            handler($event)
-            restoreOutputsChanged($handler)
-        }
-        None: {}
-    }
+    if deliver { deliverOutputs() }
 }
 
-fn outputAttached(key String) bool {
-    outputs.Edit(fn(&state outputsState) bool capture(key) { state.owner != 0 && state.heads.Has(key) })
+fn outputKnown(key String) bool {
+    outputs.Edit(fn(&state outputsState) bool capture(key) { state.heads.Has(key) })
+}
+
+fn deliverOutputs() void {
+    while true {
+        const next = outputs.Edit(fn(&state outputsState) Option<OutputEvent> {
+            if state.queue.Len() == 0 {
+                state.delivering = false
+                return .None
+            }
+            .Some(state.queue.RemoveAt(0))
+        })
+        const event = next else { return }
+        const taken = outputs.Edit(fn(&state outputsState) Option<fn($OutputEvent) void> {
+            replace state.changed with .None
+        })
+        match taken {
+            Some(handler): {
+                handler($event)
+                restoreOutputsChanged($handler)
+            }
+            None: { discard event }
+        }
+    }
 }
 
 fn restoreOutputsChanged($handler fn($OutputEvent) void) void {
@@ -120,7 +147,6 @@ extern c fn displayHeadAdded(head *void) void as singularity_display_manager_add
 fn AddOutputHead(head *void) void {
     const key = windowKey(head)
     const added = outputs.Edit(fn(&state outputsState) bool capture(key) {
-        if state.owner == 0 return false
         if state.heads.Has(key) return false
         state.heads.Set(key, newOutputHead(key))
         state.order.Push(text.Copy(key))
@@ -173,7 +199,7 @@ fn UpdateOutputHead(
         record.Enabled = enabled
     })
     const key = windowKey(head)
-    if outputAttached(key) { outputsChanged(.HeadUpdated(text.Copy(key))) }
+    if outputKnown(key) { outputsChanged(.HeadUpdated(text.Copy(key))) }
 }
 
 extern c fn displayHeadIdentification(
@@ -191,7 +217,7 @@ extern c fn displayHeadIdentification(
         record.SerialNumber = text.Copy(number)
     })
     const key = windowKey(head)
-    if outputAttached(key) { outputsChanged(.HeadIdentified(text.Copy(key))) }
+    if outputKnown(key) { outputsChanged(.HeadIdentified(text.Copy(key))) }
 }
 
 extern c fn displayModeAdded(
@@ -214,8 +240,8 @@ fn sameMode(left OutputMode, right OutputMode) bool {
 
 // Records a mode of the head, and whether it is the preferred one.
 fn AddOutputMode(head *void, mode OutputMode, preferred bool) void {
-    editOutputHead(head, fn(&record OutputHead) void capture(mode, preferred) {
-        var known = false
+    var known = false
+    editOutputHead(head, fn(&record OutputHead) void capture(mode, preferred, &known) {
         record.Modes.Each(fn(index i32, item OutputMode) void capture(mode, &known) {
             discard index
             if sameMode(item, mode) { known = true }
@@ -224,7 +250,7 @@ fn AddOutputMode(head *void, mode OutputMode, preferred bool) void {
         if preferred { record.PreferredMode = .Some(copyMode(mode)) }
     })
     const key = windowKey(head)
-    if outputAttached(key) { outputsChanged(.ModeAdded(OutputModeEvent { Key = text.Copy(key) Mode = copyMode(mode) Preferred = preferred })) }
+    if !known { outputsChanged(.ModeAdded(OutputModeEvent { Key = text.Copy(key) Mode = copyMode(mode) Preferred = preferred })) }
 }
 
 extern c fn displayCurrentMode(
@@ -238,7 +264,7 @@ extern c fn displayCurrentMode(
         record.CurrentMode = .Some(copyMode(mode))
     })
     const key = windowKey(head)
-    if outputAttached(key) {
+    if outputKnown(key) {
         outputsChanged(.CurrentModeChanged(OutputModeEvent { Key = text.Copy(key) Mode = copyMode(mode) Preferred = false }))
     }
 }
@@ -252,7 +278,6 @@ fn RemoveOutputHead(head *void) void {
     const key = windowKey(head)
     var removed = false
     outputs.Edit(fn(&state outputsState) void capture(key, &removed) {
-        if state.owner == 0 return
         match state.heads.Remove(key) {
             Some(_): { removed = true }
             None: {}
@@ -274,19 +299,14 @@ extern c fn displaySyncChanged(
         record.AdaptiveSync = state
     })
     const key = windowKey(head)
-    if outputAttached(key) { outputsChanged(.AdaptiveSyncChanged(text.Copy(key))) }
+    if outputKnown(key) { outputsChanged(.AdaptiveSyncChanged(text.Copy(key))) }
 }
 
 extern c fn displaySerialChanged(
     serial u32
 ) void as singularity_display_manager_set_serial {
-    var attached = false
-    outputs.Edit(fn(&state outputsState) void capture(serial, &attached) {
-        if state.owner == 0 return
-        state.serial = serial
-        attached = true
-    })
-    if attached { outputsChanged(.Done(serial)) }
+    outputs.Edit(fn(&state outputsState) void capture(serial) { state.serial = serial })
+    outputsChanged(.Done(serial))
 }
 
 fn windowKey(handle *void) String {
@@ -321,26 +341,54 @@ extern c fn setShellOutputConfig(
 extern c fn finishShellOutputConfig() void
 as singularity_wayland_finish_output_config
 
-// Receives every output manager event on this session, as it arrives, until DetachOutputs.
+// Receives every output manager event on this session until DetachOutputs.
+// The heads the compositor announced before are reported first.
 fn AttachOutputs(session Session, $changed fn($OutputEvent) void) void {
     const owner = session.id
     var pending Option<fn($OutputEvent) void> = .Some(changed)
     outputs.Edit(fn(&state outputsState) void capture(owner, &pending) {
         state.owner = owner
         state.changed = replace pending with .None
+        state.queue.Clear()
+        var index = 0
+        while index < state.order.Len() {
+            const key = col.TextAt(state.order, index)
+            var known = col.NewVec<OutputEvent>()
+            discard state.heads.Visit(key, fn(head OutputHead) void capture(&known) { describeOutputHead(head, &known) })
+            while known.Len() > 0 { state.queue.Push(known.RemoveAt(0)) }
+            index += 1
+        }
+        if state.serial != 0 { state.queue.Push(.Done(state.serial)) }
+        state.delivering = true
     })
+    deliverOutputs()
 }
 
-// Detaches only the session that is still attached.
+fn describeOutputHead(head OutputHead, &events col.Vec<OutputEvent>) void {
+    events.Push(.HeadAdded(text.Copy(head.Key)))
+    events.Push(.HeadUpdated(text.Copy(head.Key)))
+    events.Push(.HeadIdentified(text.Copy(head.Key)))
+    head.Modes.Each(fn(index i32, mode OutputMode) void capture(head, &events) {
+        discard index
+        events.Push(.ModeAdded(OutputModeEvent { Key = text.Copy(head.Key) Mode = copyMode(mode) Preferred = false }))
+    })
+    match head.CurrentMode {
+        Some(mode): {
+            events.Push(.CurrentModeChanged(OutputModeEvent { Key = text.Copy(head.Key) Mode = copyMode(mode) Preferred = false }))
+        }
+        None: {}
+    }
+    if head.AdaptiveSync != 0 { events.Push(.AdaptiveSyncChanged(text.Copy(head.Key))) }
+}
+
+// Detaches only the session that is still attached. The heads stay known.
 fn DetachOutputs(session Session) void {
     const owner = session.id
     outputs.Edit(fn(&state outputsState) void capture(owner) {
         if state.owner != owner return
         state.owner = 0
         state.changed = .None
-        state.heads.Clear()
-        state.order.Clear()
-        state.serial = 0
+        state.queue.Clear()
     })
 }
 
